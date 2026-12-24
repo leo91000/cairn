@@ -1,7 +1,10 @@
 #!/bin/bash
-# Keep Cargo's jobserver descriptors open across exec. Only the fallback
-# path uses this guard. Normal builds give rustc directly to mbx.
+# Keep Cargo's jobserver descriptors open across exec. The mbx compiler
+# shim makes its own reservation. Never hold an outer permit for it.
 set -eu
+if [[ ${1##*/} = mbx-rustc ]]; then
+    exec "$@"
+fi
 uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
 if [[ ! ${CAIRN_BUILD_GUARD:-} =~ $uuid || ! ${CAIRN_BUILD_CPUS:-} =~ ^[1-9][0-9]*$ || ! ${CAIRN_BUILD_MEMORY_MIB:-} =~ ^[1-9][0-9]*$ ]]; then
     exec "$@"

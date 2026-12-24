@@ -501,6 +501,7 @@ impl Policy {
         }
 
         let mut progress = [u64::MAX; 2];
+        let mut peak = [0; 2];
         for (layer, old) in stats.into_iter().zip(prev) {
             let read = layer.read_bytes.checked_sub(old.read_bytes);
             let write = (layer.bytes - layer.read_bytes).checked_sub(old.bytes - old.read_bytes);
@@ -510,6 +511,8 @@ impl Policy {
             };
             progress[0] = progress[0].min(r);
             progress[1] = progress[1].min(w);
+            peak[0] = peak[0].max(r);
+            peak[1] = peak[1].max(w);
         }
         self.capacity.pair.observe(&busy, progress, elapsed, now);
         self.capacity
@@ -536,7 +539,7 @@ impl Policy {
                 {
                     return Ok(None);
                 }
-                let loans = group.share(&busy, current, progress, elapsed);
+                let loans = group.share(&busy, current, progress, peak, elapsed);
                 self.group = group;
                 return Ok(loans);
             }

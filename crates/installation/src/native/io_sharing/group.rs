@@ -15,6 +15,7 @@ impl Group {
         busy: &[ActiveAttempt],
         current: Option<&Loans>,
         progress: Pair,
+        peak: Pair,
         elapsed: Duration,
     ) -> Option<Loans> {
         let last = self.previous.take();
@@ -27,7 +28,7 @@ impl Group {
         // traffic. Small metadata operations can accompany a bulk transfer.
         let i = (0..2).find(|&i| {
             busy.iter().all(|a| !a.batch && a.delta[1 - i] < MIB)
-                && progress[1 - i] < 4 * MIB
+                && peak[1 - i] < 4 * MIB
                 && progress[i] > 0
         })?;
         let mut rate = SLICE / count;
@@ -104,8 +105,13 @@ mod tests {
                     let busy = transfers(count as usize, i, rate / MIB);
                     let mut progress = [0; 2];
                     progress[i] = rate * count;
-                    current =
-                        group.share(&busy, current.as_ref(), progress, Duration::from_secs(1));
+                    current = group.share(
+                        &busy,
+                        current.as_ref(),
+                        progress,
+                        progress,
+                        Duration::from_secs(1),
+                    );
                     if tick == 0 {
                         assert!(current.is_none());
                         continue;
@@ -125,7 +131,13 @@ mod tests {
                 progress[i] = GROUP_MAX;
                 assert!(
                     group
-                        .share(&busy, current.as_ref(), progress, Duration::from_secs(1))
+                        .share(
+                            &busy,
+                            current.as_ref(),
+                            progress,
+                            progress,
+                            Duration::from_secs(1)
+                        )
                         .is_none()
                 );
             }
@@ -137,15 +149,48 @@ mod tests {
         let mut group = Group::default();
         let mut busy = transfers(4, 0, 6);
         let progress = [24 * MIB, 0];
-        assert!(group.share(&busy, None, progress, SAMPLE).is_none());
+        let peak = [24 * MIB, 6 * MIB];
+        for _ in 0..2 {
+            assert!(
+                group
+                    .share(&busy, None, [21 * MIB, 0], peak, SAMPLE)
+                    .is_none()
+            );
+            assert!(group.previous.is_none());
+        }
+        assert!(
+            group
+                .share(&busy, None, progress, progress, SAMPLE)
+                .is_none()
+        );
         busy[0].path = "replacement".into();
-        assert!(group.share(&busy, None, progress, SAMPLE).is_none());
-        assert!(group.share(&busy, None, [MIB, 0], SAMPLE).is_none());
-        assert!(group.share(&busy, None, progress, SAMPLE).is_none());
+        assert!(
+            group
+                .share(&busy, None, progress, progress, SAMPLE)
+                .is_none()
+        );
+        assert!(
+            group
+                .share(&busy, None, [MIB, 0], [MIB, 0], SAMPLE)
+                .is_none()
+        );
+        assert!(
+            group
+                .share(&busy, None, progress, progress, SAMPLE)
+                .is_none()
+        );
         busy[2].batch = true;
-        assert!(group.share(&busy, None, progress, SAMPLE).is_none());
+        assert!(
+            group
+                .share(&busy, None, progress, progress, SAMPLE)
+                .is_none()
+        );
         busy[2].batch = false;
         busy[3].delta[1] = 3 * MIB;
-        assert!(group.share(&busy, None, progress, SAMPLE).is_none());
+        assert!(
+            group
+                .share(&busy, None, progress, progress, SAMPLE)
+                .is_none()
+        );
     }
 }

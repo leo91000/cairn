@@ -64,14 +64,18 @@ memory budget to the mbx scheduler. This leaves 20 percentage points before
 the normal Linux reclaim threshold for agents, other tools and file cache.
 All administrator conversations in one installation on a machine share
 the same scheduler through its cache directory. Cargo may use spare cores
-when its job count is still the Cairn default. Use an explicit `-j` to
+for guarded builds when its job count is still the Cairn default. Use an explicit `-j` to
 limit a single build. The common scheduler uses compiler memory estimates,
 available memory, pressure and admission order. Small work can take spare
 capacity while older large requests wait. These are estimates, not hard
 memory limits. The workload cgroup remains the final resource boundary.
 
 Keep the installed launcher first on PATH. With the guard installed Cairn
-sets `CARGO_BUILD_RUSTC_WRAPPER` unless another compiler wrapper is in use.
+sets `CARGO_BUILD_RUSTC_WRAPPER` unless a compiler wrapper is already set
+or a Cargo configuration file exists in the launch directory hierarchy or
+Cargo home. This leaves custom project wrappers in control. When switching
+to a subproject with a different wrapper after launch, unset the guard
+variable `CARGO_BUILD_RUSTC_WRAPPER` first.
 If a shell changes PATH or removes `CAIRN_BUILD_CACHE`, a plain Cargo
 compilation warns and uses `mbx reserve` for one core and up to 4 GiB
 instead of looking up or publishing artifacts. For one intentional

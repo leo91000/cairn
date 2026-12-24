@@ -236,6 +236,29 @@ fn compiler_pool(limits: &cairn_contracts::NodeResources) -> Value {
 
 const GUARD: &str = "/opt/cairn-mbx/bin/cairn-rustc";
 
+// Cargo gives the environment precedence over config files. Leave resolution
+// to Cargo when a project or home config could supply its own wrapper. Do not
+// read arbitrary workload files or try to resolve their includes here.
+fn cargo_config_present(plan: &Value, env: &Environment) -> bool {
+    use std::path::{Path, PathBuf};
+
+    let Some(cwd) = plan["cwd"].as_str().map(Path::new) else {
+        return true;
+    };
+    let home = env
+        .get("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env.get("HOME").map(|home| Path::new(home).join(".cargo")));
+    cwd.ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(home)
+        .any(|dir| {
+            ["config", "config.toml"]
+                .iter()
+                .any(|name| dir.join(name).try_exists().unwrap_or(true))
+        })
+}
+
 fn configure_guard(env: &mut Environment, policy: &Value, installed: bool) {
     if !installed
         || !policy["pool"].is_object()
@@ -321,7 +344,8 @@ pub fn configure(plan: &Value, env: &mut Environment) {
         if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
             env.insert("CAIRN_DEFAULT_BUILD_JOBS".into(), jobs.to_string());
         }
-        configure_guard(env, cache, std::path::Path::new(GUARD).is_file());
+        let available = std::path::Path::new(GUARD).is_file() && !cargo_config_present(plan, env);
+        configure_guard(env, cache, available);
     }
 }
 
@@ -361,6 +385,25 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn leave_cargo_config_wrappers_in_control() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo = root.path().join(".cargo");
+        let plan = json!({"cwd": root.path().join("member")});
+        let home = root.path().join("cargo-home");
+        let mut env = Environment::new();
+        env.insert("CARGO_HOME".into(), home.display().to_string());
+        for dir in [cargo, home] {
+            std::fs::create_dir(&dir).unwrap();
+            for name in ["config", "config.toml"] {
+                let path = dir.join(name);
+                std::fs::write(&path, "[build]\nrustc-wrapper = 'custom'").unwrap();
+                assert!(cargo_config_present(&plan, &env));
+                std::fs::remove_file(path).unwrap();
+            }
+        }
     }
 
     #[test]

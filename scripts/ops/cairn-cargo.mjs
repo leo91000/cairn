@@ -221,18 +221,27 @@ Object.assign(env, {
   MBX_RESTORE_HARDLINK: 'false',
 })
 
-if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD)
-  delete env.CARGO_BUILD_RUSTC_WRAPPER
+// mbx can delegate to plain Cargo even after a successful launch, e.g.
+// for run --config. Keep the guard outside the mbx compiler shim so that
+// it can still reserve resources when Cargo receives no shim.
+const guarded = env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && !env.RUSTC_WRAPPER
+if (guarded)
+  env.MBX_WRAP_EXISTING_WRAPPER = 'true'
 
 if (!isolated && scheduler(policy.pool)) {
   // Let the common CPU and memory queue lend idle slots within the node.
   // An explicit -j still restricts Cargo, not the shared scheduler.
-  if (env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS)
+  const build = ['build', 'b', 'check', 'c', 'test', 't', 'clippy', 'bench', 'rustc'].includes(process.argv[2])
+  if (guarded && build && !Object.hasOwn(env, 'MBX_DISABLE')
+    && env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS) {
     env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
+  }
 }
 
 const files = reports(policy.conversation)
-if (files && !env.MBX_STATS_REPORT)
+if (files && (!env.MBX_STATS_REPORT || env.MBX_STATS_REPORT === env.CAIRN_GENERATED_REPORT)) {
   env.MBX_STATS_REPORT = files.next
+  env.CAIRN_GENERATED_REPORT = files.next
+}
 
 process.execve(mbx, [mbx, ...process.argv.slice(2)], env)

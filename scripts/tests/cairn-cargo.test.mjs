@@ -154,14 +154,17 @@ if [ "$1" = reserve ]; then
   echo "$*"
   exit 0
 fi
-echo "jobs=$CARGO_BUILD_JOBS wrapper=$CARGO_BUILD_RUSTC_WRAPPER"
+echo "jobs=$CARGO_BUILD_JOBS wrapper=$CARGO_BUILD_RUSTC_WRAPPER wrap=$MBX_WRAP_EXISTING_WRAPPER"
+if [ "$1" = nested ]; then
+  echo "$MBX_STATS_REPORT"
+fi
 echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":1048576,"estimated_compiler_duration_avoided_ns":2500000000,"remote_failures":0}' > "$MBX_STATS_REPORT"
 `, { mode: 0o700 })
     const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
     const cargo = (command, extra = {}) => execFileSync(process.execPath, [shim, command], { ...options, env: { ...env, ...extra } }).trim()
     const stats = () => cargo('cairn-stats')
     const header = `${root}/cache/${namespace} 24 45875MiB true`
-    expect(cargo('build')).toBe(`${header}\njobs=24 wrapper=`)
+    expect(cargo('build')).toBe(`${header}\njobs=24 wrapper=${guard} wrap=true`)
     expect(cargo('check', { CARGO_BUILD_JOBS: '1' })).toContain('jobs=1')
     expect(cargo('build', { CAIRN_CARGO_UNCACHED: '1' })).toBe('plain')
     expect(stats()).toContain('6/8 cache hits (75.0%), 4 not looked up')
@@ -180,6 +183,25 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"downloaded_bytes":104857
     expect(result.status).toBe(0)
     expect(result.stderr).toContain('cache bypass detected')
     expect(result.stdout).toContain('6/8 cache hits')
+
+    env.CAIRN_BUILD_CACHE = JSON.stringify({
+      namespace,
+      conversation,
+      pool,
+      localGiB: 100,
+    })
+    for (const [command, extra] of [['build', { MBX_DISABLE: '1' }], ['run', {}]]) {
+      expect(cargo(command, extra)).toContain(`jobs=3 wrapper=${guard} wrap=true`)
+    }
+
+    const parent = cargo('nested').split('\n').at(-1)
+    const child = cargo('nested', { MBX_STATS_REPORT: parent, CAIRN_GENERATED_REPORT: parent }).split('\n').at(-1)
+    expect(child).not.toBe(parent)
+    const custom = join(root, 'custom.json')
+    expect(cargo('nested', { MBX_STATS_REPORT: custom, CAIRN_GENERATED_REPORT: parent })).toContain(custom)
+    const compiler = join(bin, 'mbx-rustc')
+    writeFileSync(compiler, '#!/bin/sh\necho scheduled\n', { mode: 0o700 })
+    expect(bypass([compiler, 'rustc', '--crate-name', 'x'])).toBe('scheduled')
   }
   finally {
     rmSync(root, { recursive: true, force: true })
