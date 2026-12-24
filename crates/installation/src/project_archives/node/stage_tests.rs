@@ -136,7 +136,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
             reqwest::Client::new(),
             master.clone(),
             "fixture".into(),
-            vec![Offer {
+            vec![CatalogueEntry {
                 archive: archive.clone(),
                 last_used_at: None,
             }],
@@ -248,7 +248,7 @@ async fn current_archives_child() -> Result<()> {
         .unwrap();
     tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
 
-    let offer = |hash: String, bytes| Offer {
+    let offer = |hash: String, bytes| CatalogueEntry {
         archive: Archive {
             project_id: crate::config::id(),
             key: "a".repeat(64),
@@ -260,7 +260,7 @@ async fn current_archives_child() -> Result<()> {
         },
         last_used_at: Some(1_700_000_000_000),
     };
-    let present = |offer: &Offer, age: Duration| {
+    let present = |offer: &CatalogueEntry, age: Duration| {
         let file = fs::File::create(offer.archive.path(&data)).unwrap();
         file.set_len(offer.archive.bytes).unwrap();
         file.set_modified(std::time::SystemTime::now() - age)
@@ -273,7 +273,8 @@ async fn current_archives_child() -> Result<()> {
     obsolete.archive.project_id = tiny.archive.project_id.clone();
     present(&cached, 3 * SUPERSEDED_GRACE);
     present(&obsolete, 90 * SUPERSEDED_GRACE);
-    let follow = async |offers: &[Offer], grace| follow_catalog(&data, offers, grace).await;
+    let follow =
+        async |offers: &[CatalogueEntry], grace| follow_catalog(&data, offers, grace).await;
     follow(&[obsolete.clone(), cached.clone()], Duration::ZERO).await?;
 
     // The manager offers nothing for a project while it rebuilds the archive, and
@@ -311,7 +312,7 @@ async fn current_archives_child() -> Result<()> {
     assert!(!obsolete.archive.path(&data).exists());
 
     // A start on another node makes the project recent here as well.
-    let dated = |offer: &Offer| fs::metadata(offer.archive.path(&data))?.modified();
+    let dated = |offer: &CatalogueEntry| fs::metadata(offer.archive.path(&data))?.modified();
     let before = dated(&cached)?;
     let mut used = cached.clone();
     used.last_used_at = Some(crate::config::now().unsigned_abs());

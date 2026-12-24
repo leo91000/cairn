@@ -4,7 +4,7 @@
 //! The manager offers nothing for a project while it rebuilds the archive, while
 //! the node is paused or once its own copy is evicted. Only another archive of the
 //! same project therefore proves that the previous one is obsolete.
-use super::{Archive, Offer, retention::ACTIVE};
+use super::{Archive, CatalogueEntry, retention::ACTIVE};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,7 +49,7 @@ impl Catalog {
     /// cached archive.
     pub(super) async fn follow(
         directory: &Path,
-        offers: &[Offer],
+        offers: &[CatalogueEntry],
         idle: &HashMap<String, Duration>,
     ) -> Result<()> {
         // A paused node is offered nothing, which says nothing about its archives.
@@ -65,7 +65,7 @@ impl Catalog {
         for last in catalog.current.values_mut() {
             last.offered = false;
         }
-        for Offer { archive, .. } in offers {
+        for CatalogueEntry { archive, .. } in offers {
             let next = Current {
                 hash: archive.hash.clone(),
                 offered: true,

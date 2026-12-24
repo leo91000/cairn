@@ -24,6 +24,10 @@ pub mod workspace;
 
 #[cfg(test)]
 mod heartbeat_tests;
+#[cfg(test)]
+mod plan_measurements;
+#[cfg(test)]
+mod plan_tests;
 
 use crate::{
     auth::{digest, token},

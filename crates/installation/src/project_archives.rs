@@ -13,8 +13,8 @@ mod tests;
 
 pub(crate) use archive::MAX_ENTRIES as MAX_ARCHIVE_ENTRIES;
 pub(crate) use manager::{
-    Checkout, archiveable_workspaces, catalogue, checkout, maintain, run_archives, serve_cached,
-    serve_run,
+    Checkout, Offer, archiveable_workspaces, catalogue, checkout, maintain, offer, run_archives,
+    serve_cached, serve_run,
 };
 #[cfg(test)]
 pub(crate) use node::foreground_waiter;
@@ -53,7 +53,7 @@ pub(crate) struct Archive {
 /// extra field when they do not know it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Offer {
+pub(crate) struct CatalogueEntry {
     #[serde(flatten)]
     pub archive: Archive,
     /// When a start last used the project, in milliseconds.
@@ -61,7 +61,7 @@ pub(crate) struct Offer {
     pub last_used_at: Option<u64>,
 }
 
-impl Offer {
+impl CatalogueEntry {
     fn last_use(&self) -> Option<std::time::SystemTime> {
         let elapsed = std::time::Duration::from_millis(self.last_used_at?);
         std::time::SystemTime::UNIX_EPOCH.checked_add(elapsed)
@@ -98,7 +98,7 @@ fn key(project: &Value) -> String {
         .to_string()
 }
 
-fn lock() -> &'static tokio::sync::Mutex<()> {
+pub(crate) fn lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(tokio::sync::Mutex::default)
 }
@@ -270,16 +270,16 @@ pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
 pub(crate) enum Catalogue {
     #[serde(rename_all = "camelCase")]
     Adaptive {
-        offers: Vec<Offer>,
+        offers: Vec<CatalogueEntry>,
         free_space_target_bytes: u64,
     },
     /// For earlier nodes, and from earlier managers.
-    Fixed(Vec<Offer>),
+    Fixed(Vec<CatalogueEntry>),
 }
 
 impl Catalogue {
     /// The offers, and the free-space target if the manager names it.
-    pub(crate) fn into_parts(self) -> (Vec<Offer>, Option<u64>) {
+    pub(crate) fn into_parts(self) -> (Vec<CatalogueEntry>, Option<u64>) {
         match self {
             Self::Adaptive {
                 offers,
@@ -292,7 +292,7 @@ impl Catalogue {
 
 /// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
 /// or not. Offered more, they would download it all again on every request.
-fn limit_to_fixed_cache(offers: &mut Vec<Offer>) {
+fn limit_to_fixed_cache(offers: &mut Vec<CatalogueEntry>) {
     let mut room = MAX_ARCHIVE_BYTES;
     offers.retain(|offer| {
         let fits = offer.archive.bytes <= room;

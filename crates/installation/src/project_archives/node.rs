@@ -732,7 +732,7 @@ pub(crate) async fn prefetch(
     client: reqwest::Client,
     master: url::Url,
     token: String,
-    mut offers: Vec<Offer>,
+    mut offers: Vec<CatalogueEntry>,
     free_space_target: Option<u64>,
     stop: CancellationToken,
 ) -> Result<()> {
@@ -750,7 +750,7 @@ pub(crate) async fn prefetch(
     prefetch_into(root, client, master, token, offers, stop).await
 }
 
-async fn follow_catalog(root: &Path, offers: &[Offer], grace: Duration) -> Result<()> {
+async fn follow_catalog(root: &Path, offers: &[CatalogueEntry], grace: Duration) -> Result<()> {
     for offer in offers {
         let path = offer.archive.path(root);
         let known = tokio::fs::metadata(&path)
@@ -789,7 +789,7 @@ async fn prefetch_into(
     client: reqwest::Client,
     master: url::Url,
     token: String,
-    offers: Vec<Offer>,
+    offers: Vec<CatalogueEntry>,
     stop: CancellationToken,
 ) -> Result<()> {
     // Each refusal measured the pool under the storage gate. A replacement has a
@@ -1011,7 +1011,7 @@ impl Prefetch<'_> {
     /// already excludes their allowances; a receipt then reserves the whole
     /// archive from a share of the rest, so the transfer itself holds no storage
     /// lock. Returns false when foreground work comes first.
-    async fn reserved(&self, offer: &Offer, stop: &CancellationToken) -> Result<bool> {
+    async fn reserved(&self, offer: &CatalogueEntry, stop: &CancellationToken) -> Result<bool> {
         let descriptor = &offer.archive;
         if cached(self.root, descriptor).await?.is_some() {
             return Ok(true);
@@ -1321,7 +1321,7 @@ mod tests {
             "fixture".into(),
             [first, second.clone()]
                 .into_iter()
-                .map(|archive| Offer {
+                .map(|archive| CatalogueEntry {
                     archive,
                     last_used_at: None,
                 })

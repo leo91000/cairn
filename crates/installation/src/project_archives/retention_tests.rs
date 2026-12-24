@@ -1,5 +1,5 @@
 use super::*;
-use crate::project_archives::Offer;
+use crate::project_archives::CatalogueEntry;
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -517,8 +517,8 @@ async fn reclaiming_a_large_archive_leaves_the_small_ones_it_makes_unnecessary()
     assert_eq!(cache.names(), ["recent", "small"]);
 }
 
-fn offer(project: &str, hash: &str) -> Offer {
-    Offer {
+fn offer(project: &str, hash: &str) -> CatalogueEntry {
+    CatalogueEntry {
         archive: Archive {
             project_id: project.into(),
             revision: "a".repeat(40),
@@ -536,7 +536,7 @@ fn offer(project: &str, hash: &str) -> Offer {
 async fn a_node_gives_up_replaced_archives_first_whichever_process_asks() {
     let cache = Cache::new();
     let directory = cache.data().join("project-archives");
-    let follow = async |offers: &[Offer]| {
+    let follow = async |offers: &[CatalogueEntry]| {
         let idle = cache.inventory().await.idle();
         Catalog::follow(&directory, offers, &idle).await.unwrap();
     };
@@ -586,7 +586,7 @@ fn earlier_nodes_are_only_offered_what_their_fixed_cache_holds() {
         offer.archive.bytes = bytes;
         offer
     });
-    let names = |mut offers: Vec<Offer>| {
+    let names = |mut offers: Vec<CatalogueEntry>| {
         crate::project_archives::limit_to_fixed_cache(&mut offers);
         let names = offers.into_iter().map(|offer| offer.archive.hash);
         names.collect::<Vec<_>>()

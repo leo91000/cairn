@@ -294,6 +294,43 @@ async fn published_clone_needs_no_archives_before_its_first_boot() {
 }
 
 #[tokio::test]
+async fn a_plan_that_relied_on_a_lost_disk_never_starts_from_its_empty_directories() {
+    let (_root, bases, archive, _policy) = fixture().await;
+    let state = &bases.state;
+    let run = crate::config::id();
+    let control = super::workspace::directory(state, &run).unwrap();
+    let data = super::directory::view(state, &run).unwrap().data;
+    private_dir(&control).await.unwrap();
+    private_dir(&data).await.unwrap();
+    assert!(!super::directory::initialized(state, &run).unwrap());
+
+    let source = bases.data.join("runs").join(&run).join("workspace");
+    private_dir(&source.join(&archive.project_id))
+        .await
+        .unwrap();
+    let plan = json!({
+        "id": crate::config::id(),
+        "runId": run,
+        "projectRoot": "/work",
+        "workspaceSeeded": false,
+        "imports": [{ "source": source, "target": "/work" }],
+    });
+    let error = super::directory::initialize(state, &run, &plan, 128 * disk::MIB)
+        .await
+        .unwrap_err();
+    assert!(error.is_conflict());
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+
+    // The same plan is all a finished disk needs.
+    std::fs::write(control.join("block-initialized"), b"1").unwrap();
+    assert!(super::directory::initialized(state, &run).unwrap());
+    super::directory::initialize(state, &run, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn tiny_file_archives_reserve_allocated_blocks_before_extraction() {
     let (_root, bases, mut archive, policy) = fixture().await;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));

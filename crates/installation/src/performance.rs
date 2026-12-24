@@ -137,6 +137,58 @@ pub async fn wait<T>(phase: &'static str, future: impl std::future::Future<Outpu
     result
 }
 
+/// Consecutive phases of one operation, for an observer that reports them once.
+/// A repeated phase accumulates, so the report stays bounded by the source code.
+pub(crate) struct Phases {
+    started: Instant,
+    phase: &'static str,
+    phase_started: Instant,
+    completed: Vec<(&'static str, Duration)>,
+}
+
+impl Phases {
+    pub(crate) fn new(phase: &'static str) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            phase,
+            phase_started: now,
+            completed: Vec::new(),
+        }
+    }
+
+    pub(crate) fn next(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        let elapsed = now - self.phase_started;
+        match self
+            .completed
+            .iter_mut()
+            .find(|(name, _)| *name == self.phase)
+        {
+            Some((_, total)) => *total += elapsed,
+            None => self.completed.push((self.phase, elapsed)),
+        }
+        self.phase = phase;
+        self.phase_started = now;
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// The phase in progress; after an interruption, where the time went last.
+    pub(crate) fn current(&self) -> (&'static str, Duration) {
+        (self.phase, self.phase_started.elapsed())
+    }
+
+    pub(crate) fn completed_ms(&self) -> Vec<(&'static str, u64)> {
+        self.completed
+            .iter()
+            .map(|(name, elapsed)| (*name, elapsed.as_millis() as u64))
+            .collect()
+    }
+}
+
 /// Times one operation and its phases; dropping it unfinished records `incomplete`.
 pub(crate) struct Operation {
     operation: &'static str,
