@@ -458,6 +458,17 @@ leases while varying frozen snapshots and prepared checkpoints. It checks local
 accounting and stale ownership. No environment can be reclaimed by eviction;
 expiration and explicit deletion release its backing.
 
+## Launch plan timings
+
+`node_prepare` measures the whole plan retrieval as its `plan` phase and names the
+attempt in its `id` field. The `node_plan_manager` and `node_plan_request` records
+with that value as their `attempt_id` divide it into manager, archive and transport
+time; see
+[project archives](PROJECT-ARCHIVES.md#finding-where-a-plan-request-spent-its-time).
+When a retained disk disappears while its start waits to stage files, the complete
+plan is requested in the `seed` phase instead, as the `archive_offer` phase of
+`node_stage_plan`.
+
 ## VM import timings
 
 VM imports emit structured records under the existing `cairn_performance` target.
