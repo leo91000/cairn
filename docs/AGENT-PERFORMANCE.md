@@ -403,6 +403,15 @@ Durations use monotonic clocks within each process. Do not subtract wall-clock
 timestamps from different nodes to infer network delay. Logging remains
 observational; it does not send test messages or resume production conversations.
 
+## Admission wait
+
+`admission_wait` records how long a turn stayed queued once it holds a slot, in
+`wait_ms`, with its `class`: `person` or `background`
+([ADR-0103](adr/0103-people-before-background-work.md)). The wait starts when the turn
+enters the queue. It includes the time spent waiting for an account and preparing the
+workspace before the slot is reserved, and excludes starting the environment. Host
+processes in development have no slot and are not recorded.
+
 ## Node inventory reads
 
 The `node_inventory` operation measures the inventory shared by the web/Android

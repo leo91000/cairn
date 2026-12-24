@@ -3,6 +3,7 @@ pub(crate) mod headroom;
 
 use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
+    admission_priority::{Claims, Preparing},
     config::now,
     error::{Error, Result},
     run_status::RunStatus,
@@ -331,6 +332,38 @@ pub(super) fn report_vm_disk(db: &Db<'_>, node: &str, pool: &Value) -> Result<()
     db.set_as(&key, &disk, Some(now() + FRESH_HEARTBEAT_MS))
 }
 
+/// The slots a node offers: its owner's limit within what its controller can run.
+fn slot_capacity(node: &Value) -> u64 {
+    super::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX))
+}
+
+/// Each node that takes work, with its capacity and its free slots.
+pub(crate) fn free_slots(
+    db: &Db<'_>,
+    attempts: &[Attempt],
+    configured: bool,
+) -> Result<Vec<(String, u64, u64)>> {
+    let mut nodes = db.nodes_boundary()?;
+    if !configured && nodes.iter().all(|node| node["id"] != LOCAL_NODE_ID) {
+        nodes.push(development_node(configured));
+    }
+    let fleet = Fleet {
+        attempts,
+        volumes: &[],
+    };
+    Ok(nodes
+        .iter()
+        .filter(|node| node["accepting"] == true)
+        .map(|node| {
+            (
+                text(node, "id").to_owned(),
+                slot_capacity(node),
+                fleet.free_slots(node),
+            )
+        })
+        .collect())
+}
+
 /// Current reservations across all nodes.
 struct Fleet<'a> {
     attempts: &'a [Attempt],
@@ -347,8 +380,7 @@ impl Fleet<'_> {
     /// Each live execution owns one slot, atomically.
     fn free_slots(&self, node: &Value) -> u64 {
         let used = self.active_on(text(node, "id")).count() as u64;
-        let capacity = super::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
-        capacity.saturating_sub(used)
+        slot_capacity(node).saturating_sub(used)
     }
 
     fn vm_deficit(
@@ -461,9 +493,15 @@ fn disk_reason(deficit: &super::disk_capacity::DiskDeficit, active: bool) -> &'s
 /// Reasons for bypassing individual nodes while selecting a ready fallback.
 type CandidateReports = Vec<(String, String)>;
 
+/// The conversation's own choice, then a slot outside the reserve for people, which
+/// existing environments of this node may need, then the agent's priorities.
+type Preference = (bool, bool, Reverse<usize>);
+
 struct Candidate {
     rejected: CandidateReports,
     preferred: bool,
+    /// Starting here leaves the slots kept for people untouched.
+    spare: bool,
     priority: usize,
     headroom: f64,
     node: Value,
@@ -475,8 +513,8 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn preference(&self) -> (bool, Reverse<usize>) {
-        (self.preferred, Reverse(self.priority))
+    fn preference(&self) -> Preference {
+        (self.preferred, self.spare, Reverse(self.priority))
     }
 
     /// Automatic placement spreads work by free-slot fraction after preferences.
@@ -742,6 +780,7 @@ struct Snapshot {
     volumes: Vec<Value>,
     /// Nodes that must first delete the disk of this run's expired environment.
     retiring: Vec<String>,
+    claims: Claims,
 }
 
 fn retryable_native_preparation<'a>(
@@ -868,7 +907,9 @@ impl Snapshot {
             super::db_checkpoint(db, text(run, "chatId"))?
         };
         allow_retry_placement(&mut checkpoint, run, &attempts);
+        let claims = Claims::load(db, text(run, "chatId"), &attempts)?;
         Ok(Self {
+            claims,
             access: policy(&agent),
             priorities: agent["nodePriorities"]
                 .as_array()
@@ -899,6 +940,7 @@ impl Snapshot {
         Candidate {
             rejected: Vec::new(),
             preferred: node["id"] == request.run["preferredNodeId"],
+            spare: self.spare(node),
             priority: self.priority(node),
             headroom,
             node: node.clone(),
@@ -908,6 +950,22 @@ impl Snapshot {
             full_native_seed: false,
             archive_only: false,
         }
+    }
+
+    /// Free slots of `node` that this run may take, without those kept for people.
+    fn available_slots(&self, node: &Value) -> u64 {
+        self.claims.available(
+            text(node, "id"),
+            slot_capacity(node),
+            self.fleet().free_slots(node),
+        )
+    }
+
+    /// Only people take the reserve ahead of a node with room outside of it.
+    fn spare(&self, node: &Value) -> bool {
+        !self.claims.turn.person
+            || self.fleet().free_slots(node)
+                > crate::admission_priority::reserve(slot_capacity(node))
     }
 
     fn priority(&self, node: &Value) -> usize {
@@ -962,9 +1020,15 @@ impl Snapshot {
                 ));
                 continue;
             }
-            let slots = fleet.free_slots(node);
+            let slots = self.available_slots(node);
             if slots == 0 {
-                full.push(format!("{name} has 0 free slots"));
+                let kept = fleet.free_slots(node);
+                full.push(if kept == 0 {
+                    format!("{name} has 0 free slots")
+                } else {
+                    let plural = if kept == 1 { "" } else { "s" };
+                    format!("{name} keeps {kept} free slot{plural} for messages from people")
+                });
                 continue;
             }
             let native = crate::native::policy::node_native(node);
@@ -1619,11 +1683,12 @@ impl Snapshot {
                     && request.refused_at(node).is_none()
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
-                    && self.fleet().free_slots(node) > 0
+                    && self.available_slots(node) > 0
                     && ready.is_some_and(|ready| {
                         ready.preference()
                             < (
                                 node["id"] == request.run["preferredNodeId"],
+                                self.spare(node),
                                 Reverse(self.priority(node)),
                             )
                     })
@@ -1660,7 +1725,6 @@ impl Snapshot {
         } else {
             None
         };
-        let fleet = self.fleet();
         let mut candidates = Vec::new();
         for node in &self.nodes {
             let id = text(node, "id");
@@ -1674,7 +1738,7 @@ impl Snapshot {
             {
                 continue;
             }
-            let slots = fleet.free_slots(node);
+            let slots = self.available_slots(node);
             let Some(resources) = request.resources_for(node).filter(|_| slots > 0) else {
                 continue;
             };
@@ -2035,7 +2099,7 @@ impl Snapshot {
                         if destination != id
                             && request.available(other, configured)
                             && !self.retiring.iter().any(|retiring| retiring == destination)
-                            && fleet.free_slots(other) > 0
+                            && self.available_slots(other) > 0
                             && crate::environment_expiration::awaiting_detached_capacity(
                                 db,
                                 destination,
@@ -2063,6 +2127,17 @@ fn check_in(
     excluded: &HashSet<String>,
     proof: PreparationProof,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
+    check_during(db, run, configured, excluded, proof, Preparing::Nothing)
+}
+
+fn check_during(
+    db: &Db<'_>,
+    run: &Value,
+    configured: bool,
+    excluded: &HashSet<String>,
+    proof: PreparationProof,
+    preparing: Preparing,
+) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
     let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
         crate::environment_expiration::require_admission_revision(
@@ -2076,7 +2151,8 @@ fn check_in(
     let run = persisted.unwrap_or(run);
     let automatic = without_stale_target(db, run)?;
     let run = automatic.as_ref().unwrap_or(run);
-    let snapshot = Snapshot::load(db, run, configured)?;
+    let mut snapshot = Snapshot::load(db, run, configured)?;
+    snapshot.claims.preparing = preparing;
     let mut request = Request::new(run, &snapshot.access, &snapshot.checkpoint);
     request.preparation = match proof {
         PreparationProof::PrepareLocally
@@ -2137,6 +2213,11 @@ fn check_in(
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
 /// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {
+    check_while(s, run, Preparing::Nothing).await
+}
+
+/// As [`check`], while another run prepares and has not reserved its slot yet.
+pub(crate) async fn check_while(s: &Service, run: &Value, preparing: Preparing) -> Result<()> {
     let _ = super::refresh_local(s).await;
     let configured = !s.config.runner_url.is_empty();
     let run = run.clone();
@@ -2144,12 +2225,13 @@ pub async fn check(s: &Service, run: &Value) -> Result<()> {
     let (ready, pressure) = s
         .store
         .transaction(move |db| {
-            check_in(
+            check_during(
                 db,
                 &run,
                 configured,
                 &active,
                 PreparationProof::PrepareLocally,
+                preparing,
             )
         })
         .await?;
@@ -2928,7 +3010,7 @@ mod tests {
                     access: json!({"backend": "native", "nodes": [id]}),
                     priorities: vec![],
                     checkpoint: Value::Null,
-                    retiring: vec![],
+                    retiring: vec![], claims: Claims::default(),
                     nodes: vec![node.clone()],
                     attempts: vec![attempt(&json!({
                         "id": "live", "nodeId": id, "resources": {"diskMiB": 32768}
@@ -3084,6 +3166,7 @@ mod tests {
                     priorities: vec![],
                     checkpoint: Value::Null,
                     retiring: vec![],
+                    claims: Claims::default(),
                     nodes: vec![node],
                     attempts: vec![],
                     volumes: vec![],
@@ -3229,6 +3312,7 @@ mod tests {
                     priorities: vec![],
                     checkpoint: Value::Null,
                     retiring: vec![],
+                    claims: Claims::default(),
                     nodes: vec![node],
                     attempts: vec![],
                     volumes: vec![],
@@ -3366,6 +3450,7 @@ mod tests {
             let bound = admit(db, &request, &Candidate {
                 rejected: Vec::new(),
                 preferred: false, priority: 0, headroom: 1.0, node: primary.clone(),
+                spare: true,
                 resources: request.resources_for(&primary).unwrap(),
                 staging_required: false,
                 staging_charge: None,
@@ -3402,7 +3487,7 @@ mod tests {
             allow_retry_placement(&mut checkpoint, &run, &attempts);
             let mut snapshot = Snapshot {
                 access, priorities: vec![json!(native), json!(vm)], checkpoint,
-                nodes: vec![primary, fallback], attempts, volumes: Vec::new(), retiring: Vec::new(),
+                nodes: vec![primary, fallback], attempts, volumes: Vec::new(), retiring: Vec::new(), claims: Claims::default(),
             };
             let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
             let selected = snapshot.select(db, &request, true)?;
@@ -4142,7 +4227,7 @@ mod tests {
             let mut snapshot = Snapshot {
                 access:json!({"backend":"native","nodes":[primary,fallback]}),
                 priorities:vec![primary.clone().into(),fallback.clone().into()],
-                checkpoint:Value::Null, retiring:Vec::new(),
+                checkpoint:Value::Null, retiring:Vec::new(), claims: Claims::default(),
                 nodes:vec![preferred,alternate], attempts:Vec::new(), volumes:Vec::new(),
             };
             let run = json!({"id":"incoming","resources":{"diskMiB":32768},
@@ -4305,7 +4390,7 @@ mod tests {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
                     priorities: vec![json!(primary), json!(fallback)],
                     checkpoint: Value::Null,
-                    retiring: Vec::new(),
+                    retiring: Vec::new(), claims: Claims::default(),
                     nodes: vec![preferred, backup],
                     attempts: db.attempts()?,
                     volumes: Vec::new(),

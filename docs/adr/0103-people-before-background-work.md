@@ -1,0 +1,88 @@
+# Serve people before background work on saturated nodes
+
+Date: 2026-12-24.
+
+This decision extends [ADR-0012](0012-shared-node-budgets.md) (execution slots)
+and refines the order of candidate nodes in
+[ADR-0073](0073-automatic-agent-placement.md). Exclusive
+reservations ([ADR-0040](0040-exclusive-node-reservations.md)), account limits
+and delegation limits are unchanged.
+
+## Context
+
+A conversation keeps its environment on one node. When background work fills that
+node, a person who writes waits for a slot there even if another node is free. The
+queue was ordered by the age of each conversation, without knowing who was waiting,
+so a new conversation also waited behind the whole backlog. A single preparation at
+a time could reserve a slot, so a person also waited for a background run to prepare
+its workspace.
+
+## Decision
+
+### Who waits
+
+A turn has priority when a person wrote its message. Cairn already records the
+writer in the transaction that accepts a message
+([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)); the scheduler reads that
+record and nothing the caller declares. The record covers the web, Android and the
+public MCP that a person authorized. A message from a person whom a plugin
+connection admits, such as a Discord user, keeps its `unknown` writer, because that
+person is not a Cairn account. Cairn records separately, in the same transaction,
+that the connection admitted its author. An edit or a withdrawal removes that record.
+
+Delegated tasks, hook rules, schedules, agents, continuations after a wait,
+compactions and messages without a record are background work. Recovering a turn
+keeps its message, and therefore its class. The class decides scheduling only. It
+grants no access.
+
+### Order
+
+People go first, then background work, each by the time its turn was queued. A turn
+that loses its slot before it starts keeps its place.
+
+### Slots kept for people
+
+Background work leaves `max(1, slots / 8)` slots of each node free, and none on a node
+with fewer than four slots. People can use every free slot. The reserve is part of
+the owner's slots and never exceeds them. It lives in the same admission
+transaction as the slot count, so concurrent admissions cannot both take it.
+
+New conversations of people prefer a node with room outside its reserve, because an
+environment that already exists on a node has nowhere else to go. An explicit
+choice of node still comes first.
+
+### Background work is not starved
+
+After ten minutes in the queue, a background turn may take a reserved slot and pass
+ahead of people while background work holds fewer than `max(1, slots / 4)` slots of
+that node.
+
+### Preparation
+
+One background run and one person's turn can prepare at the same time. When both
+could need the same last slot, the second waits for the first to reserve, as before.
+
+## Consequences
+
+- While people occupy no more than the reserve, a message starts without waiting for
+  a background turn to end. Beyond it, people wait for the next slot that any turn
+  frees, first come first served. A long turn started by a person counts as such.
+- A node saturated by background work alone runs one eighth fewer turns at eight
+  slots, and one quarter fewer at four.
+- The reserve covers slots. Memory or disk pressure, accounts and delegation limits
+  can still delay a person.
+- Nothing is interrupted, moved or replayed. No setting and no database migration is
+  added. The queue time is part of the execution payload; an execution without it
+  uses its creation time.
+
+## Alternatives
+
+- **Priority without a reserve**: people pass the backlog, but still wait for one of
+  the running turns to end. That wait has no bound, since a turn can last for hours.
+- **A reserve lent to background work**: a loan can only be recovered when the
+  borrower ends, which gives the same unbounded wait to the first message after it.
+- **Suspending background work to free a slot**: exclusive suspension exists only for
+  virtual machines and with the owner's authorization. A paused process keeps its
+  memory, and its provider connection can expire during the pause. Resuming then
+  repeats or loses part of a paid turn.
+- **Moving the environment to a free node**: it deletes the working files.

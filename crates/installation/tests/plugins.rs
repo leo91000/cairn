@@ -2599,6 +2599,15 @@ async fn public_question_partial_answers_require_the_starters_authority() {
             .any(|message| message["answers"]
                 == json!({ "first": { "selected": [], "comment": "Safe" }, "second": { "selected": [], "comment": "Continue" } }))
     );
+    // The admitted person's message and answer both count as a person's turn.
+    for message in &queued {
+        let key = format!("message-plugin-person:{}", text(message, "id"));
+        assert_eq!(
+            s.store.kv(&key).await.unwrap(),
+            Some(json!(true)),
+            "{message}"
+        );
+    }
     session.stop().await;
     server.abort();
 }

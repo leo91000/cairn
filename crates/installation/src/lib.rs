@@ -1,4 +1,5 @@
 pub mod accounts;
+pub(crate) mod admission_priority;
 pub(crate) mod agent_access;
 mod agent_administration;
 pub mod agent_avatars;

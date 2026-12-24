@@ -4,6 +4,14 @@ use super::*;
 use crate::agent_fixture::AgentFixture;
 use std::{future::Future, task::Poll};
 
+fn background(run: Value, state: ExecutionState) -> QueuedRun {
+    let turn = crate::admission_priority::Turn {
+        person: false,
+        queued_at: now(),
+    };
+    QueuedRun { state, run, turn }
+}
+
 #[test]
 fn waiting_native_cleanup_gets_the_next_available_observer() {
     let mut observers = DeferredCleanupObservers::default();
@@ -601,7 +609,7 @@ async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slot
     let run = service.store.run(&queued).await.unwrap();
     let state = service.store.run_state(&queued).await.unwrap();
     worker
-        .try_launch(&service, run, state, &mut HashSet::new())
+        .try_launch(&service, background(run, state), &mut HashSet::new())
         .await
         .unwrap();
 
@@ -1016,8 +1024,10 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
             .worker
             .try_launch(
                 &service,
-                service.store.run(&run).await.unwrap(),
-                service.store.run_state(&run).await.unwrap(),
+                background(
+                    service.store.run(&run).await.unwrap(),
+                    service.store.run_state(&run).await.unwrap(),
+                ),
                 &mut HashSet::new(),
             )
             .await
@@ -6144,7 +6154,7 @@ async fn deletion_during_account_preparation_leaves_no_orphan_files() {
     let state = service.store.run_state(&run_id).await.unwrap();
     let admission = service
         .worker
-        .try_launch(&service, run, state, &mut projects);
+        .try_launch(&service, background(run, state), &mut projects);
     tokio::pin!(admission);
     let account_mutex = tokio::sync::OwnedMutexGuard::mutex(&account_guard);
     let owners = Arc::strong_count(account_mutex);
@@ -6792,4 +6802,99 @@ async fn tick_keeps_project_locks_but_rechecks_host_slots_after_a_managed_candid
         .unwrap();
         worker.active.lock().await.remove(&ids[0]);
     }
+}
+
+/// A node of `slots` slots, one background turn and one person's turn, both queued.
+async fn background_and_person(root: &std::path::Path, slots: u64) -> (Arc<Service>, [String; 2]) {
+    let service = Service::new(crate::config::Config::for_test(root))
+        .await
+        .unwrap();
+    service.worker.initialize(&service).await.unwrap();
+    let ids = [crate::config::id(), crate::config::id()];
+    let runs = ids.clone();
+    let agent = service
+        .agent_snapshot(crate::config::MAIN_AGENT_ID)
+        .await
+        .unwrap();
+    let node = crate::config::id();
+    service
+        .store
+        .transaction(move |db| {
+            use crate::conversation_writers::{EntryWriter, record_message};
+            use crate::node_fixture::DbNodeFixture;
+            db.put_node_fixture(&json!({
+                "id": node, "name": "Titan", "accepting": true, "executionReady": true,
+                "runtimeId": crate::nodes::component_runtime(), "lastSeen": now(),
+                "slots": slots,
+                "capabilities": { "kvm": true, "diskMiB": 8_388_608, "diskTotalMiB": 8_388_608 },
+                "limits": { "cpu": 16, "memoryMiB": 65536, "diskMiB": 8_388_608 },
+            }))?;
+            let mut profile = agent.clone();
+            profile["access"]["nodes"] = json!([node]);
+            profile["provider"] = "claude".into();
+            profile["model"] = "sonnet".into();
+            db.save_agent(&serde_json::from_value(profile.clone())?)?;
+            for (index, chat) in runs.iter().enumerate() {
+                let message = format!("message-{index}");
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "createdAt": now() + index as i64, "status": "queued",
+                    "chatExecution": { "messageId": message, "text": "Go", "attachments": [], "recovery": false },
+                    "snapshot": { "agent": profile, "projects": [] },
+                }))?;
+                db.put_message(&json!({
+                    "id": message, "chatId": chat, "text": "Go", "status": "sending", "createdAt": index,
+                }))?;
+                let writer = if index == 0 {
+                    EntryWriter::Agent
+                } else {
+                    EntryWriter::Person("alice".into())
+                };
+                record_message(db, chat, &message, &writer)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (service, ids)
+}
+
+/// Without a signed-in account, an admitted turn stops at the account it needs.
+async fn reached_account(service: &Service, run: &str) -> bool {
+    let state = service.store.run_state(run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    state.account_wait_reason.is_some()
+}
+
+#[tokio::test]
+async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person]) = background_and_person(root.path(), 8).await;
+    let preparing = service.worker.preparation.lock().await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &person).await);
+    assert!(!reached_account(&service, &background).await);
+    drop(preparing);
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &background).await);
+}
+
+#[tokio::test]
+async fn two_preparations_never_count_on_the_same_last_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person]) = background_and_person(root.path(), 1).await;
+    let preparing = service.worker.preparation.lock().await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &person).await);
+    drop(preparing);
+
+    let preparing = service.worker.person_preparation.lock().await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &background).await);
+    drop(preparing);
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &person).await);
 }

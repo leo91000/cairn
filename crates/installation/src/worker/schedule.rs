@@ -4,12 +4,14 @@ use super::{
 };
 use crate::{
     accounts::Lease,
+    admission_priority::{Destination, Owed, Preparing},
     config::now,
     error::{Error, Result},
     execution,
     provider::Provider,
     recovery,
     run_status::RunStatus,
+    runs::QueuedRun,
     service::{Service, run_projects},
     store::{Db, Store},
     validation::text,
@@ -157,11 +159,12 @@ impl Worker {
         let (queued, mut projects) = s
             .store
             .read_snapshot(move |db| {
-                let queued = db.queued_run_candidates()?;
+                let mut queued = db.queued_run_candidates()?;
+                order_queue(db, &service, &mut queued, &active)?;
                 let mut projects = HashSet::new();
                 if queued
                     .iter()
-                    .any(|(_, run)| !execution::uses_vm(run, &service.config))
+                    .any(|queued| !execution::uses_vm(&queued.run, &service.config))
                 {
                     for id in active {
                         projects.extend(locked_projects(&service, &db.active_scheduling_run(&id)?));
@@ -172,11 +175,11 @@ impl Worker {
             .await?;
 
         let mut capacity = HostCapacity::default();
-        for (state, run) in queued {
-            if !execution::uses_vm(&run, &s.config) && capacity.full(self, s).await? {
+        for queued in queued {
+            if !execution::uses_vm(&queued.run, &s.config) && capacity.full(self, s).await? {
                 continue;
             }
-            self.try_launch(s, run, state, &mut projects).await?;
+            self.try_launch(s, queued, &mut projects).await?;
         }
         Ok(())
     }
@@ -202,10 +205,10 @@ impl Worker {
     async fn try_launch(
         self: &Arc<Self>,
         s: &Arc<Service>,
-        run: Value,
-        state: ExecutionState,
+        queued: QueuedRun,
         projects: &mut HashSet<String>,
     ) -> Result<()> {
+        let QueuedRun { state, run, turn } = queued;
         let run_id = state.chat_id.clone();
         if state.status != RunStatus::Queued
             || locked_projects(s, &run).any(|project| projects.contains(&project))
@@ -333,8 +336,16 @@ impl Worker {
         }
         // Serialize only the preparation window, until placement has reserved
         // the node slot. Running VMs use node slots without a global ceiling.
+        // A person never waits for a background run to prepare its workspace,
+        // unless both would need the same last slot.
+        let mut preparing = Preparing::Nothing;
         let preparation = if execution::uses_vm(&run, &s.config) {
-            let Ok(guard) = self.preparation.clone().try_lock_owned() else {
+            let lane = if turn.person {
+                &self.person_preparation
+            } else {
+                &self.preparation
+            };
+            let Ok(guard) = lane.clone().try_lock_owned() else {
                 tracing::info!(
                     target: "cairn_performance",
                     operation = "manager_admission",
@@ -343,6 +354,23 @@ impl Worker {
                     event = "deferred"
                 );
                 return Ok(());
+            };
+            // Only this pass starts preparations, so the other lane can only end
+            // from here: at worst its slot is counted twice until the next pass.
+            preparing = if turn.person {
+                match self.preparation.try_lock() {
+                    Ok(_) => Preparing::Nothing,
+                    Err(_) => Preparing::Background {
+                        overdue: self.overdue_preparation.load(Ordering::Relaxed),
+                    },
+                }
+            } else {
+                self.overdue_preparation
+                    .store(turn.overdue(), Ordering::Relaxed);
+                match self.person_preparation.try_lock() {
+                    Ok(_) => Preparing::Nothing,
+                    Err(_) => Preparing::Person,
+                }
             };
             Some(guard)
         } else {
@@ -353,7 +381,17 @@ impl Worker {
         // Waiting here keeps the account free and retries on every tick.
         if execution::uses_vm(&run, &s.config) {
             let current = s.store.run(&run_id).await?;
-            if let Err(error) = crate::nodes::placement::check(s, &current).await
+            let mut checked = crate::nodes::placement::check_while(s, &current, preparing).await;
+            if preparing != Preparing::Nothing && checked.as_ref().is_err_and(Error::is_unavailable)
+            {
+                // Without the slot promised to the other preparation, this run
+                // could start: that preparation wakes the scheduler when it ends.
+                checked = crate::nodes::placement::check(s, &current).await;
+                if checked.is_ok() {
+                    return Ok(());
+                }
+            }
+            if let Err(error) = checked
                 && error.is_unavailable()
             {
                 // A full, offline or maintained node keeps its environment: it waits.
@@ -495,6 +533,51 @@ impl Worker {
         active.insert(run_id.to_owned(), cancel);
         Ok(true)
     }
+}
+
+/// Puts people's turns first, without starving background work.
+fn order_queue(
+    db: &Db<'_>,
+    s: &Service,
+    queue: &mut [QueuedRun],
+    active: &HashSet<String>,
+) -> Result<()> {
+    let hosted = |run: &Value| !execution::uses_vm(run, &s.config);
+    crate::admission_priority::order(
+        queue,
+        |queued| queued.turn,
+        || {
+            let mut host = Vec::new();
+            for id in active {
+                if hosted(&db.active_scheduling_run(id)?) {
+                    host.push(id.clone());
+                }
+            }
+            Owed::load(
+                db,
+                &host,
+                s.config.concurrency,
+                !s.config.runner_url.is_empty(),
+            )
+        },
+        |queued| {
+            if hosted(&queued.run) {
+                return Ok(Destination::Host);
+            }
+            let run = db
+                .run(&queued.state.chat_id)?
+                .ok_or_else(|| Error::not_found("Run not found"))?;
+            let checkpoint = RunCheckpoint::load_in(db, &queued.state.chat_id)?;
+            let environment = checkpoint
+                .filter(|_| run["environmentExpired"] != true)
+                .and_then(|saved| saved.node_id.flatten());
+            Ok(Destination::Node(environment.or_else(|| {
+                ["targetNodeId", "pinnedNodeId"]
+                    .into_iter()
+                    .find_map(|field| run[field].as_str().map(str::to_owned))
+            })))
+        },
+    )
 }
 
 fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {

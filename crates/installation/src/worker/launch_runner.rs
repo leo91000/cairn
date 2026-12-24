@@ -950,6 +950,7 @@ impl Execution<'_> {
         self.reservation = None;
         drop(self.preparation.take());
         s.worker.notify();
+        crate::admission_priority::log_wait(&s.store, &self.id).await;
         timing.next("plan");
         let preparation = async {
             self.write_runner_plan(workspace, &runner, &placement, resume, chat, launch)
