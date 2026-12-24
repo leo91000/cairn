@@ -45,7 +45,7 @@ impl Session {
 
     /// The attempt's plan. With `defer`, the manager reports a project archive it
     /// would first have to build as `archivesDeferred` instead of building it.
-    async fn plan(&self, defer: bool) -> Result<Value> {
+    pub(super) async fn plan(&self, defer: bool) -> Result<Value> {
         let mut observation = PlanObservation::new(&self.attempt, defer);
         let received = self.receive_plan(defer, &mut observation).await;
         observation.finish(received.is_ok());

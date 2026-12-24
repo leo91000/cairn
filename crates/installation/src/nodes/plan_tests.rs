@@ -40,9 +40,13 @@ async fn received(response: reqwest::Response) -> tempfile::TempDir {
     target
 }
 
-/// The manager's report of the plan request that `exchange` makes. The shared
-/// reporting queue may drop one while other tests use it.
 async fn manager_report(exchange: impl AsyncFn()) -> Value {
+    report("node_plan_manager", exchange).await
+}
+
+/// The report that `operation` leaves of the plan request `exchange` makes. The
+/// shared reporting queue may drop one while other tests use it.
+async fn report(operation: &str, exchange: impl AsyncFn()) -> Value {
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -54,9 +58,7 @@ async fn manager_report(exchange: impl AsyncFn()) -> Value {
         for _ in 0..20 {
             crate::performance::flush(Duration::from_secs(5));
             let output = std::fs::read_to_string(log.path()).unwrap();
-            let report = output
-                .lines()
-                .find(|line| line.contains("node_plan_manager"));
+            let report = output.lines().find(|line| line.contains(operation));
             if let Some(report) = report {
                 return serde_json::from_str(report).unwrap();
             }
@@ -176,7 +178,7 @@ async fn an_abandoned_build_is_reported_as_pending_with_the_step_it_waited_for()
     let packing = crate::project_archives::lock().lock().await;
     let mut report = Value::Null;
     // The test holds the lock throughout. A slow host only needs more time to reach it.
-    for patience in [1, 4, 16] {
+    for patience in [3, 10, 30] {
         report = manager_report(async || {
             let request = fixture.post(&attempt.id, "plan", json!({}));
             let waited = tokio::time::timeout(Duration::from_secs(patience), request).await;
@@ -193,6 +195,50 @@ async fn an_abandoned_build_is_reported_as_pending_with_the_step_it_waited_for()
     assert_eq!(report["phase"], "archive_queue");
     assert_eq!(report["outcome"], "abandoned");
     assert_eq!(report["archives"], "pending");
+}
+
+#[tokio::test]
+async fn a_node_reports_the_manager_time_and_status_of_its_plan_requests() {
+    let fixture = Fixture::new().await;
+    let (_project, attempt) = superseded(&fixture, json!({})).await;
+    let session = |token: &str| super::executor::Session {
+        client: fixture.client.clone(),
+        master: fixture.master.clone(),
+        token: token.into(),
+        attempt: attempt.id.clone(),
+    };
+
+    let accepted = session(&fixture.token);
+    let node = report("node_plan_request", async || {
+        let plan = accepted.plan(true).await.unwrap();
+        assert_eq!(plan["archivesDeferred"], true);
+    })
+    .await;
+    let node = &node["fields"];
+    assert_eq!(node["attempt_id"], attempt.id.as_str());
+    assert_eq!(
+        (&node["outcome"], &node["phase"]),
+        (&json!("received"), &json!("decode"))
+    );
+    assert_eq!(
+        (&node["status"], &node["defer_archives"]),
+        (&json!(200), &json!(true))
+    );
+    assert!(node["received_bytes"].as_u64().unwrap() > 0);
+    assert!(node["manager_ms"].is_u64() && node["outside_manager_ms"].is_u64());
+
+    // The manager times nothing for a caller it does not know.
+    let refused = session(&crate::auth::token());
+    let node = report("node_plan_request", async || {
+        assert!(refused.plan(true).await.is_err());
+    })
+    .await;
+    let node = &node["fields"];
+    assert_eq!(
+        (&node["outcome"], &node["status"]),
+        (&json!("failed"), &json!(401))
+    );
+    assert!(node.get("manager_ms").is_none());
 }
 
 #[tokio::test]

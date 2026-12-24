@@ -335,7 +335,7 @@ pub(super) async fn dashboard(
     };
     let mut children = Vec::new();
     if connection.plugin_id == "github" {
-        children.push(json!({"type":"text","text":"A repository admin creates the JSON webhook and selects the events used by rules. For CI waits, select Workflow runs, Check runs, Check suites, Commit statuses and Pull requests. A signed delivery confirms the URL and secret."}));
+        children.push(json!({"type":"text","text":"A repository admin creates the JSON webhook and selects the events used by rules. For CI waits, select Workflow runs, Check runs, Check suites, Commit statuses and Pull requests. Select Pushes to prepare a project's next conversations as soon as its branch changes. A signed delivery confirms the URL and secret."}));
         children.push(json!({"type":"link","label":"GitHub webhook event names","url":"https://docs.github.com/en/webhooks/webhook-events-and-payloads"}));
         children.push(json!({"type":"list","empty":"Select repositories for rules in the connection settings.","items":repositories(connection).into_iter().map(|name| {
             let source_id = source_id("github-webhook", &connection.id, &name);
@@ -469,6 +469,33 @@ pub(super) fn release_receipt(db: &crate::store::Db<'_>, payload: &Value) -> Res
     Ok(())
 }
 
+/// Projects whose configured branch a push of `repository` may have moved. The payload
+/// only selects them: their refresh asks the remote, with each project's own access.
+fn pushed_projects(
+    db: &crate::store::Db<'_>,
+    repository: &str,
+    payload: &Value,
+) -> Result<Vec<String>> {
+    let Some(branch) = payload["ref"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("refs/heads/"))
+    else {
+        return Ok(Vec::new());
+    };
+    let repository = repository.to_ascii_lowercase();
+    Ok(db
+        .projects()?
+        .into_iter()
+        .filter(|project| {
+            project.settings.source_mode != "local"
+                && project.settings.base_branch == branch
+                && super::conditions::github_repository(&project.origin).as_ref()
+                    == Some(&repository)
+        })
+        .map(|project| project.id.to_string())
+        .collect())
+}
+
 pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
     if !input.identity.as_ref().is_some_and(|identity| {
         identity.role == InstallationRole::Owner
@@ -499,21 +526,22 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
         return Ok(Value::Null);
     }
     let receipt = receipt_key(&delivery.source_id, &delivery.id);
-    let changed = s.store.transaction(move |db| {
+    let (changed, pushed) = s.store.transaction(move |db| {
         if delivery.expires_at <= now() {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         if !db.plugin_instance(&connection.id)?.is_some_and(|latest| latest.revision == connection.revision) {
             return Err(Error::unavailable("Webhook source changed during admission. Retry against the current configuration."));
         }
         if db.kv(&receipt)?.is_some() {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let queues_hook = !matches!(&delivery.event, Event::GithubHint { .. });
         let repository_source = matches!(&delivery.event, Event::Github { .. }).then_some(delivery.source_id.as_str());
         if queues_hook && db.provider_queue_full(&connection.id, repository_source)? {
             return Err(Error::unavailable("Plugin webhook queue is full."));
         }
+        let mut pushed = Vec::new();
         let notify = match (source.provider, delivery.event) {
             (Provider::Gmail { .. }, Event::Gmail) => {
                 work::enqueue(db, &connection, "provider-webhook", &json!({"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest}), None)?;
@@ -521,6 +549,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
             }
             (Provider::Github { repository: authorized, .. }, Event::Github { name, repository, payload })
                 if authorized.eq_ignore_ascii_case(&repository) => {
+                if name == "push" {
+                    pushed = pushed_projects(db, &repository, &payload)?;
+                }
                 let event = json!({"id":delivery.id,"name":name,"repository":repository,"payload":payload,"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest});
                 work::enqueue(db, &connection, "provider-webhook", &event, None)?;
                 false
@@ -532,8 +563,11 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
             _ => return Err(Error::bad("Webhook source and delivery do not match.")),
         };
         db.set(&receipt, &json!(true), Some(now() + RECEIPT_MS))?;
-        Ok(notify)
+        Ok((notify, pushed))
     }).await?;
+    if !pushed.is_empty() {
+        s.archive_requests.add(pushed);
+    }
     if changed {
         s.plugins.conditions_changed.notify_one();
     }
