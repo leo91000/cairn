@@ -121,8 +121,12 @@ function shouldDisableSandbox() {
   return typeof process.getuid === 'function' && process.getuid() === 0
 }
 
-function isSandboxLaunchError(error) {
+function isSandboxLaunchError(error, graphics) {
   const message = String(error?.message || error || '')
+  // The message carries Chrome's log, where a graphics driver may also report a refused
+  // operation. Such a card is given up, never tried again without the sandbox.
+  if (graphics.args.length > 0)
+    return /no usable sandbox|suid sandbox|new namespace|user namespace/i.test(message)
   return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
 }
 
@@ -158,7 +162,7 @@ async function launchPersistentContextWithFallback(chromium, userDataDir, downlo
     return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath, display, graphics))
   }
   catch (error) {
-    if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
+    if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error, graphics)) {
       // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
       // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
       // inner sandbox.
@@ -1148,8 +1152,7 @@ export class BrowserSession {
       catch (error) {
         process.stderr.write(`cairn_browser: not using ${choice.name}: ${String(error.message).split('\n')[0]}\n`)
         this.graphics.shift()
-        if (context)
-          await closeRefusedBrowser(context, userDataDir)
+        await closeRefusedBrowser(context, userDataDir)
       }
     }
 

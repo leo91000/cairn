@@ -6,16 +6,17 @@ import {
   access,
   constants,
   readdir,
-  readlink,
+  readFile,
 } from 'node:fs/promises'
-import path from 'node:path'
 import process from 'node:process'
 import { clearTimeout, setTimeout } from 'node:timers'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const CHECK_TIMEOUT_MS = 10000
 // A driver that hangs must not hold the browser for Patchright's own three minutes.
 const LAUNCH_TIMEOUT_MS = 30000
 const CLOSE_GRACE_MS = 2000
+const END_TIMEOUT_MS = 5000
 const SOFTWARE_RENDERER_RE = /swiftshader|llvmpipe|softpipe|software/i
 const NVIDIA_EGL_VENDORS = [
   '/usr/share/glvnd/egl_vendor.d/10_nvidia.json',
@@ -132,23 +133,57 @@ export async function requireGraphicsCard(context, timeoutMs = CHECK_TIMEOUT_MS)
   }
 }
 
-// Closes a Chrome whose card was refused. One that waits for a stuck driver would only
-// answer after Patchright's thirty seconds, so it is ended after a short grace period.
-export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_GRACE_MS) {
-  // Chrome names its own process in the profile's lock, as "host-pid", and removes the
-  // lock as soon as it starts closing. It leads the process group Patchright gave it.
-  const lock = await readlink(path.join(userDataDir, 'SingletonLock')).catch(() => '')
-  const pid = Number(lock.split('-').at(-1))
-  const timer = setTimeout(() => {
-    try {
-      if (Number.isInteger(pid) && pid > 1)
-        process.kill(-pid, 'SIGKILL')
-    }
-    catch {
-      // It has just exited.
-    }
-  }, graceMs)
+async function processGroup(pid) {
+  const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '')
+  // "pid (name) state parent group …", where the name may itself hold spaces.
+  return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) || 0
+}
 
-  await context.close().catch(() => {})
+// Who to end for this profile, found by command line: Chrome's lock appears late and
+// disappears as soon as Chrome starts closing. Patchright gives each Chrome its own process
+// group, which includes helpers that do not name the profile and can outlive Chrome when
+// its graphics process is stuck.
+async function profileHolders(userDataDir) {
+  const own = await processGroup('self')
+  const targets = new Set()
+  for (const pid of (await readdir('/proc')).filter(name => /^\d+$/.test(name))) {
+    const command = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
+    // Chrome's child processes rewrite theirs with spaces between the arguments.
+    if (!`${command.replaceAll('\0', ' ')} `.includes(` --user-data-dir=${userDataDir} `))
+      continue
+    const group = await processGroup(pid)
+    targets.add(group > 1 && group !== own ? -group : Number(pid))
+  }
+
+  return targets
+}
+
+// Makes sure no Chrome keeps the profile once its card is refused: the next one could not
+// open it. A launch that failed leaves no context, but Patchright may still be waiting for
+// the process. One held by a stuck driver would only close after thirty seconds.
+export async function closeRefusedBrowser(context, userDataDir, graceMs = CLOSE_GRACE_MS) {
+  const closed = context?.close().catch(() => {})
+  let timer = null
+  if (closed)
+    await Promise.race([closed, new Promise(resolve => timer = setTimeout(resolve, graceMs))])
   clearTimeout(timer)
+
+  const deadline = Date.now() + END_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const targets = await profileHolders(userDataDir)
+    if (targets.size === 0)
+      break
+    for (const target of targets) {
+      try {
+        process.kill(target, 'SIGKILL')
+      }
+      catch {
+        // It has just exited.
+      }
+    }
+
+    await sleep(50)
+  }
+
+  await closed
 }

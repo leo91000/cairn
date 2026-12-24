@@ -14,7 +14,7 @@ import {
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
+import process from 'node:process'
 import { gzipSync } from 'node:zlib'
 import {
   describe,
@@ -776,28 +776,86 @@ describe('patchright browser MCP helpers', () => {
     await expect(requireGraphicsCard({ pages: () => [page] }, 20)).rejects.toThrow('did not finish')
   })
 
-  it('ends a refused Chrome that a stuck driver keeps from closing', async () => {
+  it('ends a refused Chrome that still holds the profile', async () => {
     const profile = await mkdtemp(path.join(os.tmpdir(), 'cairn-refused-'))
-    const chrome = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' })
-    const exited = new Promise(resolve => chrome.once('exit', (_code, signal) => resolve(signal)))
-    try {
-      await symlink(`some-host-${chrome.pid}`, path.join(profile, 'SingletonLock'))
-      const context = {
-        // Chrome removes its lock first, and closing returns once the process is gone.
-        close: async () => {
-          await rm(path.join(profile, 'SingletonLock'))
-          await exited
-        },
-      }
-      await closeRefusedBrowser(context, profile, 20)
-      expect(await exited).toBe('SIGKILL')
+    // Stands for a Chrome that never answers, with the command line Patchright gives it.
+    const start = async (userDataDir, options = { detached: true }) => {
+      const chrome = spawn(process.execPath, ['-e', 'console.log("up"); setInterval(() => {}, 1000)', '--', `--user-data-dir=${userDataDir}`], { ...options, stdio: ['ignore', 'pipe', 'ignore'] })
+      const exited = new Promise(resolve => chrome.once('exit', (_code, signal) => resolve(signal)))
+      await new Promise(resolve => chrome.stdout.once('data', resolve))
+      return { chrome, exited }
+    }
 
-      // Without a lock there is nothing to end: wait for Chrome.
-      await closeRefusedBrowser({ close: () => sleep(60) }, profile, 20)
+    const other = await start(`${profile}-other`)
+    const started = [other]
+    try {
+      const stuck = await start(profile)
+      started.push(stuck)
+      // Closing only returns once the process is gone, as with Patchright.
+      await closeRefusedBrowser({ close: async () => void await stuck.exited }, profile, 20)
+      expect(await stuck.exited).toBe('SIGKILL')
+
+      // A launch that timed out has no context, yet its process remains.
+      const launching = await start(profile)
+      started.push(launching)
+      await closeRefusedBrowser(null, profile)
+      expect(await launching.exited).toBe('SIGKILL')
+
+      // Chrome has exited, but its stuck graphics process and a helper have not.
+      const leader = spawn('/bin/sh', ['-c', '"$0" -e "$1" -- "$2" & sleep 60 & echo up', process.execPath, 'setInterval(() => {}, 1000)', `--type=gpu-process --user-data-dir=${profile} --shared`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] })
+      const released = new Promise(resolve => leader.once('close', resolve))
+      await new Promise(resolve => leader.once('exit', resolve))
+      leader.stdout.resume()
+      await closeRefusedBrowser({ close: async () => void await released }, profile, 200)
+
+      // A process that shares this one's group is ended alone.
+      const member = await start(profile, {})
+      started.push(member)
+      await closeRefusedBrowser({ close: async () => void await member.exited }, profile, 20)
+      expect(await member.exited).toBe('SIGKILL')
+
+      await closeRefusedBrowser({ close: async () => {} }, profile, 20)
+      expect(other.chrome.exitCode ?? other.chrome.signalCode).toBeNull()
     }
     finally {
-      chrome.kill('SIGKILL')
+      for (const { chrome } of started)
+        chrome.kill('SIGKILL')
       await rm(profile, { recursive: true, force: true })
+    }
+  })
+
+  it('never gives up the sandbox because of a graphics driver', async () => {
+    const card = { name: 'the default graphics card', args: ['--use-angle=gl-egl'], env: {} }
+    const launch = async (message) => {
+      const launches = []
+      const session = new ManagedBrowserSession({
+        syncEnabled: false,
+        startDisplay: async () => ({ env: { DISPLAY: ':42' }, stop: () => {} }),
+        findGraphics: async () => [card, { name: 'software rendering', args: [], env: {} }],
+        loadChromium: async () => ({
+          async launchPersistentContext(_userDataDir, options) {
+            const graphics = options.args.includes('--use-angle=gl-egl')
+            launches.push(`${graphics ? 'card' : 'software'} ${options.chromiumSandbox ? 'sandboxed' : 'open'}`)
+            if (graphics)
+              throw new Error(message)
+            return new FakeContext(new FakePage())
+          },
+        }),
+      })
+      await session.navigate({ url: 'https://portal.example.test/' })
+      await session.close()
+      return launches
+    }
+
+    vi.stubEnv('CAIRN_BROWSER_NO_SANDBOX', '')
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(1000)
+    try {
+      expect(await launch('libEGL: ioctl: Operation not permitted')).toEqual(['card sandboxed', 'software sandboxed'])
+      expect(await launch('FATAL: No usable sandbox!')).toEqual(['card sandboxed', 'card open', 'software sandboxed'])
+    }
+    finally {
+      uid.mockRestore()
+      vi.unstubAllEnvs()
     }
   })
 

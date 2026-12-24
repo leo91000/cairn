@@ -544,7 +544,8 @@ fn v48_installation_managers_never_inherit_agent_administration() {
 
 #[test]
 fn v49_nodes_keep_the_graphics_card_for_browsers() {
-    let dir = tempfile::tempdir().unwrap();
+    // The fixture holds one node.
+    let dir = database_at(44);
     drop(Store::open(dir.path()).unwrap());
     let file = dir.path().join("manager.db");
     let db = Connection::open(&file).unwrap();
@@ -559,10 +560,7 @@ fn v49_nodes_keep_the_graphics_card_for_browsers() {
     let db = Connection::open(file).unwrap();
     assert_eq!(schema(&db), fresh_schema());
     assert_eq!(
-        read(
-            &db,
-            "SELECT dflt_value FROM pragma_table_info('nodes') WHERE name='browser_gpu_disabled'"
-        ),
+        read(&db, "SELECT group_concat(browser_gpu_disabled) FROM nodes"),
         "0"
     );
 }

@@ -154,10 +154,12 @@ instead, unless its switch is off:
   the only pair tested. Mesa chooses between two cards it both drives.
 - Each card is tested on the browser that will be used. Chrome must start within 30
   seconds, instead of Patchright's three minutes; the card must then name a hardware
-  renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes, or is
-  ended after 2 more seconds when a stuck driver holds it, and the next choice starts on
-  the same screen; the reason goes to standard error. A refused
-  card is not tried again by the same browser server.
+  renderer and draw one surface, within 10 seconds. Otherwise that Chrome closes, and is
+  ended if it still holds the profile 2 seconds later (at once when it never finished
+  starting). The next choice then starts on the same screen; the reason goes to standard
+  error. A refused card is not tried again by the same browser server.
+- A driver error never costs Chrome its sandbox: a card is tried without it only when
+  Chrome says the machine has no usable sandbox.
 - Measured on one laptop (Intel integrated chip and NVIDIA RTX 4080): a 3D page took
   about 70% to 90% of a core instead of 240%, and up to 10 cores in a longer pass.
   Ordinary pages, scrolling and screenshots cost the same. AMD uses the same Mesa path
