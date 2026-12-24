@@ -1740,7 +1740,7 @@ impl Execution<'_> {
                         Rest::Wait => continue,
                         Rest::Look => {}
                         Rest::Release(outcome) => {
-                            idle.record(&self.id, outcome);
+                            idle.outcome = outcome;
                             // A message queued meanwhile starts in its ordinary turn.
                             return Ok(self
                                 .close_idle_environment()
@@ -1825,15 +1825,14 @@ impl Execution<'_> {
                     }) {
                         return Err(Error::conflict("Continuation environment changed."));
                     }
-                    if let Some(idle) = &resting {
+                    if let Some(idle) = &mut resting {
                         match self.idle_answer(idle, &held, &retry).await? {
                             Answer::Ready => {}
                             Answer::Working => {
-                                self.stop_resting(&hold).await?;
-                                resting = None;
+                                self.end_rest(&mut resting, &hold, "working").await?;
                             }
                             Answer::Refused => {
-                                idle.record(&self.id, "incompatible");
+                                idle.outcome = "incompatible";
                                 return Ok(HeldTurn::Close);
                             }
                         }
@@ -1901,10 +1900,7 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    if let Some(idle) = resting.take() {
-                        self.stop_resting(&hold).await?;
-                        idle.record(&self.id, "reused");
-                    }
+                    self.end_rest(&mut resting, &hold, "reused").await?;
                     self.retained = true;
                     return Ok(HeldTurn::Resume);
                 }
@@ -1961,10 +1957,8 @@ impl Execution<'_> {
                             }
                         }
                         if pending || jobs || containers {
-                            if resting.take().is_some() {
-                                // Something in the environment started work after the turn.
-                                self.stop_resting(&hold).await?;
-                            }
+                            // Something in the environment started work after the turn.
+                            self.end_rest(&mut resting, &hold, "working").await?;
                         } else if resting.is_none() {
                             resting = self.rest_environment(&held, &hold).await?;
                             if resting.is_some() {
@@ -2010,6 +2004,12 @@ impl Execution<'_> {
             }
         }
         .await;
+        if let Some(idle) = &mut resting {
+            if result.is_err() {
+                idle.outcome = "unavailable";
+            }
+            idle.record(&self.id);
+        }
         let resting = resting.is_some();
         let result = match result {
             // The previous turn succeeded and nothing else ran here. A failed or
@@ -2083,6 +2083,10 @@ impl Execution<'_> {
                     }
                 },
             );
+        }
+        if resting {
+            // A returned message keeps the time limit it was sent under.
+            checkpoint.hand_over_budget();
         }
         let interruption = result
             .err()
@@ -2169,13 +2173,25 @@ impl Execution<'_> {
         Ok(Some(Idle::new(identity, window)))
     }
 
-    async fn stop_resting(&self, hold: &Hold) -> Result<()> {
+    /// The environment has work again. Does nothing unless it was idle.
+    async fn end_rest(
+        &self,
+        resting: &mut Option<Idle>,
+        hold: &Hold,
+        outcome: &'static str,
+    ) -> Result<()> {
+        let Some(idle) = resting else {
+            return Ok(());
+        };
         let id = self.id.clone();
         self.s
             .store
             .transaction(move |db| idle::end(db, &id))
             .await?;
         hold.set_idle(None);
+        idle.outcome = outcome;
+        idle.record(&self.id);
+        *resting = None;
         Ok(())
     }
 

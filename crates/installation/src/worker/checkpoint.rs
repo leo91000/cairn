@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{
     Mutex as SyncMutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::Mutex;
 
@@ -2380,6 +2380,8 @@ pub struct Checkpoint {
     pub id: String,
     state: Mutex<RunCheckpoint>,
     deadline_base: Option<i64>,
+    /// Set once the saved budget belongs to a message this worker will not run.
+    budget_handed_over: AtomicBool,
     administrative_pause_ms: AtomicU64,
     pause_observation: SyncMutex<(String, u64)>,
 }
@@ -2392,6 +2394,7 @@ impl Checkpoint {
             .unwrap_or_default();
         Self {
             deadline_base: state.deadline(),
+            budget_handed_over: AtomicBool::new(false),
             administrative_pause_ms: AtomicU64::new(0),
             pause_observation: SyncMutex::new((previous.attempt, previous.total_ms)),
             state: Mutex::new(state),
@@ -2414,15 +2417,22 @@ impl Checkpoint {
         })
     }
 
+    /// Leave the saved budget to the next owner of the conversation. This worker
+    /// still writes its cleanup, which must not spend it.
+    pub(super) fn hand_over_budget(&self) {
+        self.budget_handed_over.store(true, Ordering::SeqCst);
+    }
+
     // A deadline including pause credit and its cumulative counter must be
     // captured together. account_pause holds this same lock while changing both.
-    fn budget_snapshot(&self) -> (Option<i64>, AdministrativePauseObservation) {
+    fn budget_snapshot(&self) -> (Nullable<i64>, AdministrativePauseObservation) {
         let previous = self.pause_observation.lock().unwrap();
         let observation = AdministrativePauseObservation {
             attempt: previous.0.clone(),
             total_ms: previous.1,
         };
-        (self.deadline(), observation)
+        let owned = !self.budget_handed_over.load(Ordering::SeqCst);
+        (owned.then(|| self.deadline()), observation)
     }
 
     pub fn account_pause(&self, attempt: &str, total_ms: u64) {
@@ -2535,8 +2545,7 @@ impl Checkpoint {
         let saved = self
             .store
             .transaction(move |db| {
-                saved.remaining_ms =
-                    Some(deadline.map(|deadline| deadline.saturating_sub(now()).max(0)));
+                spend_budget(&mut saved, deadline);
                 saved.store_in(db, &id)?;
                 publish(db)?;
                 Ok(saved)
@@ -2573,8 +2582,7 @@ impl Checkpoint {
                         "Execution attempt changed during settlement.",
                     ));
                 }
-                saved.remaining_ms =
-                    Some(deadline.map(|deadline| deadline.saturating_sub(now()).max(0)));
+                spend_budget(&mut saved, deadline);
                 saved.administrative_pause_observation = Some(observation);
                 let value = decision(&mut saved, db)?;
                 saved.store_in(db, &id)?;
@@ -2757,8 +2765,7 @@ impl Checkpoint {
                     progress.store_in(db, &id)?;
                 }
                 if let Some(saved) = &mut saved {
-                    saved.remaining_ms =
-                        Some(deadline.map(|deadline| deadline.saturating_sub(now()).max(0)));
+                    spend_budget(saved, deadline);
                 }
                 if let Some(mut changes) = changes.run
                     && !crate::environment_expiration::pending(db, &id)?
@@ -2856,6 +2863,13 @@ impl Checkpoint {
 
     pub async fn persist(&self) -> Result<()> {
         self.update(|_| {}).await
+    }
+}
+
+/// `None` leaves a budget this worker no longer owns.
+fn spend_budget(saved: &mut RunCheckpoint, deadline: Nullable<i64>) {
+    if let Some(deadline) = deadline {
+        saved.remaining_ms = Some(deadline.map(|deadline| deadline.saturating_sub(now()).max(0)));
     }
 }
 

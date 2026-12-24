@@ -259,6 +259,19 @@ fn explicit_native_cleanup_retry(saved: &RunCheckpoint, attempt: &str) -> bool {
             .is_some_and(|plan| plan["backend"] == "native")
 }
 
+async fn precedes_queued_message(
+    s: &Service,
+    run: &str,
+    checkpoint: Option<&RunCheckpoint>,
+) -> Result<bool> {
+    let (id, Some(saved)) = (run.to_owned(), checkpoint.cloned()) else {
+        return Ok(false);
+    };
+    s.store
+        .read(move |db| crate::worker::idle::precedes_queued_message(db, &id, &saved))
+        .await
+}
+
 /// Fence only the attempt selected by the caller, including its process and node.
 pub(crate) async fn fence_attempt(
     s: &Service,
@@ -374,9 +387,10 @@ async fn fence_attempt_authorized(
             Some(DeferredCleanupState::Observing)
         } else if run["status"] == RunStatus::Queued
             && run["cancelRequestedAt"].is_null()
-            && checkpoint
+            && (checkpoint
                 .as_ref()
                 .is_some_and(|saved| explicit_native_cleanup_retry(saved, attempt))
+                || precedes_queued_message(s, run_id, checkpoint.as_ref()).await?)
         {
             Some(DeferredCleanupState::AwaitingRetirement)
         } else {
@@ -462,8 +476,11 @@ async fn fence_attempt_authorized(
                             let settles_completed_turn = state.as_ref().is_some_and(|state| {
                                 state.status == RunStatus::Succeeded && state.recovery_pending
                             });
+                            let precedes_message =
+                                crate::worker::idle::precedes_queued_message(db, &id, saved)?;
                             let waits_for_reuse = pending.awaiting_retirement()
-                                && explicit_native_cleanup_retry(saved, &attempt)
+                                && (precedes_message
+                                    || explicit_native_cleanup_retry(saved, &attempt))
                                 && state.is_some_and(|state| {
                                     state.status == RunStatus::Queued
                                         && state.cancel_requested_at.is_none()
@@ -482,6 +499,16 @@ async fn fence_attempt_authorized(
                                         "environmentAdmissionRevision": crate::config::id(),
                                     });
                                     db.update_run_boundary(&id, &boundary)?;
+                                    if precedes_message {
+                                        // Recovery starts the message once the files are free.
+                                        db.change_run(
+                                            &id,
+                                            crate::runs::RunChanges {
+                                                recovery_pending: Some(true),
+                                                ..Default::default()
+                                            },
+                                        )?;
+                                    }
                                 }
                                 if settles_completed_turn && let Some(reason) = reason {
                                     saved.record_terminal_reason(db, &id, &attempt, reason)?;
@@ -627,6 +654,7 @@ pub(crate) async fn fence_retired(
 
 // Bound settlement of the completed turn while the manager observes retirement.
 const NATIVE_CLEANUP_FOLLOW_UP_MS: i64 = 5 * 60 * 1_000;
+const UNFLUSHED_BEFORE_MESSAGE: &str = "The files of the previous turn could not be flushed to disk. They were preserved, and the new message was not started.";
 const NATIVE_CLEANUP_GRACE: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,7 +733,8 @@ pub(crate) async fn observe_pending_native_cleanup(
     }
     let attempt = &pending.attempt;
     let url = format!("{url}/runs/{attempt}");
-    let observe = async {
+    let precedes_message = precedes_queued_message(s, run_id, Some(&expected)).await?;
+    let probe = async || {
         let credential = secret(&s.config.data_dir, "runner-secret").await?;
         let status = s
             .http
@@ -717,18 +746,29 @@ pub(crate) async fn observe_pending_native_cleanup(
             .map_err(Error::internal)?;
         if status.status().is_success() {
             let status = status.json::<Value>().await.map_err(Error::internal)?;
-            return Ok(status["attemptId"].as_str() == Some(attempt)
-                && status["reusable"] == true
-                && (pending.awaiting_retirement() || status["flushed"] == true));
+            if status["attemptId"].as_str() == Some(attempt) && status["reusable"] == true {
+                return Ok(Some(status["flushed"] == true));
+            }
         }
-        Ok::<_, Error>(false)
+        Ok::<_, Error>(None)
+    };
+    let observe = async {
+        let mut flushed = probe().await?;
+        if precedes_message && flushed == Some(false) {
+            // The disk can finish between the two halves of one answer. Its
+            // result is final once the workspace is reusable.
+            flushed = probe().await?;
+        }
+        Ok::<_, Error>(flushed)
     };
     // Keep the slot through the bounded manager-side request. Its timeout
     // includes the node relay's budget, reducing overlapping retries.
     let retired = tokio::select! {
         () = s.shutdown.cancelled() => return Ok(()),
-        result = observe => matches!(result, Ok(true)),
+        result = observe => result.ok().flatten(),
     };
+    let flushed = retired == Some(true);
+    let retired = flushed || (retired.is_some() && pending.awaiting_retirement());
     let mut verdict = pending.clone();
     if pending.state == DeferredCleanupState::Observing && now() >= pending.until {
         verdict.state = DeferredCleanupState::Unconfirmed;
@@ -748,6 +788,18 @@ pub(crate) async fn observe_pending_native_cleanup(
             if let Some(saved) = &mut current
                 && saved.pending_native_cleanup() == expected.pending_native_cleanup()
             {
+                if verdict.state == DeferredCleanupState::Retired
+                    && !flushed
+                    && crate::worker::idle::precedes_queued_message(db, &id, saved)?
+                    && !explicit_native_cleanup_retry(saved, &verdict.attempt)
+                {
+                    // Nobody has seen this failure yet. A message must not start
+                    // on files the finished turn may have lost.
+                    let mut failure = verdict.clone();
+                    failure.message = UNFLUSHED_BEFORE_MESSAGE.into();
+                    let attempt = failure.attempt.clone();
+                    saved.record_controller_result(db, &id, &attempt, Some(failure.failure()))?;
+                }
                 saved.pending_native_cleanup = Some(verdict);
                 saved.store_in(db, &id)?;
             }

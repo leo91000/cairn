@@ -98,6 +98,10 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
             }
         }),
     );
+    let router = router.route(
+        &format!("/internal/execution/{node}/runs/{attempt}"),
+        axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
+    );
     let server = AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     }));
@@ -796,12 +800,89 @@ async fn a_time_limit_added_while_idle_covers_the_returned_message() {
         .await;
     assert!(!resumed);
     fixture.assert_returned_to_queue().await;
+    // The previous owner still writes its cleanup after returning the message.
+    fixture.checkpoint.persist().await.unwrap();
+    fixture.checkpoint.decide(|_, _| Ok(())).await.unwrap();
     let id = fixture.id();
     let saved = RunCheckpoint::load(&fixture.service.store, &id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(saved.remaining_ms, Some(Some(120_000)));
+}
+
+#[tokio::test]
+async fn node_maintenance_closes_an_idle_environment_without_announcing_a_pause() {
+    for action in ["drain", "native-mode"] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let (service, node) = (&fixture.service, &fixture.node);
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                if action == "drain" {
+                    nodes::maintenance::request(service, node, &json!({ "action": "drain" }))
+                        .await
+                        .unwrap();
+                } else {
+                    let preview = json!({ "mode": "protected" });
+                    let preview = nodes::native_mode::change(service, node, preview, |_| Ok(()))
+                        .await
+                        .unwrap();
+                    let change = json!({
+                        "mode": "protected", "confirm": true, "previewId": preview["previewId"],
+                    });
+                    nodes::native_mode::change(service, node, change, |_| Ok(()))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        assert!(!resumed, "{action}");
+        while service.node_maintenance_tasks.lock().await.contains(node) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        fixture.assert_closed_quietly().await;
+        let id = fixture.id();
+        let run = service.store.run(&id).await.unwrap();
+        assert!(run["nodeState"].is_null(), "{action}");
+        assert!(run["nativeModeInterruption"].is_null(), "{action}");
+        let notices: i64 = service
+            .store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT count(*) FROM events WHERE chat_id=? AND text LIKE 'Node maintenance%'",
+                    [id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(notices, 0, "{action}");
+    }
+}
+
+/// Manager shutdown and node revocation cancel the owner itself.
+#[tokio::test]
+async fn a_cancelled_owner_keeps_the_finished_turn_and_the_next_message() {
+    for queued in [false, true] {
+        let fixture = fixture(Provider::Claude, WINDOW).await;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                if queued {
+                    fixture.queue_follow_up(|_| {}).await;
+                }
+                fixture.service.shutdown.cancel();
+                fixture.cancel.cancel();
+            })
+            .await;
+        assert!(!resumed);
+        if queued {
+            fixture.assert_returned_to_queue().await;
+        } else {
+            fixture.assert_closed_quietly().await;
+        }
+    }
 }
 
 #[tokio::test]

@@ -363,10 +363,18 @@ commands, arguments, outputs, paths, URLs, credentials, arbitrary item types or
 error text.
 
 `environment_idle` measures how long a native environment waited for its next
-message. Its `outcome` is `reused`, `expired`, `pressure`, `yielded` or
-`incompatible`. `pressure` means that a refused start asked for the place.
-`yielded` means that the conversation or node stopped allowing the hold. Compare
-`reused` with the other outcomes before changing the window.
+message. Compare `reused` with the other outcomes before changing the window.
+
+| Outcome | Reason |
+| --- | --- |
+| `reused` | The next message started in the environment. |
+| `expired` | No message came in time. |
+| `pressure` | A refused start or an operation asked for the place. |
+| `yielded` | The conversation or node stopped allowing the hold. |
+| `incompatible` | The message needs another environment. |
+| `working` | A job or container started there after the turn. |
+| `unavailable` | The environment, account or preparation failed. |
+| `closed` | The owner stopped, or the environment reached its deadline. |
 
 ## Engine startup
 

@@ -47,7 +47,8 @@ runtime and privilege mode the attempt was admitted with. The environment must
 answer once more, with its disk writable. Any difference or failure up to this
 point closes it and leaves the message queued for an ordinary start, under the
 time limit it was sent with. The engine has not received that message, so this
-cannot run it twice. From the `ResumeTurn` request on, its existing dispatch
+cannot run it twice. If the old environment is still writing its disk, the
+message waits for those files instead of failing. From the `ResumeTurn` request on, its existing dispatch
 rules apply.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
@@ -56,8 +57,10 @@ reason reuse stops when less than 12 of its 13 hours remain.
 
 An idle environment is not work. Stop and rules do not act on it. Its closure
 cannot fail the completed turn, nor can moving the conversation or revoking the
-node, and a manager restart settles that turn as completed. A key-value marker names the idle attempt. The checkpoint format
-does not change, so the previous manager version can still read it.
+node, and a manager restart settles that turn as completed. Maintenance
+announces no interruption for it. A key-value marker names the idle attempt. The
+checkpoint format does not change, so the previous manager version can still
+read it.
 
 ## Consequences
 

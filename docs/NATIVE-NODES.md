@@ -147,8 +147,9 @@ account and turn credentials are released.
 
 The environment occupies a slot but never the last free one of the node. It
 closes early when other work needs its place, when the node drains, updates or
-comes under pressure, and when the conversation pauses, waits or changes its
-instructions, access, projects or placement. The next message then starts
+comes under pressure, and when the conversation pauses, waits or moves. Changed
+instructions, access, projects or preferred placement are compared when the next
+message arrives. If they differ, the environment closes and that message starts
 normally. Agents with a time limit and delegated tasks always start normally.
 
 Set `CAIRN_ENVIRONMENT_IDLE_SECONDS` on the manager to a value from 0 to 300 to

@@ -1370,6 +1370,118 @@ async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
     server.abort();
 }
 
+/// Nothing reported the state of that disk before the message was accepted.
+#[tokio::test]
+async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::Mutex;
+
+    for flushed in [true, false] {
+        let attempt = crate::config::id();
+        let disk = Arc::new(Mutex::new((false, false)));
+        let receipt = json!({
+            "NativeCleanup": {
+                "attemptId": attempt, "workloadFenced": true, "message": "Disk pending.",
+            },
+        });
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}",
+                axum::routing::delete(move || async move { Json(receipt) }),
+            )
+            .route(
+                "/runs/{attempt}/cleanup-status",
+                get({
+                    let (disk, attempt) = (disk.clone(), attempt.clone());
+                    move || async move {
+                        let (flushed, reusable) = *disk.lock().unwrap();
+                        Json(json!({
+                            "attemptId": attempt, "flushed": flushed, "reusable": reusable,
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_root, service, _chat, run, workspace) =
+            fixture_with_runner(format!("http://{address}")).await;
+        tokio::fs::create_dir_all(&service.config.home)
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction({
+                let id = run.clone();
+                let workspace = workspace.to_string_lossy().into_owned();
+                move |db| {
+                    let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                    crate::run_fixture::change_run_fixture(
+                        db,
+                        &id,
+                        &json!({
+                            "status": RunStatus::Queued, "sessionId": "saved-session",
+                            "workspace": workspace, "resumeAvailable": true,
+                            "snapshot": { "agent": agent },
+                            "chatExecution": { "messageId": "next-message", "text": "Next" },
+                        }),
+                    )?;
+                    db.set(
+                        &format!("idle-environment:{id}"),
+                        &json!({ "attempt": attempt }),
+                        None,
+                    )?;
+                    RunCheckpoint::from_value(json!({
+                        "runnerId": attempt, "launched": true, "turnPending": true,
+                        "prepared": { "backend": "native", "isolated": true },
+                    }))?
+                    .store_in(db, &id)
+                }
+            })
+            .await
+            .unwrap();
+
+        // The owner of the idle environment fences it after returning the message.
+        let queued = service.store.run(&run).await.unwrap();
+        recovery::fence(&service, &queued).await.unwrap();
+        let waiting = service.store.run(&run).await.unwrap();
+        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
+        assert_eq!(waiting["recoveryPending"], true);
+        assert!(recover(&service, &waiting).await.is_err());
+
+        let observe = async || {
+            observe_native_cleanup(&service).await.unwrap();
+            while service
+                .worker
+                .deferred_cleanup_observers
+                .lock()
+                .await
+                .is_observing()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        observe().await;
+        assert!(recover(&service, &waiting).await.is_err());
+
+        *disk.lock().unwrap() = (flushed, true);
+        observe().await;
+        let ready = service.store.run(&run).await.unwrap();
+        assert_eq!(recover(&service, &ready).await.unwrap(), flushed);
+        let settled = service.store.run_state(&run).await.unwrap();
+        assert!(!settled.recovery_pending);
+        if flushed {
+            assert_eq!(settled.status, RunStatus::Queued);
+            assert!(settled.error.is_none());
+        } else {
+            assert_eq!(settled.status, RunStatus::Failed);
+            assert!(settled.error.unwrap().contains("could not be flushed"));
+        }
+        server.abort();
+        service.shutdown.cancel();
+    }
+}
+
 #[tokio::test]
 async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
     use axum::{Json, Router, routing::get};

@@ -111,6 +111,8 @@ pub(super) struct Idle {
     started: Instant,
     until: Instant,
     observe_at: Instant,
+    /// Why the owner closes the environment, for its performance record.
+    pub(super) outcome: &'static str,
 }
 
 /// How an idle environment answers a queued turn.
@@ -139,6 +141,7 @@ impl Idle {
             started,
             until: started + window,
             observe_at: started + OBSERVE_INTERVAL,
+            outcome: "closed",
         }
     }
 
@@ -181,14 +184,14 @@ impl Idle {
         Ok(Rest::Wait)
     }
 
-    pub(super) fn record(&self, id: &str, outcome: &'static str) {
+    pub(super) fn record(&self, id: &str) {
         tracing::info!(
             target: "cairn_performance",
             operation = "environment_idle",
             id = crate::performance::identity(id),
             phase = "idle",
             event = "completed",
-            outcome,
+            outcome = self.outcome,
             total_ms = self.started.elapsed().as_millis() as u64
         );
     }
@@ -340,6 +343,31 @@ pub(crate) fn resting(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bo
     Ok(db
         .kv(&marker(id))?
         .is_some_and(|marker| marker["attempt"] == attempt))
+}
+
+/// A finished turn whose idle environment can close without interrupting anything.
+pub(crate) fn only_environment_remains(db: &Db<'_>, id: &str) -> Result<bool> {
+    if db
+        .run_state(id)?
+        .is_none_or(|run| run.status != RunStatus::Succeeded)
+    {
+        return Ok(false);
+    }
+    RunCheckpoint::load_in(db, id)?.map_or(Ok(false), |saved| resting(db, id, &saved))
+}
+
+/// Whether the environment to be cleaned up belongs to a finished turn whose next
+/// message has not started. That message waits for its files, as a new one would.
+pub(crate) fn precedes_queued_message(
+    db: &Db<'_>,
+    id: &str,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    Ok(saved.turn_pending == Some(true)
+        && db.run_state(id)?.is_some_and(|run| {
+            run.status == RunStatus::Queued && run.cancel_requested_at.is_none()
+        })
+        && resting(db, id, saved)?)
 }
 
 /// Leave an accepted message queued for an ordinary start. Its idle environment
