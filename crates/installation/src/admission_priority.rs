@@ -64,8 +64,9 @@ pub(crate) use answers_person;
 
 /// The columns of a [`Turn`] for execution `e`, in the order of its fields. `?1` is the
 /// current time. An execution from before `queuedAt` existed, or in its first turn, was
-/// queued when it was created. The deadlines are those that end a queued turn: a turn
-/// that changes account after its quota ran out outlives a retry that already happened.
+/// queued when it was created. The deadlines are those that end a queued turn. Its time
+/// limit only does while it waits for another account after a quota failure, and then a
+/// retry that already happened does not.
 macro_rules! turn_columns {
     () => {
         concat!(
@@ -80,6 +81,7 @@ macro_rules! turn_columns {
                        AND json_extract(state,'$.codexQuota'))
                  UNION ALL SELECT json_extract(state,'$.recoveryDeadlineMs')
                    FROM conversation_checkpoints WHERE chat_id=e.chat_id
+                     AND json_extract(state,'$.codexQuota')
                  UNION ALL SELECT json_extract(state,'$.nativeResume.deadline')
                    FROM conversation_checkpoints WHERE chat_id=e.chat_id
                      AND json_extract(state,'$.nativeResume.state')='preparing'))"
@@ -557,10 +559,10 @@ mod tests {
     fn a_pass_serves_people_then_background_work_by_time_waited() {
         let queue = || {
             vec![
-                ("recent task", turn(false, 10)),
-                ("second person", turn(true, 20)),
+                ("recent task", turn(false, 60_000)),
+                ("second person", turn(true, 120_000)),
                 ("overdue task", turn(false, 2 * BACKGROUND_PATIENCE_MS)),
-                ("first person", turn(true, 30)),
+                ("first person", turn(true, 180_000)),
                 ("overdue elsewhere", turn(false, 3 * BACKGROUND_PATIENCE_MS)),
             ]
         };
@@ -736,11 +738,20 @@ mod tests {
                             recovery_deadline_ms: Some(900),
                             ..Default::default()
                         },
+                        None,
+                    ),
+                    (
+                        RunCheckpoint {
+                            recovery_deadline_ms: Some(900),
+                            codex_quota: Some(true),
+                            ..Default::default()
+                        },
                         Some(900),
                     ),
                     (
                         RunCheckpoint {
                             recovery_deadline_ms: Some(900),
+                            codex_quota: Some(true),
                             native_resume: Some(NativeResume::Preparing { deadline: 800 }),
                             ..Default::default()
                         },

@@ -117,7 +117,7 @@ struct Pass {
     projects: HashSet<String>,
     /// People whose turn found no capacity.
     refused: Vec<String>,
-    /// People whose turn comes when another person's ends its preparation.
+    /// People who prepare next: another person's turn prepares, or a slot was just freed.
     next: Vec<String>,
 }
 
@@ -416,18 +416,16 @@ impl Worker {
                 )
                 .await;
             }
-            if !turn.person() {
-                // Once per pass: slots are rarely freed between two launches.
-                for person in std::mem::take(&mut pass.refused) {
-                    let Ok(waiting) = s.store.run(&person).await else {
-                        continue;
-                    };
-                    // A slot was freed since this pass refused it to a person.
-                    if crate::nodes::placement::check(s, &waiting).await.is_ok() {
-                        self.notify();
-                        return Ok(());
-                    }
-                }
+            // A slot freed since this pass refused it to a person is theirs.
+            if !turn.person()
+                && !pass.refused.is_empty()
+                && let Some(person) =
+                    crate::nodes::placement::first_ready(s, pass.refused.clone()).await?
+            {
+                pass.refused.retain(|refused| *refused != person);
+                pass.next.push(person);
+                self.notify();
+                return Ok(());
             }
         }
         let provider = Provider::of_run(&run)?;

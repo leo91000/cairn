@@ -1715,11 +1715,11 @@ impl Snapshot {
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
                     && self.available_slots(node) > 0
+                    // The reserve of a ready node is no reason to wait for this one.
                     && ready.is_some_and(|ready| {
-                        ready.preference()
+                        (ready.preferred, Reverse(ready.priority))
                             < (
                                 node["id"] == request.run["preferredNodeId"],
-                                self.spare(node),
                                 Reverse(self.priority(node)),
                             )
                     })
@@ -2268,6 +2268,36 @@ pub(crate) async fn check_after(s: &Service, run: &Value, before: Vec<String>) -
             )
         })
         .await?;
+    admitted(ready, pressure)
+}
+
+/// The first of the queued `runs` that could start now.
+pub(crate) async fn first_ready(s: &Service, runs: Vec<String>) -> Result<Option<String>> {
+    let configured = !s.config.runner_url.is_empty();
+    let active = s.worker.active.lock().await.keys().cloned().collect();
+    s.store
+        .transaction(move |db| {
+            for id in runs {
+                let Some(run) = db.run(&id)? else {
+                    continue;
+                };
+                let proof = PreparationProof::PrepareLocally;
+                let checked =
+                    db.savepoint(|| check_during(db, &run, configured, &active, proof, &[]));
+                if checked
+                    .and_then(|(ready, pressure)| admitted(ready, pressure))
+                    .is_ok()
+                {
+                    return Ok(Some(id));
+                }
+            }
+            Ok(None)
+        })
+        .await
+}
+
+/// Whether a run can start, once `pressure` on its node is relieved.
+fn admitted(ready: Result<CandidateReports>, pressure: Option<Pressure>) -> Result<()> {
     match pressure {
         Some(wait @ (Pressure::Waiting(_) | Pressure::Inventory(_) | Pressure::Measuring(_))) => {
             Err(wait.wait(ready))
@@ -4270,6 +4300,22 @@ mod tests {
             assert_eq!(ready.node["id"], fallback);
             assert_eq!(snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,
                 Some(Pressure::Waiting(primary.clone().into())));
+
+            // At the same priority, a person starts on the reserve of the ready node.
+            db.0.execute_batch("SAVEPOINT reserve")?;
+            for _ in 0..3 {
+                db.put_attempt_fixture(&json!({
+                    "nodeId": fallback, "resources": {"cpu": 0, "memoryMiB": 0, "diskMiB": 0},
+                }))?;
+            }
+            snapshot.attempts = db.attempts()?;
+            let priorities = std::mem::take(&mut snapshot.priorities);
+            let last = snapshot.select(db, &request, true)?;
+            assert_eq!(last.node["id"], fallback);
+            assert!(!last.spare);
+            assert_eq!(snapshot.pressure(db, &request, true, Some(&last), &HashSet::new())?, None);
+            (snapshot.priorities, snapshot.attempts) = (priorities, Vec::new());
+            db.0.execute_batch("ROLLBACK TO reserve; RELEASE reserve")?;
 
             let disk_report = snapshot.nodes[0]["diskCapacity"].take();
             assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);

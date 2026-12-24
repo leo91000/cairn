@@ -49,8 +49,8 @@ turn that loses its slot before it starts, or that a restart or a failure interr
 keeps its place: the backlog does not overtake work under way.
 
 When less than five minutes remain before a deadline that ends a queued turn, that turn
-goes first. The deadline is the one of its automatic retries, of its time limit after an
-interruption, or of the environment it continues.
+goes first. The deadline is the one of its automatic retries, of the environment it
+continues, or its time limit when it waits for another account after a quota failure.
 
 A slot can be freed while a pass goes through the queue. Before a background turn takes
 a slot, the pass checks again the people it already refused.

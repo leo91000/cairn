@@ -6904,38 +6904,63 @@ async fn reached_account(service: &Service, run: &str) -> bool {
         .is_some_and(|reason| !reason.starts_with(CAPACITY_WAIT_REASON))
 }
 
+/// Holds the lane of `run` while it prepares, as its launch does.
+async fn prepare(
+    service: &Arc<Service>,
+    run: &str,
+    person: bool,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let worker = &service.worker;
+    let lane = if person {
+        &worker.person_preparation
+    } else {
+        &worker.preparation
+    };
+    worker.preparing.lock().unwrap()[usize::from(person)] = run.to_owned();
+    let mut active = worker.active.lock().await;
+    active.insert(run.to_owned(), CancellationToken::new());
+    lane.clone().lock_owned().await
+}
+
+/// The preparation of `run` ends before it holds a slot.
+async fn give_up(service: &Arc<Service>, run: &str, lane: tokio::sync::OwnedMutexGuard<()>) {
+    drop(lane);
+    service.worker.active.lock().await.remove(run);
+}
+
 #[tokio::test]
 async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_people(root.path(), 8).await;
     // Only the slot kept for people is left.
     let slots = occupy(&service, 7).await;
-    let preparing = service.worker.preparation.lock().await;
-    service.worker.preparing.lock().unwrap()[0].clone_from(&background);
+    let lane = prepare(&service, &background, false).await;
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
-    assert!(!reached_account(&service, &background).await);
-    drop(preparing);
+    give_up(&service, &background, lane).await;
     release(&service, slots).await;
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &background).await);
+    // Each launch records who prepares in its lane.
+    assert_eq!(
+        *service.worker.preparing.lock().unwrap(),
+        [background, person]
+    );
 }
 
 #[tokio::test]
 async fn two_preparations_never_count_on_the_same_last_slot() {
     let root = tempfile::tempdir().unwrap();
     let (service, [background, person]) = background_and_people(root.path(), 1).await;
-    let preparing = service.worker.preparation.lock().await;
-    service.worker.preparing.lock().unwrap()[0].clone_from(&background);
+    let lane = prepare(&service, &background, false).await;
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &person).await);
-    drop(preparing);
+    give_up(&service, &background, lane).await;
 
-    let preparing = service.worker.person_preparation.lock().await;
-    service.worker.preparing.lock().unwrap()[1].clone_from(&person);
+    let lane = prepare(&service, &person, true).await;
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &background).await);
-    drop(preparing);
+    give_up(&service, &person, lane).await;
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &person).await);
 }
@@ -6961,14 +6986,17 @@ async fn step(service: &Arc<Service>, run: &str, pass: &mut Pass) {
 #[tokio::test]
 async fn a_slot_freed_during_a_pass_goes_to_the_person_it_was_refused() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [task, person]) = background_and_people(root.path(), 1).await;
+    let (service, [task, person, other]) = background_and_people(root.path(), 1).await;
+    background_too(&service, &other).await;
     let slot = occupy(&service, 1).await;
     let mut pass = Pass::default();
     step(&service, &person, &mut pass).await;
     assert!(!reached_account(&service, &person).await);
     release(&service, slot).await;
-    step(&service, &task, &mut pass).await;
-    assert!(!reached_account(&service, &task).await);
+    for task in [&task, &other] {
+        step(&service, task, &mut pass).await;
+        assert!(!reached_account(&service, task).await);
+    }
 
     // The next pass starts with the person.
     let mut pass = Pass::default();
@@ -6978,17 +7006,38 @@ async fn a_slot_freed_during_a_pass_goes_to_the_person_it_was_refused() {
     assert!(reached_account(&service, &task).await);
 }
 
+/// An agent rewrote the message of `run`.
+async fn background_too(service: &Arc<Service>, run: &str) {
+    use crate::conversation_writers::{EntryWriter, record_message};
+    let chat = run.to_owned();
+    service
+        .store
+        .transaction(move |db| {
+            let run = db.run_record(&chat)?.unwrap();
+            let message = text(&run.boundary["chatExecution"], "messageId").to_owned();
+            record_message(db, &chat, &message, &EntryWriter::Agent)
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
     let root = tempfile::tempdir().unwrap();
-    let (service, [task, first, second]) = background_and_people(root.path(), 2).await;
-    let preparing = service.worker.person_preparation.lock().await;
-    service.worker.preparing.lock().unwrap()[1].clone_from(&first);
-    // One of the two slots is for the person who prepares, the other for the next one.
+    // Four slots, one of which background work never takes.
+    let (service, [task, first, second, third]) = background_and_people(root.path(), 5).await;
+    let slot = occupy(&service, 1).await;
+    let lane = prepare(&service, &first, true).await;
+    service.worker.tick(&service).await.unwrap();
+    for run in [&second, &third, &task] {
+        assert!(!reached_account(&service, run).await);
+    }
+    // With one more, the task starts beside them.
+    release(&service, slot).await;
     service.worker.tick(&service).await.unwrap();
     assert!(!reached_account(&service, &second).await);
-    assert!(!reached_account(&service, &task).await);
-    drop(preparing);
+    assert!(reached_account(&service, &task).await);
+    give_up(&service, &first, lane).await;
     service.worker.tick(&service).await.unwrap();
     assert!(reached_account(&service, &second).await);
 }
