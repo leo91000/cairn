@@ -81,6 +81,8 @@ internal fun publishShortcuts(
                     ?: usable
                         .find { pin.id == shortcutId(scope, it.id) }
                         ?.let { agentShortcut(context, scope, account, it).build() }
+                    ?: pin.takeIf { it.intent.getStringExtra("agent").isNullOrEmpty() }
+                        ?.let { unnamedShortcut(context, it.id, account).build() }
             }
     if (pins.isNotEmpty()) {
         ShortcutManagerCompat.enableShortcuts(context, pins)
@@ -110,6 +112,25 @@ private fun agentShortcut(
             )
         )
         .setIntent(newChatIntent(context, "shortcut", scope, account, agent.id))
+
+/**
+ * A pinned agent whose name this session has not read: one of another installation, or one the
+ * account may no longer use. Its opening checks the access and names it, or says it is gone.
+ */
+private fun unnamedShortcut(context: Context, id: String, account: String) =
+    ShortcutInfoCompat.Builder(context, id)
+        .setShortLabel(FORGOTTEN_AGENT)
+        .setLongLabel(FORGOTTEN_AGENT)
+        .setIcon(IconCompat.createWithResource(context, R.mipmap.ic_cairn))
+        .setIntent(
+            newChatIntent(
+                context,
+                "shortcut",
+                id.removePrefix("agent:").substringBeforeLast(':'),
+                account,
+                id.substringAfterLast(':'),
+            )
+        )
 
 private fun pinnedAgents(context: Context) =
     ShortcutManagerCompat.getShortcuts(context, ShortcutManagerCompat.FLAG_MATCH_PINNED).filter {

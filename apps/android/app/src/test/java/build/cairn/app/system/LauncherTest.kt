@@ -88,6 +88,14 @@ class LauncherTest {
 
         clearShortcuts(context)
         assertEquals("Agent", pinned().shortLabel)
+        assertEquals("", pinned().intent.getStringExtra("agent"))
+
+        // Signed in on another installation: it leads to its agent again, still without a name.
+        publishShortcuts(context, "https://cairn.example/two", "account", agents.drop(3))
+        assertEquals("Agent", pinned().shortLabel)
+        assertEquals(id("a"), pinned().intent.getStringExtra("agent"))
+        assertEquals(scope, pinned().intent.getStringExtra("origin"))
+        assertEquals("account", pinned().intent.getStringExtra("account"))
 
         // No longer among the latest agents, but still one the person can use.
         publishShortcuts(context, scope, "account", agents.drop(1), usable = agents)

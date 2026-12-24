@@ -85,10 +85,12 @@ internal fun following(live: LiveSnapshot): Following? {
 class FollowService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var job: Job? = null
+    private var started = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        started = startId
         if (intent == null || intent.action == STOP_ACTION) {
             finish()
             return START_NOT_STICKY
@@ -215,7 +217,8 @@ class FollowService : Service() {
         job?.cancel()
         current.value = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Another follow asked for meanwhile keeps the service: Android expects it to start.
+        stopSelf(started)
     }
 
     /** Android bounds how long such a service may run in a day; the agent itself continues. */

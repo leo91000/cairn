@@ -14,8 +14,11 @@ import build.cairn.app.data.ChatQuestion
 import build.cairn.app.data.QuestionField
 import build.cairn.app.data.QuestionOption
 import build.cairn.app.data.SessionVault
+import build.cairn.app.data.dataStore
+import build.cairn.app.data.nativeRegistrationRevisionKey
 import java.util.UUID
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.Dispatcher
@@ -263,7 +266,12 @@ class QuestionReplyTest {
             showReply(context, address(), question, "Vous aviez écrit : Rouge", unsent = "Rouge")
             build.cairn.app.data.schedule(context, false)
             assertEquals(2, manager.activeNotifications.size)
-            build.cairn.app.data.NotificationPreferences(context).setEnabled(false)
+            val preferences = build.cairn.app.data.NotificationPreferences(context)
+            // Beacon refused this device's registration.
+            val revision = context.dataStore.data.first()[nativeRegistrationRevisionKey]
+            preferences.requireNativeReenrollment(revision)
+            assertEquals("Vous aviez écrit : Rouge", shownText())
+            preferences.setEnabled(false)
             assertEquals("Vous aviez écrit : Rouge", shownText())
         }
 

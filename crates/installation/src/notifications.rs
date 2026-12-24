@@ -137,8 +137,8 @@ pub(crate) fn turn_ended(db: &Db<'_>, chat_id: &str) -> Result<()> {
     )
 }
 
-/// How the last turn ended, while the account still has it to read. The Fil's own rules
-/// decide (ADR-0094): read, snoozed, waiting or working again means there is nothing to say.
+/// How the last turn ended, while the account still has it to read: read, snoozed, waiting
+/// or working again means there is nothing to say.
 fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnOutcome>> {
     let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
@@ -146,12 +146,11 @@ fn unread_turn(db: &Db<'_>, chat_id: &str, account: &str) -> Result<Option<TurnO
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Ok(None);
     }
-    let mut chats = [crate::chats::view(db, serde_json::to_value(chat)?)?];
-    crate::reads::Reads::load(db, account)?.chats(db, &mut chats)?;
-    let [chat] = chats;
+    let mut chat = crate::chats::view(db, serde_json::to_value(chat)?)?;
+    let unread = crate::reads::Reads::load(db, account)?.turn_unread(db, &mut chat)?;
 
     // A pending question has its own notification.
-    if chat["unread"] != true || chat["pendingQuestions"].as_u64().unwrap_or(0) > 0 {
+    if !unread || chat["pendingQuestions"].as_u64().unwrap_or(0) > 0 {
         return Ok(None);
     }
     let failed = chat["error"].is_string() && chat["paused"] == true;

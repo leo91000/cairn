@@ -363,7 +363,8 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
 }
 
 /// Queued messages only, with answers to secret questions redacted.
-/// `unread` is the caller's, as in the list.
+/// `unread` is the caller's, as for the end-of-turn notification: unlike the list, it covers
+/// conversations where the Fil asks for no attention.
 async fn chat_detail(s: &Service, input: &Input, id: &str) -> Result<Value> {
     let chat_id = id.to_owned();
     let reader = input
@@ -374,8 +375,9 @@ async fn chat_detail(s: &Service, input: &Input, id: &str) -> Result<Value> {
         .store
         .read(move |db| {
             let mut detail = crate::chats::public_detail(db, &chat_id)?;
-            crate::reads::Reads::load_for(db, reader.as_deref())?
-                .chats(db, std::slice::from_mut(&mut detail))?;
+            detail["unread"] = crate::reads::Reads::load_for(db, reader.as_deref())?
+                .turn_unread(db, &mut detail)?
+                .into();
             Ok(detail)
         })
         .await?;

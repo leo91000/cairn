@@ -1545,6 +1545,57 @@ async fn only_the_latest_turn_is_told_to_the_last_person_who_wrote() {
 }
 
 #[tokio::test]
+async fn a_person_who_writes_where_the_fil_stays_quiet_is_still_told() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let parent = app.finished_chat().await;
+    let child = app.finished_chat().await;
+    let child = text(&child, "id").to_owned();
+    let mut stored = app.service.conversation_boundary(&child).await.unwrap();
+    stored["requestedBy"] = json!({ "chatId": parent["id"], "requestId": null });
+    app.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+
+    for (status, told) in [
+        (RunStatus::Succeeded, "finished"),
+        (RunStatus::Failed, "failed"),
+    ] {
+        app.turn(&app.owner, &child, status).await;
+        app.elapse().await;
+        let pushed = app.pushed().await;
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["turn"], told);
+        let listed = app.get(&app.owner, "/api/chats").await;
+        let item = find(&listed, "id", &child);
+        assert_eq!(item["unread"], false, "the Fil stays quiet: {item}");
+        let detail = app.get(&app.owner, &format!("/api/chats/{child}")).await;
+        assert_eq!(detail["unread"], true, "{detail}");
+
+        app.read(&app.owner, &[chat_read(&child, &item["readAt"])])
+            .await;
+        assert!(app.pushed().await.is_empty());
+        let detail = app.get(&app.owner, &format!("/api/chats/{child}")).await;
+        assert_eq!(detail["unread"], false, "{detail}");
+    }
+
+    // Paused while the agent worked: the turn still ends, and nothing follows it.
+    app.turn(&app.owner, &child, RunStatus::Succeeded).await;
+    let mut stored = app.service.conversation_boundary(&child).await.unwrap();
+    stored["requestedBy"] = Value::Null;
+    stored["paused"] = true.into();
+    app.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "finished");
+}
+
+#[tokio::test]
 async fn an_older_beacon_receives_no_turn() {
     let app = App::new().await;
     app.get(&app.owner, "/api/chats").await;

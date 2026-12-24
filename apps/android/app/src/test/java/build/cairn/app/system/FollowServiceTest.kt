@@ -111,6 +111,8 @@ class FollowServiceTest {
                 shown(TURN_NOTIFICATION)!!.extras.getCharSequence("android.text").toString(),
             )
             until { shadowOf(service.get()).isStoppedBySelf }
+            // A later start must not be stopped with it.
+            assertEquals(1, shadowOf(service.get()).stopSelfId)
             assertNull(FollowService.followed.value)
         }
 

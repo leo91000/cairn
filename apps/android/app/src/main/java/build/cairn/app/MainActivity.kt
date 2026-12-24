@@ -41,12 +41,12 @@ class MainActivity : ComponentActivity() {
         setTheme(R.style.Theme_Cairn)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // After process death the system redelivers the launch intent, whose share may already
-        // have been consumed; the share still waiting at that point is in the saved state.
+        // After process death the system redelivers the launch intent, whose request may
+        // already have been consumed; one still waiting at that point is in the saved state.
         // Reopened from Recents after Back closed it, the task starts again from that intent too.
         val replayed = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         receive(intent, launched = savedInstanceState == null && !replayed)
-        savedInstanceState?.let(::restoreShare)
+        savedInstanceState?.let(::restorePending)
         setContent {
             val vm: CairnViewModel = viewModel()
             val preference by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
@@ -98,6 +98,11 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(PENDING_SHARE, sharedUrl)
+        if (targetChat.isNotEmpty()) {
+            outState.putString(PENDING_TARGET, targetChat)
+            outState.putString(PENDING_TARGET_SCOPE, targetCacheScope)
+            outState.putString(PENDING_TARGET_ACCOUNT, targetAccount)
+        }
         shared?.let {
             outState.putString(PENDING_TEXT, it.text)
             outState.putParcelableArrayList(PENDING_FILES, ArrayList(it.files))
@@ -105,7 +110,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun restoreShare(saved: Bundle) {
+    /** What the previous activity had not handled yet, such as when turned while loading. */
+    private fun restorePending(saved: Bundle) {
+        saved.getString(PENDING_TARGET)?.let {
+            targetChat = it
+            targetCacheScope = saved.getString(PENDING_TARGET_SCOPE).orEmpty()
+            targetAccount = saved.getString(PENDING_TARGET_ACCOUNT).orEmpty()
+        }
         sharedUrl = saved.getString(PENDING_SHARE).orEmpty()
         val text = saved.getString(PENDING_TEXT) ?: return
         val files =
@@ -147,6 +158,9 @@ class MainActivity : ComponentActivity() {
 
 private val shareActions = setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)
 private const val PENDING_SHARE = "pending-share"
+private const val PENDING_TARGET = "pending-target"
+private const val PENDING_TARGET_SCOPE = "pending-target-scope"
+private const val PENDING_TARGET_ACCOUNT = "pending-target-account"
 private const val PENDING_TEXT = "pending-share-text"
 private const val PENDING_FILES = "pending-share-files"
 private const val PENDING_TYPE = "pending-share-type"

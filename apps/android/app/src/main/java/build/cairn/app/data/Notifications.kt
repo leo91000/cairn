@@ -100,7 +100,7 @@ class NotificationPreferences(private val context: Context) {
         }
 
         // Do not cancel the renewal worker itself: it still has to finish handling its 403.
-        if (refused) NotificationManagerCompat.from(context).cancelAll()
+        if (refused) clearNotifications(context)
     }
 
     suspend fun selectScope(scope: String): Boolean {
@@ -142,7 +142,7 @@ fun schedule(context: Context, enabled: Boolean) {
     if (enabled) enqueueNativeDevice(context) else manager.cancelUniqueWork("cairn-native-device")
 }
 
-/** The person turned notifications off. A typed answer that could not leave stays readable. */
+/** Notifications are off for this device. A typed answer that could not leave stays readable. */
 private fun clearNotifications(context: Context) {
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.activeNotifications

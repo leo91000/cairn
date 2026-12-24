@@ -100,6 +100,7 @@ class MainActivityShareTest {
             newChatIntent(ApplicationProvider.getApplicationContext<Application>(), "widget")
         val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
         assertEquals("@new/widget/", first.get().pending("targetChat"))
+        first.get().state<String>("targetChat").value = ""
         val saved = Bundle()
         first.saveInstanceState(saved)
         first.pause().stop().destroy()
@@ -120,14 +121,39 @@ class MainActivityShareTest {
         }
     }
 
+    @Test
+    fun `a request still waiting survives a recreation`() {
+        val launch =
+            newChatIntent(
+                ApplicationProvider.getApplicationContext<Application>(),
+                "shortcut",
+                "https://cairn.example/one",
+                "account",
+                "11111111-1111-4111-8111-111111111111",
+            )
+        val first = Robolectric.buildActivity(MainActivity::class.java, launch).setup()
+        val target = first.get().pending<String>("targetChat")
+        assertEquals("@new/shortcut/11111111-1111-4111-8111-111111111111", target)
+        val saved = Bundle()
+        first.saveInstanceState(saved)
+        first.pause().stop().destroy()
+
+        val restored = Robolectric.buildActivity(MainActivity::class.java, launch).setup(saved)
+        assertEquals(target, restored.get().pending("targetChat"))
+        assertEquals("https://cairn.example/one", restored.get().pending("targetCacheScope"))
+        assertEquals("account", restored.get().pending("targetAccount"))
+        restored.pause().stop().destroy()
+    }
+
     private fun MainActivity.pendingShare(): String = pending("sharedUrl")
 
+    private fun <T> MainActivity.pending(name: String): T = state<T>(name).value
+
     @Suppress("UNCHECKED_CAST")
-    private fun <T> MainActivity.pending(name: String): T =
+    private fun <T> MainActivity.state(name: String) =
         MainActivity::class
             .java
             .getDeclaredField("$name\$delegate")
             .apply { isAccessible = true }
-            .get(this)
-            .let { (it as MutableState<T>).value }
+            .get(this) as MutableState<T>
 }
