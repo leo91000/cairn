@@ -9,6 +9,11 @@ export interface NodeConfiguration {
   slots: number | null
   accepting: boolean
   nativeEnabled: boolean | null
+  /**
+   * Native nodes let browsers use the graphics card unless this is true. Omit it to
+   * keep the current choice.
+   */
+  browserGpuDisabled: boolean | null
   nativeAccounts: Array<string> | null
   confirmNativeAdministration: boolean
 }

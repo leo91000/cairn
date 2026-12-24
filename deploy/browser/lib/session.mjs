@@ -43,6 +43,7 @@ import {
   stageUploadFiles,
   validateUploadPaths,
 } from './files.mjs'
+import { closeRefusedBrowser, graphicsChoices, requireGraphicsCard } from './graphics.mjs'
 import {
   heartbeatProfileLease,
   packProfileDirectory,
@@ -120,12 +121,16 @@ function shouldDisableSandbox() {
   return typeof process.getuid === 'function' && process.getuid() === 0
 }
 
-function isSandboxLaunchError(error) {
+function isSandboxLaunchError(error, graphics) {
   const message = String(error?.message || error || '')
+  // The message carries Chrome's log, where a graphics driver may also report a refused
+  // operation. Such a card is given up, never tried again without the sandbox.
+  if (graphics.args.length > 0)
+    return /no usable sandbox|suid sandbox|new namespace|user namespace/i.test(message)
   return /no usable sandbox|suid sandbox|user namespace|apparmor|setuid|zygote|operation not permitted|eperm|clone/i.test(message)
 }
 
-function buildLaunchOptions(noSandbox, downloadsPath, display) {
+function buildLaunchOptions(noSandbox, downloadsPath, display, graphics) {
   return {
     headless: !display,
     executablePath: CHROME_EXECUTABLE,
@@ -133,8 +138,9 @@ function buildLaunchOptions(noSandbox, downloadsPath, display) {
     ...(downloadsPath ? { downloadsPath } : {}),
     // The page fills Chrome's own window instead of emulating a screen size.
     viewport: null,
-    env: display ? display.env : browserEnvironment(process.env),
+    env: { ...(display ? display.env : browserEnvironment(process.env)), ...graphics.env },
     chromiumSandbox: !noSandbox,
+    ...(graphics.timeout ? { timeout: graphics.timeout } : {}),
     // Patchright already passes the switches it needs. Every extra switch makes this
     // Chrome less ordinary, so keep only what Cairn depends on.
     args: [
@@ -145,21 +151,22 @@ function buildLaunchOptions(noSandbox, downloadsPath, display) {
       '--mute-audio',
       // The profile places a real window; a headless one ignores it.
       ...(display ? [] : [`--window-size=${SCREEN.width},${SCREEN.height}`]),
+      ...graphics.args,
     ],
   }
 }
 
-async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display) {
+async function launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display, graphics) {
   const disableSandbox = shouldDisableSandbox()
   try {
-    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath, display))
+    return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(disableSandbox, downloadsPath, display, graphics))
   }
   catch (error) {
-    if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error)) {
+    if (!disableSandbox && process.env.CAIRN_BROWSER_NO_SANDBOX !== '0' && isSandboxLaunchError(error, graphics)) {
       // Inside Cairn's microVM or native enclave isolation, hosts without SUID sandbox
       // or unprivileged userns (e.g. Ubuntu 24.04 AppArmor) require disabling Chromium's
       // inner sandbox.
-      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath, display))
+      return await chromium.launchPersistentContext(userDataDir, buildLaunchOptions(true, downloadsPath, display, graphics))
     }
 
     throw error
@@ -542,6 +549,8 @@ export class BrowserSession {
   constructor(options = {}) {
     this.loadChromium = options.loadChromium || loadPatchright
     this.startDisplay = options.startDisplay || startVirtualDisplay
+    this.findGraphics = options.findGraphics || graphicsChoices
+    this.graphics = null
     this.displayWarning = null
     this.syncEnabled = options.syncEnabled ?? true
     this.volatileRoot = options.volatileRoot || null
@@ -1114,7 +1123,7 @@ export class BrowserSession {
     }
 
     try {
-      const context = await launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display)
+      const context = await this.launchWithGraphics(chromium, userDataDir, downloadsPath, display)
       context.on('close', () => display?.stop())
       return context
     }
@@ -1122,6 +1131,32 @@ export class BrowserSession {
       display?.stop()
       throw error
     }
+  }
+
+  // Tries each graphics choice on the real browser and keeps the first that draws. The
+  // refused ones are not tried again by this session.
+  async launchWithGraphics(chromium, userDataDir, downloadsPath, display) {
+    // Without a virtual screen Chrome is headless and keeps software rendering.
+    this.graphics ??= await this.findGraphics()
+    if (!display)
+      return launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display, this.graphics.at(-1))
+
+    while (this.graphics.length > 1) {
+      const [choice] = this.graphics
+      let context = null
+      try {
+        context = await launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display, choice)
+        await requireGraphicsCard(context)
+        return context
+      }
+      catch (error) {
+        process.stderr.write(`cairn_browser: not using ${choice.name}: ${String(error.message).split('\n')[0]}\n`)
+        this.graphics.shift()
+        await closeRefusedBrowser(context, userDataDir)
+      }
+    }
+
+    return launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display, this.graphics[0])
   }
 
   async ensureOpen() {
