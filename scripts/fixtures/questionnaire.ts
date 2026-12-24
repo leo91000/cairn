@@ -20,6 +20,12 @@ const writing = shallowRef(false)
 const conversation = shallowRef(true)
 const composer = shallowRef(true)
 const message = shallowRef<HTMLTextAreaElement>()
+let keep = false
+// The list belongs to the conversation on screen, whichever one an answer was for.
+window.questionnaireKeep = () => {
+  keep = true
+}
+
 window.questionnaireAccess = (value: boolean) => {
   readOnly.value = value
 }
@@ -113,7 +119,8 @@ createApp({
     writing: writing.value,
     agent: 'Designer',
     onAnswered: () => {
-      questions.value = []
+      if (!keep)
+        questions.value = []
     },
     onPlace: (taken: boolean) => {
       composer.value = !taken
@@ -139,6 +146,7 @@ declare global {
     questionnaireAdd: (id: string, title: string) => void
     questionnaireAccess: (readOnly: boolean) => void
     questionnaireInline: (writing?: boolean, inline?: boolean) => void
+    questionnaireKeep: () => void
     questionnaireLeave: () => void
     questionnaireHighlight: (id?: string) => void
   }

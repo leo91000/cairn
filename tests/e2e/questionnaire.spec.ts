@@ -309,6 +309,48 @@ test('a question left open does not open the one of a conversation where a messa
   await expect(card).toContainText('Which plan?')
 })
 
+for (const refused of [false, true]) {
+  test(`${refused ? 'a refused' : 'an accepted'} answer leaves the question of the conversation opened meanwhile alone`, async ({ page }) => {
+    const release = Promise.withResolvers<void>()
+    await page.route('**/api/chats/chat/questions/question/answer', async (route) => {
+      await release.promise
+      await route.fulfill(refused ? { status: 503, json: { error: 'The installation is busy' } } : { json: { status: 'answering' } })
+    })
+    await page.goto(`${address}scripts/fixtures/questionnaire.html`)
+    await page.waitForFunction(() => window.questionnaire)
+    await page.evaluate(() => {
+      window.questionnaireInline()
+      window.questionnaireKeep()
+      window.questionnaire([{ id: 'plan', title: 'Which plan?' }])
+    })
+    const card = page.getByRole('form', { name: 'Designer asks' })
+    const answer = card.getByRole('textbox', { name: 'Your answer', exact: true })
+    await answer.fill('The short one')
+    const settled = page.waitForResponse('**/questions/question/answer')
+    await card.getByRole('button', { name: 'Send answer', exact: true }).click()
+    await expect(card.getByRole('button', { name: 'Sending…', exact: true })).toBeDisabled()
+
+    await page.evaluate(() => window.questionnaire([{ id: 'color', title: 'Which color?' }], 'other'))
+    await expect(card).toContainText('Which color?')
+    await answer.fill('Green')
+    await expect(card.getByRole('button', { name: 'Send answer', exact: true })).toBeEnabled()
+
+    release.resolve()
+    await (await settled).finished()
+    await page.keyboard.type(' or blue')
+    await expect(answer).toHaveValue('Green or blue')
+    await expect(answer).toBeFocused()
+    await expect(card.getByRole('alert')).toHaveCount(0)
+
+    // The refusal waits with its own question.
+    if (refused) {
+      await page.evaluate(() => window.questionnaire([{ id: 'plan', title: 'Which plan?' }]))
+      await expect(card.getByRole('alert')).toContainText('The installation is busy')
+      await expect(answer).toHaveValue('The short one')
+    }
+  })
+}
+
 test('a new question opens itself, not the one set aside, and never replaces the one being answered', async ({ page }) => {
   await page.goto(`${address}scripts/fixtures/questionnaire.html`)
   await page.waitForFunction(() => window.questionnaire)

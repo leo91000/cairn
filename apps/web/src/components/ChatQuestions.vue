@@ -86,9 +86,12 @@ watch(() => question.value?.id, () => step.value = 0)
 const shown = computed(() => fields.value ? props.inline ? fields.value.slice(step.value, step.value + 1) : fields.value : [])
 const last = computed(() => !props.inline || !fields.value || step.value >= fields.value.length - 1)
 const custom = ref<Record<string, Record<string, string>>>({})
-const busy = ref(false)
-const error = ref('')
-let submission: { id: string, serialized: string } | undefined
+// The conversation can change while an answer is on its way: its state stays with its question.
+const sending = ref<Record<string, boolean>>({})
+const errors = ref<Record<string, string>>({})
+const busy = computed(() => !!sending.value[question.value?.id ?? ''])
+const error = computed(() => errors.value[question.value?.id ?? ''])
+const submissions = new Map<string, { id: string, serialized: string }>()
 let dismissedHighlight: string | undefined
 // Whether the open question opened without the person asking for it.
 let unasked = false
@@ -292,38 +295,30 @@ function selectionFeedback(field: ChatQuestion['fields'][number]) {
 
 async function send() {
   const current = question.value
-  if (props.readOnly || !current || !fields.value || !ready.value || busy.value)
+  const answering = fields.value
+  if (props.readOnly || !current || !answering || !ready.value || busy.value)
     return
 
-  const focused = focusedInCard()
-  busy.value = true
-  error.value = ''
-  try {
-    const values = Object.fromEntries(fields.value.map(field => [field.id, {
+  await settle(current, async () => {
+    const values = Object.fromEntries(answering.map(field => [field.id, {
       selected: field.options.filter(option => answers.value[current.id]?.[field.id]?.includes(option.id)).map(option => option.id),
       comment: custom.value[current.id]?.[field.id]?.trim() ?? '',
     }]))
-    const serialized = JSON.stringify({ questionId: current.id, answers: values })
-    if (submission?.serialized !== serialized)
+    const serialized = JSON.stringify(values)
+    // A retry of the same answer keeps its identifier.
+    let submission = submissions.get(current.id)
+    if (submission?.serialized !== serialized) {
       submission = { id: crypto.randomUUID(), serialized }
+      submissions.set(current.id, submission)
+    }
+
     await answerChatQuestion(api, { chatId: current.chatId, questionId: current.id, answer: { id: submission.id, answers: values } })
     analytics.track('conversation_question_answered', {
-      question_count: fields.value.length,
+      question_count: answering.length,
       has_comment: Object.values(values).some(value => Boolean(value.comment)),
       source: 'conversation',
     })
-    navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
-    delete answers.value[current.id]
-    delete custom.value[current.id]
-    submission = undefined
-    emit('answered')
-    close(focused)
-  }
-  catch (e) {
-    error.value = (e as Error).message
-    void keepFocus(focused)
-  }
-  finally { busy.value = false }
+  })
 }
 
 async function withdraw() {
@@ -331,23 +326,31 @@ async function withdraw() {
   if (props.readOnly || !current || busy.value)
     return
 
+  await settle(current, () => cancelChatQuestion(api, { chatId: current.chatId, questionId: current.id }))
+}
+
+async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
   const focused = focusedInCard()
-  busy.value = true
-  error.value = ''
+  // Another conversation may be on screen by the time the server replies: its question stays as it is.
+  const shown = () => !question.value || question.value.chatId === current.chatId
+  sending.value[current.id] = true
+  delete errors.value[current.id]
   try {
-    await cancelChatQuestion(api, { chatId: current.chatId, questionId: current.id })
+    await request()
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
     delete answers.value[current.id]
     delete custom.value[current.id]
-    submission = undefined
+    submissions.delete(current.id)
     emit('answered')
-    close(focused)
+    if (shown())
+      close(focused)
   }
   catch (e) {
-    error.value = (e as Error).message
-    void keepFocus(focused)
+    errors.value[current.id] = (e as Error).message
+    if (shown())
+      void keepFocus(focused)
   }
-  finally { busy.value = false }
+  finally { delete sending.value[current.id] }
 }
 </script>
 
