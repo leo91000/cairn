@@ -41,6 +41,20 @@ async function request(save = false) {
   }
 }
 
+function resetRemote() {
+  if (draft.value) {
+    Object.assign(draft.value, {
+      bucket: '',
+      endpoint: '',
+      region: '',
+      serverUrl: '',
+      protectedNative: false,
+      virtualMachines: false,
+      publish: false,
+    })
+  }
+}
+
 function updateEndpoint() {
   const value = draft.value
   if (value?.endpoint.endsWith('.r2.cloudflarestorage.com'))
@@ -73,10 +87,10 @@ onMounted(() => request())
         :disabled="busy"
       ></label>
       <p class="text-xs text-muted">
-        Active files can temporarily exceed the target. Leave the bucket empty for local caching only.
+        Active files can temporarily exceed the target. Leave both destinations empty for local administrator caching only.
       </p>
-      <label>S3 bucket (optional)<input v-model.trim="draft.bucket" maxlength="63" :disabled="busy"></label>
-      <template v-if="draft.bucket || draft.endpoint || draft.region || draft.publish">
+      <label v-if="!draft.serverUrl">S3 bucket (optional)<input v-model.trim="draft.bucket" maxlength="63" :disabled="busy"></label>
+      <template v-if="draft.bucket || draft.endpoint || draft.region">
         <p class="text-xs text-muted">
           Install dedicated credentials on each machine. For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS.
         </p>
@@ -93,8 +107,28 @@ onMounted(() => request())
           :required="!!draft.bucket"
           :disabled="busy"
         ></label>
-        <label><input v-model="draft.publish" type="checkbox" :disabled="busy"> Allow tasks to publish binaries to this bucket</label>
-        <UiButton type="button" :disabled="busy" @click="Object.assign(draft, { bucket: '', endpoint: '', region: '', publish: false })">
+      </template>
+      <template v-else>
+        <label>Private mbx-cache server (optional)<input
+          v-model.trim="draft.serverUrl"
+          type="url"
+          maxlength="512"
+          placeholder="https://cache.example.org"
+          :disabled="busy"
+          @change="!draft.serverUrl && resetRemote()"
+        ></label>
+        <template v-if="draft.serverUrl">
+          <p class="text-sm text-muted">
+            Use an HTTPS origin without a trailing slash. Provision a project token in each workload. Only writable turns can participate.
+            Every reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.
+          </p>
+          <label><input v-model="draft.protectedNative" type="checkbox" :disabled="busy"> Include protected native tasks</label>
+          <label><input v-model="draft.virtualMachines" type="checkbox" :disabled="busy"> Include virtual machines</label>
+        </template>
+      </template>
+      <template v-if="draft.serverUrl || draft.bucket || draft.endpoint || draft.region || draft.publish">
+        <label><input v-model="draft.publish" type="checkbox" :disabled="busy"> Allow participating tasks to publish binaries</label>
+        <UiButton type="button" :disabled="busy" @click="resetRemote">
           Remove remote cache
         </UiButton>
       </template>

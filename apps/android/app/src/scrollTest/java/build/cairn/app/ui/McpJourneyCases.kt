@@ -637,6 +637,9 @@ abstract class McpJourneyCases {
                         }
                     }
                 }
+
+                // connect() publishes the rows before it clears busy and enables their actions.
+                waitForModel { vm.state.value.run { agents.isNotEmpty() && !busy } }
                 body(fixture, opened)
             }
         }
