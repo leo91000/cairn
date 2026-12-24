@@ -39,7 +39,8 @@ macro_rules! by_person {
 }
 
 /// Whether a person waits for the current turn of execution `e`: they wrote its message,
-/// or one that this turn holds up. Continuations after a wait and compactions have no
+/// or one that this turn holds up, even if it was being handed to the turn when the turn
+/// was interrupted. Continuations after a wait and compactions have no
 /// message of their own.
 macro_rules! answers_person {
     () => {
@@ -53,7 +54,7 @@ macro_rules! answers_person {
                SELECT 1 FROM chat_messages m
                JOIN conversations c ON c.id=m.chat_id
                JOIN conversation_entry_writers w ON w.message_id=m.id AND w.chat_id=m.chat_id
-               WHERE m.chat_id=e.chat_id AND m.status='queued'
+               WHERE m.chat_id=e.chat_id AND m.status IN ('queued','sending')
                  AND (c.paused=0 OR m.question_id IS NOT NULL) AND ",
             $crate::admission_priority::by_person!(),
             "))"
@@ -705,6 +706,9 @@ mod tests {
 
                 // A continuation carries the identity of its wakeup, not of a message.
                 record_message(db, "chat", "turn", &EntryWriter::Person("alice".into()))?;
+                db.put_message(&json!({
+                    "id": "turn", "chatId": "chat", "text": "Turn", "status": "delivered", "createdAt": 1,
+                }))?;
                 db.update_run_boundary("chat", &json!({ "chatExecution": { "messageId": "wakeup" } }))?;
                 assert!(!person(db)?);
 
@@ -730,6 +734,8 @@ mod tests {
                 db.put_message(&answer)?;
                 assert!(person(db)?, "an answer passes the pause");
                 pause(db, false)?;
+                db.put_message(&next("sending"))?;
+                assert!(person(db)?, "the interrupted turn did not read it yet");
                 db.put_message(&next("delivered"))?;
                 assert!(!person(db)?);
 

@@ -22,7 +22,8 @@ its workspace.
 ### Who waits
 
 A turn has priority when a person wrote its message, or wrote a message that waits
-for this turn to end. A paused queue does not count. Cairn already records the
+for this turn: queued behind it, or handed to it but not read before an interruption.
+A paused queue does not count. Cairn already records the
 writer in the transaction that accepts a message
 ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)); the scheduler reads that
 record and nothing the caller declares. The record covers the web, Android and the
@@ -104,12 +105,17 @@ and tries again after 30 seconds.
   close to their deadline, and overdue turns within their guaranteed share. A person
   who writes during such a turn waits for a slot like beyond the reserve.
 - `list_nodes` counts reserved slots as available, since a conversation may answer a
-  person. Its description tells agents that background work normally cannot use them.
-- A turn that gives up its slot to change accounts asks for one again like any other,
-  since its place in the queue but with a wait that starts at the change.
+  person. Its descriptions tell agents that background work normally cannot use them.
+- A turn that gives up its slot to change accounts keeps its place, but its wait starts
+  at the change. If it returns to the queue, it asks for a slot like any other. If an
+  account is available at once, it takes a slot again without passing through the
+  queue: the reserve still applies, but not the order.
 - A node with fewer than four slots has no reserve. People pass its backlog, except
   for one overdue turn between two of theirs, but wait for a running turn to end. The
   owner bounds that wait by offering four slots.
+- When the controller of a node refuses a turn that placement accepted, that turn tries
+  again after 30 seconds, as before. On a node without a reserve, background work can
+  take a slot that is freed meanwhile.
 - A node saturated by background work alone runs one eighth fewer turns at eight
   slots, and one quarter fewer at four.
 - The reserve covers slots. Memory or disk pressure, accounts and delegation limits
