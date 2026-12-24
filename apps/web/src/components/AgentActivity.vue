@@ -21,7 +21,7 @@ import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import { chatListKnown } from '../chat-list'
 import { waitUntil } from '../chat-wait'
-import { filFilter, filSearchOpen } from '../fil-view'
+import { filFilter, filSearchFocused, filSearchOpen } from '../fil-view'
 import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
   Circle,
@@ -98,11 +98,15 @@ function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
 
 /** The Fil already lists every conversation: it opens filtered on this agent. */
 async function showAll() {
-  if (await router.push('/'))
-    return
-
+  const before = [filFilter.value, filSearchOpen.value] as const
   filFilter.value = props.name
   filSearchOpen.value = true
+  filSearchFocused.value = true
+  // Unsaved changes can keep the person here: the Fil stays as it was.
+  if (await router.push('/')) {
+    [filFilter.value, filSearchOpen.value] = before
+    filSearchFocused.value = false
+  }
 }
 
 const rules = shallowRef<HookRuleSummary[]>([])
@@ -114,6 +118,7 @@ onBeforeUnmount(() => disposed = true)
 
 async function loadRules() {
   rulesError.value = ''
+  rulesLoaded.value = false
   try {
     const { rules: found } = await listHookRules(api, { agentId: props.agentId })
     // Only a plugin names its own events.
@@ -213,7 +218,7 @@ async function toggle(rule: HookRuleSummary) {
             class="min-h-9 rounded-lg px-2.5 text-[13px] font-semibold text-muted hover:bg-hover hover:text-ink phone:min-h-11"
             @click="showAll"
           >
-            All {{ activity.total }}<span class="sr-only"> conversations of {{ name }}</span>
+            Find in the Fil<span class="sr-only"> the conversations of {{ name }}</span>
           </button>
         </div>
         <ul class="divide-y divide-line">

@@ -327,7 +327,7 @@ isolatedWorkspaceTest('the save bar never runs its count under its buttons, and 
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   const count = bar.getByText('1 change not saved', { exact: true })
   const discard = bar.getByRole('button', { name: 'Discard', exact: true })
-  for (const width of [320, 390, 641, 670, 760]) {
+  for (const width of [320, 390, 641, 670, 760, 1000, 1440]) {
     await page.setViewportSize({ width, height: 800 })
     const text = await count.evaluate((element) => {
       const range = document.createRange()
@@ -336,6 +336,8 @@ isolatedWorkspaceTest('the save bar never runs its count under its buttons, and 
     })
     const button = (await discard.boundingBox())!
     expect(text.right <= button.x || text.bottom <= button.y, `count and buttons at ${width}px`).toBe(true)
+    if (width >= 760)
+      expect((await bar.boundingBox())!.height, `one line at ${width}px`).toBeLessThan(60)
   }
 
   // The pane's padding stands for the notch: the row stays below it, at rest and scrolled.
@@ -408,6 +410,32 @@ isolatedWorkspaceTest('fields on an agent page are large enough for a phone not 
   await authenticateWorkspace(page)
   for (const field of ['Instructions', 'Name', 'Description'])
     await expect(page.getByLabel(field, { exact: true })).toHaveCSS('font-size', '16px')
+})
+
+isolatedWorkspaceTest('an agent page leads to its older work in the Fil and keeps hidden controls out of reach', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Busy archivist' })
+  for (let index = 0; index < 8; index++)
+    await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('region', { name: 'Recent work' }).getByText('Not started')).toHaveCount(6)
+  await page.getByRole('button', { name: 'Find in the Fil the conversations of Busy archivist', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/'))
+  const filter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
+  await expect(filter).toHaveValue('Busy archivist')
+  await expect(filter).toBeFocused()
+
+  // The foot of the dock is opaque: nothing behind it answers a press.
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+  const power = page.getByRole('switch', { name: 'Manage this installation', exact: true })
+  await power.evaluate((element) => {
+    const pane = element.closest<HTMLElement>('.page')!
+    pane.scrollTop += element.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom + 4
+  })
+  const bounds = (await power.boundingBox())!
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  await expect(power).not.toBeChecked()
 })
 
 isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {

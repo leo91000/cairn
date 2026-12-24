@@ -12,7 +12,7 @@ defineProps<{
     title: string
     icon: IconName
     summary: string
-    names: { id: string, name: string, online?: boolean }[]
+    names: { id: string, name: string, state?: { online: boolean, label: string } }[]
     more?: number
     detail?: string
     chip?: { tone: ChipTone, label: string }
@@ -73,13 +73,13 @@ const emit = defineEmits<{ open: [section: SectionId] }>()
           class="inline-flex min-h-7.5 max-w-full items-center gap-1.5 rounded-[10px] border border-line px-2.5 text-xs font-medium text-ink"
         >
           <i
-            v-if="item.online !== undefined"
+            v-if="item.state"
             aria-hidden="true"
             class="size-1.75 shrink-0 rounded-full"
-            :class="item.online ? 'bg-success' : 'bg-control'"
+            :class="item.state.online ? 'bg-success' : 'bg-control'"
           />
           <span class="truncate">{{ item.name }}</span>
-          <span v-if="item.online === false" class="sr-only">offline</span>
+          <span v-if="item.state && !item.state.online" class="sr-only">, {{ item.state.label }}</span>
         </span>
         <span v-if="card.more" class="px-1 text-xs font-medium text-muted">+{{ card.more }}</span>
         <p v-if="card.detail" class="w-full text-xs leading-relaxed text-muted">

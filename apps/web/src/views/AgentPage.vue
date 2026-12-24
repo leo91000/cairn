@@ -58,6 +58,7 @@ import {
   newAgentDraft,
   nodeName,
   nodesFor,
+  nodeState,
   rebaseDraft,
   reviewLines,
   sandboxOptionsFor,
@@ -323,12 +324,25 @@ const exclusiveText = computed(() => nodesError.value
 function listed<T>(chosen: string[] | null, all: T[], key: (item: T) => string, label: (item: T | undefined, id: string) => string) {
   const ids = chosen ?? all.map(key)
   return {
-    names: ids.slice(0, NAMES).map((id): { id: string, name: string, online?: boolean } => ({ id, name: label(all.find(item => key(item) === id), id) })),
+    names: ids.slice(0, NAMES).map((id): { id: string, name: string, state?: { online: boolean, label: string } } => ({ id, name: label(all.find(item => key(item) === id), id) })),
     more: Math.max(0, ids.length - NAMES),
   }
 }
 
 const unavailable = { tone: 'unavailable' as const, label: 'Unavailable' }
+
+// Green only for a machine that takes work now, as its section says.
+function machineState(id: string) {
+  const node = nodes.value.find(item => item.id === id)
+  if (!node)
+    return id === LOCAL_NODE_ID ? undefined : { online: false, label: 'Not found' }
+  if (node.status === 'revoked')
+    return { online: false, label: 'Revoked' }
+
+  const { state, label } = nodeState(node)
+  return { online: state === 'online', label }
+}
+
 const cards = computed(() => {
   const fixed = isMain.value
   // Until projects, skills and MCP connections load, their cards say so instead of guessing.
@@ -350,7 +364,7 @@ const cards = computed(() => {
       : { summary: fixed ? 'All, including future' : selectionSummary(chosen, total), ...list }),
   })
   const machines = listed(access.value.nodes, availableNodes.value, node => node.id, (node, id) => nodeName(node ?? nodes.value.find(item => item.id === id), id))
-  machines.names = machines.names.map(item => ({ ...item, online: ['online', 'local'].includes(nodes.value.find(node => node.id === item.id)?.status ?? (item.id === LOCAL_NODE_ID ? 'local' : '')) }))
+  machines.names = machines.names.map(item => ({ ...item, state: machineState(item.id) }))
   return [
     { icon: FolderGit2, ...resources('projects', projects, state.projects.length, listed(fixed ? null : projects, state.projects, item => item.id, item => item?.name ?? 'Removed project')) },
     { icon: BookOpen, ...resources('skills', skills, permittedSkills.value.length, listed(fixed ? null : skills, permittedSkills.value, skillKey, (_, key) => skillLabel(key, state.projects).name)) },
@@ -1732,14 +1746,16 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       ref="saveBar"
       class="agent-dock pointer-events-none sticky bottom-0 z-10 -mx-9 flex shrink-0 justify-center px-6 pt-7 pb-4.5 tablet:-mx-6 phone:-mx-3 phone:px-3 phone:pb-[max(14px,env(safe-area-inset-bottom))]"
     >
+      <!-- What scrolls behind the opaque foot of the dock is out of sight, so out of reach. -->
+      <span aria-hidden="true" class="pointer-events-auto absolute inset-x-0 bottom-0 h-2/5" />
       <div
         v-if="dirty || isNew || serverError || conflict"
-        class="pointer-events-auto flex min-h-13 max-w-180 min-w-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-[20px] bg-ink py-2 pr-2 pl-5 text-canvas shadow-pop phone:w-full"
+        class="pointer-events-auto relative flex min-h-13 max-w-180 min-w-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-[20px] bg-ink py-2 pr-2 pl-5 text-canvas shadow-pop phone:w-full"
         role="region"
         aria-label="Unsaved changes"
       >
         <!-- A long message takes its own line on a phone, above the buttons. -->
-        <div class="min-w-0 flex-1 basis-32 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
+        <div class="min-w-32 flex-1 basis-32 text-[13px] leading-snug" :class="{ 'phone:basis-52': conflict || serverError || errorCount }">
           <p v-if="conflict || serverError" class="flex items-start gap-2 font-medium wrap-anywhere" role="alert">
             <Icon :name="TriangleAlert" :size="15" class="mt-px shrink-0" />{{ serverError || 'This agent was changed elsewhere. Reload it before saving.' }}
           </p>
@@ -1807,7 +1823,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       <NewConversationLink
         v-else
         :query="{ agent: id }"
-        class="agent-ask press pointer-events-auto flex h-13 w-full max-w-140 min-w-0 items-center gap-3 rounded-[22px] border pr-2 pl-2.5 text-[14.5px] text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        class="agent-ask press pointer-events-auto relative flex h-13 w-full max-w-140 min-w-0 items-center gap-3 rounded-[22px] border pr-2 pl-2.5 text-[14.5px] text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
       >
         <AgentAvatar :name="saved.name" :identity="id" :size="32" />
         <span class="min-w-0 flex-1 truncate">Give a task to {{ saved.name }}…</span>
