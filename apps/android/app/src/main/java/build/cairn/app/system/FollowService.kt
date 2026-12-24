@@ -14,10 +14,12 @@ import androidx.core.content.ContextCompat
 import build.cairn.app.BuildConfig
 import build.cairn.app.R
 import build.cairn.app.analytics.Analytics
+import build.cairn.app.data.ApiException
 import build.cairn.app.data.CairnApi
 import build.cairn.app.data.Chat
 import build.cairn.app.data.KeystoreSessionVault
 import build.cairn.app.data.LiveSnapshot
+import build.cairn.app.data.Session
 import build.cairn.app.data.active
 import build.cairn.app.data.compacts
 import build.cairn.app.data.live
@@ -29,6 +31,7 @@ import build.cairn.app.ui.conversationState
 import build.cairn.app.ui.scheduledWakeup
 import build.cairn.app.ui.waitDeadline
 import build.cairn.app.ui.workingStep
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,7 +65,7 @@ internal sealed interface Following {
  */
 internal fun followable(chat: Chat): Boolean {
     val works = chat.execution?.let { it.active && !it.compacts } == true
-    return works || scheduledWakeup(chat) != null
+    return works || (scheduledWakeup(chat) != null && turnEnd(chat) == null)
 }
 
 /** Null while the stream has yet to confirm the conversation: what was shown stays. */
@@ -128,7 +131,33 @@ class FollowService : Service() {
         return START_NOT_STICKY
     }
 
+    /** The session [address] belongs to; null once it is over or someone else's. */
+    private suspend fun session(address: ChatAddress): Session? {
+        val account =
+            withContext(Dispatchers.IO) {
+                CairnApi(
+                    serverOrigin(address.origin, BuildConfig.DEBUG),
+                    KeystoreSessionVault(applicationContext),
+                )
+            }
+        var pause = 1_000L
+        while (true) {
+            try {
+                return account.get<Session>("/account/session").takeIf {
+                    it.authenticated && it.account?.id == address.account
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (error is ApiException && error.status in setOf(401, 403)) return null
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(30_000)
+            }
+        }
+    }
+
     private suspend fun follow(address: ChatAddress, mayAnswer: Boolean) {
+        val session = session(address) ?: return finish()
         val api =
             withContext(Dispatchers.IO) {
                 CairnApi(
@@ -137,6 +166,8 @@ class FollowService : Service() {
                     installationId = address.installation,
                 )
             }
+        // The stream fetches its largest contents on their own, with requests that need it.
+        api.csrf = session.csrf.orEmpty()
         val manager = getSystemService(NotificationManager::class.java)
         val notifier = ChatNotifier(applicationContext, address)
         try {
@@ -149,7 +180,7 @@ class FollowService : Service() {
                         val chat = live.state?.withChatExecution()?.chat?.takeIf { live.synced }
                         val pending = chat?.questions.orEmpty().filter { it.status == "pending" }
                         pending.forEach { notifier.question(it.id, chat, mayAnswer) }
-                        if (chat != null && scheduledWakeup(chat) != null)
+                        if (chat != null && scheduledWakeup(chat) != null && turnEnd(chat) == null)
                             waiting = turnEndedAt(chat)
                         val next = following(live)
                         if (next is Following.Working && next != shown) {

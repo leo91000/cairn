@@ -6,6 +6,8 @@ import android.content.Intent
 import androidx.test.core.app.ApplicationProvider
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -25,6 +27,27 @@ class FollowServiceTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
     private val manager = context.getSystemService(NotificationManager::class.java)
     private val chat = UUID.randomUUID().toString()
+
+    private var signedIn = "account"
+    private var sessionFailures = 0
+
+    private fun card(text: String) =
+        """{"id":"message:1:a","chatId":"$chat","position":1,"revision":2,"source":2,"turn":1,"attempt":0,"createdAt":1,"updatedAt":2,"content":{"kind":"agentMessage","itemId":"a","text":"$text","state":"done"}}"""
+
+    /** A card too large for the stream, fetched on its own. */
+    private val largeContent
+        get() = buildJsonObject {
+            val data = card("Une longue réponse")
+            put("chatId", chat)
+            put("data", data)
+            put("encoding", "utf-8")
+            put("entryId", "message:1:a")
+            put("format", "json")
+            put("offset", 0)
+            put("sha256", "a".repeat(64))
+            put("totalBytes", data.toByteArray().size)
+        }
+            .toString()
 
     private fun frame(status: String, question: String = "") =
         "id: 1\nevent: batch\ndata: " +
@@ -52,6 +75,19 @@ class FollowServiceTest {
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path == "/api/account/session")
+                            return if (sessionFailures-- > 0) MockResponse().setResponseCode(503)
+                            else
+                                MockResponse()
+                                    .setBody(
+                                        """{"authenticated":true,"csrf":"token","account":{"id":"$signedIn","email":"alice@example.test"},"installations":[]}"""
+                                    )
+                        if (request.path!!.endsWith("/chats/$chat/timeline-content")) {
+                            // As the relay does for any request that is not a read.
+                            if (request.getHeader("X-CSRF-Token") != "token")
+                                return MockResponse().setResponseCode(403)
+                            return MockResponse().setBody(largeContent)
+                        }
                         assertTrue(request.path!!.contains("/chats/$chat/stream"))
                         return remaining.poll() ?: MockResponse().setResponseCode(503)
                     }
@@ -134,21 +170,66 @@ class FollowServiceTest {
     }
 
     @Test
-    fun `a wait someone calls off does not announce the turn before it`() {
-        val wait =
+    fun `it follows a conversation whose latest reply is too large for the stream`() {
+        // Reading who is signed in can take several tries.
+        sessionFailures = 1
+        val large =
+            frame("running")
+                .replace(
+                    "\"events\":[]",
+                    "\"events\":[],\"largeEntries\":[{\"snapshot\":${card("")}}]",
+                )
+        follow(listOf(stream(large), stream(frame("succeeded")))) {
+            until { shown(4)?.extras?.getCharSequence("android.text") == "Marius travaille" }
+            until { shown(TURN_NOTIFICATION) != null }
+        }
+    }
+
+    @Test
+    fun `it stops for someone else's session`() {
+        signedIn = "another"
+        follow(listOf(stream(frame("failed")))) {
+            until { shadowOf(it.get()).isStoppedBySelf }
+            assertNull(shown(TURN_NOTIFICATION))
+        }
+    }
+
+    @Test
+    fun `a blocked turn that also waits is announced`() {
+        val blocked =
+            waiting.replace(
+                "\"summary\"",
+                "\"outcome\":{\"status\":\"blocked\",\"reason\":\"Il manque un accès\"},\"summary\"",
+            )
+        follow(listOf(stream(frame("running")), stream(blocked))) {
+            until { shown(TURN_NOTIFICATION) != null }
+            assertEquals(
+                "Bloqué : Il manque un accès",
+                shown(TURN_NOTIFICATION)!!.extras.getCharSequence("android.text").toString(),
+            )
+        }
+    }
+
+    private val waiting
+        get() =
             frame("succeeded")
                 .replace(
                     "\"title\":\"Site\"",
                     "\"title\":\"Site\",\"wakeup\":{\"id\":\"w\",\"reason\":\"Attente\",\"seconds\":60,\"createdAt\":0,\"wakeAt\":${System.currentTimeMillis() + 60_000},\"messageId\":null}",
                 )
-        follow(listOf(stream(wait), stream(frame("succeeded")))) {
+
+    @Test
+    fun `a wait someone calls off does not announce the turn before it`() {
+        follow(listOf(stream(waiting), stream(frame("succeeded")))) {
             until { shown(4)?.extras?.getString("android.text")?.startsWith("Reprise") == true }
             until { shadowOf(it.get()).isStoppedBySelf }
             assertNull(shown(TURN_NOTIFICATION))
         }
         // It resumed, then ended.
         val ended = frame("succeeded").replace("\"finishedAt\":9", "\"finishedAt\":20")
-        follow(listOf(stream(wait), stream(ended))) { until { shown(TURN_NOTIFICATION) != null } }
+        follow(listOf(stream(waiting), stream(ended))) {
+            until { shown(TURN_NOTIFICATION) != null }
+        }
     }
 
     @Test

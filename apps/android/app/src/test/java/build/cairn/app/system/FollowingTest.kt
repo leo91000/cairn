@@ -223,6 +223,9 @@ class FollowingTest {
         assertTrue(followable(chat("queued")))
         assertTrue(followable(chat("succeeded", wakeup = wakeup(60_000))))
         assertFalse(followable(chat("succeeded")))
+        val blocked = chat("succeeded", wakeup = wakeup(60_000))
+        val outcome = blocked.execution?.copy(outcome = TaskOutcome("blocked"))
+        assertFalse("it already ended", followable(blocked.copy(execution = outcome)))
         assertFalse(followable(chat("running", operation = "compact")))
     }
 
