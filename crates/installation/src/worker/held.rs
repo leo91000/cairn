@@ -1397,7 +1397,7 @@ async fn environment_response(
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{
                 CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_ATTACHMENTS_UNAVAILABLE,
-                RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
+                RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_STAGING_FAILED,
             };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
@@ -1406,7 +1406,8 @@ async fn environment_response(
                 && let Some(
                     code @ (RESUME_PAUSED_BY_STORAGE
                     | RESUME_DEADLINE_ELAPSED
-                    | RESUME_ATTACHMENTS_UNAVAILABLE),
+                    | RESUME_ATTACHMENTS_UNAVAILABLE
+                    | RESUME_STAGING_FAILED),
                 ) = body["code"].as_str()
             {
                 return Err(Error::coded(502, code, message));

@@ -56,10 +56,18 @@ time limit it was sent with. The engine has not received that message, so this
 cannot run it twice. If the old environment is still writing its disk, the
 message waits for those files instead of failing. It fails only if the node
 cannot confirm that the finished turn's files were flushed, as any next message
-would. If the environment refuses the message before its engine starts, for
-example because an attachment could not be transferred, the message is retried
-in a new environment, within the usual recovery limit. Once the environment
-accepts the message, the ordinary rules of a held turn apply.
+would.
+
+The message then travels to the environment. If Cairn knows the environment did
+not receive or accept it, for example because an attachment could not be
+transferred or the node lacked disk space, the environment closes and the
+message returns to the queue for an ordinary start, without using a recovery.
+If the connection was lost before an answer, Cairn cannot know, and the message
+is not sent again. Once the environment accepts the message, the ordinary rules
+of a held turn apply.
+
+An environment is compared with the settings it was built with. It does not
+become idle if a later turn it held brought others.
 
 Delegated tasks and agents with a time limit keep no idle environment. A limit
 applies to one turn while the environment has one fixed deadline. For the same

@@ -161,6 +161,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
         attempt_id: "execution".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: "controller-turn".into(),
         output_probe: None,
     };
@@ -239,6 +240,7 @@ async fn rpc_flood_on_service(
         attempt_id: "fixture-attempt".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: Some(probe.clone()),
     };
@@ -360,6 +362,7 @@ async fn canonical_refresh_preserves_account_rotations_on_retained_output_path()
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -601,6 +604,7 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -881,6 +885,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         attempt_id: "execution".into(),
         reservation: None,
         retained,
+        construction: None,
         turn: turn.clone(),
         output_probe: None,
     };
@@ -1165,6 +1170,7 @@ async fn relay_snapshots(
         attempt_id: "execution".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: probe,
     };

@@ -100,6 +100,7 @@ async fn execute_inner(
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         #[cfg(test)]
         output_probe: None,
@@ -122,7 +123,13 @@ async fn execute_inner(
                 replacing_account,
                 &mut window,
             ))
-            .await?;
+            .await;
+            let next = match next {
+                Err(error) if window.from_idle && execution.return_unsent(&error).await? => {
+                    return Ok(());
+                }
+                next => next?,
+            };
             match next {
                 Attempt::Reprepare => {
                     execution.discard_preparation().await?;
@@ -201,6 +208,9 @@ struct Execution<'a> {
     attempt_id: String,
     reservation: Option<(String, Value)>,
     retained: bool,
+    /// The identity the current environment was built with. Held turns can
+    /// change the conversation's settings without rebuilding it.
+    construction: Option<Value>,
     turn: String,
     #[cfg(test)]
     output_probe: Option<stream_tests::OutputProbe>,
@@ -305,8 +315,8 @@ struct ResumeWindow {
     clock: Option<(nodes::disk_capacity::PoolStamp, tokio::time::Instant)>,
     quota_cutoff: Option<u64>,
     quota_deadline: Option<tokio::time::Instant>,
-    /// The turn took an idle environment. Nothing else runs there, so a refusal
-    /// before its engine starts leaves the message to an ordinary start.
+    /// The turn took an idle environment. Nothing else runs there, so a message
+    /// that did not reach its engine is left to an ordinary start.
     from_idle: bool,
 }
 
@@ -2157,16 +2167,19 @@ impl Execution<'_> {
     /// Keep the environment of a finished turn when its conversation allows it.
     async fn rest_environment(&self, held: &HeldEnvironment, hold: &Hold) -> Result<Option<Idle>> {
         let window = self.s.worker.idle_window();
+        let Some(identity) = self.construction.clone() else {
+            return Ok(None);
+        };
         if window.is_zero() || hold.release.is_cancelled() {
             return Ok(None);
         }
-        let (id, held) = (self.id.clone(), held.clone());
+        let (id, held, built) = (self.id.clone(), held.clone(), identity.clone());
         let begun = self
             .s
             .store
-            .transaction(move |db| idle::begin(db, &id, &held))
+            .transaction(move |db| idle::begin(db, &id, &held, &built))
             .await?;
-        let Some((node, identity)) = begun else {
+        let Some(node) = begun else {
             return Ok(None);
         };
         self.checkpoint.release_budget(true);
@@ -2195,6 +2208,23 @@ impl Execution<'_> {
         idle.record(&self.id);
         *resting = None;
         Ok(())
+    }
+
+    /// Queue again a message taken by an idle environment when no engine
+    /// received it. Anything else keeps the ordinary rules of a held turn.
+    async fn return_unsent(&self, error: &Error) -> Result<bool> {
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let id = self.id.clone();
+        let returned = self
+            .checkpoint
+            .decide(move |state, db| idle::return_unsent(db, &id, state))
+            .await?;
+        if returned {
+            tracing::warn!(run_id = self.id, message = %error.message, "An idle environment did not take the message");
+        }
+        Ok(returned)
     }
 
     /// Check the queued turn against the idle environment, then that the

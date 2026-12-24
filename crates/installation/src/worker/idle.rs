@@ -325,12 +325,21 @@ pub(super) fn begin(
     db: &Db<'_>,
     id: &str,
     held: &HeldEnvironment,
-) -> Result<Option<(String, Value)>> {
+    built: &Value,
+) -> Result<Option<String>> {
     let (Some(node), Some(run)) = (eligible(db, id, held)?, db.run(id)?) else {
         return Ok(None);
     };
-    db.set(&marker(id), &json!({ "attempt": held.attempt }), None)?;
-    Ok(Some((node, identity(&run))))
+    // A turn held for background work can have brought other settings.
+    if identity(&run) != *built {
+        return Ok(None);
+    }
+    mark(db, id, &held.attempt)?;
+    Ok(Some(node))
+}
+
+fn mark(db: &Db<'_>, id: &str, attempt: &str) -> Result<()> {
+    db.set(&marker(id), &json!({ "attempt": attempt }), None)
 }
 
 pub(super) fn end(db: &Db<'_>, id: &str) -> Result<()> {
@@ -399,6 +408,28 @@ pub(super) fn return_to_queue(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) 
         },
     )?;
     Ok(())
+}
+
+/// Undo the handover of a message to an idle environment, unless an engine may
+/// have received it. The marker returns, so the fence waits for its files.
+pub(super) fn return_unsent(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) -> Result<bool> {
+    let run = crate::error::required(db.run(id)?, "Run not found")?;
+    let Some(held) = saved.held_environment.clone() else {
+        return Ok(false);
+    };
+    if RunStatus::of(&run) != Some(RunStatus::Running)
+        || !run["cancelRequestedAt"].is_null()
+        || saved.turn_pending != Some(true)
+        || matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
+        || saved.launched_turn.as_deref() == run["chatExecution"]["messageId"].as_str()
+        || !owns(saved, &held)
+    {
+        return Ok(false);
+    }
+    mark(db, id, &held.attempt)?;
+    saved.held_environment = None;
+    return_to_queue(db, id, saved)?;
+    Ok(true)
 }
 
 impl Worker {

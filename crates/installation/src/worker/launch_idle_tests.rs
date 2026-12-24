@@ -33,7 +33,10 @@ enum Disk {
 enum TurnReply {
     Accepted,
     Refused,
-    AttachmentsUnavailable,
+    /// The node answers with this proof that its controller never saw the turn.
+    NotSent(&'static str),
+    /// The connection fails while the turn may already have started.
+    Lost,
 }
 
 /// What the fake controller received and how it answers.
@@ -124,8 +127,10 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                                 request_id,
                                 message: "The turn could not be prepared.".into(),
                             }),
-                            TurnReply::AttachmentsUnavailable => {
-                                let code = protocol::RESUME_ATTACHMENTS_UNAVAILABLE;
+                            TurnReply::Lost => {
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            TurnReply::NotSent(code) => {
                                 let body = Json(json!({ "code": code }));
                                 return (StatusCode::BAD_GATEWAY, body).into_response();
                             }
@@ -141,6 +146,19 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
         &format!("/internal/execution/{node}/runs/{attempt}/resume-clock"),
         axum::routing::get(|| async {
             Json(json!({ "bootMs": 1_000, "bootId": crate::config::id() }))
+        }),
+    );
+    // Only a message that waits for storage asks this, instead of leaving.
+    let state = controller.clone();
+    let router = router.route(
+        &format!(
+            "/internal/execution/{node}/runs/{attempt}/{}",
+            protocol::NATIVE_RESUME_READINESS_PATH
+        ),
+        axum::routing::post(move || async move {
+            *state.turns.lock().unwrap() += 1;
+            let body = Json(json!({ "code": protocol::RESUME_PAUSED_BY_STORAGE }));
+            (StatusCode::BAD_GATEWAY, body)
         }),
     );
     let (state, closing) = (controller.clone(), attempt.clone());
@@ -288,6 +306,7 @@ impl Fixture {
             attempt_id: self.attempt.clone(),
             reservation: None,
             retained: false,
+            construction: Some(idle::identity(&self.run)),
             turn: String::new(),
             output_probe: None,
         };
@@ -318,7 +337,9 @@ impl Fixture {
                 let sent = self
                     .send_turn(&mut execution, &mut workspace, &mut window)
                     .await;
-                if let Err(error) = sent {
+                if let Err(error) = sent
+                    && !execution.return_unsent(&error).await.unwrap()
+                {
                     // The worker records what its launch reported.
                     crate::worker::execution::record_failure_fixture(
                         &self.service,
@@ -539,12 +560,65 @@ async fn a_close_follow_up_reuses_the_environment_for_both_engines() {
 }
 
 #[tokio::test]
-async fn a_turn_the_environment_refuses_starts_again_in_a_new_one() {
-    for reply in [
-        TurnReply::Accepted,
-        TurnReply::Refused,
-        TurnReply::AttachmentsUnavailable,
+async fn a_message_no_engine_received_starts_again_in_a_new_environment() {
+    for (reply, disk) in [
+        (TurnReply::Refused, Disk::Flushed),
+        (TurnReply::Refused, Disk::Pending),
+        (
+            TurnReply::NotSent(protocol::RESUME_ATTACHMENTS_UNAVAILABLE),
+            Disk::Flushed,
+        ),
+        (
+            TurnReply::NotSent(protocol::RESUME_STAGING_FAILED),
+            Disk::Flushed,
+        ),
+        (
+            TurnReply::NotSent(protocol::RESUME_DEADLINE_ELAPSED),
+            Disk::Flushed,
+        ),
+        // Waiting for storage would keep a place that pressure cannot release.
+        (
+            TurnReply::NotSent(protocol::RESUME_PAUSED_BY_STORAGE),
+            Disk::Flushed,
+        ),
     ] {
+        let case = format!("{reply:?} {disk:?}");
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        *fixture.controller.turn.lock().unwrap() = Some(reply);
+        *fixture.controller.disk.lock().unwrap() = disk;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(resumed, "{case}");
+        assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "{case}");
+        let check = async |to_stop: bool| {
+            let saved = fixture.checkpoint.snapshot().await;
+            assert!(saved.held_environment.is_none(), "{case}");
+            assert!(saved.native_resume.is_none(), "{case}");
+            assert!(saved.settled().is_none(), "{case}");
+            assert_eq!(saved.launched_turn.as_deref(), Some("first"), "{case}");
+            assert_eq!(saved.turn_pending, Some(true), "{case}");
+            assert_eq!(saved.controller_recoveries(), 0, "{case}");
+            let id = fixture.id();
+            let run = fixture.service.store.run_state(&id).await.unwrap();
+            assert_eq!(run.status, RunStatus::Queued, "{case}");
+            // Until its fence, a restarted manager must find the environment.
+            assert_eq!(run.recovery_pending, to_stop, "{case}");
+            fixture.assert_no_error().await;
+        };
+        check(true).await;
+        // The old environment can still be writing files the message needs.
+        fixture.fence().await;
+        check(disk == Disk::Pending).await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_an_engine_may_have_received_is_never_queued_again() {
+    for reply in [TurnReply::Accepted, TurnReply::Lost] {
         let fixture = fixture(Provider::Codex, WINDOW).await;
         *fixture.controller.turn.lock().unwrap() = Some(reply);
         let resumed = fixture
@@ -556,27 +630,37 @@ async fn a_turn_the_environment_refuses_starts_again_in_a_new_one() {
         assert!(resumed, "{reply:?}");
         assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "{reply:?}");
         let saved = fixture.checkpoint.snapshot().await;
-        if reply == TurnReply::Accepted {
-            assert_eq!(fixture.status().await, RunStatus::Running);
-            assert_eq!(saved.launched_turn.as_deref(), Some("second"));
-            continue;
-        }
-        // The engine never received the message, so an ordinary start sends it.
-        assert_ne!(saved.launched_turn.as_deref(), Some("second"), "{reply:?}");
-        assert_eq!(saved.turn_pending, Some(true), "{reply:?}");
-        assert!(saved.settled().is_none(), "{reply:?}");
-        let run = fixture
-            .service
-            .store
-            .run_state(&fixture.id())
-            .await
-            .unwrap();
-        assert_eq!(run.status, RunStatus::Queued, "{reply:?}");
-        assert!(run.recovery_pending, "{reply:?}");
-        fixture.assert_no_error().await;
-        fixture.fence().await;
-        assert_eq!(fixture.status().await, RunStatus::Queued, "{reply:?}");
+        assert_eq!(saved.launched_turn.as_deref(), Some("second"), "{reply:?}");
+        assert!(!fixture.marked().await, "{reply:?}");
+        // A lost answer ends the turn: another start could run it twice.
+        let ended = saved.settled().map(|settlement| settlement.status);
+        let expected = (reply == TurnReply::Lost).then_some(RunStatus::Failed);
+        assert_eq!(ended, expected, "{reply:?}");
     }
+}
+
+/// Background work can hold an environment while a message changes the
+/// conversation's settings. The next message needs them applied.
+#[tokio::test]
+async fn an_environment_built_with_other_settings_does_not_rest() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            let mut run = db.run(&id)?.unwrap();
+            run["snapshot"]["agent"]["instructions"] = "Changed while held".into();
+            db.change_run(
+                &id,
+                crate::runs::RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone())?),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!fixture.hold(async {}).await);
+    fixture.assert_closed_quietly().await;
 }
 
 #[tokio::test]
@@ -864,8 +948,9 @@ async fn a_conversation_that_cannot_continue_directly_keeps_no_environment() {
                 db.save_conversation(&chat)?;
                 let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                 let held = saved.held_environment.unwrap();
+                let built = idle::identity(&db.run(&id)?.unwrap());
                 assert_eq!(
-                    idle::begin(db, &id, &held)?.is_some(),
+                    idle::begin(db, &id, &held, &built)?.is_some(),
                     reason == "nothing",
                     "{reason}"
                 );
@@ -1292,7 +1377,8 @@ async fn a_manager_restart_settles_an_idle_environment_as_a_finished_turn() {
         .store
         .transaction(move |db| {
             let held = RunCheckpoint::load_in(db, &id)?.unwrap().held_environment;
-            assert!(idle::begin(db, &id, &held.unwrap())?.is_some());
+            let built = idle::identity(&db.run(&id)?.unwrap());
+            assert!(idle::begin(db, &id, &held.unwrap(), &built)?.is_some());
             Ok(())
         })
         .await
@@ -1344,7 +1430,8 @@ async fn check_message_after_restart(status: RunStatus, late: bool) {
     store
         .transaction(move |db| {
             let held = RunCheckpoint::load_in(db, &idle)?.unwrap().held_environment;
-            assert!(idle::begin(db, &idle, &held.unwrap())?.is_some());
+            let built = idle::identity(&db.run(&idle)?.unwrap());
+            assert!(idle::begin(db, &idle, &held.unwrap(), &built)?.is_some());
             Ok(())
         })
         .await

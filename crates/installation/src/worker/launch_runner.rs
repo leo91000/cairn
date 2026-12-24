@@ -202,7 +202,7 @@ impl Execution<'_> {
 
         use crate::background_jobs::protocol::{
             Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_DEADLINE_ELAPSED,
-            RESUME_PAUSED_BY_STORAGE, Request,
+            RESUME_PAUSED_BY_STORAGE, RESUME_STAGING_FAILED, Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -319,16 +319,6 @@ impl Execution<'_> {
             quota.map_or(original, |until| {
                 original.min(until.saturating_duration_since(Instant::now()))
             })
-        };
-        // The turn was not sent. Only an idle environment has no other work to
-        // answer for, so the message can start again in a new one.
-        let from_idle = window.from_idle;
-        let refused = |message: String| {
-            if from_idle {
-                Error::unavailable(message)
-            } else {
-                Error::conflict(message)
-            }
         };
         let record_refusal = async |prior| {
             let owner = owner.clone();
@@ -540,8 +530,14 @@ impl Execution<'_> {
                 // controller. Lost responses still leave the dispatch uncertain.
                 if native && code == Some(RESUME_ATTACHMENTS_UNAVAILABLE) {
                     *attempted = false;
-                    return Err(refused(
-                        "Cairn could not prepare the attachments. The message was not sent.".into(),
+                    return Err(Error::conflict(
+                        "Cairn could not prepare the attachments. The message was not sent.",
+                    ));
+                }
+                if native && code == Some(RESUME_STAGING_FAILED) {
+                    *attempted = false;
+                    return Err(Error::conflict(
+                        "Cairn could not prepare the environment. The message was not sent.",
                     ));
                 }
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
@@ -563,6 +559,13 @@ impl Execution<'_> {
                 // The controller refused before forwarding this request. A
                 // timeout or ambiguous reply never authorizes another dispatch.
                 *attempted = false;
+                if window.from_idle {
+                    // Pressure can no longer release this place. An ordinary
+                    // start waits for storage without one.
+                    return Err(Error::conflict(
+                        "The idle environment has no usable storage for this message.",
+                    ));
+                }
                 if let Some(observed) = observed_cutoff
                     && let Some((sample, received_at)) = &window.clock
                 {
@@ -658,7 +661,7 @@ impl Execution<'_> {
             // Once the request may have left the manager, a read-only relay
             // can still collect that turn during Stop without launching one.
             Ok(None | Some(Event::Accepted { .. })) => None,
-            Ok(Some(Event::Refused { message, .. })) => Some(refused(message)),
+            Ok(Some(Event::Refused { message, .. })) => Some(Error::conflict(message)),
             Ok(Some(_)) => {
                 return Err(Error::unavailable(
                     "Invalid environment continuation acknowledgement.",
@@ -1433,12 +1436,15 @@ impl Execution<'_> {
         let message = text(&self.run["chatExecution"], "messageId").to_owned();
 
         let retry_attempt = self.run["retry"]["attempt"].as_u64();
+        let construction = Arc::new(std::sync::OnceLock::new());
+        let built = construction.clone();
         let claim = self
             .checkpoint
             .decide(move |c, db| {
                 if !retained {
                     let current = crate::error::required(db.run(&run_id)?, "Run not found")?;
                     crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                    let _ = built.set(super::super::idle::identity(&current));
                     authorization.authorize_in(db)?;
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before launch."));
@@ -1562,6 +1568,9 @@ impl Execution<'_> {
             .await?;
         if let Some(error) = claim {
             return Err(error);
+        }
+        if let Some(built) = construction.get() {
+            self.construction = Some(built.clone());
         }
         if self.run["chatExecution"].is_object() {
             self.run["chatExecution"]["recovery"] = true.into();
