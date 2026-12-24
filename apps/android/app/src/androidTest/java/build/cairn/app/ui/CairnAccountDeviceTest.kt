@@ -35,7 +35,7 @@ class CairnAccountDeviceTest : CairnAccountCases() {
         instrumentation.waitForIdleSync()
         // Semantics can be ready before the emulator presents the new frame.
         Thread.sleep(500)
-        compose.onNodeWithText("Aucune installation").assertIsDisplayed()
+        compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
         compose.onNodeWithText("Votre accès à cette installation a changé.").assertIsDisplayed()
         val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
         val file = java.io.File(instrumentation.targetContext.filesDir, "revoked-last-access.png")

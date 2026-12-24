@@ -738,22 +738,6 @@ internal fun CairnLogo() {
     )
 }
 
-@Composable
-internal fun Wordmark() {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        CairnLogo()
-        Text(
-            "Cairn",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary,
-        )
-    }
-}
-
 /** The agent's avatar: a comet while it works, else what the row asks for in its corner. */
 @Composable
 internal fun FilAvatar(item: FeedItem, size: androidx.compose.ui.unit.Dp) {
