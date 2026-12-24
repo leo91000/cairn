@@ -889,6 +889,8 @@ fn main() {
         GetInstallationSettingsInput,
         GetChatPlanSettingsInput,
         ChatPlanSettings,
+        GetBuildCacheSettingsInput,
+        BuildCacheSettings,
         GetTaskStorageLimitsInput,
         TaskStorageLimits,
         CodingAgentConfigurationInput,
@@ -915,6 +917,8 @@ fn main() {
         PUT "/nodes/settings" => saveNodeRuntimeSettings(NodeRuntimeSettings) -> NodeRuntimeSettings;
         GET "/settings/chat-plan" => getChatPlanSettings(GetChatPlanSettingsInput) -> ChatPlanSettings;
         PUT "/settings/chat-plan" => saveChatPlanSettings(ChatPlanSettings) -> ChatPlanSettings;
+        GET "/settings/build-cache" => getBuildCacheSettings(GetBuildCacheSettingsInput) -> BuildCacheSettings;
+        PUT "/settings/build-cache" => saveBuildCacheSettings(BuildCacheSettings) -> BuildCacheSettings;
         GET "/settings/task-storage" => getTaskStorageLimits(GetTaskStorageLimitsInput) -> TaskStorageLimits;
         PUT "/settings/task-storage" => saveTaskStorageLimits(TaskStorageLimits) -> TaskStorageLimits;
         POST "/settings/coding-agents/read" => getCodingAgentConfiguration(CodingAgentConfigurationInput) -> CodingAgentConfiguration;

@@ -1,5 +1,14 @@
 # Android 0.6.0 / web parity
 
+## Cargo build cache (2026-12-24)
+
+Web Installation and Android Storage and cleanup expose the same administrator
+build cache policy, per-machine target, S3 destination, automatic R2 region
+and separate publish switch. A private HTTPS mbx-cache server replaces direct
+S3 when selected and offers separate protected native and VM switches. Both
+apps explain the risk of running binaries published by isolated tasks. Both use revision checks and record only the
+settings section in analytics. Machine credentials stay outside the apps.
+
 ## Private agent administration (2026-12-23)
 
 Both apps expose the owner-only administration switch beside installation

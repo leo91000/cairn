@@ -195,7 +195,7 @@ workspace, or inherit it from the conversation. For example:
 ```
 
 The child starts at the parent's exact Git commit in a detached checkout. It
-gets the commit's reachable history, staged Git contents and the current
+gets the commit's locally reachable history, staged Git contents and the current
 working copies of tracked files, including changes in file mode and deletions.
 Optional `includeUntracked` lists individual untracked files by exact
 repository-relative path. Cairn applies repository-local ignore rules.
@@ -209,8 +209,10 @@ This option uses managed, writable Linux parent environments with Git and
 Python 3, and a managed Linux target. The configured project directories must
 remain accessible to the manager for the child's normal skill discovery and
 workspace admission. The captured Git revision and files come from the open
-parent checkout. The capture accepts complete SHA-1 and SHA-256
-checkouts with locally available objects and a resolved index. Shallow or sparse
+parent checkout. The capture accepts SHA-1 and SHA-256 checkouts with locally
+available objects and a resolved index. A shallow parent passes along only the
+shallow boundaries reachable from HEAD. The detached child has no remote.
+Deepen the parent before capture if the child needs earlier history. Sparse
 checkouts, linked worktrees, submodules and intent-to-add index entries
 (`git add -N`) are refused. The capture and its cleanup reserve two managed job
 slots in the parent. The capture accepts up to 64 extra paths, 20,000 files,
@@ -580,6 +582,12 @@ available through the apps and `cairn_installation`.
 `get_installation_settings`, `get_installation_overview` and `list_audit` use the
 read scope. Task storage limits are available through `get_task_storage_limits`
 and `save_task_storage_limits`. Node storage policies hold the free disk reserve.
+
+Both MCP surfaces expose `get_build_cache_settings` (read) and
+`save_build_cache_settings` (manage) with the same revision as the apps.
+Only provisioned administrator machines use the [Cargo cache](BUILD-CACHE.md).
+Neither operation accepts or returns credentials.
+
 `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
 `mark_read` and `snooze_chat` use manage and apply to the account that

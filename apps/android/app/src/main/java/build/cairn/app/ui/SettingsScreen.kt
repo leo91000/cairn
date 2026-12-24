@@ -300,6 +300,7 @@ internal fun CodingAgentSettingsScreen(
 internal fun StorageSettingsScreen(vm: CairnViewModel, back: () -> Unit) {
     SignalPage("Stockage et nettoyage", back, spacing = 16.dp) {
         TaskStorageSettings(vm)
+        BuildCachePanel(vm)
         ConversationRetentionSettings(vm)
     }
 }
