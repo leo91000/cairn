@@ -584,6 +584,13 @@ impl Control {
                     }
                     updated["chat"] = chat;
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
+                    // Cache consent can change between turns. Keep the node's
+                    // canonical backend and privileges for the eligibility check.
+                    if canonical["backend"] == "native"
+                        && canonical["nativeMode"]["mode"] == "administrator"
+                    {
+                        updated["buildCache"] = plan["buildCache"].clone();
+                    }
                     if storage_paused.is_some() {
                         updated["turnId"] = turn_id.clone().into();
                         updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();
@@ -979,6 +986,51 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retained_administrator_turn_can_stop_sharing_the_cache() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let mut plan = serde_json::json!({
+            "id": "attempt", "runId": "run", "turnId": "initial",
+            "backend": "native", "nativeMode": {"mode": "administrator"},
+            "chat": {}, "buildCache": {"localGiB": 100}
+        });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control
+            .begin_observed("initial", 0, Instant::now())
+            .await
+            .unwrap();
+        control.finished("attempt", "initial", 0, 1).await.unwrap();
+        plan["buildCache"] = serde_json::Value::Null;
+        let request = Request::ResumeTurn {
+            request_id: "resume".into(),
+            turn_id: "next".into(),
+            plan,
+        };
+        let respond = async {
+            let (read, mut write) = peer.into_split();
+            let frame = wire::read(&mut BufReader::new(read))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(frame["plan"]["buildCache"].is_null());
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "resume".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = tokio::join!(control.request(request), respond);
+        assert!(matches!(reply, Ok(Event::Accepted { .. })), "{reply:?}");
+    }
 
     #[tokio::test]
     async fn initial_native_dispatch_waits_for_the_provider_without_relaxing_other_requests() {
