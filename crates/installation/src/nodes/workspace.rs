@@ -1,11 +1,13 @@
 //! Master-owned run scope for remote seed files, inboxes, results, access-token
 //! relay and run-scoped MCP.
+pub(super) mod plan_observation;
 pub(super) mod seed_observation;
 mod skill_cache;
 
 use crate::{
     error::{Error, Result},
     http::{App, Input},
+    performance::Phases,
     run_status::RunStatus,
     service::Service,
     store::Db,
@@ -415,7 +417,7 @@ pub(crate) async fn read_runner_plan(path: &Path) -> Result<Value> {
 }
 
 async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
-    authorize_workspace(s, node, attempt, None).await
+    authorize_workspace(s, node, attempt, None, &mut Phases::new("authorization")).await
 }
 
 async fn authorize_workspace(
@@ -423,9 +425,12 @@ async fn authorize_workspace(
     node: &str,
     attempt: &str,
     token_key: Option<String>,
+    phases: &mut Phases,
 ) -> Result<AuthorizedWorkspace> {
     crate::validation::uuid(attempt)?;
+    phases.next("runner_plan");
     let plan = read_runner_plan(&runner_plan_path(s, attempt)).await?;
+    phases.next("authorization");
     let (run_id, node, attempt) = (
         text(&plan, "runId").to_owned(),
         node.to_owned(),
@@ -480,18 +485,36 @@ fn authorize_attempt(db: &Db<'_>, run_id: &str, node: &str, attempt: &str) -> Re
     Ok(run)
 }
 
+#[derive(Clone, Copy, Default)]
+struct PlanRequest {
+    credentials_only: bool,
+    /// The node can learn later whether it needs project archives at all.
+    defer_archives: bool,
+}
+
+impl PlanRequest {
+    fn read(body: &Value) -> Self {
+        Self {
+            credentials_only: body["credentialsOnly"] == true,
+            defer_archives: body["deferArchives"] == true,
+        }
+    }
+}
+
 async fn describe_plan(
     s: &Service,
     node: &str,
     attempt: &str,
     headers: &HeaderMap,
     workspace: AuthorizedWorkspace,
-    credentials_only: bool,
+    request: PlanRequest,
+    observation: &mut plan_observation::Manager,
 ) -> Result<Value> {
     let AuthorizedWorkspace { run, mut plan } = workspace;
     let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
+    observation.phases.next("credential_files");
     let credential_files = crate::execution::credential_files(&root).await;
-    if credentials_only {
+    if request.credentials_only {
         return Ok(json!({ "credentialFiles": credential_files }));
     }
     let wait_input = plan
@@ -502,17 +525,28 @@ async fn describe_plan(
     let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
         "credentialFiles": credential_files });
     if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
-        match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
-            Some(archives) => {
+        use crate::project_archives::Offer;
+
+        let phases = &mut observation.phases;
+        let defer = request.defer_archives;
+        match crate::project_archives::offer(s, &run, &root, &plan, defer, phases).await? {
+            Offer::Archives(archives) => {
+                observation.archives("offered");
                 descriptor["projectArchives"] = serde_json::to_value(archives)?;
             }
-            None if plan["requiresProjectArchives"] == true => {
+            Offer::Deferred => {
+                observation.archives("deferred");
+                descriptor["archivesDeferred"] = true.into();
+            }
+            Offer::Files if plan["requiresProjectArchives"] == true => {
+                observation.archives("unavailable");
                 return Err(unavailable_required_archives(&plan));
             }
-            None => {}
+            Offer::Files => observation.archives("files"),
         }
     }
     if let Some(wait_input) = wait_input {
+        observation.phases.next("wait_authorization");
         let (run_id, node, attempt) = (
             text(&run, "chatId").to_owned(),
             node.to_owned(),
@@ -614,7 +648,8 @@ async fn observe_inbox(
     .is_ok();
 
     // A token, plan or grant may have changed while the request was parked.
-    let current = authorize_workspace(s, node, attempt, Some(token_key)).await?;
+    let mut phases = Phases::new("authorization");
+    let current = authorize_workspace(s, node, attempt, Some(token_key), &mut phases).await?;
     let current_root = s
         .config
         .data_dir
@@ -633,14 +668,22 @@ async fn observe_inbox(
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
     let started = Instant::now();
+    let mut phases = Phases::new("request_body");
     let input = Input::read(request).await?;
     let s = &app.service;
-    let node = super::transport::authenticate(s, &input.headers).await?;
+    phases.next("authentication");
     let parts = input
         .path
         .trim_start_matches("/internal/node-workspace/")
         .split('/')
         .collect::<Vec<_>>();
+    if let [attempt, "plan"] = parts.as_slice()
+        && *attempt != "cache"
+        && input.method == "POST"
+    {
+        return serve_plan(s, attempt, &input, phases).await;
+    }
+    let node = super::transport::authenticate(s, &input.headers).await?;
     let [attempt, operation] = parts.as_slice() else {
         return Err(Error::bad("Invalid workspace operation."));
     };
@@ -663,18 +706,6 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             let lease_ms = renew_lease(s, attempt).await?;
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
-        "plan" => Ok(Json(
-            describe_plan(
-                s,
-                &node,
-                attempt,
-                &input.headers,
-                AuthorizedWorkspace { run, plan },
-                input.body["credentialsOnly"] == true,
-            )
-            .await?,
-        )
-        .into_response()),
         "inbox" => {
             drop((run, plan));
             if input.body["observeInbox"] == true {
@@ -730,20 +761,29 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
                 started,
             );
             timing.next("archive_selection");
-            let archives = plan["backend"] == "native"
+            // The node's disk already holds the projects. It gets no project
+            // file, so nothing has to be packed or expanded for it.
+            let retained = plan["backend"] == "native"
+                && input.body["kind"] == "initial"
+                && input.body["workspace"] == false
+                && input.body["projectsRetained"] == true;
+            let archives = !retained
+                && plan["backend"] == "native"
                 && plan["fullNativeSeed"] != true
                 && input.body["projectArchives"] == true
                 && crate::project_archives::run_archives(s, &run, &root, &plan)
                     .await?
                     .is_some();
-            if input.body["kind"] == "initial"
+            if !retained
+                && input.body["kind"] == "initial"
                 && plan["requiresProjectArchives"] == true
                 && (!archives || input.body["workspace"] != false)
             {
                 return Err(unavailable_required_archives(&plan));
             }
             // Without archives on the node, it needs the project files themselves.
-            let full = input.body["kind"] == "initial"
+            let full = !retained
+                && input.body["kind"] == "initial"
                 && plan["backend"] == "native"
                 && !(archives && input.body["workspace"] == false);
             if full || input.body["kind"] == "project" {
@@ -767,7 +807,8 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
                 authorize(s, &node, attempt).await?;
             }
             timing.next("offer");
-            let response = seed_source(&run, &plan, &root, &input.body, archives).await?;
+            let supplied = archives || retained;
+            let response = seed_source(&run, &plan, &root, &input.body, supplied).await?;
             timing.finish();
             Ok(response)
         }
@@ -791,6 +832,44 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         }
         _ => Err(Error::not_found("Unknown workspace operation.")),
     }
+}
+
+async fn serve_plan(s: &Service, attempt: &str, input: &Input, phases: Phases) -> Result<Response> {
+    let request = PlanRequest::read(&input.body);
+    let mut observation = plan_observation::Manager::new(attempt, request, phases);
+    let described = async {
+        let node = super::transport::authenticate(s, &input.headers).await?;
+        observation.authenticated();
+        let phases = &mut observation.phases;
+        let workspace = authorize_workspace(s, &node, attempt, None, phases).await?;
+        describe_plan(
+            s,
+            &node,
+            attempt,
+            &input.headers,
+            workspace,
+            request,
+            &mut observation,
+        )
+        .await
+    }
+    .await;
+    let mut response = match described {
+        Ok(descriptor) => {
+            observation.phases.next("encode");
+            Json(descriptor).into_response()
+        }
+        Err(error) => error.into_response(),
+    };
+    let status = response.status();
+    let elapsed_ms = observation.finish(status.as_u16());
+    // Tell only an accepted node how long its request took.
+    if status != axum::http::StatusCode::UNAUTHORIZED {
+        response
+            .headers_mut()
+            .insert(plan_observation::MANAGER_MS, elapsed_ms.into());
+    }
+    Ok(response)
 }
 
 /// Extends the attempt's lease and returns its duration.
@@ -902,7 +981,7 @@ async fn seed_source(
     plan: &Value,
     root: &Path,
     selection: &Value,
-    archives: bool,
+    projects_supplied: bool,
 ) -> Result<Response> {
     let source = match text(selection, "kind") {
         "initial" => root.to_path_buf(),
@@ -931,7 +1010,8 @@ async fn seed_source(
     // A node may omit projects only when its disk or verified archives supply them.
     let resumed_vm = plan["backend"] == "firecracker" && plan["resumeWorkspace"] == true;
     let initial = text(selection, "kind") == "initial";
-    let skip_projects = initial && selection["workspace"] == false && (resumed_vm || archives);
+    let skip_projects =
+        initial && selection["workspace"] == false && (resumed_vm || projects_supplied);
     let project_root = plan["projectRoot"]
         .as_str()
         .and_then(|path| Path::new(path).strip_prefix(root).ok())
@@ -1058,7 +1138,20 @@ pub async fn fetch(
     operation: &str,
     body: &Value,
 ) -> Result<reqwest::Response> {
-    let response = client
+    let response = send(client, master, token, attempt, operation, body).await?;
+    accept(response, operation).await
+}
+
+/// The manager's response, whatever its status.
+pub(super) async fn send(
+    client: &reqwest::Client,
+    master: &url::Url,
+    token: &str,
+    attempt: &str,
+    operation: &str,
+    body: &Value,
+) -> Result<reqwest::Response> {
+    client
         .post(
             master
                 .join(&format!("internal/node-workspace/{attempt}/{operation}"))
@@ -1069,7 +1162,14 @@ pub async fn fetch(
         .json(body)
         .send()
         .await
-        .map_err(|_| Error::unavailable("Workspace connection interrupted."))?;
+        .map_err(|_| Error::unavailable("Workspace connection interrupted."))
+}
+
+/// Turns a refusal by the manager into an error.
+pub(super) async fn accept(
+    response: reqwest::Response,
+    operation: &str,
+) -> Result<reqwest::Response> {
     let status = response.status();
     if !status.is_success() {
         if status == reqwest::StatusCode::INSUFFICIENT_STORAGE
@@ -2328,7 +2428,15 @@ mod seed_tests {
             .await
             .unwrap();
 
-        let staged = authorize(&service, &node, &attempt).await.unwrap();
+        let requests = [false, true].map(|defer_archives| PlanRequest {
+            defer_archives,
+            ..PlanRequest::default()
+        });
+        let mut staged = Vec::new();
+        for request in requests {
+            let workspace = authorize(&service, &node, &attempt).await.unwrap();
+            staged.push((request, workspace));
+        }
         service
             .store
             .transaction(move |db| {
@@ -2350,10 +2458,22 @@ mod seed_tests {
             axum::http::header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
         );
-        let error = describe_plan(&service, &node, &attempt, &headers, staged, false)
+        for (request, workspace) in staged {
+            let mut observation =
+                plan_observation::Manager::new(&attempt, request, Phases::new("authorization"));
+            let error = describe_plan(
+                &service,
+                &node,
+                &attempt,
+                &headers,
+                workspace,
+                request,
+                &mut observation,
+            )
             .await
             .unwrap_err();
-        assert_eq!(error.status, 403);
+            assert_eq!(error.status, 403);
+        }
     }
 
     #[tokio::test]

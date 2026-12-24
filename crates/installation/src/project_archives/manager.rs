@@ -1,4 +1,5 @@
 use super::*;
+use crate::performance::Phases;
 use crate::project_git::RefreshTarget;
 use crate::validation::text;
 use crate::{config::Config, plugins::run_credentials::GitAccess, service::Service};
@@ -63,12 +64,39 @@ async fn build(
     build_authorized(config, project, source, revision, None).await
 }
 
+async fn hashed_origin(config: &Config, source: &Path) -> Option<String> {
+    crate::project_git::origin(source, config)
+        .await
+        .map(|origin| blake3::hash(origin.as_bytes()).to_hex().to_string())
+}
+
 async fn build_authorized(
     config: &Config,
     project: &Value,
     source: &Path,
     revision: &str,
     authorization: Option<&crate::plugins::run_credentials::Authorization>,
+) -> Result<(Archive, std::fs::File)> {
+    let mut phases = Phases::new("archive_lookup");
+    build_observed(
+        config,
+        project,
+        source,
+        revision,
+        authorization,
+        &mut phases,
+    )
+    .await
+}
+
+/// Leaves `phases` in the step that was running if the caller goes away.
+async fn build_observed(
+    config: &Config,
+    project: &Value,
+    source: &Path,
+    revision: &str,
+    authorization: Option<&crate::plugins::run_credentials::Authorization>,
+    phases: &mut Phases,
 ) -> Result<(Archive, std::fs::File)> {
     let recheck = || async {
         if let Some(authorization) = authorization {
@@ -77,9 +105,7 @@ async fn build_authorized(
         Ok::<_, Error>(())
     };
     recheck().await?;
-    let origin_hash = crate::project_git::origin(source, config)
-        .await
-        .map(|origin| blake3::hash(origin.as_bytes()).to_hex().to_string());
+    let origin_hash = hashed_origin(config, source).await;
     let lookup = || open_published(config, project, revision, origin_hash.as_deref());
     recheck().await?;
     if let Some((recorded, file)) = lookup().await? {
@@ -87,18 +113,22 @@ async fn build_authorized(
         return Ok((recorded.archive, file));
     }
 
+    phases.next("archive_queue");
     let _guard = lock().lock().await;
+    phases.next("archive_lookup");
     recheck().await?;
     if let Some((recorded, file)) = lookup().await? {
         recheck().await?;
         return Ok((recorded.archive, file));
     }
 
+    phases.next("archive_space");
     recheck().await?;
     clean_interrupted_downloads(&config.data_dir).await?;
     recheck().await?;
     prune(&config.data_dir, 0).await?;
     recheck().await?;
+    phases.next("archive_pack");
     let root = config.data_dir.join("project-archives");
     let temp = tempfile::NamedTempFile::new_in(&root)?;
     let source = source.to_owned();
@@ -106,8 +136,10 @@ async fn build_authorized(
     let logical_bytes = tokio::task::spawn_blocking(move || archive::pack(&source, output))
         .await
         .map_err(Error::internal)??;
+    phases.next("archive_verify");
     let (hash, bytes) = fingerprint(temp.reopen()?).await?;
     let contents = seed::contents(temp.reopen()?).await?;
+    phases.next("archive_publish");
     let descriptor = Archive {
         project_id: text(project, "id").into(),
         revision: revision.into(),
@@ -276,20 +308,71 @@ pub(crate) fn archiveable_workspaces(run: &Value, workspaces: &Value) -> u64 {
     }
 }
 
+/// How the project files of a run can reach its node.
+#[derive(Debug)]
+pub(crate) enum Offer {
+    Archives(Vec<Archive>),
+    /// No complete archive set stands for the projects: send their files.
+    Files,
+    /// An archive is missing from the cache. Nothing was built or waited for.
+    Deferred,
+}
+
 pub(crate) async fn run_archives(
     s: &Service,
     run: &Value,
     root: &Path,
     plan: &Value,
 ) -> Result<Option<Vec<Archive>>> {
-    if run.get("delegatedProject").is_some() {
+    let mut phases = Phases::new("archive_lookup");
+    match offer(s, run, root, plan, false, &mut phases).await? {
+        Offer::Archives(archives) => Ok(Some(archives)),
+        Offer::Files | Offer::Deferred => Ok(None),
+    }
+}
+
+/// The published archive of exactly this revision. Never builds one, and never
+/// waits for the cache mutation lock.
+async fn published(
+    config: &Config,
+    project: &Value,
+    source: &Path,
+    revision: &str,
+) -> Result<Option<Archive>> {
+    // Skip the Git process when the index already names another revision.
+    if latest(config, project)
+        .await?
+        .is_none_or(|archive| archive.revision != revision)
+    {
         return Ok(None);
+    }
+    let origin_hash = hashed_origin(config, source).await;
+    let found = open_published(config, project, revision, origin_hash.as_deref()).await?;
+    Ok(found.map(|(recorded, _file)| recorded.archive))
+}
+
+/// With `defer`, an archive that is neither pinned nor published is left alone:
+/// packing a large project takes seconds, and a node that kept the disk of a
+/// resumed conversation never reads it.
+pub(crate) async fn offer(
+    s: &Service,
+    run: &Value,
+    root: &Path,
+    plan: &Value,
+    defer: bool,
+    phases: &mut Phases,
+) -> Result<Offer> {
+    if run.get("delegatedProject").is_some() {
+        return Ok(Offer::Files);
     }
     let projects = crate::service::run_projects(run);
     let mut archives = Vec::new();
+    let mut deferred = false;
     for entry in run["workspaces"].as_array().into_iter().flatten() {
+        // Building the previous project's archive ended in another phase.
+        phases.next("archive_lookup");
         let Some(project) = archive_project(&projects, entry) else {
-            return Ok(None);
+            return Ok(Offer::Files);
         };
         let revision = text(entry, "revision");
         let id = text(project, "id");
@@ -303,12 +386,24 @@ pub(crate) async fn run_archives(
             archives.push(archive);
             continue;
         }
-        let archive = async {
-            let source =
-                crate::execution::project_seed_source(root, plan, text(project, "id")).await?;
-            build(&s.config, project, &source, revision).await
+        let source = crate::execution::project_seed_source(root, plan, id).await;
+        if defer {
+            let found = async { published(&s.config, project, &source?, revision).await }.await;
+            match found {
+                Ok(Some(archive)) => archives.push(archive),
+                // A node that does need the archive asks again, and gets the
+                // complete answer with its errors.
+                Ok(None) => deferred = true,
+                Err(error) => {
+                    tracing::debug!(status = error.status, "Project archive lookup deferred");
+                    deferred = true;
+                }
+            }
+            continue;
         }
-        .await;
+        let archive =
+            async { build_observed(&s.config, project, &source?, revision, None, phases).await }
+                .await;
         match archive {
             Ok((archive, _file)) => archives.push(archive),
             Err(error) => {
@@ -316,9 +411,12 @@ pub(crate) async fn run_archives(
                     status = error.status,
                     "Project archive cache unavailable; using file transfer"
                 );
-                return Ok(None);
+                return Ok(Offer::Files);
             }
         }
+    }
+    if deferred {
+        return Ok(Offer::Deferred);
     }
     // A complete advertised set must fit the disposable cache. Otherwise keep
     // the established file-transfer path rather than repeatedly evicting a
@@ -326,9 +424,9 @@ pub(crate) async fn run_archives(
     if archives.is_empty()
         || archives.iter().map(|archive| archive.bytes).sum::<u64>() > CACHE_BYTES
     {
-        return Ok(None);
+        return Ok(Offer::Files);
     }
-    Ok(Some(archives))
+    Ok(Offer::Archives(archives))
 }
 
 async fn allowed(s: &Service, node_id: &str, project: &Value) -> Result<bool> {
@@ -1295,6 +1393,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blake3::hash(&body).to_hex().as_str(), published.hash);
+        service.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_deferred_offer_neither_builds_an_archive_nor_waits_for_a_builder() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let mut projects = Vec::new();
+        let mut workspaces = Vec::new();
+        let project_root = root.path().join("workspace");
+        std::fs::create_dir(&project_root).unwrap();
+        for seed in [1, 2] {
+            let source = root.path().join(format!("source-{seed}"));
+            let project = repository(&service, &source, seed).await;
+            let target = project_root.join(text(&project, "id"));
+            git(
+                root.path(),
+                &[
+                    "clone",
+                    "-q",
+                    source.to_str().unwrap(),
+                    target.to_str().unwrap(),
+                ],
+            );
+            let revision = crate::project_git::revision(&target, &service.config)
+                .await
+                .unwrap();
+            workspaces.push(json!({ "projectId": project["id"], "revision": revision }));
+            projects.push(project);
+        }
+        let run = json!({ "snapshot": { "projects": projects }, "workspaces": workspaces });
+        let plan = json!({ "projectRoot": project_root });
+        let ask = async |run: &Value, defer: bool| {
+            let mut phases = Phases::new("archive_lookup");
+            // Building may have to wait for other tests; deferring never does.
+            let limit = if defer { 5 } else { 300 };
+            let offered = tokio::time::timeout(
+                Duration::from_secs(limit),
+                offer(&service, run, root.path(), &plan, defer, &mut phases),
+            )
+            .await;
+            phases.next("done");
+            let names: Vec<_> = phases
+                .completed_ms()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            (offered.map(Result::unwrap), names)
+        };
+
+        // Nothing is published while another project is being packed.
+        let cache = service.config.data_dir.join("project-archives");
+        let publication = lock().lock().await;
+        let (offered, phases) = ask(&run, true).await;
+        assert!(matches!(offered, Ok(Offer::Deferred)));
+        assert_eq!(phases, ["archive_lookup"]);
+        assert!(!cache.exists());
+        drop(publication);
+
+        // One published archive does not complete the set.
+        let mut first = run.clone();
+        first["workspaces"].as_array_mut().unwrap().truncate(1);
+        let (offered, phases) = ask(&first, false).await;
+        assert!(matches!(offered, Ok(Offer::Archives(archives)) if archives.len() == 1));
+        assert_eq!(
+            phases,
+            [
+                "archive_lookup",
+                "archive_queue",
+                "archive_space",
+                "archive_pack",
+                "archive_verify",
+                "archive_publish"
+            ]
+        );
+        let published = std::fs::read_dir(&cache).unwrap().count();
+        let publication = lock().lock().await;
+        assert!(matches!(
+            ask(&first, true).await.0,
+            Ok(Offer::Archives(archives)) if archives.len() == 1
+        ));
+        assert!(matches!(ask(&run, true).await.0, Ok(Offer::Deferred)));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), published);
+        drop(publication);
+
+        // An evicted ZIP, a moved branch and a missing tree are misses too.
+        let zip = latest(&service.config, &projects[0])
+            .await
+            .unwrap()
+            .unwrap()
+            .path(&service.config.data_dir);
+        let mut moved = first.clone();
+        moved["workspaces"][0]["revision"] = "a".repeat(40).into();
+        assert!(matches!(ask(&moved, true).await.0, Ok(Offer::Deferred)));
+        std::fs::remove_file(zip).unwrap();
+        assert!(matches!(ask(&first, true).await.0, Ok(Offer::Deferred)));
+        std::fs::remove_dir_all(project_root.join(text(&projects[0], "id"))).unwrap();
+        assert!(matches!(ask(&first, true).await.0, Ok(Offer::Deferred)));
+        assert!(matches!(ask(&first, false).await.0, Ok(Offer::Files)));
+
+        // Looking up a project is not counted as publishing the one before it.
+        let mut unknown = run.clone();
+        unknown["workspaces"] = json!([
+            workspaces[1],
+            { "projectId": crate::config::id(), "revision": "a".repeat(40) },
+        ]);
+        let mut phases = Phases::new("archive_lookup");
+        let offered = offer(&service, &unknown, root.path(), &plan, false, &mut phases).await;
+        assert!(matches!(offered, Ok(Offer::Files)));
+        let built = phases.completed_ms();
+        assert!(built.iter().any(|(phase, _)| *phase == "archive_publish"));
+        assert_eq!(phases.current().0, "archive_lookup");
+
+        // Projects that never travel as archives are not deferred.
+        let mut delegated = run.clone();
+        delegated["delegatedProject"] = json!({ "project": projects[0]["id"] });
+        assert!(matches!(ask(&delegated, true).await.0, Ok(Offer::Files)));
+        let mut local = run.clone();
+        local["snapshot"]["projects"][1]["sourceMode"] = "local".into();
+        assert!(matches!(ask(&local, true).await.0, Ok(Offer::Files)));
         service.shutdown.cancel();
     }
 

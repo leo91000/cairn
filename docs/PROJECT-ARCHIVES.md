@@ -96,6 +96,64 @@ run's private home, which needs no project files, is prepared during that lookup
 A lookup result is not reused between starts: only the remote can confirm that the
 current Git credentials still have access.
 
+## Plans of resumed conversations
+
+The cache keeps one revision per project: the latest one. A conversation that
+kept its tree while the branch moved on needs an older revision, which the manager
+would have to pack again. A node whose private disk finished its initialization
+never reads that archive.
+
+A native node therefore sends `deferArchives: true` with its plan request. The
+manager offers pinned and published archives as usual. When one is missing, it
+answers `archivesDeferred: true` without packing anything or waiting for the cache
+mutation lock:
+
+- a node with an initialized disk requests its seed with `projectsRetained: true`.
+  It gets the home and configuration but no project files, and the manager neither
+  packs nor expands the project;
+- any other node, including one interrupted while extracting, requests the complete
+  plan and gets the archives, files or error it would have had at once.
+
+A node with an initialized disk also sends `projectsRetained: true` when archives
+were offered, so the manager does not pack again if the branch moves between the
+two requests.
+
+The node checks its disk again while it owns the staging fence. If the disk is
+gone by the time the controller starts an attempt staged without archives, the
+controller refuses the plan instead of starting from empty project directories.
+
+Every request passes the same authorization checks. A node that sends no
+`deferArchives`, or a manager that ignores it, keeps the earlier behavior.
+
+### Finding where a plan request spent its time
+
+Both sides emit one `cairn_performance` report per launch plan request. `outcome` is
+`served`, `refused` or `abandoned` on the manager and `received`, `failed` or
+`abandoned` on the node; `phase` names the last step. `status` is the HTTP status, so
+a node report that `failed` without one lost its connection. Reports share the
+attempt ID. They hold durations, sizes and fixed names, never paths, URLs, tokens or
+plan contents.
+
+The manager reports nothing for credential refreshes during a run, nor before it has
+read the request and confirmed the node's identity. A node that gives up during that
+time leaves only its own report, abandoned in `response_headers`.
+
+| Report | Fields | Tells apart |
+| --- | --- | --- |
+| `node_plan_manager` | `request_body`, `encode` | reading the request, building the answer |
+| | `authentication`, `authorization`, `wait_authorization` | database and its queue |
+| | `runner_plan`, `credential_files` | the manager's disk |
+| | `archive_lookup` | archive index, Git origin |
+| | `archive_queue` | waiting for another archive |
+| | `archive_space`, `archive_pack`, `archive_verify`, `archive_publish` | building this archive |
+| | `archives` | `offered`, `deferred`, `files` (sent instead), `unavailable` (but required) or `none` (not considered) |
+| `node_plan_request` | `manager_ms`, `outside_manager_ms` | manager work, or connection and transport |
+| | `response_body`, `decode`, `received_bytes` | download and parsing |
+
+The manager returns its own time in `x-cairn-plan-manager-ms`, with refusals too
+unless the node's identity is rejected. Without that header, as from an older
+manager, the node omits `manager_ms` and `outside_manager_ms`.
+
 ## Storage and recovery
 
 Conversation filesystems, journals,
@@ -180,6 +238,23 @@ TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
 It reports a miss, hits, four concurrent hits and an on-demand expansion with their
 elapsed time, process CPU and bytes written. The Git remote is a local directory, so
 the network part of the revision lookup is not included.
+
+Plan retrieval is measured over loopback HTTP through the production routes, with
+four projects of 4,700 files:
+
+```sh
+mkdir -p "$HOME/.cache/cairn-archive-measurement"
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_plan_retrieval -- --ignored --nocapture
+```
+
+`CAIRN_PLAN_SAMPLES` (30) and `CAIRN_PLAN_FILES` (4,700) change its size. It reports
+the plan and seed latency distribution, process CPU including Git, bytes written,
+peak memory and response bytes for pinned, cached and superseded archives, a busy
+host, a new disk and four conversations resuming at once. CPU and writes are omitted
+for the busy host, whose load runs in the same process. The requests follow the
+node's protocol without its staging. To compare with an earlier revision, copy
+`nodes/plan_measurements.rs` and its `mod` line there.
 
 Native nodes can also prepare [local disk bases](NATIVE-BASES.md) from verified
 ZIPs to avoid expanding the same project for each new conversation.
