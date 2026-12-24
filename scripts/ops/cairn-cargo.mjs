@@ -193,7 +193,14 @@ function showStats(files) {
 if (env.CARGO_BUILD_RUSTC_WRAPPER === guard && env.CAIRN_BUILD_GUARD && (!env.HOME || cargoConfigPresent()))
   delete env.CARGO_BUILD_RUSTC_WRAPPER
 
-const policy = JSON.parse(env.CAIRN_BUILD_CACHE || 'null')
+let policy
+try {
+  policy = JSON.parse(env.CAIRN_BUILD_CACHE || 'null')
+}
+catch {
+  // Use the ordinary missing-policy path without printing any input.
+}
+
 if (process.argv[2] === 'cairn-stats') {
   showStats(reports(policy?.conversation ?? env.CAIRN_BUILD_CONVERSATION))
   process.exit(0)
@@ -293,7 +300,11 @@ if (!isolated && scheduler(policy.pool)) {
   const build = ['build', 'b', 'check', 'c', 'test', 't', 'clippy', 'bench', 'rustc'].includes(process.argv[2])
   if (guarded && build && !override && !Object.hasOwn(env, 'MBX_SCHED_DISABLE')
     && env.CAIRN_DEFAULT_BUILD_JOBS && env.CARGO_BUILD_JOBS === env.CAIRN_DEFAULT_BUILD_JOBS) {
-    env.CARGO_BUILD_JOBS = env.MBX_SCHEDULER_CPUS
+    // Cargo also lends tokens to build scripts outside compiler leases.
+    // Keep that jobserver within the individual conversation grant.
+    const grant = Number(env.CAIRN_BUILD_MAX_JOBS)
+    if (Number.isSafeInteger(grant) && grant > 0)
+      env.CARGO_BUILD_JOBS = `${Math.min(grant, policy.pool.cpus)}`
   }
 }
 

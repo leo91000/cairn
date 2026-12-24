@@ -64,7 +64,9 @@ memory budget to the mbx scheduler. This leaves 20 percentage points before
 the normal Linux reclaim threshold for agents, other tools and file cache.
 All administrator conversations in one installation on a machine share
 the same scheduler through its cache directory. Cargo may use spare cores
-for guarded builds when its job count is still the Cairn default. Use an explicit `-j` to
+for guarded builds when its job count is still the Cairn default. The
+conversation CPU grant caps this increase because build scripts also
+use Cargo's jobserver outside compiler reservations. Use an explicit `-j` to
 limit a single build. The common scheduler uses compiler memory estimates,
 available memory, pressure and admission order. Small work can take spare
 capacity while older large requests wait. These are estimates, not hard

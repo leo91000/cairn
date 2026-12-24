@@ -135,6 +135,7 @@ it('shares the node budget, records conversation counters and keeps diagnostics 
       CARGO_BUILD_JOBS: '3',
       CARGO_BUILD_RUSTC_WRAPPER: guard,
       CAIRN_DEFAULT_BUILD_JOBS: '3',
+      CAIRN_BUILD_MAX_JOBS: '24',
       CAIRN_BUILD_CACHE: JSON.stringify({
         namespace,
         localGiB: 100,
@@ -165,6 +166,10 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     const stats = () => cargo('cairn-stats')
     const header = `${root}/cache/${namespace} 24 45875MiB true`
     expect(cargo('build')).toBe(`${header}\njobs=24 wrapper=${guard} wrap=true`)
+    for (const [limit, jobs] of [['', 3], ['invalid', 3], ['6', 6], ['32', 24]]) {
+      expect(cargo('build', { CAIRN_BUILD_MAX_JOBS: limit, MBX_STATS_REPORT: join(root, 'test.json') })).toContain(`${header}\njobs=${jobs} `)
+    }
+
     expect(cargo('check', { CARGO_BUILD_JOBS: '1' })).toContain('jobs=1')
     expect(cargo('build', { CAIRN_CARGO_UNCACHED: '1' })).toBe('plain')
     expect(stats()).toContain('6/8 cache hits (75.0%), 4 not looked up')
@@ -244,6 +249,11 @@ echo '{"version":7,"hits":3,"misses":1,"unconsulted":2,"compiler":{"bypass":{"in
     expect(plain.stderr).toContain('missing or invalid CAIRN_BUILD_CACHE')
     const absent = spawnSync(process.execPath, [shim, 'cairn-stats'], { cwd, env: missing, encoding: 'utf8' })
     expect(absent.stderr).toContain('cache bypass detected')
+    const malformed = { ...missing, CAIRN_BUILD_CACHE: '{', CAIRN_CARGO_UNCACHED: '1' }
+    expect(invoke(malformed).trim()).toBe('plain')
+    const diagnostic = spawnSync(process.execPath, [shim, 'cairn-stats'], { cwd, env: malformed, encoding: 'utf8' })
+    expect(diagnostic.status).toBe(0)
+    expect(diagnostic.stderr).toContain('uncached diagnostic used')
 
     const policy = {
       namespace,

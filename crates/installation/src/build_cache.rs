@@ -291,6 +291,7 @@ pub fn configure(plan: &Value, env: &mut Environment) {
     const ISOLATED: &str = "/usr/local/lib/cairn-mbx/bin";
     for key in [
         "CAIRN_DEFAULT_BUILD_JOBS",
+        "CAIRN_BUILD_MAX_JOBS",
         "CAIRN_BUILD_CPUS",
         "CAIRN_BUILD_MEMORY_MIB",
         "CAIRN_BUILD_CONVERSATION",
@@ -343,6 +344,9 @@ pub fn configure(plan: &Value, env: &mut Environment) {
     if client == Client::Administrator {
         if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
             env.insert("CAIRN_DEFAULT_BUILD_JOBS".into(), jobs.to_string());
+            if let Some(grant) = plan["resources"]["cpu"].as_u64() {
+                env.insert("CAIRN_BUILD_MAX_JOBS".into(), grant.to_string());
+            }
         }
         let available = std::path::Path::new(GUARD).is_file() && !cargo_config_present(plan, env);
         configure_guard(env, cache, available);
@@ -445,12 +449,19 @@ mod tests {
             configure(
                 &json!({
                     "backend": backend, "nativeMode": {"mode": mode},
+                    "nativeBuildJobs": 3, "resources": {"cpu": 6},
                     "chat": {"sandbox": sandbox}, "buildCache": {"localGiB": 100}
                 }),
                 &mut env,
             );
             assert_eq!(env.contains_key("CAIRN_BUILD_CACHE"), enabled);
             assert_eq!(env["PATH"].starts_with("/opt/cairn-mbx/bin:"), enabled);
+            assert_eq!(
+                env.get("CAIRN_BUILD_MAX_JOBS").map(String::as_str),
+                enabled.then_some("6")
+            );
+            configure(&Value::Null, &mut env);
+            assert!(!env.contains_key("CAIRN_BUILD_MAX_JOBS"));
         }
     }
 
