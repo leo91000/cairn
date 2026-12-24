@@ -66,7 +66,8 @@ with fewer than four slots. People can use every free slot. The reserve is part 
 the owner's slots and never exceeds them. It lives in the same admission
 transaction as the slot count, so concurrent admissions cannot both take it.
 
-A turn that goes first because of its deadline may also use the reserve.
+A turn that goes first because of its deadline may also use the reserve, without a
+limit on how many do: refused, it would end without having run.
 
 A new environment goes to a node with room outside its reserve when there is one, even
 for a turn that may use the reserve, because an environment that already exists on a node
@@ -99,6 +100,11 @@ and tries again after 30 seconds.
 - While people occupy no more than the reserve, a message starts without waiting for
   a background turn to end. Beyond it, people wait for the next slot that any turn
   frees, first come first served. A long turn started by a person counts as such.
+- That bound has two exceptions, where background work can hold the reserve: turns
+  close to their deadline, and overdue turns within their guaranteed share. A person
+  who writes during such a turn waits for a slot like beyond the reserve.
+- `list_nodes` counts reserved slots as available, since a conversation may answer a
+  person. Its description tells agents that background work normally cannot use them.
 - A turn that gives up its slot to change accounts asks for one again like any other,
   since its place in the queue but with a wait that starts at the change.
 - A node with fewer than four slots has no reserve. People pass its backlog, except

@@ -25,7 +25,7 @@ A preference grants no access rights.
 **Background work**:
 A turn that no person waits for: a delegated task, a hook rule, a schedule, an
 agent's message or a continuation after a wait. It starts after the turns that
-answer a person and leaves some slots of each node free for them.
+answer a person and leaves some slots free for them on each node that has at least four.
 _Avoid_: background job (which refers to a command that outlives its turn)
 
 **Beacon**:

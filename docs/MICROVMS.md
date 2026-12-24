@@ -45,7 +45,7 @@ and retires all spares on shutdown or runtime replacement. `/health` reports `re
 
 Reservations release their slot after teardown, including abandoned HTTP requests.
 If all slots are occupied or memory/disk headroom is low, new work waits. The manager
-starts people's turns first and keeps some slots of each node free for them
+starts people's turns first and, from four slots, keeps some of a node's free for them
 ([ADR-0103](adr/0103-people-before-background-work.md)); `/health` counts those as free.
 `/health` exposes capacity, occupied slots, applied budgets, usage and pressure.
 
