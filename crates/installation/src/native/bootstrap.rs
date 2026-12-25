@@ -361,6 +361,17 @@ impl Trace {
         }
     }
 
+    /// Whether this phase has already counted as a milestone.
+    pub(super) fn reached(&self, phase: Phase) -> bool {
+        self.0.as_ref().is_some_and(|observation| {
+            let state = observation
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.exported_phases & (1 << phase as usize) != 0
+        })
+    }
+
     pub(super) fn spare(&self, outcome: super::spares::SpareUse) {
         if let Some(observation) = &self.0 {
             observation

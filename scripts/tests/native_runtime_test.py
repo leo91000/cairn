@@ -5,6 +5,7 @@ Invoked through scripts/ci/test-native-runtime.mjs with isolated fixture credent
 The loopback bridge exists only in this fixture; production remains Unix-only.
 """
 import base64
+import concurrent.futures
 from contextlib import contextmanager
 import http.client
 import http.server
@@ -664,12 +665,16 @@ def main():
         helper = subprocess.Popen([str(qualifier), str(root), 'http://127.0.0.1:' + str(bridge.server_port)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
+        manager_turn = threading.Lock()
+
         def manager(op, **values):
-            helper.stdin.write(json.dumps(dict(op=op, **values)) + '\n')
-            helper.stdin.flush()
-            if not select.select([helper.stdout], [], [], 300)[0]:
-                raise AssertionError('Manager fixture timed out: ' + op)
-            response = json.loads(helper.stdout.readline())
+            # Concurrent starts must each read their own reply.
+            with manager_turn:
+                helper.stdin.write(json.dumps(dict(op=op, **values)) + '\n')
+                helper.stdin.flush()
+                if not select.select([helper.stdout], [], [], 300)[0]:
+                    raise AssertionError('Manager fixture timed out: ' + op)
+                response = json.loads(helper.stdout.readline())
             assert response['ok'], 'Manager fixture failed: ' + op + ': ' + response.get('error', '')
             return response['value']
 
@@ -791,7 +796,7 @@ time.sleep(60)
             storage_policy(contexts[runs[0]]['policy'])
             return health
 
-        def prepare_base(run):
+        def cache_archive():
             project = str(uuid.uuid4())
             cache = data / 'project-archives'
             cache.mkdir(exist_ok=True)
@@ -804,6 +809,11 @@ time.sleep(60)
                               bytes=archive.stat().st_size, logicalBytes=len(asset)+len('initial project'))
             cached = cache / (checksum + '.zip')
             archive.rename(cached)
+            return descriptor, cached
+
+        def prepare_base(run):
+            descriptor, cached = cache_archive()
+            project = descriptor['projectId']
             request = dict(archives=[descriptor], diskMiB=256)
             api('/native-bases/warm', request)
             try:
@@ -860,7 +870,7 @@ time.sleep(60)
             del fixture_master.replies[identifier]
             assert 200 <= reply['status'] < 300, f'Node relay rejected {path}: {reply["status"]}'
 
-        def start(run, long=True, lease=90000, expected='changed', measure=None, docker_script='', sandbox='workspace-write', idle=False, environment=False, connector_sample=None):
+        def start(run, long=True, lease=90000, expected='changed', measure=None, docker_script='', sandbox='workspace-write', idle=False, environment=False, connector_sample=None, check='', together=None):
             seed(run)
             channel = data / 'runs' / run / 'home/cairn-mcp.sock'
             if connector_sample is None:
@@ -926,7 +936,7 @@ fi
                 script += 'printf changed > persisted\n'
             script += 'test ! -e /tmp/native-untrusted-helper\n'
             script += 'printf temporary-artifact > /tmp/native-artifact\n'
-            script += docker_script
+            script += check + docker_script
             if sandbox != 'read-only':
                 script += f'printf %s {attempt} > ready\n'
             if measure:
@@ -942,8 +952,11 @@ fi
             workload = 'native-workload-' + attempt
             (tools / 'bin' / workload).write_text(script)
             (tools / 'bin' / workload).chmod(0o555)
-            (tools / 'bin/codex').write_text(Path(__file__).with_name('native_chat_fixture.py').read_text())
-            (tools / 'bin/codex').chmod(0o555)
+            # A concurrent start may already execute the previous copy.
+            provider = tools / 'bin' / ('codex-' + attempt)
+            provider.write_text(Path(__file__).with_name('native_chat_fixture.py').read_text())
+            provider.chmod(0o555)
+            provider.rename(tools / 'bin/codex')
             # Online grants and Docker both grow the retained disk. Later turns
             # and controller restarts must reserve its full accepted allowance.
             disk_mib = disk_reservations.reserve(run, 2048 if docker_script else 256)
@@ -961,8 +974,10 @@ fi
             if environment:
                 plan['expires'] = int(time.time()*1000)+300000
             if run in base_archives and connector_sample is None:
-                plan.update(nativeProjectArchives=base_archives[run], nativeProjectBase=base_keys[run])
-                os.link(state / 'native-bases' / base_keys[run] / 'pin', data / 'runs' / run / ('native-base-' + attempt + '.pin'))
+                plan.update(nativeProjectArchives=base_archives[run])
+                if run in base_keys:
+                    plan.update(nativeProjectBase=base_keys[run])
+                    os.link(state / 'native-bases' / base_keys[run] / 'pin', data / 'runs' / run / ('native-base-' + attempt + '.pin'))
             image = data / 'runs' / run / 'chat-input/attachments/native-image/image.png'
             image.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             image.write_text('synthetic image bytes')
@@ -995,6 +1010,8 @@ fi
                 )
             startup = time.perf_counter()
             progress('run-admission-before')
+            if together:
+                together.wait(60)
             if connector_sample is None:
                 api('/runs/' + attempt)
             else:
@@ -1288,6 +1305,71 @@ fi
             metrics.setdefault('exclusiveReservations', []).append(dict(mode=current_mode['mode'],
                 descendantFrozen=True, admissionBlocked=True, released=True, expired=True))
 
+        def first_starts():
+            # Nothing prepared this revision.
+            descriptor, cached = cache_archive()
+            project = descriptor['projectId']
+            pair = [create(), create()]
+            for run in pair:
+                base_projects[run], base_archives[run] = project, [descriptor]
+                stage = data / 'runs' / run
+                for name in ('seed', 'asset'):
+                    (stage / 'workspace' / name).unlink()
+                (stage / 'project-archives').mkdir(mode=0o700)
+                os.link(cached, stage / 'project-archives' / (project + '.zip'))
+            together = threading.Barrier(2)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                started = list(pool.map(lambda run: start(run, check=owns_project, together=together), pair))
+            cached.unlink()
+            for run in pair:
+                files = managed(run)
+                assert (files / 'seed').read_text() == 'initial project' and (files / 'asset').read_bytes() == asset
+                (files / 'seed').write_text(run)
+            assert [(managed(run) / 'seed').read_text() for run in pair] == pair
+            for run, attempt in zip(pair, started):
+                api('/runs/' + attempt, method='DELETE')
+                fenced(run, attempt)
+            bases = [json.loads(path.read_text()) for path in (state / 'native-bases').glob('*/ready.json')]
+            return pair, [base['key'] for base in bases if base['inputs']['projects'][0][0] == project]
+
+        def qualify_first_starts():
+            # The first start expands the project itself. One that begins meanwhile
+            # has a base built and clones it, or their files would not share blocks.
+            for _ in range(5):
+                pair, bases = first_starts()
+                if bases:
+                    break
+                # The second start began after the first had prepared its files.
+                for run in pair:
+                    retire(run)
+            assert len(bases) == 1, 'Simultaneous starts did not leave exactly one base.'
+
+            def blocks(path):
+                rows = command('filefrag', '-v', '-b4096', str(path)).stdout.splitlines()
+                return [row.split(':')[2].strip() for row in rows if row.split(':')[0].strip().isdigit()]
+
+            project = base_projects[pair[0]]
+            shared = blocks(state / 'native-data/.cairn-bases' / bases[0] / 'workspaces' / project / 'asset')
+            assert shared
+            cloned = [run for run in pair if blocks(managed(run) / 'asset') == shared]
+            # The first one clones it too if it is published before that start gets
+            # its turn at the storage.
+            assert cloned, 'No start cloned the base.'
+            retire(next(run for run in pair if run != cloned[0]))
+            return cloned[0]
+
+        # In each mode, the project belongs to the user that runs the provider.
+        owns_project = 'test "$(stat -c %u seed asset | sort -u)" = "$(id -u)"\n'
+
+        def resume_first_start(run):
+            attempt = start(run, check=owns_project + f'test "$(cat seed)" = {run}\nprintf %s {run} > seed\n')
+            api('/runs/' + attempt, method='DELETE')
+            fenced(run, attempt)
+
+        def retire(run):
+            manager('purge', run=run)
+            api('/disks/' + run + '/delete', {'permanentlyDeleted': True})
+
         def workload_stopped(attempt):
             result = subprocess.run(['systemctl', 'show', 'cairn-native-' + attempt + '.service',
                 '--property=ActiveState,MainPID,ControlGroup'], capture_output=True, text=True, timeout=5)
@@ -1459,7 +1541,17 @@ fi
                 manager('purge', run=run)
                 api('/disks/' + run + '/delete', {'permanentlyDeleted': True})
                 assert not disk.exists()
-                print('PASS: XFS launch, protected and administrator Docker volumes, retained owners, resume and quota retirement.')
+
+                api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=2))
+                for following in ('administrator', 'protected'):
+                    cloned = qualify_first_starts()
+                    resume_first_start(cloned)
+                    target = dict(mode=following, generation=str(uuid.uuid4()))
+                    assert api('/native-mode', target)['status'] == 'applied'
+                    current_mode.update(target)
+                    resume_first_start(cloned)
+                    retire(cloned)
+                print('PASS: XFS launch, protected and administrator Docker volumes, retained owners, resume, quota retirement and simultaneous first starts.')
                 return
             other = create()
             start_controller()
