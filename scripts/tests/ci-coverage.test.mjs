@@ -901,7 +901,7 @@ describe('parallel CI coverage', () => {
 
   it('keeps Android unit tests, lint and all device shards as publication prerequisites', () => {
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
-    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4, 5, 6]')
+    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4, 5, 6, 7, 8]')
     for (const job of ['check', 'device', 'device-report', 'release']) {
       expect(android.jobs.publish.needs).toContain(job)
       expect(android.jobs.publish.if).toContain(`needs.${job}.result == 'success'`)

@@ -1599,8 +1599,21 @@ abstract class AgentPageCases {
             compose
                 .onNodeWithContentDescription("Rechercher des ressources")
                 .performTextInput("support")
-            waitForText("Team › #support")
+            // The unfiltered page still shows its #support row until the search replaces it, and a
+            // click on that row can land while the list is rebuilt. Only that page offers more.
+            compose.waitUntil(15000) {
+                compose.mainClock.advanceTimeByFrame()
+                compose
+                    .onAllNodesWithText("Charger plus de ressources")
+                    .fetchSemanticsNodes()
+                    .isEmpty() &&
+                    compose
+                        .onAllNodesWithContentDescription("Team › #support")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+            }
             compose.onNodeWithContentDescription("Team › #support").performClick()
+            waitForText("Team › #support et descendants")
             val resourceSearch = compose.onNodeWithContentDescription("Rechercher des ressources")
             resourceSearch.performTextClearance()
             resourceSearch.performTextInput("general")
