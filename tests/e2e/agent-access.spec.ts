@@ -595,6 +595,11 @@ isolatedWorkspaceTest('a link to a section shows it below the floating controls,
   await settings.press('Enter')
   await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
   await expect(settings).toBeFocused()
+
+  // An agent not created yet reopens on the tab its address names too.
+  await page.goto(workspacePath('/agents/new?tab=access'))
+  await expect(page.getByRole('button', { name: 'Change Projects', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(workspacePath('/agents/new?tab=access'))
 })
 
 isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scrolled', async ({ page, workspace }) => {

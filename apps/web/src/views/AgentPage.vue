@@ -1237,7 +1237,7 @@ function beforeUnload(event: BeforeUnloadEvent) {
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
   window.addEventListener('keydown', saveShortcut)
-  if (isNew.value && !section.value)
+  if (isNew.value && !section.value && route.query.tab !== 'access')
     await router.replace({ query: { section: 'identity' } })
   await load()
   await nextTick()
