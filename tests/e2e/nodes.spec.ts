@@ -202,7 +202,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   expect(posts).toHaveLength(1)
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
-  await expect(figure(details, 'Deduplicated since machine start')).toHaveText('3 GiB')
+  await expect(figure(details, 'Deduplicated since Cairn started')).toHaveText('3 GiB')
   await expect(figure(details, 'Estimated starts before staging (8 GiB each)')).toHaveText('2')
   await expect(details).not.toContainText('Reclaimable, at least')
   await expect(details).toContainText('Disks remain on this machine')

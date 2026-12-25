@@ -76,16 +76,16 @@ internal fun slotState(chat: Chat): String? {
         chat.pendingQuestions > 1 -> "${chat.pendingQuestions} questions vous attendent"
         chat.status in setOf("running", "queued") && account != null ->
             "Compte ${providerLabel(account)} requis pour continuer"
-        // Pausing only holds what comes next, and a turn that failed pauses what follows it.
+        // Pausing only holds what comes next: how the last turn ended says more.
         chat.status in setOf("failed", "interrupted", "cancelled") -> statusLabel(chat.status)
+        chat.status == "succeeded" &&
+            chat.outcome?.status == "blocked" &&
+            (chat.unread || chat.wakeup == null) -> "Bloquée · ${chat.outcome.reason}"
         chat.paused && chat.status != "running" -> "En pause"
         // A late reservation snapshot never hides a turn that waits to start.
         chat.status == "running" && chat.exclusiveSuspended -> "Suspendue"
         isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
-        chat.status == "succeeded" &&
-            chat.outcome?.status == "blocked" &&
-            (chat.unread || chat.wakeup == null) -> "Bloquée · ${chat.outcome.reason}"
         chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
         else -> statusLabel(chat.status)
     }
@@ -525,7 +525,7 @@ private fun MachineDetails(node: ExecutionNode) {
             )
             Note("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
             disk.deduplicatedBytes?.let {
-                Note("${formatBytes(it)} dédupliqués depuis le démarrage de la machine")
+                Note("${formatBytes(it)} dédupliqués depuis le démarrage de Cairn")
             }
             disk.estimatedStarts?.let {
                 Note("Démarrages estimés avant préparation (8 Gio chacun) · $it")

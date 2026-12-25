@@ -43,9 +43,11 @@ export function slotState(chat: ChatView) {
     return chat.pendingQuestions === 1 ? 'A question to answer' : `${chat.pendingQuestions} questions to answer`
   if (['running', 'queued'].includes(chat.status) && chat.accountRequired)
     return `${providers[chat.accountRequired].label} account needed`
-  // Pausing only holds what comes next, and a turn that failed pauses what follows it.
+  // Pausing only holds what comes next: how the last turn ended says more.
   if (['failed', 'interrupted', 'cancelled'].includes(chat.status))
     return restingStates[chat.status]!
+  if (chat.status === 'succeeded' && chat.outcome?.status === 'blocked' && (chat.unread || !chat.wakeup))
+    return `Blocked · ${chat.outcome.reason}`
   if (chat.paused && chat.status !== 'running')
     return 'Paused'
   if (isExclusivelySuspended(chat))
@@ -54,8 +56,6 @@ export function slotState(chat: ChatView) {
     return 'Waiting for quota'
   if (chat.status === 'running')
     return ''
-  if (chat.status === 'succeeded' && chat.outcome?.status === 'blocked' && (chat.unread || !chat.wakeup))
-    return `Blocked · ${chat.outcome.reason}`
   if (chat.status === 'succeeded' && chat.wakeup)
     return chat.wakeup.condition ? `Waiting · ${waitTarget(chat.wakeup).short}` : waitTarget(chat.wakeup).short
 
