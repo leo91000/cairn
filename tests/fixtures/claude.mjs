@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Synthetic official-CLI protocol fixture. Never connects to a model provider.
 import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   closeSync,
@@ -129,6 +130,7 @@ else {
   let pendingProposalSteer
   let serial = 0
   const sides = new Map()
+  let hanging = false
   // The first message of a reply that keeps working until a steering message arrives.
   let working
   let blockedControlTurn
@@ -438,6 +440,25 @@ else {
 
     if (value.type !== 'user')
       return
+    const transcripts = path.join(home, 'projects', 'fixture')
+    const transcribe = (entry) => {
+      mkdirSync(transcripts, { recursive: true })
+      appendFileSync(path.join(transcripts, `${session}.jsonl`), `${JSON.stringify({ ...entry, sessionId: session, isSidechain: false })}\n`)
+    }
+
+    // Like Claude Code 2.1.358: input taken during a turn is saved as an attachment,
+    // and a resumed session does not recognize its UUID as a duplicate.
+    if (hanging) {
+      appendFileSync(path.join(home, 'inputs.jsonl'), `${JSON.stringify(value)}\n`)
+      transcribe({
+        type: 'attachment',
+        uuid: randomUUID(),
+        attachment: { type: 'queued_command', prompt: value.message.content, source_uuid: value.uuid },
+      })
+      out(value)
+      return
+    }
+
     // The real CLI replays duplicate UUIDs without starting a new model turn.
     if (seen.has(value.uuid)) {
       out(value)
@@ -447,6 +468,8 @@ else {
     seen.add(value.uuid)
     writeFileSync(seenFile, JSON.stringify([...seen]))
     appendFileSync(path.join(home, 'inputs.jsonl'), `${JSON.stringify(value)}\n`)
+    // Like Claude Code 2.1.358: the session transcript keeps the submitted UUID.
+    transcribe(value)
     const prompt = value.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
     const correlation = { user_message_uuid: value.uuid }
     if (prompt.startsWith('fixture:side-autocompact')) {
@@ -2311,8 +2334,15 @@ else {
       return
     }
 
-    if (prompt.includes('fixture:hang'))
+    if (prompt.includes('fixture:hang')) {
+      if (prompt.includes('fixture:echo')) {
+        hanging = true
+        out(value)
+      }
+
       return
+    }
+
     if (prompt.includes('fixture:fail')) {
       out({
         type: 'result',

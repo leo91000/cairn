@@ -789,7 +789,7 @@ async fn planned_native_maintenance_resumes_antigravity() {
 }
 
 #[tokio::test]
-async fn planned_native_shutdown_without_a_matching_receipt_remains_uncertain() {
+async fn planned_native_shutdown_without_a_matching_receipt_requires_saved_history() {
     planned_pause(Provider::Claude, false, PauseCase::WrongReceipt).await;
 }
 
@@ -1095,7 +1095,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             let saved = RunCheckpoint::load_in(db, &run_id)?.unwrap();
             let resume = crate::worker::schedule::finish_recovery(db, &run_id, Some(&saved))?;
             let state = db.run_state(&run_id)?.unwrap();
-            assert_eq!(resume, matching, "{:?} {:?}", state.status, state.error);
+            assert!(resume, "{:?} {:?}", state.status, state.error);
             if matching {
                 assert_eq!(state.status, RunStatus::Queued);
                 let expected = if unsent { "previous" } else { "message" };
@@ -1118,10 +1118,21 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                     );
                 }
             } else {
-                assert_eq!(
-                    state.error.as_deref(),
-                    Some(NativeResume::UNCERTAIN_MESSAGE)
-                );
+                // Another turn's receipt proves nothing. Only the transcript entry of
+                // this exact input can continue it, never an ordinary resume.
+                let run = db.run(&run_id)?.unwrap();
+                let published = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                assert!(!state.resume_available);
+                assert!(published.native_replay_refused());
+                assert!(!published.resumes_paused_native_input(&run));
+                let mut plan =
+                    json!({ "sessionId": run["sessionId"], "execution": run["chatExecution"] });
+                published
+                    .native_history
+                    .unwrap()
+                    .configure(&run, &mut plan)?;
+                assert_eq!(plan["reconcileNativeInput"], true);
+                assert_eq!(plan["requireNativeInput"], true);
             }
             Ok(())
         })

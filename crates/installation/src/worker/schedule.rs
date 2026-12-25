@@ -1224,17 +1224,19 @@ fn expire_native_preparation(db: &crate::store::Db<'_>, id: &str) -> Result<()> 
     let Some(run) = db.run_state(id)? else {
         return Ok(());
     };
-    let expired = RunCheckpoint::load_in(db, id)?
-        .and_then(|saved| saved.native_resume)
-        .is_some_and(super::checkpoint::NativeResume::preparation_expired);
-    if expired
+    let expired = RunCheckpoint::load_in(db, id)?.filter(|saved| {
+        saved
+            .native_resume
+            .is_some_and(super::checkpoint::NativeResume::preparation_expired)
+    });
+    if let Some(saved) = expired
         && run.status == RunStatus::Queued
         && !run.recovery_pending
         && run.cancel_requested_at.is_none()
     {
         let settled = Settled::failure(
             RunStatus::Failed,
-            super::checkpoint::NativeResume::PREPARATION_EXPIRED,
+            saved.native_start_failure(super::checkpoint::NativeResume::PREPARATION_EXPIRED),
         );
         db.change_run(id, settled.run_changes())?;
     }
@@ -1784,7 +1786,7 @@ fn settle_capacity_refusal(
         let message = if active_deadline_elapsed {
             crate::run_limits::EXCEEDED_MESSAGE
         } else {
-            super::checkpoint::NativeResume::PREPARATION_EXPIRED
+            saved.native_start_failure(super::checkpoint::NativeResume::PREPARATION_EXPIRED)
         };
         let timeout = Settled::failure(RunStatus::Failed, message);
         let mut patch = timeout.run_changes();
@@ -2233,7 +2235,8 @@ fn finish_recovery_in(
         {
             let settled = Settled::failure(
                 RunStatus::Failed,
-                super::checkpoint::NativeResume::PREPARATION_EXPIRED,
+                checkpoint
+                    .native_start_failure(super::checkpoint::NativeResume::PREPARATION_EXPIRED),
             );
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);

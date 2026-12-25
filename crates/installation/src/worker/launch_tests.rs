@@ -3864,12 +3864,13 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for (stop, maintenance, retained, fresh) in [
-        (true, false, true, false),
-        (false, false, true, false),
-        (false, true, true, false),
-        (false, true, false, false),
-        (false, true, false, true),
+    for (stop, maintenance, retained, fresh, reconciling) in [
+        (true, false, true, false, false),
+        (false, false, true, false, false),
+        (false, false, true, false, true),
+        (false, true, true, false, false),
+        (false, true, false, false, false),
+        (false, true, false, true, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let (service, run) = preparation_fixture(root.path()).await;
@@ -3895,6 +3896,10 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
             "controllerRecoveries": MAX_CONTROLLER_RECOVERIES,
             "pausedNativeInput": (!fresh).then(|| json!({ "messageId": "input", "awaitingDispatch": true })),
             "nativeResume": preparing,
+            "nativeHistory": reconciling.then(|| json!({
+                "messageId": "input", "sessionId": "session",
+                "provider": "codex", "requireSaved": true,
+            })),
         }))
         .unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
@@ -3974,7 +3979,12 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
         } else if stop {
             assert_eq!(error.message, "Execution stopped before launch.");
         } else {
-            assert_eq!(error.message, NativeResume::PREPARATION_EXPIRED);
+            let expected = if reconciling {
+                NativeResume::UNCERTAIN_MESSAGE
+            } else {
+                NativeResume::PREPARATION_EXPIRED
+            };
+            assert_eq!(error.message, expected);
         }
         service.shutdown.cancel();
     }

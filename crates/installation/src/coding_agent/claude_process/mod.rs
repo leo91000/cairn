@@ -67,6 +67,11 @@ struct Turn<'a> {
     /// The ID Claude Code knows the request by.
     wire_id: String,
     submitted: HashSet<String>,
+    /// What this native continuation sent, for a later attempt to verify.
+    submission: Option<Submission>,
+    submission_path: PathBuf,
+    /// Steering the interrupted attempt delivered, acknowledged after the request.
+    recovered: Vec<String>,
     operational_notices: HashSet<String>,
     delivered: HashSet<String>,
     /// Receipt acknowledgements must retain delivery order when manager history was lost.
@@ -201,6 +206,16 @@ impl Turn<'_> {
             let command = json!({ "id": self.wire_id, "text": "/compact", "attachments": [] });
             let command = input(&command, self.inbox).await?;
             return send(&mut self.stdin, command).await;
+        }
+        if self.plan["reconcileNativeInput"] == true {
+            // The transcript already holds the request and its attachments.
+            let prompt = json!({
+                "id": self.wire_id,
+                "text": self.plan["nativeHistoryPrompt"],
+                "attachments": [],
+            });
+            let prompt = input(&prompt, self.inbox).await?;
+            return send(&mut self.stdin, prompt).await;
         }
         let mut message = crate::chats::execution_text(self.plan);
         if self.plan["execution"]["recovery"] == true {
@@ -393,7 +408,15 @@ impl Turn<'_> {
                 }
                 MessageKind::Input => {}
             }
-            send(&mut self.stdin, input(&message, self.inbox).await?).await?;
+            let steering = input(&message, self.inbox).await?;
+            // A notice is not user input: repeating or losing one is harmless.
+            if message["operationalNotice"] != true
+                && let Some(mut submission) = self.submission.take()
+            {
+                submission.steering.push(id.to_owned());
+                self.submission = submission.save(&self.submission_path).await?;
+            }
+            send(&mut self.stdin, steering).await?;
             self.submitted.insert(id.into());
             // An earlier wait cannot settle a new instruction, even if Claude
             // echoes that instruction before returning the tool result.
@@ -774,6 +797,11 @@ impl Turn<'_> {
         if self.submitted.contains(&id) {
             self.consumed.insert(id.clone());
             self.deliver(&id).await?;
+            if id == self.initial_id {
+                for steering in std::mem::take(&mut self.recovered) {
+                    self.deliver(&steering).await?;
+                }
+            }
         }
         if value["origin"]["kind"] == "task-notification" {
             // A task still running when Claude sees this notification needs
@@ -2038,6 +2066,32 @@ pub async fn run(
     } else {
         initial_id.clone()
     };
+    let submission_path = Path::new(text(&plan, "output")).with_extension("claude-submission.json");
+    let mut recovered = Vec::new();
+    let submission = if plan["reconcileNativeInput"] == true {
+        // Keep the original submission: a later recovery proves the same input.
+        let saved = Submission::require_delivered(&submission_path, &directory, &plan).await?;
+        if text(&plan, "nativeHistoryPrompt").is_empty() {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
+        recovered.clone_from(&saved.steering);
+        Some(saved)
+    } else if plan["backend"] == "native"
+        && !compacting(&plan)
+        && let Some(session) = plan["sessionId"].as_str()
+    {
+        let saved = Submission {
+            message_id: initial_id.clone(),
+            session_id: session.to_owned(),
+            wire_id: wire_id.clone(),
+            steering: Vec::new(),
+        };
+        saved.save(&submission_path).await?
+    } else {
+        None
+    };
     // Native nodes put the writable secure store outside their journal, while
     // the full user/session directory stays durable. VM runs retain their home.
     let credentials = plan["claudeCredentialsDirectory"]
@@ -2111,7 +2165,15 @@ pub async fn run(
         plans: directory.join("plans"),
         initial_id,
         wire_id,
-        submitted: HashSet::from([initial_id.to_owned()]),
+        // The resumed session would run a message it already took during the turn.
+        submitted: recovered
+            .iter()
+            .cloned()
+            .chain([initial_id.to_owned()])
+            .collect(),
+        submission,
+        submission_path,
+        recovered,
         operational_notices: HashSet::new(),
         delivered: HashSet::new(),
         delivery_order: Vec::new(),

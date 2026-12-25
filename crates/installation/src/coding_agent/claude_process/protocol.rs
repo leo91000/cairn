@@ -451,6 +451,119 @@ impl Receipt {
     }
 }
 
+/// The input a native continuation sends, saved before Claude Code can receive it.
+/// After an unplanned stop, its UUIDs identify that input in the transcript.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Submission {
+    pub(super) message_id: String,
+    pub(super) session_id: String,
+    pub(super) wire_id: String,
+    /// Messages and answers sent during the turn, by their own ID.
+    pub(super) steering: Vec<String>,
+}
+
+impl Submission {
+    /// Saves this input before it is sent. A full disk must not stop the turn, which may
+    /// free the space: without a complete file, a later recovery stays uncertain.
+    pub(super) async fn save(self, path: &Path) -> Result<Option<Self>> {
+        // Losing a steering entry in a power cut would allow sending it twice.
+        if crate::native::atomic_write(path, &serde_json::to_vec(&self)?)
+            .await
+            .is_ok()
+        {
+            return Ok(Some(self));
+        }
+        match tokio::fs::remove_file(path).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::File::open(parent).await?.sync_all().await?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Requires proof that the saved session received everything sent for this plan.
+    /// A missing entry proves nothing: Claude Code may have stopped before writing it.
+    pub(super) async fn require_delivered(
+        path: &Path,
+        directory: &Path,
+        plan: &Value,
+    ) -> Result<Self> {
+        let uncertain =
+            || Error::conflict(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE);
+        let bytes = tokio::fs::read(path).await.map_err(|_| uncertain())?;
+        let saved = serde_json::from_slice::<Self>(&bytes).map_err(|_| uncertain())?;
+        let same_input = plan["execution"]["messageId"] == saved.message_id
+            && plan["sessionId"] == saved.session_id
+            && uuid::Uuid::parse_str(&saved.session_id).is_ok()
+            && uuid::Uuid::parse_str(&saved.wire_id).is_ok();
+        if !same_input || !saved.in_transcript(directory).await.unwrap_or(false) {
+            return Err(uncertain());
+        }
+        Ok(saved)
+    }
+
+    /// Claude Code keeps one JSONL transcript per session, in a directory named after
+    /// the working directory. Its entries carry the UUID each input was submitted with.
+    async fn in_transcript(&self, directory: &Path) -> Result<bool> {
+        let mut unproven = self
+            .steering
+            .iter()
+            .chain([&self.wire_id])
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        let mut projects = tokio::fs::read_dir(directory.join("projects")).await?;
+        let name = format!("{}.jsonl", self.session_id);
+
+        while let Some(project) = projects.next_entry().await? {
+            let Ok(file) = tokio::fs::File::open(project.path().join(&name)).await else {
+                continue;
+            };
+            let mut reader = BufReader::with_capacity(256 * 1024, file);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let mut bounded = (&mut reader).take(MAX_LINE as u64);
+                if bounded.read_until(b'\n', &mut line).await? == 0 {
+                    break;
+                }
+                // Transcripts can be large. Decode only the entries naming these inputs.
+                if unproven
+                    .iter()
+                    .any(|id| memchr::memmem::find(&line, id.as_bytes()).is_some())
+                    && let Some(id) = self.received(&line)
+                {
+                    unproven.remove(id.as_str());
+                    if unproven.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The submitted UUID of an input entry. Other entries can name the same UUID,
+    /// such as the reply's parent. Input taken during a turn is saved as an attachment.
+    fn received(&self, line: &[u8]) -> Option<String> {
+        let entry = serde_json::from_slice::<Value>(line).ok()?;
+        if entry["sessionId"] != self.session_id || entry["isSidechain"] == true {
+            return None;
+        }
+        let id = match entry["type"].as_str()? {
+            "user" => &entry["uuid"],
+            "attachment" if entry["attachment"]["type"] == "queued_command" => {
+                &entry["attachment"]["source_uuid"]
+            }
+            _ => return None,
+        };
+        id.as_str().map(str::to_owned)
+    }
+}
+
 /// The subscription usage limit Claude Code reports in a `rate_limit_event`.
 #[derive(Debug, PartialEq)]
 pub(super) struct UsageLimit {
