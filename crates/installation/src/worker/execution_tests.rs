@@ -2250,6 +2250,77 @@ async fn native_mode_recovery_retries_pre_session_interruptions_but_not_revocati
 }
 
 #[tokio::test]
+async fn a_live_reconciliation_refusal_stays_uncertain_without_recoveries_left() {
+    for reconciling in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::config::Config {
+            codex_bin: "codex".into(),
+            claude_bin: "claude".into(),
+            opencode_bin: "opencode".into(),
+            ..crate::config::Config::for_test(root.path())
+        })
+        .await
+        .unwrap();
+        let id = crate::config::id();
+        let record = json!({
+            "id": id, "taskId": crate::config::id(), "status": "running", "createdAt": now(),
+        });
+        service
+            .store
+            .transaction(move |db| db.add_run_fixture(&record).map(|_| ()))
+            .await
+            .unwrap();
+        let attempt = crate::config::id();
+        let history = reconciling.then(|| {
+            json!({
+                "messageId": "input", "sessionId": "session",
+                "provider": "claude", "requireSaved": true,
+            })
+        });
+        let mut saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "nodeId": crate::config::id(), "runnerId": attempt, "remainingMs": null,
+            "controllerRecoveries": MAX_CONTROLLER_RECOVERIES,
+            "launched": true, "launchedTurn": "input", "launchedTurnBefore": "input",
+            "nativeResume": { "state": "dispatched", "deadline": now() + 60_000 },
+            "nativeRecoveryTurn": "turn", "nativeHistory": history,
+        }))
+        .unwrap();
+        let refusal = "The native continuation stopped before sending input to the agent.";
+        assert!(saved.record_native_recovery_refusal(
+            &crate::background_jobs::protocol::NativeRecoveryRefusal {
+                attempt_id: attempt,
+                turn_id: "turn".into(),
+                message: refusal.into(),
+                capacity: false,
+            }
+        ));
+        saved.store(&service.store, &id).await.unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        record_failure(
+            &service,
+            &checkpoint,
+            &CancellationToken::new(),
+            &Error::unavailable(refusal),
+            &[],
+        )
+        .await
+        .unwrap();
+        let expected = if reconciling {
+            crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+        } else {
+            refusal
+        };
+        let saved = checkpoint.snapshot().await;
+        let settled = saved.settled().unwrap();
+        assert_eq!(settled.status, RunStatus::Failed);
+        assert_eq!(settled.error.as_deref(), Some(expected));
+        assert_eq!(saved.native_replay_refused(), reconciling);
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
 async fn completed_turns_never_request_remote_publication() {
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {

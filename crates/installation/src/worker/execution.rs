@@ -690,6 +690,8 @@ async fn record_failure_for_revision(
                 "Recovering after worker restart."
             } else if native_uncertain {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+            } else if status == RunStatus::Failed && saved.start_rejected == Some(true) {
+                saved.native_start_failure(&summary)
             } else {
                 &summary
             };
