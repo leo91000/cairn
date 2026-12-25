@@ -168,7 +168,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
 
 <template>
   <article class="rule-detail @container grid grid-cols-1 content-start gap-5" :aria-label="rule.definition.name">
-    <div class="pointer-events-none sticky z-20 flex min-h-9 items-center justify-end gap-2 phone:min-h-11" :class="sheet ? 'top-0' : 'top-3.5 mt-3.5 -mr-5 mb-3 tablet:-mr-2'">
+    <div class="pointer-events-none z-20 flex min-h-9 items-center justify-end gap-2 phone:min-h-11" :class="sheet ? { 'sticky top-0': !state.toast && !state.connectionLost } : 'sticky top-3.5 mt-3.5 -mr-5 mb-3 tablet:-mr-2'">
       <button
         v-if="rule.allowed.edit"
         type="button"

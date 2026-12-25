@@ -58,6 +58,11 @@ describe('rule calendar', () => {
     }])
   })
 
+  it('counts the runs that are in the state it shows', () => {
+    const { days } = calendarWeek(monday, [run('queue', at(21, 10), 'failed'), run('queue', at(21, 10, 15)), run('queue', at(21, 10, 30))], [])
+    expect(days[0]!.entries).toMatchObject([{ count: 3, state: 'failed', stateCount: 1 }])
+  })
+
   it('keeps what ran apart from what is planned in the same hour', () => {
     const { days } = calendarWeek(monday, [run('queue', at(21, 10))], [{ ruleId: 'queue', at: at(21, 10, 45) }])
     expect(days[0]!.entries.map(entry => entry.state)).toEqual(['done', 'next'])

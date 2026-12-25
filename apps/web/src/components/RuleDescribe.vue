@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
   inject,
-  onBeforeUnmount,
   ref,
   watch,
 } from 'vue'
@@ -23,23 +22,22 @@ const props = defineProps<{
 }>()
 const actions = inject(workspaceActionsKey, undefined)
 const words = ref(unsentWords.get(props.place) ?? '')
-let given = ''
 watch(words, value => unsentWords.set(props.place, value), { flush: 'sync' })
 watch(() => props.place, place => words.value = unsentWords.get(place) ?? '', { flush: 'sync' })
-onBeforeUnmount(() => {
-  // The conversation holds them now.
-  if (given && given === words.value)
-    unsentWords.delete(props.place)
-})
 const field = ref<HTMLInputElement>()
 const agent = () => state.agents.find(entry => entry.id === MAIN_AGENT_ID)
 
-function submit() {
+async function submit() {
   const text = words.value.trim()
   if (!text)
     return
-  given = words.value
-  actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID })
+
+  const { place } = props
+  const given = words.value
+  const opened = await actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID })
+  // The conversation holds them now, and this field may be gone.
+  if (opened && unsentWords.get(place) === given)
+    unsentWords.delete(place)
 }
 </script>
 

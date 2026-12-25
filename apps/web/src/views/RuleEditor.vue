@@ -144,7 +144,7 @@ function setLimit(name: LimitName, event: Event) {
 
 function setDescription(event: Event) {
   if (fields.value)
-    fields.value.options = withOptions(fields.value.options, { description: (event.target as HTMLInputElement).value })
+    fields.value.options = withOptions(fields.value.options, { description: (event.target as HTMLTextAreaElement).value })
 }
 
 function legacyBuilder() {
@@ -525,7 +525,12 @@ onBeforeUnmount(() => {
             Runs with
           </h2>
           <label>Name <input v-model="fields.name" class="w-full" maxlength="100"></label>
-          <label v-if="description != null">Description <input :value="description" class="w-full" @input="setDescription"></label>
+          <label v-if="description != null">Description <textarea
+            :value="description"
+            rows="2"
+            class="w-full"
+            @input="setDescription"
+          /></label>
           <label>When
             <select v-model="triggerChoice" class="w-full">
               <option disabled value="">{{ trigger ? 'An event that is no longer available' : 'Choose what starts the rule' }}</option>

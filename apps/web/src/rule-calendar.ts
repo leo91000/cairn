@@ -11,6 +11,8 @@ export interface CalendarEntry {
   at: number
   count: number
   state: RunState
+  /** How many of its runs are in that state. */
+  stateCount: number
 }
 
 export interface PlacedEntry extends CalendarEntry {
@@ -57,12 +59,14 @@ export function runState(status: HookRuleRun['status']): RunState {
 const severity: RunState[] = ['failed', 'working', 'next', 'stopped', 'done']
 
 function gather(key: string, moments: Array<{ ruleId: string, at: number, state: RunState }>): CalendarEntry {
+  const state = severity.find(entry => moments.some(moment => moment.state === entry))!
   return {
     key,
     ruleId: moments[0]!.ruleId,
     at: moments[0]!.at,
     count: moments.length,
-    state: severity.find(state => moments.some(moment => moment.state === state))!,
+    state,
+    stateCount: moments.filter(moment => moment.state === state).length,
   }
 }
 

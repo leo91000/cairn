@@ -54,7 +54,7 @@ export function conditionWords(condition: RuleCondition, nested = false): string
   switch (condition.type) {
     case 'all':
     case 'any': {
-      const joined = condition.conditions.map(entry => conditionWords(entry, condition.conditions.length > 1)).join(condition.type === 'all' ? ' and ' : ' or ')
+      const joined = condition.conditions.map(entry => conditionWords(entry, nested || condition.conditions.length > 1)).join(condition.type === 'all' ? ' and ' : ' or ')
       return nested && condition.conditions.length > 1 ? `(${joined})` : joined
     }
 
@@ -179,7 +179,7 @@ function treeSteps(nodes: RuleNode[], names: Names, depth: number, branch?: Flow
     }
 
     const step = actionStep(node.action, names)
-    return [{ ...own, ...step, ...(node.label ? { title: node.label, detail: step.detail ?? step.title } : {}) }]
+    return [{ ...own, ...step, ...(node.label ? { title: node.label, detail: [step.title, step.detail].filter(Boolean).join(' · ') } : {}) }]
   })
 }
 

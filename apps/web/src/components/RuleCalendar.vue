@@ -209,7 +209,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
                 <AgentAvatar :name="agentName(byId.get(entry.ruleId)!.executionAgentId)" :identity="byId.get(entry.ruleId)!.executionAgentId" :size="18" />
                 <span class="min-w-0 flex-1 truncate">{{ byId.get(entry.ruleId)!.name }}</span>
                 <span class="shrink-0 text-2xs text-muted">×{{ entry.count }}</span>
-                <RuleRunMark :state="entry.state" />
+                <RuleRunMark :state="entry.state" :among="entry" />
               </RouterLink>
             </li>
           </ul>
@@ -258,7 +258,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
                   <span class="min-w-0 flex-1 truncate">{{ byId.get(entry.ruleId)!.name }}</span>
                   <time :datetime="new Date(entry.at).toISOString()" :class="entry.shifted ? 'shrink-0 text-2xs text-muted tabular-nums' : 'sr-only'">{{ time.format(entry.at) }}</time>
                   <span v-if="entry.count > 1" class="shrink-0 text-2xs text-muted">×{{ entry.count }}</span>
-                  <RuleRunMark :state="entry.state" />
+                  <RuleRunMark :state="entry.state" :among="entry" />
                 </RouterLink>
               </li>
             </ul>

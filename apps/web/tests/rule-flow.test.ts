@@ -82,6 +82,9 @@ describe('what a rule does, in words', () => {
     expect(say(either)).toBe('a == 1 || b == 2')
     expect(say({ type: 'all', conditions: [either] })).toBe('a == 1 || b == 2')
     expect(say({ type: 'all', conditions: [either, draft] })).toBe('(a == 1 || b == 2) and payload.draft == false')
+    expect(say({ type: 'all', conditions: [draft, { type: 'any', conditions: [either] }] })).toBe('payload.draft == false and (a == 1 || b == 2)')
+    expect(say({ type: 'all', conditions: [draft, { type: 'all', conditions: [{ type: 'any', conditions: [draft, either] }] }] }))
+      .toBe('payload.draft == false and (payload.draft == false or (a == 1 || b == 2))')
     expect(say({ type: 'not', condition: either })).toBe('Not (a == 1 || b == 2)')
   })
 
@@ -118,7 +121,7 @@ describe('what a rule does, in words', () => {
           value: { type: 'formula', expression: 'payload.author' },
         },
       }],
-    }), names)).toMatchObject([{ title: 'Remember the sender', detail: 'payload.author' }])
+    }), names)).toMatchObject([{ title: 'Remember the sender', detail: 'sender · payload.author' }])
   })
 
   it('reads what JavaScript may do from the calls it names, and says its conditions are in the code', () => {

@@ -565,3 +565,33 @@ test('the settings fields save with the code and Discard returns to the saved ve
     limits: { triggeringsPerHour: 7 },
   })
 })
+
+test('a request the reader takes back stays until a conversation receives it', async ({ page, workspace }) => {
+  const { definition } = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', {
+    definition: {
+      ...definition,
+      name: 'Kept request',
+      description: 'First line.\nSecond line.',
+      code: 'await cairn.storeValue("a", 1)',
+      handler: { tools: [] },
+      steps: [],
+    },
+    enabled: true,
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  await signIn(page)
+  const description = page.getByLabel('Description', { exact: true })
+  await expect(description).toHaveValue('First line.\nSecond line.')
+  await description.fill('First line.\nSecond line. Third.')
+
+  const ask = page.getByRole('textbox', { name: 'Ask for a change to this rule', exact: true })
+  await ask.fill('Only on weekdays')
+  await ask.press('Enter')
+  await page.getByRole('dialog', { name: 'Discard your unsaved changes?' }).getByRole('button', { name: 'Keep editing', exact: true }).click()
+  await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
+  await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.description).toBe('First line.\nSecond line. Third.')
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(ask).toHaveValue('Only on weekdays')
+})

@@ -189,7 +189,7 @@ provide(workspaceActionsKey, {
     connectionOpen.value = true
   },
   followNewConversation,
-  startConversationWith: (text, opener, query) => void openNewConversation(text, true, opener, query),
+  startConversationWith: (text, opener, query) => openNewConversation(text, true, opener, query),
   followWorkspacePage,
   followSettings,
   openPhoneFilConversation,
@@ -467,13 +467,16 @@ async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLEle
 
 async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null, query?: LocationQueryRaw) {
   try {
-    if (await handOffNavigation(() => newConversation(text, keyboard, query), keyboard, opener) && keyboard && route.path === '/chats')
+    const opened = await handOffNavigation(() => newConversation(text, keyboard, query), keyboard, opener)
+    if (opened && keyboard && route.path === '/chats')
       focusDestination(route.path)
+    return opened
   }
   catch (error) {
     notify(error instanceof Error ? error.message : 'Unable to open the conversation. Please try again.')
     if (keyboard)
       restoreUnclaimedFocus(document, opener)
+    return false
   }
 }
 
