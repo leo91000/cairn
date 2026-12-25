@@ -1769,6 +1769,8 @@ impl Execution<'_> {
         // Only consecutive refusals count: an iteration that does not ask the
         // environment ends the period.
         let mut activity_refused_since: Option<std::time::Instant> = None;
+        // Until the environment answers again.
+        let mut activity_refusal_logged = false;
         let mut docker_unanswered = false;
         let result = async {
             if let Some(account) = self.account.take() {
@@ -2005,6 +2007,7 @@ impl Execution<'_> {
                         disk,
                         ..
                     }) => {
+                        activity_refusal_logged = false;
                         if let Some(disk) = disk {
                             let pending = disk.pending;
                             super::held::record_disk_activity(
@@ -2037,7 +2040,8 @@ impl Execution<'_> {
                         // The environment refuses only while no job runs, when it
                         // cannot list its containers. A slow Docker daemon must not
                         // end a finished turn as failed.
-                        if refused_since.is_none() {
+                        if !activity_refusal_logged {
+                            activity_refusal_logged = true;
                             tracing::warn!(
                                 run_id = self.id,
                                 attempt = held.attempt,

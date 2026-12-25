@@ -1478,6 +1478,19 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
 }
 
 #[tokio::test]
+async fn an_unanswered_container_check_ends_an_idle_rest_at_once() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
 async fn a_job_without_a_recorded_outcome_keeps_the_hold_through_failed_checks() {
     let fixture = fixture(Provider::Claude, WINDOW).await;
     fixture.controller.containers.store(true, Ordering::SeqCst);
