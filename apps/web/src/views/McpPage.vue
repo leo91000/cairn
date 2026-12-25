@@ -5,6 +5,7 @@ import type { AgentAccess, ConnectionHealth, ToolEffect } from '../mcp-tools'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -90,7 +91,12 @@ import {
   toolEffect,
   toolEnabled,
 } from '../mcp-tools'
-import { useEditorSectionReturn } from '../navigation-focus'
+import {
+  focusIsUnclaimed,
+  focusPageHeading,
+  keepFocusOn,
+  useEditorSectionReturn,
+} from '../navigation-focus'
 import { useStickySaveBar } from '../sticky-save-bar'
 import { iconButton } from '../ui'
 
@@ -138,6 +144,7 @@ function rememberMutation(item: McpView) {
 watch(() => state.mcps.find(item => item.id === id.value), observeConnection, { immediate: true, flush: 'sync' })
 const loaded = ref(false)
 const loadError = ref('')
+const agentsError = ref('')
 const error = ref('')
 const busy = ref('')
 const draft = ref<Draft>(blank())
@@ -483,10 +490,19 @@ function payload(): McpReplacementInput {
   }
 }
 
+/** An action disables its control, or takes it away: the keyboard stays there, then goes to the title. */
+async function release(held: Element | null) {
+  busy.value = ''
+  await nextTick()
+  if (held !== document.body)
+    keepFocusOn(held, editorHeading.value)
+}
+
 async function save() {
   const saved = base.value
   if (!saved || !dirty.value)
     return
+  const held = document.activeElement
   busy.value = 'save'
   error.value = ''
   // Saving resets the state to « not tested »: check again a remote connection that worked.
@@ -515,7 +531,7 @@ async function save() {
     }
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -523,6 +539,7 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
   const saved = connection.value
   if (!saved || ((kind === 'test' || kind === 'connect') && dirty.value))
     return
+  const held = document.activeElement
   busy.value = kind
   error.value = ''
   try {
@@ -543,7 +560,7 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
     error.value = (e as Error).message
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -556,6 +573,7 @@ async function confirmRemoval() {
   const saved = connection.value
   if (!saved || !removing.value)
     return
+  const held = document.activeElement
   busy.value = 'remove'
   removalError.value = ''
   const sameScope = captureMcpScope()
@@ -571,6 +589,9 @@ async function confirmRemoval() {
       if (stillOnPage()) {
         leaving.value = true
         await router.replace('/mcps')
+        await nextTick()
+        if (focusIsUnclaimed(document))
+          focusPageHeading(document.querySelector('main') ?? undefined)
       }
 
       await refresh().catch(() => {})
@@ -608,7 +629,7 @@ async function confirmRemoval() {
     removalError.value = (e as Error).message
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -652,7 +673,11 @@ function beforeUnload(event: BeforeUnloadEvent) {
 }
 
 watch([id, () => section.value === 'agents'], () => {
-  void refreshAgentList().catch(e => error.value = (e as Error).message)
+  void refreshAgentList().then(() => {
+    agentsError.value = ''
+  }, (e) => {
+    agentsError.value = (e as Error).message
+  })
 }, { immediate: true })
 
 async function loadConnection() {
@@ -786,8 +811,8 @@ const accountState = computed(() => {
       </div>
     </header>
 
-    <UiAlert v-if="error" class="mb-4">
-      {{ error }}
+    <UiAlert v-if="error || agentsError" class="mb-4">
+      {{ error || `The agents could not be read. ${agentsError}` }}
     </UiAlert>
 
     <UiAlert v-if="loadError && !connection" class="mb-4">

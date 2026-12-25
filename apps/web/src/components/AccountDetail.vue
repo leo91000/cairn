@@ -243,10 +243,10 @@ const note = computed(() => {
         </label>
         <div class="flex items-center justify-between gap-4 text-sm">
           <span>Parallel runs<small class="block text-2xs text-muted">Lowering it lets current runs finish</small></span>
-          <span class="inline-flex h-9 items-center rounded-full border border-line">
+          <span class="inline-flex h-9 items-center rounded-full border border-line phone:h-11.5">
             <button
               type="button"
-              class="grid size-9 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
+              class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="Fewer parallel runs"
               :disabled="busy || account.maxConcurrentRuns <= 1"
               @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns - 1 })"
@@ -256,7 +256,7 @@ const note = computed(() => {
             <b class="min-w-7 text-center font-heading tabular-nums" aria-live="polite">{{ account.maxConcurrentRuns }}</b>
             <button
               type="button"
-              class="grid size-9 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
+              class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="More parallel runs"
               :disabled="busy"
               @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns + 1 })"

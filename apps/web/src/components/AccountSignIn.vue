@@ -194,8 +194,13 @@ async function submit() {
 async function close() {
   // Leaving before the account is verified cancels the sign-in; an account that never
   // connected is removed.
-  if (flow.value)
+  if (flow.value) {
     await props.accounts.cancel()
+    // The sign-in still waits: its window stays, with the reason.
+    if (props.accounts.error.value)
+      return
+  }
+
   emit('close')
 }
 </script>
@@ -409,7 +414,7 @@ async function close() {
                     <code aria-label="Verification code" class="min-w-0 select-all font-mono text-2xl font-bold tracking-widest break-all phone:text-xl">{{ flow.code }}</code>
                     <button
                       type="button"
-                      class="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
+                      class="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink phone:size-11"
                       :aria-label="copied ? 'Code copied' : 'Copy verification code'"
                       @click="copyCode"
                     >

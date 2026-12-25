@@ -12,6 +12,7 @@ import {
   Trash2,
   TriangleAlert,
 } from '../icons'
+import { keepFocusOn } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import { capabilityLabels } from '../plugins'
 import Icon from './Icon.vue'
@@ -40,6 +41,7 @@ const error = ref('')
 const removing = ref(false)
 
 async function act(operation: 'approve' | 'activate') {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -57,6 +59,8 @@ async function act(operation: 'approve' | 'activate') {
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 
@@ -69,6 +73,7 @@ async function askConfirmation() {
 }
 
 async function uninstall() {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -79,10 +84,11 @@ async function uninstall() {
   }
   catch (e) {
     error.value = (e as Error).message
-    removing.value = false
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 </script>

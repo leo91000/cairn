@@ -60,7 +60,7 @@ import {
   X,
   Zap,
 } from '../icons'
-import { focusIsUnclaimed, focusPageHeading } from '../navigation-focus'
+import { keepFocusOn, restoreUnclaimedFocus } from '../navigation-focus'
 import {
   pluginFieldAnswer,
   pluginFormSecrets,
@@ -106,6 +106,10 @@ const catalog = ref<Catalog>({ packages: [], capabilities: [], connections: [] }
 const loaded = ref(false)
 const busy = ref(false)
 const error = ref('')
+const loadError = ref('')
+const root = ref<HTMLElement>()
+let started = 0
+let disposed = false
 const reviewing = ref(false)
 const editing = ref<PluginConnection | null>()
 const removing = ref<PluginConnection>()
@@ -127,14 +131,6 @@ const named = ref(false)
 let timer: ReturnType<typeof setInterval> | undefined
 let typing: ReturnType<typeof setTimeout> | undefined
 let asked = 0
-
-/** The invitation to review leaves the page with the approval: the keyboard goes back to its title. */
-async function reviewed() {
-  await load().catch(() => {})
-  await nextTick()
-  if (focusIsUnclaimed(document))
-    focusPageHeading(document.querySelector('main') ?? undefined)
-}
 
 const entry = computed<PluginEntry | undefined>(() => catalog.value.packages.find(item => item.id === id.value))
 const manifest = computed(() => entry.value?.manifest)
@@ -212,19 +208,29 @@ watch(signInBasis, () => {
 
 const share = shareSpaceRead('plugins')
 
+/** Reads the plugin again; a failure has its own message until a read succeeds. */
 async function load() {
+  const request = ++started
   try {
-    catalog.value = await listPluginPackages(api, {})
+    const value = await listPluginPackages(api, {})
+    if (request !== started)
+      return
+    catalog.value = value
     loaded.value = true
-    share(catalog.value)
+    loadError.value = ''
+    share(value)
   }
   catch (e) {
+    if (request !== started)
+      return
+    loadError.value = (e as Error).message
     share(undefined)
-    throw e
   }
 }
 
-async function action(operation: () => Promise<void>) {
+/** Its control was disabled meanwhile, or left with what it changed: the keyboard stays there, then goes to the nearest title. */
+async function action(operation: () => Promise<void>, connection?: string) {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -235,7 +241,36 @@ async function action(operation: () => Promise<void>) {
   }
   finally {
     busy.value = false
+    await nextTick()
+    if (held !== document.body)
+      keepFocusOn(held, title(connection))
   }
+}
+
+function title(connection?: string) {
+  const shown = connection && root.value?.querySelector<HTMLElement>(`[data-connection="${CSS.escape(connection)}"] h2`)
+  return shown
+    || root.value?.querySelector<HTMLElement>('h1')
+    || root.value?.querySelector<HTMLElement>('nav a')
+}
+
+/** The invitation to review leaves the page with the approval. */
+async function reviewed() {
+  await load()
+  await nextTick()
+  restoreUnclaimedFocus(document, title())
+}
+
+function askRemoval(connection: PluginConnection) {
+  error.value = ''
+  removing.value = connection
+}
+
+function cancelRemoval() {
+  if (busy.value)
+    return
+  error.value = ''
+  removing.value = undefined
 }
 
 function agentNames(connection: PluginConnection) {
@@ -501,7 +536,7 @@ async function setEnabled(connection: PluginConnection, enabled: boolean) {
       data: { enabled },
     }, 'enabled')
     await load()
-  })
+  }, connection.id)
 }
 
 async function personAction(connection: PluginConnection, userId: string, operation: 'approve' | 'deny' | 'remove') {
@@ -514,7 +549,7 @@ async function personAction(connection: PluginConnection, userId: string, operat
       operation,
     }, 'people')
     await load()
-  })
+  }, connection.id)
 }
 
 async function test(connection: PluginConnection) {
@@ -522,7 +557,7 @@ async function test(connection: PluginConnection) {
     const result = await pluginCommand({ kind: 'test', pluginId: id.value, instanceId: connection.id }, 'tested')
     analytics.track('plugin_instance_tested', { plugin_id: id.value, ok: true })
     notify(`${connection.name}: ${result.message || 'it works'}`)
-  })
+  }, connection.id)
 }
 
 async function disconnect(connection: PluginConnection) {
@@ -530,7 +565,7 @@ async function disconnect(connection: PluginConnection) {
     const result = await pluginCommand({ kind: 'disconnect', pluginId: id.value, instanceId: connection.id }, 'disconnected')
     await load()
     notify(`${connection.name}: ${result.message}`)
-  })
+  }, connection.id)
 }
 
 async function remove() {
@@ -566,13 +601,17 @@ function closeEditor() {
 }
 
 onMounted(async () => {
-  await action(load)
+  await load()
+  if (disposed)
+    return
   timer = setInterval(() => {
     if (!busy.value && editing.value === undefined)
-      void load().catch(() => {})
+      void load()
   }, 5000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  started++
   clearInterval(timer)
   clearTimeout(typing)
   void signIn.cancel()
@@ -582,18 +621,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-310">
+  <div ref="root" class="mx-auto w-full max-w-310">
     <nav class="flex items-center gap-1.5 text-xs font-medium text-muted" aria-label="Breadcrumb">
       <RouterLink to="/plugins" class="hover:text-ink">
         Plugins
       </RouterLink><Icon :name="ChevronRight" :size="12" /><span class="text-ink">{{ manifest?.name ?? id }}</span>
     </nav>
-    <UiAlert v-if="error && editing === undefined" class="mt-5">
+    <UiAlert v-if="error && editing === undefined && !removing" class="mt-5">
       {{ error }}
     </UiAlert>
-    <p v-if="loaded && !entry" class="mt-6 text-sm text-muted">
+    <UiAlert v-if="loadError" class="mt-5">
+      The plugin could not be read. {{ loadError }}
+    </UiAlert>
+    <h1 v-if="loaded && !entry" tabindex="-1" class="mt-6 font-sans text-sm! font-normal! text-muted outline-none">
       This plugin isn’t installed.
-    </p>
+    </h1>
     <div v-else-if="entry && !manifest" class="mt-6 flex items-center gap-3 rounded-2xl bg-danger-surface px-4 py-3 text-xs text-danger" role="status">
       <Icon :name="TriangleAlert" :size="17" />
       <span class="min-w-0 flex-1">No version of this plugin can be used. Review it to see why.</span>
@@ -606,7 +648,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center gap-4">
           <PluginMark :plugin="entry.id" :brand="manifest.brand" :size="56" />
           <div>
-            <h1 class="font-heading text-[26px]! font-extrabold leading-none! tracking-[-0.03em]!">
+            <h1 tabindex="-1" class="outline-none font-heading text-[26px]! font-extrabold leading-none! tracking-[-0.03em]!">
               {{ manifest.name }}
             </h1>
             <p class="mt-2 flex flex-wrap items-center gap-2 text-2xs text-muted">
@@ -673,11 +715,12 @@ onBeforeUnmount(() => {
           <article
             v-for="connection in connections"
             :key="connection.id"
+            :data-connection="connection.id"
             class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5"
             :aria-label="connection.name"
           >
             <header class="flex items-center justify-between gap-3">
-              <h2 class="truncate text-[15px]! font-bold">
+              <h2 tabindex="-1" class="truncate text-[15px]! font-bold outline-none">
                 {{ connection.name }}
               </h2>
               <span class="inline-flex h-5.5 items-center gap-1.5 rounded-full px-2.25 text-2xs font-semibold" :class="tones[connectionState(connection).tone]" role="status">
@@ -846,7 +889,7 @@ onBeforeUnmount(() => {
                   size="small"
                   variant="danger-outline"
                   :aria-label="`Delete ${connection.name}`"
-                  @click="removing = connection"
+                  @click="askRemoval(connection)"
                 >
                   <Icon :name="Trash2" :size="13" />Delete
                 </UiButton>
@@ -1291,14 +1334,17 @@ onBeforeUnmount(() => {
         </div>
       </form>
     </Modal>
-    <Modal v-if="removing" :title="`Delete ${removing.name}?`" @close="removing = undefined">
-      <div class="px-6.5 py-6 phone:p-5">
+    <Modal v-if="removing" :title="`Delete ${removing.name}?`" @close="cancelRemoval">
+      <div class="grid gap-4 px-6.5 py-6 phone:p-5">
+        <UiAlert v-if="error">
+          {{ error }}
+        </UiAlert>
         <p class="text-sm text-muted">
           It stops, and its secrets, stored values and timers are deleted. Agents lose access immediately. Conversations stay in Cairn.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5">
-        <UiButton :disabled="busy" @click="removing = undefined">
+        <UiButton :disabled="busy" @click="cancelRemoval">
           Cancel
         </UiButton>
         <UiButton variant="danger" :disabled="busy" @click="remove">

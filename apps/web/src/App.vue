@@ -1090,7 +1090,7 @@ function submitSnooze() {
             v-for="item in integrations"
             :key="item.to"
             :to="item.to"
-            class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors focus-visible:-outline-offset-3"
+            class="press inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] phone:min-h-11 font-semibold transition-colors focus-visible:-outline-offset-3"
             :class="item === integrationSection ? 'bg-ink text-canvas focus-visible:outline-filled-tab-focus' : 'text-muted hover:bg-hover hover:text-ink'"
             :aria-current="item === integrationSection ? 'page' : undefined"
           >

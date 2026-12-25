@@ -39,7 +39,7 @@ const urgent = computed(() => {
 const working = computed(() => shell && latest(shell.fil.value.live.filter(item => item.kind === 'running')))
 const unread = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind === 'unread')))
 // Queued or suspended: nothing runs yet, and its state says why.
-const held = computed(() => urgent.value ?? (unread.value ? undefined : shell && latest(shell.fil.value.live)))
+const held = computed(() => urgent.value ?? (shell && latest(shell.fil.value.live)))
 const last = computed(() => {
   const fil = shell?.fil.value
   return unread.value ?? (fil && latest([...fil.waiting, ...fil.recent]))

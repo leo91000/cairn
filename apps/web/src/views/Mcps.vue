@@ -198,7 +198,7 @@ function openFixSettings(item: McpView) {
   <ResourceListStatus v-if="listStatus.mcps.phase !== 'error'" kind="agents" errors-only />
   <template v-if="state.mcps.length">
     <div class="mb-4 flex flex-wrap items-center gap-2.5">
-      <label class="search-field flex h-9 w-75 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
+      <label class="search-field flex h-9 w-75 phone:h-11 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
         <Icon :name="Search" :size="15" /><input
           v-model="query"
           class="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none"

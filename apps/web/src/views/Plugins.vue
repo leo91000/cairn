@@ -227,6 +227,7 @@ async function install() {
           :to="item.to"
           :data-plugin="item.entry.id"
           :aria-label="`${item.entry.manifest?.name ?? item.entry.id} · ${item.action}`"
+          :aria-describedby="`plugin-${item.entry.id}-about plugin-${item.entry.id}-status`"
           class="lift flex flex-col gap-4 rounded-[20px] border border-line bg-surface p-5 text-left text-ink"
           @click="item.to ? undefined : reviewing = item.entry"
         >
@@ -238,7 +239,7 @@ async function install() {
                 <span v-if="item.entry.builtin" class="rounded-full bg-soft px-2 py-0.5 text-2xs font-semibold text-accent">Built-in</span>
                 <span v-else class="rounded-full bg-hover px-2 py-0.5 text-2xs font-semibold text-muted">Installed</span>
               </span>
-              <span class="mt-1 block text-[13px] leading-normal text-muted">{{ item.entry.manifest?.description || 'No description.' }}</span>
+              <span :id="`plugin-${item.entry.id}-about`" class="mt-1 block text-[13px] leading-normal text-muted">{{ item.entry.manifest?.description || 'No description.' }}</span>
             </span>
           </span>
           <span class="flex flex-wrap gap-1.5">
@@ -247,7 +248,7 @@ async function install() {
             </span>
           </span>
           <span class="mt-auto flex items-center justify-between gap-3 border-t border-line pt-4">
-            <span class="flex min-w-0 flex-wrap items-center gap-2.5">
+            <span :id="`plugin-${item.entry.id}-status`" class="flex min-w-0 flex-wrap items-center gap-2.5">
               <span class="inline-flex h-5.5 items-center gap-1.5 rounded-full px-2.25 text-2xs font-semibold" :class="tones[item.status.tone]">
                 <span class="size-1.75 rounded-full bg-current" />{{ item.status.label }}
               </span>

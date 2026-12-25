@@ -122,6 +122,54 @@ test('a project card puts a question before a later failure, and an unread resul
   await expect(link).toContainText('Pick a font')
 })
 
+test('a project card shows a queued conversation before an unread result', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  const start = async (text: string) => {
+    const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
+    return chat
+  }
+
+  await workspace.api('/api/chats')
+  const waiting = await start('Rebuild the settings page')
+  const result = await start('Name the colours')
+  for (const chat of [waiting, result])
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
+  // The first one waits for its machine; the other one ended and is unread.
+  const listed = await workspace.api('/api/chats')
+  const chats = listed.map((chat: { id: string }) => chat.id === waiting.id
+    ? {
+        ...chat,
+        status: 'queued',
+        unread: false,
+        finishedAt: null,
+      }
+    : chat)
+  expect(chats.find((chat: { id: string }) => chat.id === result.id).unread).toBe(true)
+  const batch = {
+    events: [],
+    state: {
+      execution: null,
+      chat: null,
+      chats,
+      artifacts: [],
+    },
+    reset: true,
+    more: false,
+  }
+  await page.route('**/api/chats/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify(batch)}\n\n`,
+  }))
+
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
+  await expect(card.getByRole('link').first()).toContainText('Rebuild the settings page')
+  await expect(card).toContainText('Needs a free runner')
+})
+
 test('adding an account for a coding agent that has none leaves the keyboard on the page', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
   workspace.service.agent({ name: 'Reviewer', provider: 'claude' })
@@ -155,6 +203,28 @@ test('a finished sign-in gives the focus back to Add account', async ({ page }) 
   await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Add account', exact: true })).toBeFocused()
+})
+
+test('a sign-in that could not be cancelled keeps its window and says why', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let refused = true
+  await page.route(/\/api\/accounts\/sign-in$/, route => refused && route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 503, json: { error: 'The sign-in could not be stopped.' } })
+    : route.continue())
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const add = page.getByRole('dialog', { name: 'Add an account' })
+  await add.getByRole('radio', { name: /Claude Code/ }).click()
+  await add.getByRole('button', { name: 'Continue to sign-in' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
+  const cancel = dialog.getByRole('button', { name: 'Cancel sign-in', exact: true })
+  await cancel.click()
+  await expect(dialog.getByText('The sign-in could not be stopped.', { exact: true })).toBeVisible()
+
+  refused = false
+  await cancel.click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
@@ -741,4 +811,214 @@ test('an approved package keeps the keyboard on its card, and an uninstalled one
   await page.keyboard.press('Enter')
   await expect(review).toHaveCount(0)
   await expect(page.getByRole('heading', { name: /^Installed/ })).toBeFocused()
+})
+
+/** An installed package with one connection that a person asked to use, held by the test. */
+async function mockNotes(page: Page) {
+  const notes = {
+    connected: true,
+    asking: true,
+    enabled: true,
+    status: 'active' as 'active' | 'gone',
+    refusal: '',
+    down: false,
+  }
+  await page.route(/\/api\/plugins$/, async (route) => {
+    if (notes.down)
+      return route.fulfill({ status: 503, json: { error: 'The plugins are out of reach.' } })
+    const response = await route.fetch()
+    const catalog = await response.json()
+    const model = catalog.packages.find((item: { id: string }) => item.id === 'discord')
+    const manifest = {
+      ...model.manifest,
+      id: 'notes',
+      name: 'Team notes',
+      description: 'Answers from the notes of the team.',
+    }
+    const entry = {
+      ...model,
+      id: 'notes',
+      builtin: false,
+      manifest,
+      versions: model.versions.map((version: object) => ({ ...version, manifest })),
+    }
+    const connection = {
+      id: '6f3b8f0e-6f0f-4a35-9f3c-0b8d6c1f7a10',
+      pluginId: 'notes',
+      name: 'Notes',
+      enabled: notes.enabled,
+      settings: {},
+      agentIds: [],
+      userIds: [],
+      people: [],
+      accessMode: 'requests',
+      agentId: '',
+      projectId: null,
+      maxMessagesPerHour: 20,
+      status: { state: notes.enabled ? 'connected' : 'disabled' },
+      usage: { hour: 0 },
+      requests: notes.asking
+        ? [{
+            id: randomUUID(),
+            userId: '42',
+            name: 'Alex',
+            createdAt: new Date().toISOString(),
+          }]
+        : [],
+      activity: [],
+    }
+    return route.fulfill({
+      response,
+      json: {
+        ...catalog,
+        packages: notes.status === 'gone' ? catalog.packages : [...catalog.packages, entry],
+        connections: notes.connected ? [connection] : [],
+      },
+    })
+  })
+  await page.route(/\/api\/plugins\/manage$/, (route) => {
+    const command = route.request().postDataJSON()
+    if (notes.refusal)
+      return route.fulfill({ status: 409, json: { error: notes.refusal } })
+    if (command.kind === 'people') {
+      notes.asking = false
+      return route.fulfill({ json: { kind: 'people', instance: {} } })
+    }
+
+    if (command.kind === 'enabled') {
+      notes.enabled = command.data.enabled
+      return route.fulfill({ json: { kind: 'enabled', instance: {} } })
+    }
+
+    if (command.kind === 'view')
+      return route.fulfill({ json: { kind: 'view', view: [] } })
+
+    expect(command.kind).toBe('delete')
+    notes.connected = false
+    return route.fulfill({ json: { kind: 'deleted' } })
+  })
+  await page.route(/\/api\/plugins\/packages\/notes(?:\/|$)/, (route) => {
+    if (notes.refusal)
+      return route.fulfill({ status: 409, json: { error: notes.refusal } })
+    notes.status = 'gone'
+    return route.fulfill({ json: {} })
+  })
+  return notes
+}
+
+test('acting on a plugin keeps the keyboard in place, and a refusal is said where it was asked', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  await page.goto(workspacePath('/plugins/notes'))
+  await signIn(page)
+  const connection = page.getByRole('article', { name: 'Notes', exact: true })
+  await connection.getByRole('button', { name: 'Approve', exact: true }).press('Enter')
+  await expect(connection.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0)
+  await expect(connection.getByRole('heading', { name: 'Notes', exact: true })).toBeFocused()
+
+  const active = connection.getByRole('switch')
+  await active.press('Space')
+  await expect(active).not.toBeChecked()
+  await expect(active).toBeEnabled()
+  await expect(active).toBeFocused()
+
+  notes.refusal = 'A run still uses these notes.'
+  const remove = connection.getByRole('button', { name: 'Delete Notes', exact: true })
+  await remove.press('Enter')
+  const removal = page.getByRole('dialog', { name: /^Delete/ })
+  const confirm = removal.getByRole('button', { name: /^Delete/ })
+  await confirm.press('Enter')
+  const refusal = page.getByText(notes.refusal, { exact: true })
+  await expect(removal.getByText(notes.refusal, { exact: true })).toBeVisible()
+  await expect(refusal).toHaveCount(1)
+  await expect(confirm).toBeFocused()
+  await removal.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(removal).toHaveCount(0)
+  await expect(refusal).toHaveCount(0)
+
+  notes.refusal = ''
+  await remove.press('Enter')
+  await confirm.press('Enter')
+  await expect(connection).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Team notes', level: 1, exact: true })).toBeFocused()
+})
+
+test('a refused uninstall keeps its question, and a done one leaves the keyboard on the page', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  notes.connected = false
+  notes.refusal = 'A rule still uses this plugin.'
+  await page.goto(workspacePath('/plugins/notes'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Access and versions', exact: true }).press('Enter')
+  const review = page.getByRole('dialog', { name: /Team notes/ })
+  await review.getByRole('button', { name: 'Uninstall', exact: true }).press('Enter')
+  const confirm = review.getByRole('button', { name: 'Confirm uninstall', exact: true })
+  await confirm.press('Enter')
+  await expect(review.getByText(notes.refusal, { exact: true })).toBeVisible()
+  await expect(confirm).toBeFocused()
+
+  notes.refusal = ''
+  await page.keyboard.press('Enter')
+  await expect(review).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'This plugin isn’t installed.', exact: true })).toBeFocused()
+})
+
+test('a plugin that could not be read says so until it is, and its card describes it', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  const card = page.getByRole('link', { name: /^Team notes/ })
+  await expect(card).toHaveAccessibleDescription(/^Answers from the notes of the team\. .*1 request/)
+
+  notes.down = true
+  await page.goto(workspacePath('/plugins/notes'))
+  const failure = page.getByText('The plugins are out of reach.')
+  await expect(failure).toHaveCount(1)
+  notes.down = false
+  await expect(page.getByRole('heading', { name: 'Team notes', level: 1, exact: true })).toBeVisible()
+  await expect(failure).toHaveCount(0)
+})
+
+test('testing and deleting a server from its page keep the keyboard on the page', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const provider = await mcpProvider()
+  let down = true
+  await page.route(/\/api\/agents$/, route => down
+    ? route.fulfill({ status: 503, json: { error: 'The agents are out of reach.' } })
+    : route.continue())
+  try {
+    const server = await workspace.api('/api/mcps', 'POST', {
+      name: 'Tickets',
+      transport: 'http',
+      url: `${provider.origin}/mcp`,
+      auth: 'bearer',
+      token: 'fixture-access-token',
+      allowPrivateNetwork: true,
+    })
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(workspacePath(`/mcps/${server.id}`))
+    await signIn(page)
+    const failure = page.getByRole('main').getByText('The agents are out of reach.')
+    await expect(failure).toBeVisible()
+    down = false
+    await page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /agents/i }).click()
+    await expect(failure).toHaveCount(0)
+
+    const run = page.getByRole('button', { name: 'Test now', exact: true }).first()
+    await run.press('Enter')
+    await expect(page.getByRole('main')).toContainText('Connected')
+    await expect(run).toBeEnabled()
+    await expect(run).toBeFocused()
+
+    await page.getByRole('button', { name: 'Actions for Tickets', exact: true }).press('Enter')
+    await page.getByRole('menuitem', { name: 'Delete MCP', exact: true }).press('Enter')
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete MCP', exact: true }).press('Enter')
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: 'MCP servers', level: 1, exact: true })).toBeFocused()
+  }
+  finally {
+    await provider.close()
+  }
 })
