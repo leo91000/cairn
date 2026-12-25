@@ -144,6 +144,45 @@ describe('stalled instrumentation', () => {
     }
   })
 
+  it('stops watching once the run reports its final code', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      const running = instrument([], undefined, { stallMs: 1000, start: () => child })
+      child.stdout.write('INSTRUMENTATION_CODE: -1\n')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(child.kill).not.toHaveBeenCalled()
+      child.stdout.end()
+      child.emit('close')
+      expect(parseInstrumentation(await running).problems).toEqual([])
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('kills an adb client that ignores the first stop', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      child.kill = vi.fn((signal) => {
+        if (signal !== 'SIGKILL')
+          return
+        child.stdout.end()
+        child.stdout.once('close', () => child.emit('close'))
+      })
+      const running = instrument([], undefined, { stallMs: 1000, killGraceMs: 500, start: () => child })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(child.kill.mock.calls).toEqual([[]])
+      await vi.advanceTimersByTimeAsync(500)
+      expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
+      expect((await running).at(-1).text).toBe('INSTRUMENTATION_FAILED: No test output for 1s; stopped the run')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps a run alive while tests keep reporting', async () => {
     vi.useFakeTimers()
     try {

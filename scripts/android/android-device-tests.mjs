@@ -182,9 +182,13 @@ function adb(args, options = {}) {
  * long is stopped: the runner prints a status line as each test starts and
  * ends, so the silence bounds a single test. The stop is recorded as an
  * INSTRUMENTATION_FAILED line, which reports the running test as an error.
+ * Once the final INSTRUMENTATION_CODE arrives the run is complete and is no
+ * longer watched. An adb client that ignores SIGTERM is killed after
+ * `killGraceMs`.
  */
 export function instrument(args, onLine, {
   stallMs = 0,
+  killGraceMs = 10000,
   start = spawn,
   now = Date.now,
 } = {}) {
@@ -192,13 +196,15 @@ export function instrument(args, onLine, {
   const child = start(binary, ['shell', 'am', 'instrument', '-r', '-w', ...args, runner], { stdio: ['ignore', 'pipe', 'inherit'] })
   const lines = []
   let watchdog = null
+  let complete = false
   const watch = () => {
-    if (!stallMs)
-      return
     clearTimeout(watchdog)
+    if (!stallMs || complete)
+      return
     watchdog = setTimeout(() => {
       lines.push({ text: `${stalledRun} for ${Math.round(stallMs / 1000)}s; stopped the run`, time: now() })
       child.kill()
+      watchdog = setTimeout(() => child.kill('SIGKILL'), killGraceMs)
     }, stallMs)
   }
 
@@ -206,6 +212,7 @@ export function instrument(args, onLine, {
   reader.on('line', (text) => {
     const line = { text: text.replace(/\r$/, ''), time: now() }
     lines.push(line)
+    complete ||= line.text.startsWith('INSTRUMENTATION_CODE: ')
     watch()
     onLine?.(line)
   })
