@@ -1,7 +1,3 @@
-<script lang="ts">
-/** The dialogs on screen, the topmost last. */
-</script>
-
 <script setup lang="ts">
 import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
@@ -17,6 +13,7 @@ import { state } from '../api'
 import { useDrawerViewport } from '../conversation-drawers'
 import { X } from '../icons'
 import { restoreDialogOpener } from '../navigation-focus'
+import { dialogClosed, dialogOpened, dialogsAbove } from '../open-dialogs'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 
@@ -40,17 +37,9 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ close: [] }>()
 
-const opened: HTMLDialogElement[] = []
-
 const dialog = ref<HTMLDialogElement>()
 const titleId = useId()
 let previous = document.activeElement as HTMLElement | null
-
-function forget(element: HTMLDialogElement) {
-  const index = opened.indexOf(element)
-  if (index >= 0)
-    opened.splice(index, 1)
-}
 
 function show() {
   // Give the native dialog its focus target before opening it.
@@ -61,14 +50,14 @@ function show() {
   if (!dialog.value)
     return
   dialog.value.showModal()
-  opened.push(dialog.value)
+  dialogOpened(dialog.value)
   if (setAutofocus)
     target.removeAttribute('autofocus')
 }
 
 function close() {
   if (dialog.value)
-    forget(dialog.value)
+    dialogClosed(dialog.value)
   if (!dialog.value?.open)
     return
   const target = typeof props.returnFocus === 'function' ? props.returnFocus() : props.returnFocus
@@ -90,16 +79,14 @@ function stay() {
   if (!props.open || !dialog.value || dialog.value.open)
     return
   // What it asked meanwhile, such as to discard changes, stays above it.
-  const above = opened.slice(opened.indexOf(dialog.value) + 1)
-  forget(dialog.value)
+  const above = dialogsAbove(dialog.value)
   show()
   if (left instanceof HTMLElement && dialog.value.contains(left))
     left.focus()
   for (const element of above) {
     element.close()
     element.showModal()
-    forget(element)
-    opened.push(element)
+    dialogOpened(element)
   }
 }
 
