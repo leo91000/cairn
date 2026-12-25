@@ -12,7 +12,11 @@ import {
   test,
   workspacePath,
 } from './fixtures'
-import { expectNewConversationFocusHandoff, openSettings } from './navigation'
+import {
+  expectNewConversationFocusHandoff,
+  openAllAgents,
+  openSettings,
+} from './navigation'
 
 const read = (workspace: Workspace, provider = 'codex', agentId: string | null = null) => workspace.api('/api/settings/coding-agents/read', 'POST', { provider, agentId })
 test.beforeEach(async ({ page }) => {
@@ -153,7 +157,7 @@ test('new agents inherit installation preferences saved after the catalog was lo
   await picker.click()
   await expect(page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Ling 3.1 Flash Free', exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
-  await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
+  await openAllAgents(page)
   await openSettings(page, 'Installation')
   await page.getByRole('link', { name: 'OpenCode opencode.jsonc', exact: true }).click()
   await page.getByLabel('Model', { exact: true }).fill('opencode/configured-selection')
@@ -164,7 +168,7 @@ test('new agents inherit installation preferences saved after the catalog was lo
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Inherited catalog selection')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   await picker.click()
   await page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'OpenCode', exact: true }).click()
   await page.keyboard.press('Escape')
@@ -194,7 +198,7 @@ test('new agent reasoning inherits the installation without an implicit personal
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Inherited reasoning')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await expect(picker).toHaveAccessibleName(/Ultra reasoning/)
   await picker.click()

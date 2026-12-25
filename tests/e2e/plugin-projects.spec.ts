@@ -169,7 +169,7 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
     await page.goto(workspacePath('/agents'))
     for (const width of [320, 680]) {
       await page.setViewportSize({ width, height: 900 })
-      const grid = page.locator('.resource-grid')
+      const grid = page.getByRole('main').getByRole('list').filter({ has: page.locator('[data-agent-card]') })
       await expect(grid).toBeVisible()
       const tracks = await grid.evaluate(el => getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length)
       expect(tracks).toBe(1)

@@ -16,6 +16,7 @@ import {
   waitResumeView,
   waitStatus,
   waitTarget,
+  waitUntil,
   wakeTime,
 } from '../src/chat-wait'
 import { filOf } from '../src/signal'
@@ -774,4 +775,13 @@ it('uses the resumed GitHub associations for both single and grouped waits', () 
   expect(githubWaitLinks(workflow, waits[0]?.display?.details).map(link => link.label)).toEqual(['Actions #42'])
   expect(waitMembers(waits[1])[1]?.details).toEqual(['Linux'])
   expect(waitMembers(waits[1])[0]?.links?.map(link => link.label)).toEqual(['PR #7', 'Actions #42'])
+})
+
+it('gives a resume time only to a wait that ends at it', () => {
+  const moment = () => '09:00'
+  const wakeAt = 7_200_000
+  expect(waitUntil({ kind: 'waiting', wakeAt }, 0, moment)).toBe('Resumes 09:00')
+  expect(waitUntil({ kind: 'snoozed', wakeAt }, 0, moment)).toBe('Until 09:00')
+  expect(waitUntil({ kind: 'waiting', wakeAt, condition: true }, 0, moment)).toBe(waitLeft({ wakeAt, condition: true }, 0))
+  expect(waitUntil({ kind: 'waiting', wakeAt, resolved: true }, 0, moment)).toBe(waitLeft({ wakeAt, resolved: true }, 0))
 })

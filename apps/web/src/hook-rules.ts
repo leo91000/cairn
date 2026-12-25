@@ -1,6 +1,7 @@
 import type { HookRuleBlockKind } from '../../../packages/contracts/generated/typescript/HookRuleBlockKind'
 import type { HookRuleCatalog } from '../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleDefinition } from '../../../packages/contracts/generated/typescript/HookRuleDefinition'
+import type { HookRuleSummary } from '../../../packages/contracts/generated/typescript/HookRuleSummary'
 import type { HookRuleTrigger } from '../../../packages/contracts/generated/typescript/HookRuleTrigger'
 import type { HookRuleTriggeringStatus } from '../../../packages/contracts/generated/typescript/HookRuleTriggeringStatus'
 import type { RuleCatalogHook } from '../../../packages/contracts/generated/typescript/RuleCatalogHook'
@@ -29,6 +30,11 @@ export const blockLifters: Record<HookRuleBlockKind, string> = {
   budgetExhausted: 'Its creator or the owner can resume it.',
   rightsLost: 'It resumes by itself once the right returns, or when its creator edits it.',
   membershipEnded: 'It never resumes: duplicate it to use it again.',
+}
+
+/** Whether a switch says everything: a rule stopped for another reason is explained on its own page. */
+export function canToggleRule(rule: HookRuleSummary) {
+  return rule.blocks.length === 0 ? rule.allowed.disable : rule.blocks.length === 1 && rule.blocks[0]!.kind === 'disabled' && rule.allowed.enable
 }
 
 export const statusTitles: Record<HookRuleTriggeringStatus, string> = {

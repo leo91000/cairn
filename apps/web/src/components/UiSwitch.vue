@@ -1,18 +1,38 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
+import { focusIsUnclaimed } from '../navigation-focus'
+
 // A native checkbox drawn as a switch. The label names what it turns on, including the
 // resource (e.g. "Can run its conversations on gpu-box"); the wrapper keeps a 44px target.
-defineProps<{
+const props = defineProps<{
   label: string
   disabled?: boolean
   // Elevated rights such as exclusive reservations show in the power colour.
   power?: boolean
 }>()
 const model = defineModel<boolean>({ required: true })
+const input = ref<HTMLInputElement>()
+let focused = false
+// Read before the page updates: disabling the switch while its change is sent drops the focus.
+watch(() => props.disabled, (disabled) => {
+  if (disabled)
+    focused = document.activeElement === input.value
+})
+watch(() => props.disabled, (disabled) => {
+  if (disabled || !input.value)
+    return
+
+  // The checkbox moves at once, before the change is accepted: a refused one brings it back.
+  input.value.checked = model.value
+  if (focused && focusIsUnclaimed(document))
+    input.value.focus({ preventScroll: true })
+}, { flush: 'post' })
 </script>
 
 <template>
   <label class="inline-grid min-h-8 min-w-11 shrink-0 cursor-pointer place-items-center phone:min-h-11" :class="disabled ? 'cursor-not-allowed' : ''">
     <input
+      ref="input"
       v-model="model"
       type="checkbox"
       role="switch"

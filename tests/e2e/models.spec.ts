@@ -22,7 +22,7 @@ test('selects live models and supported reasoning for agents and queued chat tur
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Model explorer')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   const reasoning = menu.getByRole('radiogroup', { name: 'Reasoning' })
@@ -50,7 +50,7 @@ test('selects live models and supported reasoning for agents and queued chat tur
   const agent = workspace.service.store.list('agents').find(agent => agent.name === 'Model explorer')!
   expect(agent.model).toBe('fixture-deep')
   expect(agent.reasoning).toBe('ultra')
-  await page.getByRole('link', { name: 'Chat with this agent' }).click()
+  await page.getByRole('link', { name: /^New task for/ }).click()
   await picker.click()
   await expect(menu.getByRole('radio', { name: 'Deep thinker', exact: true })).toHaveCount(1)
   await expect(effort('Ultra')).toHaveAttribute('aria-checked', 'true')
@@ -106,7 +106,7 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Speed explorer')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   const speeds = menu.getByRole('radiogroup', { name: 'Speed' })
@@ -126,7 +126,7 @@ test('keeps the Codex speed across models, for agents and queued chat turns', as
   const agent = workspace.service.store.list('agents').find(agent => agent.name === 'Speed explorer')!
   expect(agent.speed).toBe('priority')
 
-  await page.getByRole('link', { name: 'Chat with this agent' }).click()
+  await page.getByRole('link', { name: /^New task for/ }).click()
   await picker.click()
   await expect(speeds.getByRole('radio')).toHaveText(['Standard', 'Fast'])
   await expect(speed('Fast')).toHaveAttribute('aria-checked', 'true')
@@ -298,7 +298,7 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
   })
   await page.route(/\/api\/codex\/model-availability$/, route => route.fulfill({ status: 503, json: { error: 'Discovery unavailable' } }), { times: 1 })
   await create.click()
-  await expect(page.getByRole('alert').filter({ hasText: 'Couldn’t check the Codex connection.' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Unsaved changes' }).getByRole('alert')).toContainText('Couldn’t check the Codex connection.')
   expect(createAttempts).toHaveLength(0)
   await create.click()
   await expect(page.getByRole('alert').filter({ hasText: 'Could not confirm whether the agent was saved.' })).toBeVisible()
@@ -307,10 +307,10 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
   await workspace.setLegacyCodexLogin(false)
   expect((await workspace.api('/api/codex/models')).connected).toBe(false)
   await create.click()
-  await expect(page.getByRole('alert').filter({ hasText: 'Connect Codex in Connections or choose another coding agent.' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Unsaved changes' }).getByRole('alert')).toContainText('Connect Codex in Connections or choose another coding agent.')
   await expect(page).toHaveURL(/\/agents\/new(?:\?|$)/)
   expect(createAttempts).toHaveLength(1)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   await picker.click()
   await expect(menu.getByText('Codex needs a connection')).toBeVisible()
   await expect(menu.getByRole('radio', { name: 'Codex', exact: true })).toHaveCount(0)
@@ -353,7 +353,7 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
     text: 'Keep this queued message.',
     mode: 'queue',
   })
-  await page.getByRole('link', { name: 'Chat with this agent' }).click()
+  await page.getByRole('link', { name: /^New task for/ }).click()
 
   // A disconnected saved choice keeps its selection and shows the reconnection action.
   await workspace.api(`/api/accounts/${account.id}`, 'DELETE')
@@ -384,7 +384,7 @@ isolatedWorkspaceTest('points coding agents without an account to Connections in
 
   // In agent settings, returning to the disconnected engine restores its explicit model and effort.
   await page.goto(workspacePath(`/agents/${agentId}`))
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   await picker.click()
   await menu.getByRole('radio', { name: 'Codex', exact: true }).click()
   await antigravity.click()
@@ -489,7 +489,7 @@ test('searches connected agents and keeps model settings outside the filtered li
   }))
   await page.goto(workspacePath('/agents/new'))
   await authenticateWorkspace(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })

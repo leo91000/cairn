@@ -9,8 +9,10 @@ reservations are explicit exceptions: even Main needs a grant in its **Secrets &
 plugins** and **Nodes** sections. Those grants apply live; see
 [1Password access](ONEPASSWORD.md) and [agent-centric permissions](adr/0051-agent-centric-permissions.md).
 
-Every permission is edited on the agent's page, on web and Android. It summarises
-effective access, opens one section per area, keeps a single draft and reviews
+Every permission is edited on the agent's page, on web and Android. Its **Access** tab
+summarises effective access and opens one section per area; **Settings** holds the
+instructions, model and limits, and on Android the execution mode, which the web
+lists under **Access**. The page keeps a single draft and reviews
 sensitive changes (new powers, secrets, reductions that stop work, suspended plugin
 delegations) before saving. Nodes and plugin instances only list their agents.
 
@@ -25,8 +27,8 @@ It includes creating empty profiles, reducing permissions and managing other
 agents' work. Account administration remains outside the public MCP catalogue.
 
 **Create and administer agents** is a separate owner decision. Open **Agents**,
-select the trusted agent, open **Elevated rights** and enable **Installation
-management** followed by **Create and administer agents**. Review and save.
+select the trusted agent, open **Access** and, under **Elevated rights**, enable
+**Manage this installation** followed by **Create and administer agents**. Review and save.
 Start a new conversation as the owner. Use a direct conversation that meets the
 [writer requirements](HOOK-RULES.md#agents-with-installation-access).
 
@@ -41,7 +43,7 @@ elevate a host or reapprove a bot. Its existing node management rights are uncha
 Review existing agents separately to remove rights already issued.
 See [ADR-0102](adr/0102-bounded-agent-administration.md).
 
-**Task delegation** is a narrower opt-in power in the same section. It gives a
+**Give work to other agents** (task delegation) is a narrower opt-in power in the same section. It gives a
 conversation's agent the `cairn_workspace` tools `delegate_task`, `task_status` and
 `task_cancel`, without installation management. A delegated task is an ordinary
 conversation, possibly on another coding agent and model, that records its
