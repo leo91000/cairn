@@ -1491,7 +1491,9 @@ async fn reclamation_measurement_rechecks_before_the_capacity_refusal_backoff() 
         (Error::unavailable(NO_CAPACITY), 30_000),
     ] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
+        let run = json!({
+            "id": id, "taskId": id, "status": "running", "queuedAt": 7, "requeuedAt": 9,
+        });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1520,6 +1522,11 @@ async fn reclamation_measurement_rechecks_before_the_capacity_refusal_backoff() 
             .unwrap()
             .unwrap();
         assert_eq!(state.status, RunStatus::Queued, "{:?}", state.error);
+        // It never started, so it keeps its place and still waits since the same time.
+        let record = service.store.read(move |db| db.run_record(&id)).await;
+        let boundary = record.unwrap().unwrap().boundary;
+        assert_eq!(boundary["queuedAt"], 7);
+        assert_eq!(boundary["requeuedAt"], 9);
         assert!(
             (before + expected..=now() + expected).contains(&checkpoint.capacity_retry_at.unwrap())
         );

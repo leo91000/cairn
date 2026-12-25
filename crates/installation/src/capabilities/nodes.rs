@@ -15,7 +15,7 @@ crate::capabilities::operations! {
     "configure_conversation_placement", "manage", ConfigurePlacementInput => ConversationPlacement,
         "Replace pinned/preferred node selection within the conversation agent's current grants. This does not grant node access or exclusivity.";
     "move_to_node", "run", MoveToNodeInput => NodeMoveStarted,
-        "Change the conversation to an authorized node, including one of the other execution backend. The working environment expires: its working files are lost; the conversation history, attachments and artifacts are kept. Requires discardWorkingFiles: true; a request without it is refused with that warning. The running turn stops and open questions close. A scheduled wait of an already completed turn can resume on the destination. When a turn stops with a pending wait, Cairn keeps the wait, recorded results and queued messages until the next message. The new environment waits for capacity while the node stays authorized. Returns an operation id; poll get_node_move_operation in separate tool calls. Validation failure leaves the current environment unchanged; once expired, files cannot be recovered.";
+        "Change the conversation to an authorized node, including one of the other execution backend. The working environment expires: its working files are lost; the conversation history, attachments and artifacts are kept. Requires discardWorkingFiles: true; a request without it is refused with that warning. The running turn stops and open questions close. A scheduled wait of an already completed turn can resume on the destination. When a turn stops with a pending wait, Cairn keeps the wait, recorded results and queued messages until the next message. The new environment waits for capacity while the node stays authorized. Background work also waits when the only free slots there are kept for messages from people. Returns an operation id; poll get_node_move_operation in separate tool calls. Validation failure leaves the current environment unchanged; once expired, files cannot be recovered.";
     "get_node_move_operation", "run", NodeMoveOperationInput => NodeMoveOperation,
         "Read this caller's node change or its final result. Poll in separate tool calls.";
     "cancel_node_move_operation", "run", NodeMoveOperationInput => NodeMoveOperation,
@@ -23,7 +23,7 @@ crate::capabilities::operations! {
     "release_node_reservation", "manage", ReleaseExclusiveInput => ExclusiveReservation,
         "Release a node's exclusive reservation. Other work resumes only after the controller confirms release.";
     "list_nodes", "read", ListNodesInput => Vec<ExecutionNode>,
-        "List node inventory, detected capacity, availability and current agent grants. Check updateError for native supervisor recovery instructions. Tags and hardware do not grant authority.";
+        "List node inventory, detected capacity, availability and current agent grants. A node with four slots or more keeps max(1, slots / 8) of them for messages from people: availableSlots includes them, but background work, such as a delegated task, normally cannot use them. Check updateError for native supervisor recovery instructions. Tags and hardware do not grant authority.";
     "list_native_callers", "manage", ListNodesInput => Vec<NativeCaller>,
         "List current installation people eligible for an explicit native trust selection.";
     "create_node_enrollment", "manage", CreateNodeEnrollmentInput => NodeEnrollment,

@@ -54,7 +54,11 @@ pub struct Worker {
     deferred_cleanup_observers: Mutex<schedule::DeferredCleanupObservers>,
     pub(crate) job_contexts: Mutex<HashMap<String, jobs::JobContext>>,
     tick_lock: Mutex<()>,
+    /// One background run and one person's turn choose a slot at a time.
     preparation: Arc<Mutex<()>>,
+    person_preparation: Arc<Mutex<()>>,
+    /// The last run to take each of these locks, the background one first.
+    preparing: std::sync::Mutex<[String; 2]>,
     run_preparation_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     job_receipt_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     wake: Notify,

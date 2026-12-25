@@ -4,6 +4,11 @@ use super::*;
 use crate::agent_fixture::AgentFixture;
 use std::{future::Future, task::Poll};
 
+fn background(run: Value, state: ExecutionState) -> QueuedRun {
+    let turn = crate::admission_priority::Claims::background().turn;
+    QueuedRun { state, run, turn }
+}
+
 #[test]
 fn waiting_native_cleanup_gets_the_next_available_observer() {
     let mut observers = DeferredCleanupObservers::default();
@@ -601,7 +606,7 @@ async fn delegated_resume_replaces_a_stale_disk_wait_when_siblings_take_the_slot
     let run = service.store.run(&queued).await.unwrap();
     let state = service.store.run_state(&queued).await.unwrap();
     worker
-        .try_launch(&service, run, state, &mut HashSet::new())
+        .try_launch(&service, background(run, state), &mut Pass::default())
         .await
         .unwrap();
 
@@ -1016,9 +1021,11 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
             .worker
             .try_launch(
                 &service,
-                service.store.run(&run).await.unwrap(),
-                service.store.run_state(&run).await.unwrap(),
-                &mut HashSet::new(),
+                background(
+                    service.store.run(&run).await.unwrap(),
+                    service.store.run_state(&run).await.unwrap(),
+                ),
+                &mut Pass::default(),
             )
             .await
             .unwrap();
@@ -6140,11 +6147,11 @@ async fn deletion_during_account_preparation_leaves_no_orphan_files() {
         .unwrap();
     let account_guard = service.accounts.lock(text(&account, "id")).await;
     let run = service.store.run(&run_id).await.unwrap();
-    let mut projects = HashSet::new();
+    let mut pass = Pass::default();
     let state = service.store.run_state(&run_id).await.unwrap();
     let admission = service
         .worker
-        .try_launch(&service, run, state, &mut projects);
+        .try_launch(&service, background(run, state), &mut pass);
     tokio::pin!(admission);
     let account_mutex = tokio::sync::OwnedMutexGuard::mutex(&account_guard);
     let owners = Arc::strong_count(account_mutex);
@@ -6792,4 +6799,445 @@ async fn tick_keeps_project_locks_but_rechecks_host_slots_after_a_managed_candid
         .unwrap();
         worker.active.lock().await.remove(&ids[0]);
     }
+}
+
+/// A node of `slots` slots with queued turns: one of background work, then people's.
+async fn background_and_people<const N: usize>(
+    root: &std::path::Path,
+    slots: u64,
+) -> (Arc<Service>, [String; N]) {
+    let service = Service::new(crate::config::Config::for_test(root))
+        .await
+        .unwrap();
+    service.worker.initialize(&service).await.unwrap();
+    let ids = std::array::from_fn(|_| crate::config::id());
+    let runs = ids.clone();
+    let agent = service
+        .agent_snapshot(crate::config::MAIN_AGENT_ID)
+        .await
+        .unwrap();
+    let node = crate::config::id();
+    service
+        .store
+        .transaction(move |db| {
+            use crate::conversation_writers::{EntryWriter, record_message};
+            use crate::node_fixture::DbNodeFixture;
+            db.put_node_fixture(&json!({
+                "id": node, "name": "Titan", "accepting": true, "executionReady": true,
+                "runtimeId": crate::nodes::component_runtime(), "lastSeen": now(),
+                "slots": slots,
+                "capabilities": { "kvm": true, "diskMiB": 8_388_608, "diskTotalMiB": 8_388_608 },
+                "limits": { "cpu": 16, "memoryMiB": 65536, "diskMiB": 8_388_608 },
+            }))?;
+            let mut profile = agent.clone();
+            profile["access"]["nodes"] = json!([node]);
+            profile["provider"] = "claude".into();
+            profile["model"] = "sonnet".into();
+            db.save_agent(&serde_json::from_value(profile.clone())?)?;
+            for (index, chat) in runs.iter().enumerate() {
+                let message = format!("message-{index}");
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "createdAt": now() + index as i64, "status": "queued",
+                    "chatExecution": { "messageId": message, "text": "Go", "attachments": [], "recovery": false },
+                    "snapshot": { "agent": profile, "projects": [] },
+                }))?;
+                db.put_message(&json!({
+                    "id": message, "chatId": chat, "text": "Go", "status": "sending", "createdAt": index,
+                }))?;
+                let writer = if index == 0 {
+                    EntryWriter::Agent
+                } else {
+                    EntryWriter::Person("alice".into())
+                };
+                record_message(db, chat, &message, &writer)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    (service, ids)
+}
+
+/// Fills `slots` slots of the node with the active attempts of other runs.
+async fn occupy(service: &Arc<Service>, slots: usize) -> Vec<String> {
+    use crate::attempt_fixture::DbAttemptFixture;
+    service
+        .store
+        .transaction(move |db| {
+            let nodes = db.nodes_boundary()?;
+            let titan = &nodes.iter().find(|node| node["name"] == "Titan").unwrap()["id"];
+            (0..slots)
+                .map(|_| {
+                    let id = crate::config::id();
+                    db.put_attempt_fixture(&json!({ "id": id, "nodeId": titan }))?;
+                    Ok(id)
+                })
+                .collect()
+        })
+        .await
+        .unwrap()
+}
+
+async fn release(service: &Arc<Service>, attempts: Vec<String>) {
+    service
+        .store
+        .transaction(move |db| {
+            for id in attempts {
+                db.0.execute("UPDATE attempts SET released=1 WHERE id=?", [id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Without a signed-in account, an admitted turn stops at the account it needs.
+async fn reached_account(service: &Service, run: &str) -> bool {
+    let state = service.store.run_state(run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    state
+        .account_wait_reason
+        .is_some_and(|reason| !reason.starts_with(CAPACITY_WAIT_REASON))
+}
+
+/// Holds the lane of `run` while it prepares, as its launch does.
+async fn prepare(
+    service: &Arc<Service>,
+    run: &str,
+    person: bool,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let worker = &service.worker;
+    let lane = if person {
+        &worker.person_preparation
+    } else {
+        &worker.preparation
+    };
+    worker.preparing.lock().unwrap()[usize::from(person)] = run.to_owned();
+    let mut active = worker.active.lock().await;
+    active.insert(run.to_owned(), CancellationToken::new());
+    lane.clone().lock_owned().await
+}
+
+/// The preparation of `run` ends before it holds a slot.
+async fn give_up(service: &Arc<Service>, run: &str, lane: tokio::sync::OwnedMutexGuard<()>) {
+    drop(lane);
+    service.worker.active.lock().await.remove(run);
+}
+
+#[tokio::test]
+async fn a_person_does_not_wait_for_a_background_run_to_prepare() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person]) = background_and_people(root.path(), 8).await;
+    // Only the slot kept for people is left.
+    let slots = occupy(&service, 7).await;
+    let lane = prepare(&service, &background, false).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &person).await);
+    give_up(&service, &background, lane).await;
+    release(&service, slots).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &background).await);
+    // Each launch records who prepares in its lane.
+    assert_eq!(
+        *service.worker.preparing.lock().unwrap(),
+        [background, person]
+    );
+}
+
+#[tokio::test]
+async fn two_preparations_never_count_on_the_same_last_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person, other]) = background_and_people(root.path(), 1).await;
+    let lane = prepare(&service, &background, false).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &person).await);
+    give_up(&service, &background, lane).await;
+
+    // That preparation can also end during a pass: its slot goes to the person first.
+    background_too(&service, &other).await;
+    let lane = prepare(&service, &background, false).await;
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    give_up(&service, &background, lane).await;
+    step(&service, &other, &mut pass).await;
+    assert!(!reached_account(&service, &other).await);
+
+    let lane = prepare(&service, &person, true).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &background).await);
+    give_up(&service, &person, lane).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &person).await);
+}
+
+/// A preparation for another node does not cost overdue work its turn on this one.
+#[tokio::test]
+async fn overdue_work_keeps_its_turn_while_its_lane_is_busy() {
+    for overdue in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, [task, person, elsewhere]) = background_and_people(root.path(), 1).await;
+        background_too(&service, &elsewhere).await;
+        let [waiting, pinned] = [&task, &elsewhere].map(Clone::clone);
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_placement(
+                    &pinned,
+                    crate::nodes::run_placement::PlacementChanges {
+                        pinned_node_id: Some(Some(crate::config::id())),
+                        ..Default::default()
+                    },
+                )?;
+                let waited = if overdue { 11 * 60_000 } else { 0 };
+                db.update_run_boundary(&waiting, &json!({ "queuedAt": now() - waited }))
+            })
+            .await
+            .unwrap();
+        let lane = prepare(&service, &elsewhere, false).await;
+        service.worker.tick(&service).await.unwrap();
+        assert_eq!(reached_account(&service, &person).await, !overdue);
+        give_up(&service, &elsewhere, lane).await;
+        service.worker.tick(&service).await.unwrap();
+        assert!(reached_account(&service, &task).await);
+        assert!(reached_account(&service, &person).await);
+    }
+}
+
+/// One step of a scheduling pass.
+async fn step(service: &Arc<Service>, run: &str, pass: &mut Pass) {
+    let id = run.to_owned();
+    let queued = service
+        .store
+        .read(move |db| {
+            let mut queue = db.queued_run_candidates()?.into_iter();
+            Ok(queue.find(|queued| queued.state.chat_id == id).unwrap())
+        })
+        .await
+        .unwrap();
+    service
+        .worker
+        .try_launch(service, queued, pass)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_slot_freed_during_a_pass_goes_to_the_person_it_was_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [task, person, other]) = background_and_people(root.path(), 1).await;
+    background_too(&service, &other).await;
+    let slot = occupy(&service, 1).await;
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    assert!(!reached_account(&service, &person).await);
+    release(&service, slot).await;
+    for task in [&task, &other] {
+        step(&service, task, &mut pass).await;
+        assert!(!reached_account(&service, task).await);
+    }
+
+    // The next pass starts with the person.
+    let mut pass = Pass::default();
+    step(&service, &person, &mut pass).await;
+    assert!(reached_account(&service, &person).await);
+    step(&service, &task, &mut pass).await;
+    assert!(reached_account(&service, &task).await);
+}
+
+/// An agent rewrote the message of `run`.
+async fn background_too(service: &Arc<Service>, run: &str) {
+    use crate::conversation_writers::{EntryWriter, record_message};
+    let chat = run.to_owned();
+    service
+        .store
+        .transaction(move |db| {
+            let run = db.run_record(&chat)?.unwrap();
+            let message = text(&run.boundary["chatExecution"], "messageId").to_owned();
+            record_message(db, &chat, &message, &EntryWriter::Agent)
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn background_work_leaves_a_slot_to_each_person_who_prepares_next() {
+    let root = tempfile::tempdir().unwrap();
+    // Five slots, one of which background work never takes.
+    let (service, [task, first, second, third]) = background_and_people(root.path(), 5).await;
+    let slot = occupy(&service, 1).await;
+    let lane = prepare(&service, &first, true).await;
+    service.worker.tick(&service).await.unwrap();
+    for run in [&second, &third, &task] {
+        assert!(!reached_account(&service, run).await);
+    }
+    let waiting = service.store.run_state(&task).await.unwrap();
+    let reason = waiting.account_wait_reason.unwrap_or_default();
+    assert!(
+        reason.contains("Titan keeps 4 free slots for messages from people"),
+        "{reason}"
+    );
+    // With one more, the task starts beside them.
+    release(&service, slot).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(!reached_account(&service, &second).await);
+    assert!(reached_account(&service, &task).await);
+    give_up(&service, &first, lane).await;
+    service.worker.tick(&service).await.unwrap();
+    assert!(reached_account(&service, &second).await);
+}
+
+#[tokio::test]
+async fn a_pass_puts_people_first_until_background_work_is_owed_its_share() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+    let root = tempfile::tempdir().unwrap();
+    let (service, [background, person]) = background_and_people(root.path(), 8).await;
+    let s = service.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let order = |db: &Db<'_>| -> Result<Vec<String>> {
+                let mut queue = db.queued_run_candidates()?;
+                order_queue(db, &s, &mut queue, &HashSet::new())?;
+                Ok(queue.into_iter().map(|run| run.state.chat_id).collect())
+            };
+            let (people, owed) = (
+                vec![person.clone(), background.clone()],
+                vec![background.clone(), person.clone()],
+            );
+            assert_eq!(order(db)?, people);
+            let eleven_minutes_ago = now() - 11 * 60_000;
+            db.update_run_boundary(&background, &json!({ "queuedAt": eleven_minutes_ago }))?;
+            assert_eq!(order(db)?, owed);
+
+            // It takes turns with people, up to its share: two of eight slots.
+            let nodes = db.nodes_boundary()?;
+            let node = &nodes.iter().find(|node| node["name"] == "Titan").unwrap()["id"];
+            let last = now();
+            for (at, run, expected) in [
+                (last - 4, "task", &people),
+                (last - 3, person.as_str(), &owed),
+                (last - 2, "another task", &people),
+                (last - 1, person.as_str(), &people),
+            ] {
+                db.put_attempt_fixture(&json!({
+                    "nodeId": node, "runId": run, "createdAt": at, "released": run == person,
+                }))?;
+                assert_eq!(order(db)?, *expected, "{run}");
+            }
+
+            // Room on a node its agent may not use does not concern it.
+            db.put_node_fixture(&json!({
+                "id": crate::config::id(), "name": "Atlas", "accepting": true,
+                "executionReady": true, "runtimeId": crate::nodes::component_runtime(),
+                "lastSeen": now(), "slots": 8, "capabilities": { "kvm": true },
+            }))?;
+            assert_eq!(order(db)?, people);
+
+            // On a single slot, each of them waits for one turn of the other at most.
+            let mut titan = nodes
+                .iter()
+                .find(|node| node["name"] == "Titan")
+                .unwrap()
+                .clone();
+            titan["slots"] = 1.into();
+            db.put_node_fixture(&titan)?;
+            db.0.execute("UPDATE attempts SET released=1", [])?;
+            assert_eq!(order(db)?, owed);
+            db.put_attempt_fixture(&json!({
+                "nodeId": node, "runId": "task", "createdAt": now(), "released": true,
+            }))?;
+            assert_eq!(order(db)?, people);
+
+            // The conversation of that background turn waits again, now for a person. It
+            // still started last.
+            db.0.execute("DELETE FROM attempts", [])?;
+            let started = |db: &Db<'_>, writer: &EntryWriter| -> Result<()> {
+                record_message(db, &person, "message-1", writer)
+            };
+            started(db, &EntryWriter::Agent)?;
+            let id = crate::config::id();
+            db.put_attempt_fixture(&json!({
+                "id": id, "nodeId": node, "runId": person, "createdAt": now(), "released": true,
+            }))?;
+            let attempt = db.attempt(&id)?.unwrap();
+            crate::admission_priority::record_start(db, &attempt)?;
+            started(db, &EntryWriter::Person("alice".into()))?;
+            assert_eq!(order(db)?, people);
+            // Without its record, as after an update, the current class decides.
+            db.delete(&format!("node-last-start:{}", attempt.node_id))?;
+            assert_eq!(order(db)?, owed);
+            db.put_attempt_fixture(&json!({
+                "nodeId": node, "runId": "task", "createdAt": now() + 1, "released": true,
+            }))?;
+            assert_eq!(order(db)?, people);
+
+            // An idle node of the same agent is owed a background turn, but this one would
+            // still start on Titan, the agent's first choice, ahead of the person there.
+            let boreas = crate::config::id();
+            let mut idle = titan.clone();
+            (idle["id"], idle["name"]) = (json!(boreas), "Boreas".into());
+            db.put_node_fixture(&idle)?;
+            let mut agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent["access"]["nodes"] = json!([node, boreas]);
+            let mut prefer = |first: &Value, second: &Value| -> Result<()> {
+                agent["nodePriorities"] = json!([first, second]);
+                db.save_agent(&serde_json::from_value(agent.clone())?)?;
+                Ok(())
+            };
+            prefer(node, &json!(boreas))?;
+            assert_eq!(order(db)?, people);
+            prefer(&json!(boreas), node)?;
+            assert_eq!(order(db)?, owed);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Overdue turns that start together as processes of the host stay within one share.
+#[tokio::test]
+async fn overdue_host_processes_pass_ahead_within_their_share() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, [first, person, second]) = background_and_people(root.path(), 8).await;
+    background_too(&service, &second).await;
+    let order = |concurrency: usize, active: Vec<String>| {
+        let overdue = [first.clone(), second.clone()];
+        let store = service.store.clone();
+        async move {
+            store
+                .transaction(move |db| {
+                    let ago = now() - 11 * 60_000;
+                    for (at, run) in overdue.iter().enumerate() {
+                        db.update_run_boundary(run, &json!({ "queuedAt": ago + at as i64 }))?;
+                    }
+                    let mut queue = db.queued_run_candidates()?;
+                    crate::admission_priority::order(
+                        &mut queue,
+                        |queued| queued.turn,
+                        || Owed::load(db, &active, concurrency, false),
+                        |owed, queued| owed.covers(db, &queued.state.chat_id, true),
+                    )?;
+                    Ok(queue
+                        .into_iter()
+                        .map(|run| run.state.chat_id)
+                        .collect::<Vec<_>>())
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let [first, second, person] = [&first, &second, &person].map(Clone::clone);
+    let ahead = |runs: &[&String]| runs.iter().map(|run| (*run).clone()).collect::<Vec<_>>();
+    // One of four places, two of eight, and none when there is a single one.
+    assert_eq!(order(4, vec![]).await, ahead(&[&first, &person, &second]));
+    assert_eq!(order(8, vec![]).await, ahead(&[&first, &second, &person]));
+    assert_eq!(order(1, vec![]).await, ahead(&[&person, &first, &second]));
+    // The share counts what already runs.
+    let running = vec![first.clone()];
+    assert_eq!(order(4, running).await, ahead(&[&person, &first, &second]));
 }

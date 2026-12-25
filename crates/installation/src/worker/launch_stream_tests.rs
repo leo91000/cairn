@@ -633,7 +633,13 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
     };
     // The real switch releases the old lease, refreshes its codex-monitor home,
     // acquires another eligible account and runs the actual adapter transition.
+    let switched_at = now();
     execution.switch_account(&workspace).await.unwrap();
+    // It waits for a slot since the switch, not since it was first queued.
+    let id = execution.id.clone();
+    let record = s.store.read(move |db| db.run_record(&id)).await;
+    let boundary = record.unwrap().unwrap().boundary;
+    assert!(boundary["requeuedAt"].as_i64().unwrap() >= switched_at);
     assert!(!active.materialize.overlapped.load(Ordering::Relaxed));
     assert!(active.materialize.entries.load(Ordering::Relaxed) >= 2);
     assert!(

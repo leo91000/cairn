@@ -1112,6 +1112,8 @@ async fn serve_workspace_probe(
 mod accounts_and_artifacts;
 #[path = "worker/capacity_and_access.rs"]
 mod capacity_and_access;
+#[path = "worker/human_priority.rs"]
+mod human_priority;
 #[path = "worker/lifecycle.rs"]
 mod lifecycle;
 #[path = "worker/opencode_resume.rs"]

@@ -1282,6 +1282,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     }
     db.delete(&retained_followup_key(&message.id))?;
     db.delete(&format!("message-approval:{}", message.id))?;
+    crate::admission_priority::forget_plugin_person(db, &message.id)?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
@@ -1450,6 +1451,7 @@ pub(crate) fn edit_as(
     }
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.
+    crate::admission_priority::forget_plugin_person(db, &saved.id)?;
     crate::conversation_writers::record_message(
         db,
         chat_id,
