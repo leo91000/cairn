@@ -1342,3 +1342,20 @@ async fn turn_timing_ignores_a_recovered_summary_after_restart() {
         .await
         .unwrap();
 }
+
+#[test]
+fn a_requested_stop_echoed_by_any_adapter_is_not_a_failure_card() {
+    for message in [
+        "Conversation stopped.",
+        "Claude execution stopped.",
+        "OpenCode execution stopped.",
+        "Antigravity execution stopped.",
+    ] {
+        let cards = replay(&[(
+            EventKind::TurnFailed,
+            message,
+            serde_json::json!({ "error": { "message": message } }),
+        )]);
+        assert!(!notice(&cards[0]).prominent, "{message}");
+    }
+}

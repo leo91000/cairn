@@ -65,6 +65,24 @@ pub(crate) fn error_fits(error: &str) -> bool {
     error.chars().count() <= MAX_ERROR
 }
 
+/// The adapter event that settles a question with its answer.
+pub(crate) fn answered_event(id: &str, answer: &str) -> Value {
+    if !answer_fits(answer) {
+        return failed_event(id, "The side answer exceeded the size limit.");
+    }
+    json!({ "type": "chat.side.answered", "sideQuestionId": id, "text": answer })
+}
+
+/// The adapter event that settles a question without an answer.
+pub(crate) fn failed_event(id: &str, error: &str) -> Value {
+    let error = if error_fits(error) {
+        error
+    } else {
+        "The side question error exceeded the size limit."
+    };
+    json!({ "type": "chat.side.failed", "sideQuestionId": id, "error": error })
+}
+
 pub(crate) const EXPIRED: &str = "The reply stopped before this side question was answered. Ask it again while the agent works, or ask in the conversation.";
 
 const OPEN: &str = "chat-side-question-open:";

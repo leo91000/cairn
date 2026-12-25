@@ -413,7 +413,7 @@ async fn still_pending(
 }
 
 /// Whether the chat's execution is settled and its title was not checked recently.
-async fn due(s: &Service, chat_id: &str, _chat: &Value) -> Result<bool> {
+async fn due(s: &Service, chat_id: &str) -> Result<bool> {
     let run = s.store.run(chat_id).await?;
     if run["status"] != RunStatus::Succeeded || run["recoveryPending"] == true {
         return Ok(false);
@@ -445,7 +445,7 @@ pub async fn tick(s: &Service) -> Result<()> {
         let Some(chat) = chat else {
             continue;
         };
-        if !due(s, chat_id, &chat).await? {
+        if !due(s, chat_id).await? {
             continue;
         }
         let chat_id_owned = chat_id.to_owned();

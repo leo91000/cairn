@@ -1281,7 +1281,7 @@ impl Execution<'_> {
             return Err(Error::conflict("Execution stopped."));
         }
         if self.checkpoint.expired() {
-            return Err(Error::conflict("Run exceeded its time limit."));
+            return Err(Error::conflict(crate::run_limits::EXCEEDED_MESSAGE));
         }
         // Each attempt's adapter of a conversation, such as one resumed on another account,
         // announces again whether it answers side questions, and receives them only then.
@@ -1693,7 +1693,7 @@ impl Execution<'_> {
                     // its continuation. Keep its original environment for that handoff.
                     return Ok(None);
                 }
-                if saved.remaining_ms == Some(Some(0))
+                if saved.budget_spent()
                     || saved
                         .held_environment
                         .as_ref()
