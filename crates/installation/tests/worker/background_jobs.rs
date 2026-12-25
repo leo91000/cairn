@@ -1664,10 +1664,24 @@ async fn verify_managed_job_wait(
     assert_eq!(saved["prepared"]["backend"], "firecracker");
     assert_eq!(saved["heldEnvironment"]["attempt"], plan["id"]);
     assert_eq!(saved["heldEnvironment"]["generation"], "fixture-generation");
-    let pid = tokio::fs::read_to_string(state.root.join("job.pid"))
-        .await
-        .unwrap();
-    assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+
+    // Running can precede the shell's first command. Wait for the complete PID line.
+    let pid = eventually(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        async || {
+            let line = match tokio::fs::read_to_string(state.root.join("job.pid")).await {
+                Ok(line) => line,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(error) => panic!("could not read job PID: {error}"),
+            };
+            let pid = line.strip_suffix('\n')?;
+            Some(pid.parse::<u32>().expect("invalid job PID"))
+        },
+    )
+    .await;
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists());
     if let Some(interruption) = interruption {
         *state.observation_interruption.lock().await = Some(interruption);
         tokio::time::timeout(
@@ -1688,7 +1702,7 @@ async fn verify_managed_job_wait(
             "succeeded"
         );
         assert!(!state.closed.load(Ordering::SeqCst));
-        assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+        assert!(process.exists());
         *state.observation_interruption.lock().await = None;
     }
     let finished_after = now();
@@ -1752,7 +1766,7 @@ async fn verify_managed_job_wait(
         assert!(resumed_input.contains("quota_applied"), "{resumed_input}");
     }
     drop(turns);
-    assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+    assert!(!process.exists());
     eventually(
         Duration::from_secs(5),
         Duration::from_millis(20),
