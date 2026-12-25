@@ -144,7 +144,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     ['agents', '/agents', 'li[data-agent-card]'],
     ['projects', '/projects', '.project-card'],
     ['skills', '/skills', '.skill-card'],
-    ['connections', '/connections', '.account-group'],
+    ['connections', '/connections', '[aria-labelledby="accounts-title"]'],
     ['settings', '/settings/installation', '.settings-section'],
     ['mcps', '/mcps', '.page-heading'],
     ['conversation', `/chats/${chat.id}`, '.chat-header'],
