@@ -1262,13 +1262,7 @@ pub(super) fn work_pool_headroom(state: &Path) -> Result<(u64, u64)> {
         return Ok((free, super::disk::METADATA_RESERVE));
     }
     let (total, free) = storage::policy::space(&pool)?;
-    let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            storage::policy::Policy::default()
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let policy = storage::policy::read_saved(state)?.unwrap_or_default();
     let reserve = super::disk::physical_reserve(state, &pool, &policy, total);
     Ok((free, reserve.max(super::disk::MIB)))
 }

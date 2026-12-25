@@ -8,7 +8,7 @@
 //! filesystem and replace the originals only once the new pool is mounted at
 //! the pool path. The originals are kept there for a rollback.
 use super::{
-    MigratedLimits, Ownership, Pool, Quota, current, open, operation, pool_identity, set_project,
+    MigratedLimits, Ownership, Pool, Quota, current, open, pool_identity, set_limits, set_project,
 };
 use crate::{
     error::{Error, Result},
@@ -351,18 +351,6 @@ fn copy_path(target: &Path, run: &str) -> Result<PathBuf> {
         Ok(_) => Err(Error::conflict("Migrated environment is not a directory.")),
         Err(error) => Err(error.into()),
     }
-}
-
-fn set_limits(pool: &std::fs::File, project: u32, limits: &Quota) -> Result<()> {
-    let mut quota = Quota {
-        block_hard: limits.block_hard,
-        block_soft: limits.block_soft,
-        inode_hard: limits.inode_hard,
-        inode_soft: limits.inode_soft,
-        valid: 1 | 4,
-        ..Default::default()
-    };
-    operation(pool, 0x800008, project, &mut quota)
 }
 
 fn syncfs(file: &std::fs::File) -> Result<()> {

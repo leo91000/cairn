@@ -132,7 +132,7 @@ pub(crate) fn validate(plan: &Plan, id: &str, data: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn remove_if_present(path: &Path) -> Result<()> {
+pub(super) async fn remove_if_present(path: &Path) -> Result<()> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -171,7 +171,7 @@ impl Broker {
             .any(|a| a.plan.run_id() == run)
     }
 
-    async fn lease_valid(&self, attempt: &str) -> bool {
+    pub(super) async fn lease_valid(&self, attempt: &str) -> bool {
         self.leases
             .lock()
             .await
@@ -465,7 +465,7 @@ impl Execution {
         ));
         let environment = self.plan.environment().cloned();
         let result = reservation
-            .execute_attempt(
+            .execute(
                 self.plan,
                 self.socket,
                 self.control,

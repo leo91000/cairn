@@ -94,11 +94,7 @@ pub(super) fn physical_headroom_and_deficit(
     fallback: &crate::storage::policy::Policy,
     peers: u64,
 ) -> Result<(u64, u64, u64)> {
-    let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
-        Err(error) => return Err(error.into()),
-    };
+    let policy = crate::storage::policy::read_saved(state)?.unwrap_or_else(|| fallback.clone());
     physical_headroom_for_policy(state, filesystem, &policy, peers)
 }
 
