@@ -2,7 +2,12 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
 import { describe, expect, it } from 'vitest'
 import { nodeDiagnostics, nodeHealth } from '../../../packages/contracts/nodes'
-import { machineAlarm, machineWork, slotState } from '../src/machine-work'
+import {
+  machineAlarm,
+  machineOrder,
+  machineWork,
+  slotState,
+} from '../src/machine-work'
 
 function node(overrides: Partial<ExecutionNode> = {}) {
   return {
@@ -50,6 +55,13 @@ describe('what takes the slots of a machine', () => {
     expect(work.conversations.map(item => item.title)).toEqual(['runs', 'asks', 'waits'])
     expect(work.conversations.map(item => item.state)).toEqual(['', 'A question to answer', 'Finished'])
     expect(work).toMatchObject({ others: 0, free: 1 })
+  })
+
+  it('lists machines by name, whichever reported last', () => {
+    const names = ['Attic', 'Élan', 'host-2', 'host-10', 'Studio']
+
+    expect(machineOrder(names.map((name, id) => node({ id: String(id), name })).reverse()).map(machine => machine.name)).toEqual(names)
+    expect(machineOrder([node({ id: 'b', name: 'Twin' }), node({ id: 'a', name: 'Twin' })]).map(machine => machine.id)).toEqual(['a', 'b'])
   })
 
   it('says what stops a conversation, and nothing while it works', () => {

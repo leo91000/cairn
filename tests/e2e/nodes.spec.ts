@@ -1613,10 +1613,10 @@ test('machines keep their place, and a card that moves does not pull the page to
   expect(await shown()).toEqual(names)
   await expect(nodeButton(page, 'Attic')).toBeFocused()
 
-  // Renamed elsewhere, it takes another place: the keyboard follows it, the page stays.
-  machines.at(-1)!.name = 'Boiler room'
-  await expect.poll(shown, { timeout: 15000 }).toEqual(['Basement', 'Boiler room', 'Cellar', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft'])
-  await expect(nodeButton(page, 'Boiler room')).toBeFocused()
+  // Renamed elsewhere, it moves below two others, still above what is on screen: the keyboard follows it, the page stays.
+  machines.at(-1)!.name = 'Crypt'
+  await expect.poll(shown, { timeout: 15000 }).toEqual(['Basement', 'Cellar', 'Crypt', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft'])
+  await expect(nodeButton(page, 'Crypt')).toBeFocused()
   expect(await scroller.evaluate(element => element.scrollTop)).toBe(top)
 })
 

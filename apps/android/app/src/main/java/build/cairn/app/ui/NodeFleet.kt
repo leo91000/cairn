@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import java.text.Collator
 import java.util.Date
 import kotlin.math.roundToInt
 
@@ -50,7 +51,24 @@ private fun slotsLine(node: ExecutionNode) =
  * By name: the server puts the machine that reported last first, moving the cards at every poll.
  */
 internal fun machineOrder(nodes: List<ExecutionNode>): List<ExecutionNode> =
-    nodes.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, ExecutionNode::name).thenBy { it.id })
+    nodes.sortedWith(compareBy(machineNames, ExecutionNode::name).thenBy { it.id })
+
+private val nameParts = Regex("\\d+|\\D+")
+
+/** As on the web: accents beside their letter, and « host-2 » before « host-10 ». */
+private val machineNames =
+    Comparator<String> { a, b ->
+        val letters = Collator.getInstance()
+        val left = nameParts.findAll(a).map { it.value }.toList()
+        val right = nameParts.findAll(b).map { it.value }.toList()
+        left.zip(right).firstNotNullOfOrNull { (one, other) ->
+            val order =
+                if (one[0].isDigit() && other[0].isDigit())
+                    one.toBigInteger().compareTo(other.toBigInteger())
+                else letters.compare(one, other)
+            order.takeIf { it != 0 }
+        } ?: left.size.compareTo(right.size)
+    }
 
 /** The conversations holding a slot of [node] that this account can open, latest first. */
 internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List<Chat> {

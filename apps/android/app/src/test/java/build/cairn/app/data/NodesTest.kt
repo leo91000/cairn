@@ -37,14 +37,14 @@ class NodesTest {
 
     @Test
     fun machinesKeepTheirPlaceWhicheverReportedLast() {
-        val listed =
-            listOf(
-                node.copy(id = "00000000-0000-4000-8000-000000000003", name = "studio"),
-                node.copy(id = "00000000-0000-4000-8000-000000000002", name = "Attic"),
-                node.copy(id = "00000000-0000-4000-8000-000000000001", name = "Studio"),
-            )
-        assertEquals(listOf("Attic", "Studio", "studio"), machineOrder(listed).map { it.name })
-        assertEquals(machineOrder(listed), machineOrder(listed.reversed()))
+        val names = listOf("Attic", "Élan", "host-2", "host-10", "Studio")
+        val listed = names.mapIndexed { index, name ->
+            node.copy(id = "00000000-0000-4000-8000-00000000000$index", name = name)
+        }
+        assertEquals(names, machineOrder(listed.reversed()).map { it.name })
+        // Two machines of the same name keep their place too.
+        val twins = listOf(listed[1].copy(name = "Attic"), listed[0])
+        assertEquals(listOf(listed[0].id, listed[1].id), machineOrder(twins).map { it.id })
     }
 
     @Test
