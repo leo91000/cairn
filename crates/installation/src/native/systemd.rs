@@ -245,7 +245,8 @@ pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Res
     Ok(())
 }
 
-/// Actual aggregate workload RAM; freezing peers does not free their memory.
+/// Actual aggregate workload RAM, excluding swap. Frozen peers keep their
+/// memory, in RAM or in swap.
 pub(super) async fn memory_current() -> Result<u64> {
     let slice = workload_slice()?;
     let usage = output(
@@ -781,8 +782,9 @@ fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
 }
 
 /// Fixed properties of every attempt's unit. Swap is bounded by the shared
-/// workload slice (`budget_properties`): forbidding it here would leave the
-/// slice's MemoryHigh reclaim unable to move anonymous memory out.
+/// workload slice (`budget_properties`): forbidding it here would further
+/// restrict the slice and leave MemoryHigh reclaim unable to move anonymous
+/// memory out.
 const UNIT_PROPERTIES: [&str; 15] = [
     "KillMode=control-group",
     "ExecStop=!/run/cairn-entrypoint/cairn native-docker-stop",
@@ -801,8 +803,8 @@ const UNIT_PROPERTIES: [&str; 15] = [
     "Nice=10",
 ];
 
-/// An attempt's own CPU/RAM ceilings. Its swap is inherited from the shared
-/// slice: a unit-level `MemorySwapMax` would override that allowance.
+/// An attempt's own CPU/RAM ceilings. Its swap is bounded by the shared slice:
+/// a unit-level `MemorySwapMax` could only restrict that allowance further.
 fn attempt_resources(cpu: u64, memory_mib: u64) -> Vec<String> {
     vec![
         format!("CPUQuota={}%", cpu * 100),
@@ -1579,7 +1581,7 @@ mod tests {
 
     #[test]
     fn attempts_may_swap_within_the_shared_budget() {
-        // A unit-level MemorySwapMax=0 overrides the slice's allowance and turns
+        // A unit-level MemorySwapMax=0 cancels the slice's allowance and turns
         // MemoryHigh reclaim into an indefinite stall of every attempt.
         let unit = attempt_resources(4, 16384);
         assert_eq!(unit, ["CPUQuota=400%", "MemoryMax=16384M"]);

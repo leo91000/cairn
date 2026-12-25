@@ -1925,6 +1925,18 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 metrics['dockerCgroup']['descendantNames'] = sorted(set(process_names))
                 assert int((group / 'memory.max').read_text()) == 1024 * 1024 * 1024
                 assert (group / 'cpu.max').read_text().split()[0] != 'max'
+                # Attempts inherit swap from the shared workload slice, which
+                # allows 1.5 times its RAM ceiling (ADR-0030). A zero here would
+                # turn the slice's memory.high reclaim into a stall.
+                if (group / 'memory.swap.max').is_file():
+                    assert (group / 'memory.swap.max').read_text().strip() == 'max'
+                    workloads = next(parent for parent in group.parents if parent.name.endswith('-workloads.slice'))
+                    shared_memory = (workloads / 'memory.max').read_text().strip()
+                    shared_swap = (workloads / 'memory.swap.max').read_text().strip()
+                    metrics['dockerCgroup']['sharedMemoryMax'] = shared_memory
+                    metrics['dockerCgroup']['sharedSwapMax'] = shared_swap
+                    assert shared_memory != 'max'
+                    assert int(shared_swap) == int(shared_memory) + int(shared_memory) // 2
                 with socket.socket() as network_probe:
                     assert network_probe.connect_ex(('127.0.0.1', 57431)) != 0, 'Docker published on the host network.'
                 progress('docker-concurrent')
