@@ -1180,6 +1180,13 @@ test('acting on a plugin keeps the keyboard in place, and a refusal is said wher
   await expect(active).not.toBeChecked()
   await expect(active).toBeEnabled()
   await expect(active).toBeFocused()
+  // The word beside the switch toggles it too.
+  await connection.getByText('Active', { exact: true }).click()
+  await expect(active).toBeChecked()
+  await expect(active).toBeEnabled()
+  await active.press('Space')
+  await expect(active).not.toBeChecked()
+  await expect(active).toBeEnabled()
 
   notes.refusal = 'A run still uses these notes.'
   await active.press('Space')

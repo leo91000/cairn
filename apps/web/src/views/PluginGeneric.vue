@@ -872,15 +872,15 @@ onBeforeUnmount(() => {
                 :name="connection.name"
               />
               <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-                <span class="inline-flex items-center gap-1 text-xs">
-                  <UiSwitch
-                    :model-value="connection.enabled"
-                    label="Active"
-                    :disabled="busy"
-                    @update:model-value="setEnabled(connection, $event)"
-                  />
-                  <span aria-hidden="true">Active</span>
-                </span>
+                <UiSwitch
+                  class="text-xs"
+                  :model-value="connection.enabled"
+                  label="Active"
+                  :disabled="busy"
+                  @update:model-value="setEnabled(connection, $event)"
+                >
+                  Active
+                </UiSwitch>
                 <span class="flex flex-wrap gap-2">
                   <UiButton
                     v-if="manifest.credential?.oauth"

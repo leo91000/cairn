@@ -1,3 +1,7 @@
+<script lang="ts">
+/** The dialogs on screen, the topmost last. */
+</script>
+
 <script setup lang="ts">
 import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
@@ -33,10 +37,20 @@ const props = withDefaults(defineProps<{
   returnFocus?: DialogReturnFocus
   open?: boolean
 }>(), { open: true })
+
 const emit = defineEmits<{ close: [] }>()
+
+const opened: HTMLDialogElement[] = []
+
 const dialog = ref<HTMLDialogElement>()
 const titleId = useId()
 let previous = document.activeElement as HTMLElement | null
+
+function forget(element: HTMLDialogElement) {
+  const index = opened.indexOf(element)
+  if (index >= 0)
+    opened.splice(index, 1)
+}
 
 function show() {
   // Give the native dialog its focus target before opening it.
@@ -44,12 +58,17 @@ function show() {
   const setAutofocus = target && !target.hasAttribute('autofocus')
   if (setAutofocus)
     target.setAttribute('autofocus', '')
-  dialog.value?.showModal()
+  if (!dialog.value)
+    return
+  dialog.value.showModal()
+  opened.push(dialog.value)
   if (setAutofocus)
     target.removeAttribute('autofocus')
 }
 
 function close() {
+  if (dialog.value)
+    forget(dialog.value)
   if (!dialog.value?.open)
     return
   const target = typeof props.returnFocus === 'function' ? props.returnFocus() : props.returnFocus
@@ -70,9 +89,18 @@ let left: Element | null = null
 function stay() {
   if (!props.open || !dialog.value || dialog.value.open)
     return
+  // What it asked meanwhile, such as to discard changes, stays above it.
+  const above = opened.slice(opened.indexOf(dialog.value) + 1)
+  forget(dialog.value)
   show()
   if (left instanceof HTMLElement && dialog.value.contains(left))
     left.focus()
+  for (const element of above) {
+    element.close()
+    element.showModal()
+    forget(element)
+    opened.push(element)
+  }
 }
 
 function cancel() {
