@@ -18,6 +18,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -481,8 +482,19 @@ impl Worker {
         }
     }
 
-    /// Close the idle environments on `node` and wait for their disk allowances
-    /// before deleting the files of an inactive conversation there.
+    /// The runs whose environment is idle now.
+    pub(crate) async fn idle_runs(&self) -> HashSet<String> {
+        self.held
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, hold)| hold.is_idle())
+            .map(|(run, _)| run.clone())
+            .collect()
+    }
+
+    /// Close the idle environments on `node` and wait until their slots and disk
+    /// allowances are free, for a start that would otherwise lose its node.
     pub(crate) async fn close_idle_on(&self, node: &str) {
         let node = [node.to_owned()];
         let holds = self

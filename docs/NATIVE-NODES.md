@@ -153,6 +153,7 @@ comes under pressure, and when the conversation pauses, waits or moves. Changed
 instructions, access, projects or preferred placement are compared when the next
 message arrives. If they differ, the environment closes and that message starts
 normally. Agents with a time limit and delegated tasks always start normally.
+A changed node resource limit also applies from the next normal start.
 
 Set `CAIRN_ENVIRONMENT_IDLE_SECONDS` on the manager to a value from 0 to 300 to
 change this time. Zero disables it. See [the decision](adr/0103-idle-native-environments.md).

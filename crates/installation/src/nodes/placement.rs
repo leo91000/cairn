@@ -584,7 +584,15 @@ async fn reserve_with_preparation(
     let configured = !s.config.runner_url.is_empty();
     let mut excluded = HashSet::new();
     let mut invalid_seed = None;
+    let mut closed_idle = false;
     loop {
+        // Once is enough: an environment that becomes idle meanwhile cannot
+        // keep this start waiting.
+        let idle = if closed_idle {
+            HashSet::new()
+        } else {
+            s.worker.idle_runs().await
+        };
         let request = run.clone();
         let attempt_id = attempt.clone();
         let mut skipped = excluded.clone();
@@ -597,6 +605,9 @@ async fn reserve_with_preparation(
                 let (selection, pressure) = check_in(db, &request, configured, &skipped, proof)?;
                 if let Some(pressure) = pressure {
                     return Ok(Reservation::Pressure(pressure, selection));
+                }
+                if let Some(node) = idle_ahead(db, &request, configured, proof, &idle)? {
+                    return Ok(Reservation::Idle(node));
                 }
                 match reserve_in(db, &request, &attempt_id, configured, proof) {
                     Ok(placement) => Ok(Reservation::Ready(Ok(placement))),
@@ -617,6 +628,11 @@ async fn reserve_with_preparation(
                         Some(placement)
                     })
                     .map_err(|error| invalid_seed.unwrap_or(error));
+            }
+            Reservation::Idle(node) => {
+                s.worker.close_idle_on(&node).await;
+                closed_idle = true;
+                continue;
             }
             Reservation::Pressure(Pressure::InspectPreparation, _) => {
                 let Some((directory, workspace)) = prepared_paths else {
@@ -1377,6 +1393,8 @@ fn reserve_in(
 enum Reservation {
     Ready(Result<Value>),
     Pressure(Pressure, Result<CandidateReports>),
+    /// A better node would be chosen without its idle environments.
+    Idle(String),
 }
 
 struct PreparationCapacity {
@@ -2135,6 +2153,41 @@ fn check_in(
             None
         };
     Ok((selection.map(|candidate| candidate.rejected), pressure))
+}
+
+/// The node that would be chosen over the current one, by the agent's own order,
+/// if the environments of the `idle` runs were already closed (ADR-0103).
+fn idle_ahead(
+    db: &Db<'_>,
+    run: &Value,
+    configured: bool,
+    proof: PreparationProof,
+    idle: &HashSet<String>,
+) -> Result<Option<String>> {
+    if idle.is_empty() {
+        return Ok(None);
+    }
+    let current = db.run(text(run, "chatId"))?;
+    let run = persisted_placement_request(run, current.as_ref()).unwrap_or(run);
+    let automatic = without_stale_target(db, run)?;
+    let run = automatic.as_ref().unwrap_or(run);
+    let mut snapshot = Snapshot::load(db, run, configured)?;
+    let (access, checkpoint) = (snapshot.access.clone(), snapshot.checkpoint.clone());
+    let mut request = Request::new(run, &access, &checkpoint);
+    request.preparation = proof;
+    let chosen = match snapshot.select(db, &request, configured) {
+        Ok(chosen) => chosen,
+        Err(error) if is_no_capacity(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    snapshot
+        .attempts
+        .retain(|attempt| !idle.contains(&attempt.run_id));
+    Ok(snapshot
+        .select(db, &request, configured)
+        .ok()
+        .filter(|better| better.preference() > chosen.preference())
+        .map(|better| text(&better.node, "id").to_owned()))
 }
 
 /// Whether `node` takes work from any conversation, with nothing asking for
@@ -3609,6 +3662,155 @@ mod tests {
     #[tokio::test]
     async fn a_shortfall_left_by_closed_idle_environments_still_reclaims_inactive_files() {
         check_pool_limit_reclamation(0, false, Neighbor::IdleKeepingDisk).await;
+    }
+
+    /// What keeps the first node of the agent from taking the queued work.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FirstNode {
+        LacksSlot,
+        LacksDisk,
+        /// Closing the idle environment does not return its allowance.
+        KeepsDisk,
+        /// The idle environment is not what the node lacks.
+        TooSmall,
+        /// The agent ranks no node, so either serves equally.
+        Unranked,
+    }
+
+    #[tokio::test]
+    async fn an_idle_environment_does_not_send_other_work_to_a_lower_priority_node() {
+        for (first, closes, chosen) in [
+            (FirstNode::LacksSlot, true, 0),
+            (FirstNode::LacksDisk, true, 0),
+            (FirstNode::KeepsDisk, true, 1),
+            (FirstNode::TooSmall, false, 1),
+            (FirstNode::Unranked, false, 1),
+        ] {
+            let (closed, node) = place_beside_idle(first).await;
+            assert_eq!((closed, node), (closes, chosen), "{first:?}");
+        }
+    }
+
+    /// Place work on two nodes while an idle environment uses the first one.
+    /// Returns whether that environment closed, and the index of the chosen node.
+    async fn place_beside_idle(first: FirstNode) -> (bool, usize) {
+        use super::super::disk_capacity::{MIB, report};
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let nodes = [id(), id()];
+        let (idle, resting) = (id(), id());
+        let (owner, attempt, ids) = (idle.clone(), resting.clone(), nodes.clone());
+        let incoming = service
+            .store
+            .transaction(move |db| {
+                let at = now();
+                let gib = 1024 * MIB;
+                let principal = id();
+                let agent = crate::agent_fixture::profile(json!({
+                    "id": id(),
+                    "access": { "backend": "native", "nodes": ids },
+                    "nodePriorities": if first == FirstNode::Unranked { json!([]) } else { json!(ids) },
+                }))?;
+                db.save_agent(&agent)?;
+                db.set("native-authority", &json!({
+                    "observedAt": at,
+                    "accounts": { (&principal): { "accessId": "one" } },
+                }), None)?;
+                // Two 32 GiB allowances fit beside 64 GiB of use, but not in 116 GiB.
+                let limits = match first {
+                    FirstNode::LacksSlot => (180, 2),
+                    FirstNode::TooSmall => (80, 4),
+                    _ => (116, 4),
+                };
+                for (node, (disk, slots)) in ids.iter().zip([limits, (180, 4)]) {
+                    let mut record = json!({
+                        "id": node, "name": node, "accepting": true, "lastSeen": at,
+                        "executionReady": true, "runtimeId": super::super::component_runtime(),
+                        "nativeEnabled": true, "nativeAccounts": [principal],
+                        "nativeModeObserved": { "mode": "protected", "status": "applied" },
+                        "capabilities": { "backend": "native" },
+                        "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": disk * 1024 },
+                        "slots": slots,
+                    });
+                    report(db, &mut record, &json!({
+                        "capturedAt": at, "stamp": { "bootId": "test", "bootMs": 10 },
+                        "usedBytes": 64 * gib, "freeBytes": 100 * gib,
+                        "observedFreeBytes": 100 * gib,
+                        "independentStorageGeneration": "", "requests": [],
+                        "ownedBytes": {}, "retainedBytes": {}, "reclaimable": {},
+                        "staging": {
+                            "storagePolicyGeneration": 0, "headroomBytes": 64 * gib,
+                            "allocationUnit": 4096, "freeInodes": 2_000_000,
+                            "workPoolFreeInodes": 2_000_000, "sharesPool": false,
+                            "workQuota": {
+                                "totalBytes": 164 * gib, "workloadInodes": 2_000_000,
+                                "allocationUnit": 4096,
+                            },
+                        },
+                    }))?;
+                    db.put_node_fixture(&record)?;
+                }
+                let mut live = vec![(attempt, owner)];
+                if first == FirstNode::LacksSlot {
+                    live.push((id(), id()));
+                }
+                for (attempt, run) in live {
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": ids[0], "createdAt": at - 1,
+                        "resources": { "diskMiB": 32 * 1024 },
+                    }))?;
+                }
+                db.add_run_fixture(&json!({
+                    "chatId": id(), "status": "queued", "createdAt": at,
+                    "resources": { "diskMiB": 32 * 1024 },
+                    "snapshot": { "agent": agent },
+                    "nativeProvenanceUnknown": false,
+                    "nativePrincipals": [principal], "nativeAuthorityNodes": ids,
+                }))
+            })
+            .await
+            .unwrap();
+        let store = service.store.clone();
+        service
+            .worker
+            .hold_idle_fixture(&idle, &nodes[0], async move {
+                if first != FirstNode::KeepsDisk {
+                    store
+                        .transaction(move |db| release_in(db, &resting))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        check(&service, &incoming).await.unwrap();
+        assert!(service.worker.active.lock().await.contains_key(&idle));
+
+        let seed = tempfile::tempdir().unwrap();
+        let project = seed.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let authorization = crate::plugins::run_credentials::Authorization::new(
+            &service,
+            crate::capabilities::plugin_packages::Authority::default(),
+            &crate::plugins::run_credentials::RunCredentials::default(),
+        );
+        let placed = reserve_prepared(
+            &service,
+            &incoming,
+            &id(),
+            seed.path(),
+            &json!({ "projectRoot": project }),
+            &authorization,
+        )
+        .await
+        .unwrap();
+        let closed = !service.worker.active.lock().await.contains_key(&idle);
+        service.shutdown.cancel();
+        let index = nodes.iter().position(|node| placed["nodeId"] == *node);
+        (closed, index.unwrap())
     }
 
     /// Who uses the other allowance on the full node.
