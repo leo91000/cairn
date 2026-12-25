@@ -576,6 +576,7 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
           :now="now"
           :loaded="!!weekRuns"
           :error="week.error.value"
+          :outdated="week.outdated.value"
           :runs-truncated="concerns(weekRuns?.runsTruncated)"
           :upcoming-truncated="concerns(weekRuns?.upcomingTruncated)"
           :agent-name="agentName"

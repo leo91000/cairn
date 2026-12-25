@@ -565,6 +565,17 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
   await week.getByRole('button', { name: 'Today', exact: true }).click()
   await expect(entry).toHaveCount(1)
 
+  // From another hour of the same week, it leads back too.
+  await page.setViewportSize({ width: 1440, height: 480 })
+  await week.getByRole('button', { name: 'Today', exact: true }).click()
+  const pane = week.locator('[data-rule-calendar]')
+  const place = await pane.evaluate(element => element.scrollTop)
+  await pane.evaluate(element => element.scrollTop = element.scrollTop > 60 ? 0 : element.scrollHeight)
+  expect(await pane.evaluate(element => element.scrollTop)).not.toBe(place)
+  await week.getByRole('button', { name: 'Today', exact: true }).click()
+  await expect.poll(() => pane.evaluate(element => element.scrollTop)).toBe(place)
+  await page.setViewportSize({ width: 1440, height: 900 })
+
   // The list names this week: it leads there from any other one.
   const here = page.getByRole('region', { name: 'Rule list', exact: true }).getByRole('link', { name: /^This week/ })
   await expect(here).toHaveAttribute('aria-current', 'page')
@@ -574,6 +585,25 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
   await here.click()
   await expect(week.getByRole('heading', { level: 2 })).toHaveText(title!.trim())
   await expect(here).toHaveAttribute('aria-current', 'page')
+})
+
+test('an installation not updated yet shows its rules without their runs', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const definition = scheduleDefinition('Morning review', fixture.agent.id, 'Review work.')
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: true })
+  await useRelayForHttpMocks(page)
+  // It reads the path as a rule named "runs".
+  await page.route(/\/api\/hook-rules\/runs\?/, route => route.fulfill({ status: 400, json: { error: 'UUID parsing failed' } }))
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const week = page.getByRole('region', { name: 'Week', exact: true })
+  await expect(week.getByText('This installation needs an update to show its runs.', { exact: false })).toBeVisible()
+  await expect(week.getByRole('alert')).toHaveCount(0)
+  await page.locator(`[data-rule-row="${rule.id}"]`).click()
+  await expect(page.getByRole('heading', { name: 'What happens', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Last 30 days', exact: true })).toHaveCount(0)
 })
 
 test('slash finds a rule, then the arrows and Enter open it', async ({ page, workspace }) => {

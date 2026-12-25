@@ -35,6 +35,8 @@ const props = defineProps<{
   now: number
   loaded: boolean
   error: string
+  /** The installation is too old to list its runs. */
+  outdated: boolean
   /** Runs of the week that the history may have forgotten, and planned ones left out. */
   runsTruncated: boolean
   upcomingTruncated: boolean
@@ -92,6 +94,15 @@ function reveal() {
 }
 
 watch(() => monday.value.getTime(), reveal, { flush: 'post' })
+
+function showToday() {
+  const week = startOfWeek(new Date(props.now))
+  // The same week again would not move the pane by itself.
+  if (week.getTime() === monday.value.getTime())
+    reveal()
+  else
+    monday.value = week
+}
 
 // The notes of a week make its header taller: what the keyboard reaches stays below it.
 const header = ref<HTMLElement>()
@@ -154,7 +165,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
         type="button"
         class="px-4 text-[13px] hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent @min-[640px]/page:absolute @min-[640px]/page:right-0"
         :class="pill"
-        @click="monday = startOfWeek(new Date(now))"
+        @click="showToday"
       >
         Today
       </button>
@@ -196,6 +207,9 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
             >
               Try again
             </button>
+          </p>
+          <p v-else-if="outdated" role="note" class="message text-[13px] text-muted">
+            This installation needs an update to show its runs. Only the next run of each rule is here.
           </p>
           <p v-else-if="empty && !runsTruncated" role="status" class="message text-[13px] text-muted">
             {{ loaded ? 'No run to show and nothing planned this week. An event that led to no action leaves no run.' : 'Loading the week…' }}

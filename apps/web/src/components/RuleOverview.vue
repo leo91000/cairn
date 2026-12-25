@@ -64,6 +64,7 @@ const today = computed(() => new Date(now.value).setHours(0, 0, 0, 0))
 const {
   runs,
   error,
+  outdated,
   load,
 } = useRuleRuns(() => ({
   from: nextDay(new Date(today.value), 1 - DAYS).getTime(),
@@ -222,7 +223,12 @@ watch(error, async (next) => {
     </section>
 
     <div class="grid min-w-0 content-start gap-9">
-      <section ref="lately" aria-labelledby="rule-lately" class="min-w-0">
+      <section
+        v-if="!outdated"
+        ref="lately"
+        aria-labelledby="rule-lately"
+        class="min-w-0"
+      >
         <component
           :is="heading"
           id="rule-lately"

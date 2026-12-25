@@ -173,7 +173,10 @@ export function withOptions(options: string, change: Pick<Partial<HookRuleDefini
 export function readTrigger(trigger: string): HookRuleDefinition['trigger'] | undefined {
   try {
     const value = JSON.parse(trigger)
-    return value?.type === 'clock' || value?.type === 'plugin' || value?.type === 'cairn' ? value : undefined
+    // The installation's own default: a schedule may leave its time zone out.
+    if (value?.type === 'clock')
+      return { ...value, timezone: typeof value.timezone === 'string' ? value.timezone : 'Europe/Paris' }
+    return value?.type === 'plugin' || value?.type === 'cairn' ? value : undefined
   }
   catch {
     return undefined

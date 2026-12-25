@@ -556,6 +556,10 @@ test('the settings fields save with the code and Discard returns to the saved ve
   expect(written).toContain('0 10 * * *')
   await trigger.fill(written.replace('0 10', '0 1'))
   await expect(cron).toHaveValue('0 1 * * *')
+  // A schedule may leave its time zone to the installation's default.
+  await trigger.fill('{"type":"clock","cron":"0 8 * * *"}')
+  await expect(cron).toHaveValue('0 8 * * *')
+  await expect(page.getByRole('textbox', { name: /time zone/i })).toHaveValue('Europe/Paris')
   await trigger.fill(written)
   await expect(cron).toHaveValue('0 10 * * *')
   await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
