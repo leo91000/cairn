@@ -103,14 +103,23 @@ extend execution time budgets; security leases keep expiring normally. Native
 controller recovery fences the old workloads before clearing reservation ownership.
 
 This reserves Cairn work on that node, not external applications, physical GPUs or
-the whole host. Frozen processes keep their RAM and GPU allocations. Optional RAM
-headroom is checked against real shared cgroup usage and host availability; native
-reservations fail when it is unavailable rather than reclaiming peer memory.
+the whole host. Frozen processes keep their memory, in RAM or swap, and their GPU
+allocations. Optional RAM headroom is checked against real shared cgroup usage and
+host availability; native reservations fail when it is unavailable rather than
+reclaiming peer memory.
 Administrator enforcement remains cooperative because root can escape cgroups.
 
 The controller defaults to one slot and supports configurable concurrent executions.
 All slots share the configured CPU/RAM ceiling through a systemd workload slice,
 and the existing disk budget. Per-conversation limits are ceilings, not reservations.
+Workloads may also use host swap, up to 1.5 times the RAM ceiling in total, and
+each conversation up to 1.5 times its own RAM ceiling before it is killed.
+Without host swap, anonymous memory above 90% of the RAM ceiling stalls every
+workload instead of being swapped out. The native installer does not configure
+swap; enable it as described in
+[compressed host swap](DEPLOYMENT.md#compressed-host-swap). Swapped memory,
+including credentials, reaches the host's swap devices: prefer compressed or
+encrypted swap ([ADR-0030](adr/0030-reclaim-before-the-shared-memory-limit.md)).
 It uses low CPU/I/O priority and conservative default budgets.
 Keep interactive applications running during qualification. Start with a short,
 small GPU workload and inspect memory use and desktop responsiveness before larger
