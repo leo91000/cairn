@@ -6,9 +6,10 @@
 //! its `statvfs`. Control records (`pin`, `contents.digest`, `ready.json`) stay
 //! in `native-bases/<key>` on the controller filesystem: pins remain hard links
 //! beside attempt staging and environment intents.
-use super::{atomic_write, disk, workspace};
+use super::{atomic_write, bases_flight::Urgency, disk, workspace};
 use crate::{
     error::{Error, Result},
+    parallel::{Foreground, Pace},
     project_archives::Archive,
     skills::private_dir,
     storage::{self, environment},
@@ -18,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +59,12 @@ pub(crate) enum BuildFixture {
     Real,
     DirectorySync,
     WaitForCancellation(std::sync::Arc<tokio::sync::Notify>),
+    /// Notify the first and wait for the second before extraction.
+    HoldExtraction([std::sync::Arc<tokio::sync::Notify>; 2]),
+    /// The same, once the base is complete and only its publication remains.
+    HoldPublication([std::sync::Arc<tokio::sync::Notify>; 2]),
+    /// The pool reports that it lost data.
+    FailFlush,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -132,7 +140,19 @@ pub(super) struct Build {
     key: String,
     inputs: Inputs,
     limit: u64,
+    /// What this base may add to the cache at most.
+    pub(super) required: u64,
+    pub(super) urgency: Arc<Urgency>,
     _writing: crate::file_lock::Guard,
+}
+
+/// What a new build may use, sampled under the storage gate.
+pub(super) struct Space {
+    /// The node's disk budget, which bounds the cache.
+    pub(super) limit: u64,
+    pub(super) room: u64,
+    /// What other builds, already admitted, will add to the cache.
+    pub(super) building: u64,
 }
 
 pub(super) enum BuildAdmission {
@@ -244,16 +264,22 @@ fn forget_verified(key: &str) {
         .retain(|(verified, _, _)| verified != key);
 }
 
+/// Record the digest that a controller without `contents_digest` published.
+#[cfg(test)]
+pub(super) fn record_earlier_digest(bases: &Bases, key: &str) {
+    let digest = base_signature(&bases.contents(key)).unwrap();
+    std::fs::write(bases.root().join(key).join("contents.digest"), digest).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn forget_verification(key: &str) {
     forget_verified(key);
 }
 
-/// Probe once per pool and controller process. A failed probe is never fatal:
-/// the copying fallback is always correct, only slower.
+/// Probe once per pool and controller process. A probe that could not run is
+/// never fatal, since copying is always correct, and is repeated next time.
 pub(crate) fn reflink_supported(pool: &Path) -> bool {
-    static PROBED: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
-    let probed = PROBED.get_or_init(Default::default);
+    let probed = probed_pools();
     if let Some(supported) = probed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -262,12 +288,28 @@ pub(crate) fn reflink_supported(pool: &Path) -> bool {
         return *supported;
     }
 
-    let supported = probe_reflink(pool).unwrap_or(false);
+    let Ok(supported) = probe_reflink(pool) else {
+        return false;
+    };
     probed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(pool.to_owned(), supported);
     supported
+}
+
+/// Take the paths of a pool with shared blocks on any filesystem. Fixtures that
+/// never clone use it, so that no test silently depends on its directory.
+#[cfg(test)]
+pub(super) async fn assume_reflink(bases: &Bases) {
+    let pool = bases.pool();
+    private_dir(&pool).await.unwrap();
+    probed_pools().lock().unwrap().insert(pool, true);
+}
+
+fn probed_pools() -> &'static Mutex<HashMap<PathBuf, bool>> {
+    static PROBED: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    PROBED.get_or_init(Default::default)
 }
 
 fn probe_reflink(pool: &Path) -> std::io::Result<bool> {
@@ -327,7 +369,9 @@ impl Bases {
     }
 
     pub(super) async fn reflink_enabled(&self) -> Result<bool> {
+        // The first start of a node asks before any base was built.
         let pool = self.pool();
+        private_dir(&pool).await?;
         tokio::task::spawn_blocking(move || reflink_supported(&pool))
             .await
             .map_err(Error::internal)
@@ -738,15 +782,19 @@ impl Bases {
         Ok(enough_inodes.then_some(expanded))
     }
 
-    /// Caller owns the storage gate and sampled `room` under it. Only bases
+    /// Whether a base of this expanded size fits a grant once copied in full.
+    pub(super) fn serves(&self, expanded: u64, disk_mib: u64) -> bool {
+        expanded.saturating_add(CLONE_RESERVE) <= disk_mib.saturating_mul(disk::MIB)
+    }
+
+    /// Caller owns the storage gate and sampled `space` under it. Only bases
     /// accepted by `evictable` make way for this one.
     pub(super) async fn admit_build(
         &self,
         archives: &[Archive],
         disk_mib: u64,
         expanded: u64,
-        limit: u64,
-        room: u64,
+        space: Space,
         evictable: impl Fn(&Ready) -> Option<Eviction>,
     ) -> Result<BuildAdmission> {
         let inputs = Inputs::new(archives, disk_mib, self.identity)?;
@@ -761,14 +809,15 @@ impl Bases {
         // Archive inputs and extracted directory templates coexist while building.
         // Include per-entry allocation, not only sum(st_size).
         let required = expanded.saturating_add(CLONE_RESERVE);
-        let budget = cache_limit(limit);
+        let budget = cache_limit(space.limit);
         if required > budget {
             return Ok(BuildAdmission::Refused);
         }
 
         let (total, candidates) = self.unpinned_entries().await?;
-        let excess = total.saturating_add(required).saturating_sub(budget);
-        let missing = required.saturating_sub(room);
+        let committed = total.saturating_add(space.building);
+        let excess = committed.saturating_add(required).saturating_sub(budget);
+        let missing = required.saturating_sub(space.room);
         if excess > 0 || missing > 0 {
             let candidates = candidates.into_iter().filter_map(|entry| {
                 let eviction = match &entry.ready {
@@ -798,12 +847,14 @@ impl Bases {
             reservation,
             key,
             inputs,
-            limit,
+            limit: space.limit,
+            required,
+            urgency: Arc::default(),
             _writing: writing,
         })))
     }
 
-    /// Extract and seal without the storage gate. The caller settles the build
+    /// Extract, hash and seal without the storage gate. The caller settles the build
     /// with `publish_build` or `abandon_build`, including after an error.
     pub(super) async fn fill_build(
         &self,
@@ -814,29 +865,30 @@ impl Bases {
     ) -> Result<Option<Ready>> {
         private_dir(&build.control).await?;
         private_dir(&build.contents).await?;
-        self.build(build, archives, policy, stop).await?;
+        let digest = self.build(build, archives, policy, stop).await?;
         if stop.is_cancelled() {
             return Ok(None);
         }
         let measured = build.contents.clone();
         let reflink = self.reflink_enabled().await?;
-        let (allocated_bytes, footprint, reflink_bytes, digest) =
-            tokio::task::spawn_blocking(move || {
-                Ok::<_, Error>((
-                    workspace::measure(&measured, true)?,
-                    clone_footprint(&measured)?,
-                    if reflink {
-                        reflink_footprint(&measured)
-                            .ok()
-                            .filter(|bytes| *bytes <= MAX_BASE_BYTES)
-                    } else {
-                        None
-                    },
-                    base_signature(&measured)?,
-                ))
+        let urgency = build.urgency.clone();
+        let (allocated_bytes, footprint, reflink_bytes) = tokio::task::spawn_blocking(move || {
+            urgency.advance();
+            // Each walks the finished tree; none depends on another.
+            std::thread::scope(|scope| {
+                let allocated = scope.spawn(|| workspace::measure(&measured, true));
+                let footprint = scope.spawn(|| clone_footprint(&measured));
+                let shared = scope.spawn(|| {
+                    reflink
+                        .then(|| reflink_footprint(&measured).ok())
+                        .flatten()
+                        .filter(|bytes| *bytes <= MAX_BASE_BYTES)
+                });
+                Ok::<_, Error>((joined(allocated)??, joined(footprint)??, joined(shared)?))
             })
-            .await
-            .map_err(Error::internal)??;
+        })
+        .await
+        .map_err(Error::internal)??;
         let metadata_bytes = footprint.saturating_add(CLONE_RESERVE);
         if metadata_bytes > cache_limit(build.limit) {
             return Ok(None);
@@ -851,6 +903,12 @@ impl Bases {
             inputs: build.inputs.clone(),
         };
         self.seal(&build.control, &ready, &digest).await?;
+
+        #[cfg(test)]
+        if let BuildFixture::HoldPublication([entered, proceed]) = &self.build_fixture {
+            entered.notify_one();
+            proceed.notified().await;
+        }
         Ok(Some(ready))
     }
 
@@ -909,9 +967,17 @@ impl Bases {
                 None,
             )?);
             let build = match self
-                .admit_build(archives, disk_mib, expanded, limit, room, |_| {
-                    Some(Eviction::Obsolete)
-                })
+                .admit_build(
+                    archives,
+                    disk_mib,
+                    expanded,
+                    Space {
+                        limit,
+                        room,
+                        building: 0,
+                    },
+                    |_| Some(Eviction::Obsolete),
+                )
                 .await?
             {
                 BuildAdmission::Admitted(build) => build,
@@ -965,37 +1031,38 @@ impl Bases {
         archives: &[Archive],
         policy: &storage::policy::Policy,
         stop: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<String> {
         #[cfg(test)]
         if let BuildFixture::WaitForCancellation(entered) = &self.build_fixture {
             entered.notify_one();
             stop.cancelled().await;
             return Err(Error::unavailable("Native base preparation stopped."));
         }
+        #[cfg(test)]
+        if let BuildFixture::HoldExtraction([entered, proceed]) = &self.build_fixture {
+            entered.notify_one();
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = proceed.notified() => {}
+            }
+        }
         let contents = build.contents.as_path();
         let pool = workspace::data_root(&self.state);
         let writeback = tokio::fs::File::open(contents).await?.into_std().await;
         let filesystem = workspace::filesystem(&pool)?;
         let unit = filesystem.f_frsize.max(filesystem.f_bsize).max(4096);
-        let admission = super::ingress::Admission::new(
+        let admission = std::sync::Arc::new(super::ingress::SharedAdmission::new(
             &self.data,
             &self.state,
             contents,
             &pool,
             build.limit,
             policy,
-        )?
-        .with_reservation(&build.reservation, true)?;
-        let admission = std::sync::Arc::new(std::sync::Mutex::new(admission));
-        admission
-            .lock()
-            .map_err(Error::internal)?
-            .admit(unit.saturating_add(1024))?;
+            &build.reservation,
+        )?);
+        admission.admit(unit.saturating_add(1024))?;
         for name in ["home", "output", "workspaces"] {
-            admission
-                .lock()
-                .map_err(Error::internal)?
-                .admit(unit.saturating_add(1024))?;
+            admission.admit(unit.saturating_add(1024))?;
             private_dir(&contents.join(name)).await?;
         }
         for archive in archives {
@@ -1006,22 +1073,36 @@ impl Bases {
                 &contents.join("workspaces").join(&archive.project_id),
                 stop,
                 unit,
-                move |bytes| admission.lock().map_err(Error::internal)?.admit(bytes),
+                move |bytes| admission.admit(bytes),
+                build.urgency.clone(),
             )
             .await?;
         }
-        admission
-            .lock()
-            .map_err(Error::internal)?
-            .admit(unit.saturating_add(1024))?;
+        admission.admit(unit.saturating_add(1024))?;
         atomic_write(&contents.join(".cairn-seed-complete"), b"native-base-v1").await?;
-        workspace::own_tree_with_stop(contents, build.inputs.uid, build.inputs.gid, stop)?;
-        admission.lock().map_err(Error::internal)?.admit(0)?;
+        let (uid, gid) = (build.inputs.uid, build.inputs.gid);
+        workspace::own_tree_with_stop(contents, uid, gid, stop, &*build.urgency)?;
+        admission.admit(0)?;
+
+        // The tree is final. Hash it while the pool writes it out.
+        let (sealed, urgency) = (contents.to_owned(), build.urgency.clone());
+        let hashing = stop.clone();
+        let digest =
+            tokio::task::spawn_blocking(move || contents_digest(&sealed, &*urgency, &hashing));
+        let (synced, digest) = tokio::join!(self.flush_build(writeback), digest);
+        synced?;
+        Ok(digest.map_err(Error::internal)??)
+    }
+
+    async fn flush_build(&self, writeback: std::fs::File) -> Result<()> {
         #[cfg(test)]
-        if matches!(self.build_fixture, BuildFixture::DirectorySync) {
+        if !matches!(self.build_fixture, BuildFixture::Real) {
             // Queue tests exercise publication without flushing unrelated
             // writers on the filesystem shared by all test directories.
             tokio::fs::File::from_std(writeback).sync_all().await?;
+            if matches!(self.build_fixture, BuildFixture::FailFlush) {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO).into());
+            }
             return Ok(());
         }
         super::directory::sync_opened(writeback).await?;
@@ -1383,6 +1464,94 @@ pub(super) fn clone_footprint(root: &Path) -> std::io::Result<u64> {
     Ok(bytes)
 }
 
+fn joined<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> Result<T> {
+    thread
+        .join()
+        .map_err(|_| Error::internal("Native base measurement panicked."))
+}
+
+const DIGEST_VERSION: &str = "v2:";
+const DIGEST_STEP: u64 = 4 * 1024 * 1024;
+
+/// One hash per file, so that several threads can read a large base, combined
+/// with every name and attribute in path order.
+pub(super) fn contents_digest(
+    root: &Path,
+    pace: &dyn Pace,
+    stop: &CancellationToken,
+) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            pace.advance();
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+        entries.push((path, metadata));
+    }
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    // Large files first, so that none starts last and is read alone.
+    let mut files: Vec<_> = (0..entries.len())
+        .filter(|index| entries[*index].1.is_file())
+        .collect();
+    files.sort_by_key(|index| std::cmp::Reverse(entries[*index].1.len()));
+    let hashes: Vec<OnceLock<blake3::Hash>> = entries.iter().map(|_| OnceLock::new()).collect();
+    crate::parallel::for_each(
+        files.len(),
+        pace,
+        || (),
+        |(), position| {
+            let index = files[position];
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&entries[index].0)?;
+            let mut hash = blake3::Hasher::new();
+            loop {
+                if stop.is_cancelled() {
+                    return Err(std::io::Error::other("Native base digest stopped."));
+                }
+                let hashed = hash.count();
+                hash.update_reader((&file).take(DIGEST_STEP))?;
+                if hash.count() - hashed < DIGEST_STEP {
+                    break;
+                }
+                pace.advance();
+            }
+            let _ = hashes[index].set(hash.finalize());
+            Ok::<_, std::io::Error>(())
+        },
+    )?;
+
+    let mut digest = blake3::Hasher::new();
+    let mut field = |bytes: &[u8]| {
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    for ((path, metadata), hash) in entries.iter().zip(&hashes) {
+        let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+        field(relative.as_os_str().as_encoded_bytes());
+        for value in [metadata.mode(), metadata.uid(), metadata.gid()] {
+            field(&value.to_le_bytes());
+        }
+        if let Some(hash) = hash.get() {
+            field(hash.as_bytes());
+        } else if metadata.file_type().is_symlink() {
+            field(std::fs::read_link(path)?.as_os_str().as_encoded_bytes());
+        } else if !metadata.is_dir() {
+            return Err(std::io::Error::other("Unsupported native base entry."));
+        }
+    }
+    Ok(format!("{DIGEST_VERSION}{}", digest.finalize().to_hex()))
+}
+
+/// Digest of bases that an earlier controller published.
 fn base_signature(root: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut pending = vec![root.to_owned()];
@@ -1424,7 +1593,13 @@ fn base_signature(root: &Path) -> std::io::Result<String> {
 }
 
 fn verify_cached_base(control: &Path, contents: &Path) -> std::io::Result<()> {
-    if std::fs::read_to_string(control.join("contents.digest"))? != base_signature(contents)? {
+    let recorded = std::fs::read_to_string(control.join("contents.digest"))?;
+    let current = if recorded.starts_with(DIGEST_VERSION) {
+        contents_digest(contents, &Foreground, &CancellationToken::new())?
+    } else {
+        base_signature(contents)?
+    };
+    if recorded != current {
         return Err(std::io::Error::other("Native base contents changed."));
     }
     Ok(())
@@ -1779,6 +1954,8 @@ mod payload_size_tests {
                 .unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(base_signature(&contents).is_err());
+        let stop = CancellationToken::new();
+        assert!(contents_digest(&contents, &Foreground, &stop).is_err());
         assert!(
             !bases.root().join(&ready.key).exists() && !bases.contents(&ready.key).exists(),
             "An unsealed candidate must never become visible"
@@ -1795,7 +1972,7 @@ mod payload_size_tests {
             private_dir(&contents.join(name)).await.unwrap();
         }
         std::fs::write(contents.join("workspaces/file"), b"hello").unwrap();
-        let digest = base_signature(&contents).unwrap();
+        let digest = contents_digest(&contents, &Foreground, &stop).unwrap();
         bases.seal(&control, &ready, &digest).await.unwrap();
         bases.expose(&control, &contents, &ready).await.unwrap();
         assert!(!control.exists() && !contents.exists());

@@ -56,8 +56,9 @@ fn options(storage: &Identity, workload: &Identity) -> Result<String> {
 }
 
 /// libc/libmount and the filesystem must both support the mount operation.
-/// Probe in a private mount namespace before changing retained ownership.
-pub(in crate::native) async fn supported(pool: &Path, workload: &Identity) -> bool {
+/// Probe in a private mount namespace before changing retained ownership. The
+/// answer does not depend on the IDs, so any protected conversation stands for all.
+pub(in crate::native) async fn supported(pool: &Path) -> bool {
     static SUPPORT: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
     *SUPPORT.get_or_init(|| async {
         let result = async {
@@ -67,8 +68,16 @@ pub(in crate::native) async fn supported(pool: &Path, workload: &Identity) -> bo
             std::fs::create_dir(&source)?;
             std::fs::create_dir(&view)?;
             let storage = Identity::storage((1000, 1000));
+            let workload = Identity {
+                user: "cairn-idmap-probe".into(),
+                root_uid: super::ROOT_FIRST,
+                root_gid: super::ROOT_FIRST,
+                subuid: super::ROOT_END,
+                subgid: super::ROOT_END,
+                host_engine: None,
+            };
             std::os::unix::fs::lchown(&source, Some(storage.uid()), Some(storage.gid()))?;
-            let options = options(&storage, workload)?;
+            let options = options(&storage, &workload)?;
             let expected = format!("{}:{}", workload.uid(), workload.gid());
             let status = tokio::time::timeout(
                 Duration::from_secs(5),

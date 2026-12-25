@@ -57,12 +57,15 @@ const readKinds: SpaceRead[] = ['accounts', 'plugins', 'nodes']
 let scope = 0
 // Only the latest read of each kind counts.
 const latest: Record<SpaceRead, number> = { accounts: 0, plugins: 0, nodes: 0 }
+const readAt: Record<SpaceRead, number> = { accounts: 0, plugins: 0, nodes: 0 }
 const refreshEvery = 60_000
 // Listing the machines is what refreshes the built-in runner's contact: read as often as the machines page, or
 // one missed answer reads as a runner lost for a minute.
 const machinesEvery = 10_000
 // Past this silence, nobody watched the machines: two readings no longer prove what happened between them.
 const machinesGap = 3 * machinesEvery
+// Going from page to page opens the list again and again: what was read a moment ago is not asked for each time.
+const reopenedWithin = 5_000
 
 /** Lends the reads of a page to the list beside it, for as long as the page is open. */
 export function shareSpaceRead<K extends SpaceRead>(kind: K) {
@@ -78,6 +81,7 @@ export function shareSpaceRead<K extends SpaceRead>(kind: K) {
       return
     latest[kind]++
     reads[kind] = value
+    readAt[kind] = Date.now()
   }
 }
 
@@ -220,8 +224,15 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   const unready = shallowRef<UnreadyObservations>({})
   let machinesReadAt = 0
   let allReadAt = 0
+  let mcpsReadAt = 0
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
+
+  function forgetReadings() {
+    mcpsReadAt = 0
+    for (const kind of readKinds)
+      readAt[kind] = 0
+  }
 
   // Another account or installation never shows what the previous one had.
   watch([() => state.accountId, () => state.installationId, () => state.installationRole, () => state.authenticated], () => {
@@ -230,6 +241,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
       delete reads[kind]
     runner.value = null
     unready.value = {}
+    forgetReadings()
   }, { flush: 'sync' })
 
   watch(() => reads.nodes, (nodes) => {
@@ -251,8 +263,10 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     const current = () => started === scope && request === latest[kind] && !owned[kind]
     try {
       const value = await load()
-      if (current())
+      if (current()) {
         reads[kind] = value
+        readAt[kind] = Date.now()
+      }
     }
     catch {
       // The page of each place reports its own failure. An old figure would hide one.
@@ -261,22 +275,29 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     }
   }
 
-  async function poll(all = true) {
+  async function poll(all = true, reopened = false) {
     clearTimeout(timer)
     // The page that opens with the list says first what it reads itself.
     await nextTick()
     if (disposed || !active.value)
       return
     if (state.installationRole === 'owner' && !document.hidden) {
-      const due = [read('nodes', () => api<ExecutionNode[]>('/nodes'))]
+      const fresh = (kind: SpaceRead) => reopened && !!reads[kind] && Date.now() - readAt[kind] < reopenedWithin
+      const due = fresh('nodes') ? [] : [read('nodes', () => api<ExecutionNode[]>('/nodes'))]
       if (all) {
-        allReadAt = Date.now()
+        const freshServers = reopened && listKnown('mcps') && Date.now() - mcpsReadAt < reopenedWithin
+        // The next reading is then a full one.
+        allReadAt = freshServers || fresh('accounts') || fresh('plugins') ? 0 : Date.now()
         // A server can break or be fixed elsewhere: from the Android app, by an agent or in another tab.
-        checkResourceList('mcps', { quiet: true })
-        due.push(
-          read('accounts', () => listCodingAgentAccounts(api, {})),
-          read('plugins', () => listPluginPackages(api, {})),
-        )
+        if (!freshServers) {
+          mcpsReadAt = Date.now()
+          checkResourceList('mcps', { quiet: true })
+        }
+
+        if (!fresh('accounts'))
+          due.push(read('accounts', () => listCodingAgentAccounts(api, {})))
+        if (!fresh('plugins'))
+          due.push(read('plugins', () => listPluginPackages(api, {})))
       }
 
       await Promise.all(due)
@@ -295,11 +316,12 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   watch([active, () => state.installationId, () => state.installationRole], () => {
     clearTimeout(timer)
     if (active.value)
-      void poll()
+      void poll(true, true)
   }, { immediate: true, flush: 'post' })
   document.addEventListener('visibilitychange', visible)
   onScopeDispose(() => {
     disposed = true
+    forgetReadings()
     clearTimeout(timer)
     document.removeEventListener('visibilitychange', visible)
   })

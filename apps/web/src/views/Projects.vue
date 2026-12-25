@@ -18,6 +18,7 @@ import { replaceProject } from '../../../../packages/contracts/generated/replace
 import { analytics } from '../analytics'
 import {
   api,
+  forgetDeleted,
   listKnown,
   listStatus,
   notify,
@@ -217,7 +218,7 @@ async function save() {
 async function remove(projectId: string) {
   await deleteProject(api, { projectId })
   analytics.track('project_deleted')
-  state.projects = state.projects.filter(project => project.id !== projectId)
+  forgetDeleted('projects', projectId)
   notify('Removed')
   // A list that cannot be read now has its own message.
   void refresh().catch(() => {})

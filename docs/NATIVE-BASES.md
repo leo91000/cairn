@@ -38,20 +38,81 @@ Controller startup, after attempt pins are recovered and before plans are
 admitted, removes interrupted builds and probes, contents without a control
 record, and unpinned control records without matching contents.
 
+## First start of a revision
+
+A first start that finds neither a spare nor a base expands the archives into its
+own directory, unless another start of the same projects does so already. In that
+case it has the base built once, for every start that waits, and clones it like
+any later start. Building and cloning a base takes longer than one private
+expansion, so a lone start does not wait for one, even if the warmer has begun
+it: staging the archives of that start has only just asked for it. It still clones
+a base that is published before its turn at the storage gate. Several starts would
+each repeat the expansion and write their own copy. With only two, the second one
+gains because staging has the warmer expand the archives anyway: the shared build
+replaces that work. Without it, waiting would take about as long as expanding.
+
+- One build runs per base key. Starts that wait for a base join the build that
+  the warmer began. While a start waits, the build takes its turn as foreground
+  work. Each of its threads returns to normal priority before its next step and
+  keeps it. When a build that began in the background gives up, a waiting start
+  begins another one.
+- Each start waits within its own cancellation and expiration. A build that no
+  start waits for any more stops without waiting for the storage gate, unless the
+  warmer began it.
+- Steps of the build count as preparation progress of every start that waits. The
+  manager therefore does not take a build that advances for a stuck start. Its
+  limit of eight minutes for a whole preparation includes the wait.
+- The build owns a separate disk reservation and takes the storage gate only to
+  reserve and to publish. The deadline for disk admission begins after the wait.
+- A build may only use room beyond every active grant. A start or growth that
+  waits at the manager stops background copies, but not a build that admitted
+  starts wait for. Growth that the controller cannot fit beside such a build
+  takes spares and unused bases instead. A start, a seed or an archive that
+  lacks space on this node, a budget change and a shutdown stop every build.
+- Builds of different bases can overlap. Each makes room in the cache budget for
+  itself and for those already admitted, so that all of them can be published.
+  Until the starts that waited for a base have pinned it, no other base replaces
+  it, and the controller takes it last when it lacks space.
+- A start also expands its archives privately when:
+  - the pool cannot share blocks: a copied base would only add to its own files,
+  - it is protected and the host has no idmapped mounts: changing the owner of
+    every cloned file costs more than expanding them with it,
+  - the base does not fit its grant, the cache budget or the room,
+  - an archive left the cache meanwhile, or
+  - its build failed or had to stop.
+
+Archives are expanded by up to four threads per operation. Operations share a
+process-wide limit of one extra working thread per available processor, so
+concurrent starts cannot multiply it. Background builds use two threads at low
+priority. Every entry is validated before the first write, and each batch of
+files is admitted against the disk budget before its bytes are written. In the
+build of a base, one thread samples the node's usage every 250 ms, which walks
+the unfinished base. The others continue against the previous sample and
+everything admitted since. After an error, each thread ends with its current
+batch. A cancellation also interrupts a file.
+
 ## Verification
 
-A base is hashed in full when it is published. A controller process trusts it
-afterwards: the first lookup after a restart hashes it again, and later lookups
-check its records and contents directory identity only. A failed verification
-removes `ready.json`. Lookups therefore return the recorded clone footprint
-without walking the base.
+A base is hashed in full before it is published, while the pool writes it out. A
+controller process trusts it afterwards: the first lookup after a restart hashes
+it again, and later lookups check its records and contents directory identity
+only. A failed verification removes `ready.json`. Lookups therefore return the
+recorded clone footprint without walking the base.
+
+`contents.digest` covers every path, mode, owner, link target and byte. Its `v2:`
+form combines the digests of separately hashed files, so that several threads
+can compute it. Bases published with the earlier form keep it and are verified
+with it. An earlier controller cannot verify the new form: after a downgrade it
+rebuilds those bases, and refuses to resume a clone of one that a crash
+interrupted.
 
 ## Clone
 
-The controller probes once per process whether the pool supports `FICLONE`. If
-it does, `cp --reflink=always` clones the base: data extents are shared, only
-metadata is written, and mode/ACLs, ownership, timestamps, hard links and xattrs
-are preserved. A structural `rsync -aHAXn` dry run then verifies names, types,
+The controller probes once per process whether the pool supports `FICLONE`. A
+probe that could not run is repeated at the next clone. If the pool supports it,
+`cp --reflink=always` clones the base: data extents are shared, only metadata is
+written, and mode/ACLs, ownership, timestamps, hard links and xattrs are
+preserved. A structural `rsync -aHAXn` dry run then verifies names, types,
 sizes, times, modes, owners, links, ACLs and xattrs; data needs no checksum
 because the clone's extents are the source's. Otherwise, as on ext4 pools, rsync
 copies every byte and `rsync -c` verifies it. Both run in a monitored process
@@ -156,6 +217,20 @@ outdated spares, and ranking when room is scarce. Two further ignored tests are
 measurements for a dedicated pool of at least 12 GiB:
 `native::bases_warmer_tests::measure_first_starts_across_the_catalogue` and
 `measure_foreground_latency_during_preparation`.
+
+`native::service::start_measurements::measure_first_starts_of_one_project` times
+first starts through the controller's admission, mount and file preparation, from
+a locally cached archive. It compares one start and four simultaneous starts,
+each with no base, with a base that the background begins to build at that moment,
+as after staging, and with a published base. It also measures two starts in the
+second case. Each row reports every start's
+latency and phases, process and child CPU, peak controller memory, and the bytes
+written to and allocated on the pool. It needs a dedicated XFS pool of at least
+24 GiB. `CAIRN_MEASURED_SHAPES` selects `small` (4,700 files, 95 MiB),
+`many-files` (44,000 files, about 450 MiB) and `large` (42,000 files, about
+2.5 GiB); `CAIRN_MEASURED_TRIALS` sets the repetitions. The qualified case
+`kernel_simultaneous_first_starts_share_one_base_and_no_file` checks the result
+of the same path: one base, equal private trees and full quota charges.
 
 This is local filesystem preparation and IO, not production network latency.
 Pool-wide `syncfs` can include other writeback; the cases run serially on their

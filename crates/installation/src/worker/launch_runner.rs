@@ -190,6 +190,44 @@ impl SnapshotBatch {
     }
 }
 
+/// How far one continuation got towards a live environment, read once dispatch
+/// ends to decide whether a failed launch can be undone.
+struct Delivery {
+    /// The request ID the controller knows this submission by.
+    turn: String,
+    /// The request may have left the manager and was not refused before the
+    /// controller forwarded it. An uncertain request is never sent again.
+    attempted: bool,
+    /// Dispatch itself saved this submission as launched, just before sending it.
+    /// Other launches are recorded before dispatch and do not set this.
+    claimed: bool,
+    /// The proved startup or storage wait a refusal returns the message to.
+    waiting: Option<NativeResume>,
+}
+
+impl Delivery {
+    fn new(turn: String, saved: Option<NativeResume>) -> Self {
+        Self {
+            turn,
+            attempted: false,
+            claimed: false,
+            waiting: saved.filter(|resume| !matches!(resume, NativeResume::Dispatched { .. })),
+        }
+    }
+
+    /// The node or controller answered that it did not forward this request. Any
+    /// claim remains until the refusal is saved.
+    fn refused(&mut self) {
+        self.attempted = false;
+    }
+
+    /// The refusal is saved, so the checkpoint no longer holds the claim.
+    fn refusal_recorded(&mut self) {
+        debug_assert!(!self.attempted, "an unanswered request stays claimed");
+        self.claimed = false;
+    }
+}
+
 impl Execution<'_> {
     pub(super) async fn resume_environment(
         &mut self,
@@ -331,10 +369,7 @@ impl Execution<'_> {
                 })
                 .await
         };
-        let mut dispatch = async |attempted: &mut bool,
-                                  launch_claimed: &mut bool,
-                                  pending_wait: &mut Option<NativeResume>,
-                                  wire_turn: &mut String| {
+        let mut dispatch = async |delivery: &mut Delivery| {
             if native && window.clock.is_none() {
                 let sample = tokio::time::timeout(
                     admission_budget(None),
@@ -353,8 +388,10 @@ impl Execution<'_> {
                     })??),
                 };
             }
-            let mut probe_first =
-                matches!(pending_wait, Some(NativeResume::WaitingForStorage { .. }));
+            let mut probe_first = matches!(
+                delivery.waiting,
+                Some(NativeResume::WaitingForStorage { .. })
+            );
             loop {
                 let at = Instant::now();
                 let observe_before = at + remaining(observation_deadline());
@@ -365,7 +402,7 @@ impl Execution<'_> {
                         .as_millis() as i64,
                 );
                 let mut continuation = plan.clone();
-                continuation["turnId"] = wire_turn.clone().into();
+                continuation["turnId"] = delivery.turn.clone().into();
                 if let Some((sample, received_at)) = &window.clock {
                     let elapsed_budget = wait_before
                         .saturating_duration_since(*received_at)
@@ -378,8 +415,8 @@ impl Execution<'_> {
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
-                    request_id: wire_turn.clone(),
-                    turn_id: wire_turn.clone(),
+                    request_id: delivery.turn.clone(),
+                    turn_id: delivery.turn.clone(),
                     plan: continuation,
                 };
                 let readiness = if probe_first {
@@ -416,7 +453,7 @@ impl Execution<'_> {
                             &held.attempt,
                             &request,
                             super::super::held::RequestControl {
-                                attempted: Some(attempted),
+                                attempted: Some(&mut delivery.attempted),
                                 maintenance: launch
                                     .native
                                     .as_ref()
@@ -473,7 +510,7 @@ impl Execution<'_> {
                                 let revision = self.admission_revision.clone();
                                 let authorization = authorization.clone();
                                 let turn = turn.clone();
-                                let controller_turn = wire_turn.clone();
+                                let controller_turn = delivery.turn.clone();
                                 let wait_input = wait_input.clone();
                                 let run_id = self.id.clone();
                                 self.checkpoint
@@ -512,7 +549,7 @@ impl Execution<'_> {
                                         Ok(())
                                     })
                                     .await?;
-                                *launch_claimed = true;
+                                delivery.claimed = true;
                                 // The writer may have waited through shutdown or the deadline.
                                 require_dispatchable()?;
                                 Ok(())
@@ -529,21 +566,21 @@ impl Execution<'_> {
                 // The node explicitly refused this request before contacting the
                 // controller. Lost responses still leave the dispatch uncertain.
                 if native && code == Some(RESUME_ATTACHMENTS_UNAVAILABLE) {
-                    *attempted = false;
+                    delivery.refused();
                     return Err(Error::conflict(
                         "Cairn could not prepare the attachments. The message was not sent.",
                     ));
                 }
                 if native && code == Some(RESUME_STAGING_FAILED) {
-                    *attempted = false;
+                    delivery.refused();
                     return Err(Error::conflict(
                         "Cairn could not prepare the environment. The message was not sent.",
                     ));
                 }
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
-                    *attempted = false;
-                    record_refusal(*pending_wait).await?;
-                    *launch_claimed = false;
+                    delivery.refused();
+                    record_refusal(delivery.waiting).await?;
+                    delivery.refusal_recorded();
                     return Err(Error::conflict(
                         "The native continuation deadline or lease expired before dispatch.",
                     ));
@@ -558,7 +595,7 @@ impl Execution<'_> {
                 };
                 // The controller refused before forwarding this request. A
                 // timeout or ambiguous reply never authorizes another dispatch.
-                *attempted = false;
+                delivery.refused();
                 if self.checkpoint.took_idle() {
                     // Pressure can no longer release this place. An ordinary
                     // start waits for storage without one.
@@ -587,18 +624,18 @@ impl Execution<'_> {
                     window.quota_deadline = Some(deadline);
                 }
                 let budget = admission_budget(window.quota_deadline);
-                *pending_wait = Some(NativeResume::WaitingForStorage {
+                delivery.waiting = Some(NativeResume::WaitingForStorage {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
-                record_refusal(*pending_wait).await?;
+                record_refusal(delivery.waiting).await?;
                 launch.delivery = None;
-                *launch_claimed = false;
+                delivery.refusal_recorded();
                 // Only an actual submission allocates a durable dispatch ID.
                 // Dry readiness checks preserve the same request without growing
                 // the refusal ledger while a workspace is paused.
                 probe_first = true;
                 if attempted_submission {
-                    *wire_turn = crate::config::id();
+                    delivery.turn = crate::config::id();
                 }
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
@@ -619,37 +656,25 @@ impl Execution<'_> {
                 }
             }
         };
-        let mut attempted = false;
-        let mut launch_claimed = false;
-        let mut wire_turn = self.turn.clone();
-        let mut pending_wait = saved
-            .native_resume
-            .filter(|resume| !matches!(resume, NativeResume::Dispatched { .. }));
+        let mut delivery = Delivery::new(self.turn.clone(), saved.native_resume);
         let response = if antigravity && !native && wait_input.is_none() {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => Ok(None),
-                result = dispatch(&mut attempted, &mut launch_claimed, &mut pending_wait, &mut wire_turn) => result.map(Some),
+                result = dispatch(&mut delivery) => result.map(Some),
             }
         } else {
-            dispatch(
-                &mut attempted,
-                &mut launch_claimed,
-                &mut pending_wait,
-                &mut wire_turn,
-            )
-            .await
-            .map(Some)
+            dispatch(&mut delivery).await.map(Some)
         };
         let refusal = match response {
-            Err(error) if (native || launch_claimed) && !attempted => Some(error),
+            Err(error) if (native || delivery.claimed) && !delivery.attempted => Some(error),
             // The provider may already be running when shutdown interrupts
             // the admission reply. Start only its read-only relay. A missing
             // receipt still leaves the launch durably uncertain.
             Err(error)
                 if native
-                    && attempted
-                    && launch_claimed
+                    && delivery.attempted
+                    && delivery.claimed
                     && error.code.as_deref()
                         == Some(super::super::held::PAUSE_DURING_ADMISSION) =>
             {
@@ -657,7 +682,9 @@ impl Execution<'_> {
             }
             Err(_) if antigravity && self.cancel.is_cancelled() => None,
             Err(error) => return Err(error),
-            Ok(None) if !attempted => Some(Error::conflict("Execution stopped before launch.")),
+            Ok(None) if !delivery.attempted => {
+                Some(Error::conflict("Execution stopped before launch."))
+            }
             // Once the request may have left the manager, a read-only relay
             // can still collect that turn during Stop without launching one.
             Ok(None | Some(Event::Accepted { .. })) => None,
@@ -672,26 +699,26 @@ impl Execution<'_> {
             let id = self.id.clone();
             let has_session = self.run["sessionId"].is_string();
             let revision = self.admission_revision.clone();
-            let unsent_wait = launch_claimed && wait_input.is_some() && !attempted;
+            let unsent_wait = delivery.claimed && wait_input.is_some() && !delivery.attempted;
             let paused_before_dispatch = native
-                && !attempted
+                && !delivery.attempted
                 && error.code.as_deref() == Some(super::super::held::PAUSE_DURING_ADMISSION)
-                && matches!(pending_wait, Some(NativeResume::Preparing { .. }));
+                && matches!(delivery.waiting, Some(NativeResume::Preparing { .. }));
             self.checkpoint
                 .decide(move |c, db| {
                     if unsent_wait {
                         owner.rollback_unsent_wait_launch(
                             db,
                             c,
-                            native.then_some(wire_turn.as_str()),
-                            pending_wait,
+                            native.then_some(delivery.turn.as_str()),
+                            delivery.waiting,
                         )?;
                     } else if native {
                         owner.require_resume_identity(db, c, Some(&revision))?;
                         // Preserve a proved storage wait across a transient
                         // authorization failure. Before any refusal the
                         // regular known-unsent recovery still applies.
-                        c.native_resume_refused(pending_wait);
+                        c.native_resume_refused(delivery.waiting);
                     } else {
                         c.launched_turn = c.launched_turn_before.take();
                     }
@@ -723,7 +750,7 @@ impl Execution<'_> {
             "RUNNER_TOKEN".into(),
             execution::secret(&self.s.config.data_dir, "runner-secret").await?,
         );
-        self.turn = wire_turn;
+        self.turn = delivery.turn;
         workspace
             .env
             .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
@@ -2761,4 +2788,38 @@ pub(super) fn controller_name(run: &Value) -> &'static str {
 
 pub(super) fn current_exe() -> Result<String> {
     Ok(std::env::current_exe()?.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn a_dispatched_continuation_is_not_a_wait_to_return_to() {
+        let waiting = |saved| Delivery::new("turn".into(), saved).waiting;
+        assert!(waiting(None).is_none());
+        assert!(waiting(Some(NativeResume::Dispatched { deadline: None })).is_none());
+        assert!(matches!(
+            waiting(Some(NativeResume::Preparing { deadline: 1 })),
+            Some(NativeResume::Preparing { deadline: 1 })
+        ));
+        assert!(matches!(
+            waiting(Some(NativeResume::WaitingForStorage { deadline: 2 })),
+            Some(NativeResume::WaitingForStorage { deadline: 2 })
+        ));
+    }
+
+    #[test]
+    fn a_refused_request_stays_claimed_until_the_refusal_is_recorded() {
+        let mut delivery = Delivery::new("turn".into(), None);
+        delivery.attempted = true;
+        delivery.claimed = true;
+
+        delivery.refused();
+        assert!(!delivery.attempted && delivery.claimed);
+
+        delivery.refusal_recorded();
+        assert!(!delivery.attempted && !delivery.claimed);
+        assert_eq!(delivery.turn, "turn");
+    }
 }
