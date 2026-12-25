@@ -207,7 +207,6 @@ mod projects;
 pub use projects::*;
 
 mod agents;
-mod hook_rules;
 mod plugin_grants;
 
 pub use agents::*;
@@ -310,6 +309,7 @@ mod models;
 pub use models::*;
 
 mod conversations;
+mod hook_rules;
 mod questions;
 mod side_questions;
 mod skills;
