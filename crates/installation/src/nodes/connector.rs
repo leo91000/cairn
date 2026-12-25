@@ -680,16 +680,19 @@ async fn warm_archives(
                         .map_err(Error::internal)?,
                 )
                 .bearer_auth(&token)
-                .json(&json!({}))
+                .json(&json!({ crate::project_archives::ADAPTIVE_CACHE: true }))
                 .send()
                 .await
                 .map_err(|_| Error::unavailable("Controller configuration transport failed."))?
                 .error_for_status()
                 .map_err(|_| Error::unavailable("Controller configuration was rejected."))?
-                .json::<Vec<crate::project_archives::Archive>>()
+                .json::<Vec<crate::project_archives::CatalogueEntry>>()
                 .await
                 .map_err(|_| Error::bad("Invalid project archive catalogue."))?;
-            let warming = catalog.clone();
+            let warming = catalog
+                .iter()
+                .map(|offer| offer.archive.clone())
+                .collect::<Vec<_>>();
             crate::project_archives::prefetch(
                 client.clone(),
                 origin.clone(),

@@ -1,10 +1,12 @@
 //! Immutable, disposable project seeds shared across conversations. Only project
 //! files are cached; homes, credentials and conversation changes remain private.
 mod archive;
+mod catalog;
 mod incremental;
 mod manager;
 mod node;
 mod requests;
+mod retention;
 mod seed;
 #[cfg(test)]
 mod tests;
@@ -21,15 +23,18 @@ pub(crate) use requests::Requests;
 pub(crate) use seed::{is_pin, is_pinned_path, materialize, materialize_all, pinned_payload};
 
 use crate::error::{Error, Result};
+pub(crate) use retention::Usable;
+use retention::{Budget, Inventory, Space};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
-pub(crate) const CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Largest archive, and largest set of archives offered to one run. The space for
+/// all cached archives is `retention::Budget`.
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const LOGICAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +50,25 @@ pub(crate) struct Archive {
     pub logical_bytes: u64,
 }
 
+/// A current archive as the manager offers it to its nodes. Nodes ignore the
+/// extra field when they do not know it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogueEntry {
+    #[serde(flatten)]
+    pub archive: Archive,
+    /// When a start last used the project, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+}
+
+impl CatalogueEntry {
+    fn last_use(&self) -> Option<std::time::SystemTime> {
+        let elapsed = std::time::Duration::from_millis(self.last_used_at?);
+        std::time::SystemTime::UNIX_EPOCH.checked_add(elapsed)
+    }
+}
+
 impl Archive {
     pub(crate) fn validate(&self) -> Result<()> {
         crate::validation::uuid(&self.project_id)?;
@@ -53,7 +77,7 @@ impl Archive {
                 return Err(Error::bad("Invalid project archive identity."));
             }
         }
-        if self.bytes > CACHE_BYTES || self.logical_bytes > LOGICAL_BYTES {
+        if self.bytes > MAX_ARCHIVE_BYTES || self.logical_bytes > LOGICAL_BYTES {
             return Err(Error::too_large("Project archive exceeds cache limits."));
         }
         Ok(())
@@ -238,121 +262,127 @@ async fn clean_interrupted_downloads(root: &Path) -> Result<u64> {
     Ok(freed)
 }
 
-/// Cache objects are disposable and pinned by an open descriptor or a run's hard
-/// link. Eviction never traverses conversation files or follows symlinks.
-async fn prune(root: &Path, reserve: u64) -> Result<()> {
-    prune_except(root, reserve, CACHE_BYTES, &HashSet::new()).await
-}
+/// Sent with a catalogue request by nodes that size their cache themselves.
+pub(crate) const ADAPTIVE_CACHE: &str = "adaptiveCache";
 
-async fn prune_except(
-    root: &Path,
-    reserve: u64,
-    capacity: u64,
-    keep: &HashSet<PathBuf>,
-) -> Result<()> {
-    let mut files = archive_files(root).await?;
-    let mut bytes = files.iter().fold(reserve, |total, (_, _, length)| {
-        total.saturating_add(*length)
+/// Earlier nodes keep 2 GiB and evict the oldest archive for each preload, current
+/// or not. Offered more, they would download it all again on every request.
+pub(crate) fn limit_to_fixed_cache(offers: &mut Vec<CatalogueEntry>) {
+    let mut room = MAX_ARCHIVE_BYTES;
+    offers.retain(|offer| {
+        let fits = offer.archive.bytes <= room;
+        if fits {
+            room -= offer.archive.bytes;
+        }
+        fits
     });
-    files.sort_by_key(|(modified, _, _)| *modified);
-    for (_, path, length) in files {
-        if bytes <= capacity {
-            break;
-        }
-        if !keep.contains(&path) {
-            tokio::fs::remove_file(path).await?;
-            bytes = bytes.saturating_sub(length);
-        }
-    }
-    if bytes > capacity {
-        return Err(Error::too_large(
-            "Project archive exceeds remaining cache space.",
-        ));
-    }
-    Ok(())
 }
 
-async fn archive_files(root: &Path) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
-    let directory = root.join("project-archives");
-    crate::skills::private_dir(&directory).await?;
-    let mut files = Vec::new();
-    let mut entries = tokio::fs::read_dir(directory).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.path().extension().is_some_and(|value| value == "zip")
-            && entry.file_type().await?.is_file()
-        {
-            let metadata = entry.metadata().await?;
-            files.push((metadata.modified()?, entry.path(), metadata.len()));
-        }
-    }
-    Ok(files)
-}
-
-/// Free unpinned disposable objects against actual shared-pool pressure, not
-/// merely the separate cache cap. Run pins and conversation files are untouched.
-async fn reclaim(root: &Path, needed: u64) -> Result<u64> {
-    reclaim_except(root, needed, &[]).await
-}
-
-/// Cached archives that nothing pins, with their size, oldest first.
-async fn unpinned(root: &Path, keep: &[String]) -> Result<Vec<(PathBuf, u64)>> {
-    use std::os::unix::fs::MetadataExt;
-    let directory = root.join("project-archives");
-    crate::skills::private_dir(&directory).await?;
-    let mut entries = tokio::fs::read_dir(directory).await?;
-    let mut files = Vec::new();
-    while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "zip")
-            || !entry.file_type().await?.is_file()
-        {
-            continue;
-        }
-        let metadata = entry.metadata().await?;
-        let protected = entry
-            .path()
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .is_some_and(|hash| keep.iter().any(|keep| keep == hash));
-        if metadata.nlink() == 1 && !protected {
-            files.push((metadata.modified()?, entry.path(), metadata.len()));
-        }
-    }
-    files.sort_by_key(|(modified, _, _)| *modified);
-    Ok(files
-        .into_iter()
-        .map(|(_, path, bytes)| (path, bytes))
-        .collect())
-}
-
-/// What `reclaim_archives` could take from the archive cache.
+/// What `reclaim_archives` could take from the archive cache. Archives pinned by
+/// a run and conversation files are never touched.
 pub(crate) async fn reclaimable(root: &Path) -> Result<u64> {
-    let archives = unpinned(root, &[]).await?;
-    Ok(archives
-        .iter()
-        .fold(0, |total, (_, bytes)| total.saturating_add(*bytes)))
-}
-
-async fn reclaim_except(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
-    let mut reclaimed = 0u64;
-    for (path, bytes) in unpinned(root, keep).await? {
-        if reclaimed >= needed {
-            break;
-        }
-        tokio::fs::remove_file(path).await?;
-        reclaimed = reclaimed.saturating_add(bytes);
-    }
-    Ok(reclaimed)
+    Ok(Inventory::read(root).await?.evictable_bytes())
 }
 
 /// Free interrupted downloads, then unpinned archives.
 pub(crate) async fn reclaim_archives(root: &Path, needed: u64, keep: &[String]) -> Result<u64> {
     let _guard = lock().lock().await;
     let freed = clean_interrupted_downloads(root).await?;
-    let removed = reclaim_except(root, needed.saturating_sub(freed), keep).await?;
+    let removed = Inventory::read(root)
+        .await?
+        .reclaim(needed.saturating_sub(freed), keep)
+        .await?;
     Ok(freed.saturating_add(removed))
+}
+
+/// As `reclaim_archives`, taking archives only when that covers all of `needed`
+/// beside the `other` bytes the caller can free.
+pub(crate) async fn reclaim_covering(
+    root: &Path,
+    state: &Path,
+    needed: u64,
+    other: u64,
+) -> Result<u64> {
+    if needed == 0 {
+        return Ok(0);
+    }
+    let _guard = lock().lock().await;
+    let freed = clean_interrupted_downloads(root).await?;
+    let removed = Inventory::read(root)
+        .await?
+        .reclaim_covering(needed.saturating_sub(freed), other)
+        .await?;
+    if removed > 0 {
+        retention::record_pressure(state);
+    }
+    Ok(freed.saturating_add(removed))
+}
+
+/// Below this much free space on a native node, idle environments expire. Zero when
+/// nothing keeps it free.
+pub(crate) fn free_space_target(db: &crate::store::Db<'_>) -> Result<u64> {
+    let target = db.conversation_retention()?.native_reserve_gi_b;
+    Ok(u64::from(target.unwrap_or_default()) * 1024 * 1024 * 1024)
+}
+
+/// Record that target for every process that uses the cache under `root`.
+pub(crate) async fn follow_free_space_target(root: &Path, target: u64) -> Result<()> {
+    let directory = root.join("project-archives");
+    crate::skills::private_dir(&directory).await?;
+    retention::follow_free_space_target(&directory, target).await
+}
+
+/// What the cache under `root` currently leaves of the node's budget.
+pub(crate) fn kept_free(root: &Path) -> u64 {
+    retention::free_space_target(&root.join("project-archives"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Trim {
+    /// The cache fits the disk.
+    Settled,
+    Freed,
+    /// It does not, and other work holds the storage gate.
+    Blocked,
+}
+
+/// Bring the cache of a node back within what the `usable` space allows.
+pub(crate) async fn trim(root: &Path, state: &Path, usable: Usable) -> Result<Trim> {
+    let inventory = Inventory::read(root).await?;
+    if !inventory.holds_more_than_floor() || !inventory.needs_trim(usable) {
+        return Ok(Trim::Settled);
+    }
+    let Some(_guards) = node::background_guards(state, "")? else {
+        return Ok(Trim::Blocked);
+    };
+    Ok(match Inventory::read(root).await?.trim(usable).await? {
+        0 => Trim::Settled,
+        _ => {
+            // Space reserved by active work comes back when it ends. Preloads would
+            // then fetch the same archives again for the next work to remove.
+            retention::record_pressure(state);
+            Trim::Freed
+        }
+    })
+}
+
+/// Whether `shrink` could remove anything.
+pub(crate) async fn exceeds_floor(root: &Path) -> Result<bool> {
+    Ok(Inventory::read(root).await?.holds_more_than_floor())
+}
+
+/// Keep preloads within the floor while a start waits for space.
+pub(crate) fn pause_preloads(state: &Path) {
+    retention::record_pressure(state);
+}
+
+/// Return what the cache holds beyond its floor while a start waits for space.
+/// The caller owns the storage gate.
+pub(crate) async fn shrink(root: &Path, state: &Path) -> Result<u64> {
+    let _guard = lock().lock().await;
+    let inventory = Inventory::read(root).await?;
+    retention::record_pressure(state);
+    inventory.shrink().await
 }
 
 /// As `reclaim_archives`, then unused native bases.

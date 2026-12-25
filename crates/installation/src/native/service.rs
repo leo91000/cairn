@@ -508,6 +508,8 @@ struct Controller {
     admission: Arc<Mutex<()>>,
     starting: Arc<crate::nodes::coordination::Coordination>,
     disk_retirements: watch::Sender<usize>,
+    /// When the archive cache last had nothing to give to a waiting start.
+    archives_spent: Arc<Mutex<Option<tokio::time::Instant>>>,
     exclusive: Arc<Mutex<Ledger>>,
     base_warmer: Arc<super::bases_warmer::Warmer>,
     budget: Arc<Mutex<Value>>,
@@ -3120,6 +3122,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         admission: Arc::default(),
         starting: Arc::default(),
         disk_retirements: watch::channel(0).0,
+        archives_spent: Arc::default(),
         exclusive: Arc::default(),
         base_warmer: Arc::new(super::bases_warmer::Warmer::new(capacity)),
         budget: Arc::new(Mutex::new(budget)),

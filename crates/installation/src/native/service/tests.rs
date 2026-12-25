@@ -405,6 +405,37 @@ async fn a_start_takes_the_space_of_unused_bases_only_when_that_is_enough() {
 }
 
 #[tokio::test]
+async fn a_start_takes_the_space_of_cached_archives_when_bases_do_not_suffice() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let project = controller.data.join("runs/new/workspace");
+    private_dir(&project).await.unwrap();
+    let archives = async || {
+        crate::project_archives::reclaimable(&controller.data)
+            .await
+            .unwrap()
+    };
+    assert!(archives().await > 24 * disk::MIB);
+    let start = async |grant: u64| {
+        let plan = json!({
+            "runId": crate::config::id(),
+            "projectRoot": project,
+            "resources": { "diskMiB": grant },
+            "imports": [{ "source": project, "target": project }],
+        });
+        let _storage = disk::lock(&controller.state).await.unwrap();
+        controller.check_preparation_space(&plan, true).await
+    };
+
+    assert_eq!(start(400).await.unwrap_err().status, 507);
+    assert!(
+        archives().await > 0 && cached().await,
+        "nothing goes in vain"
+    );
+    start(335).await.unwrap();
+    assert_eq!(archives().await, 0);
+}
+
+#[tokio::test]
 async fn deferred_growth_is_granted_once_unused_bases_have_left() {
     let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
     let active = crate::config::id();
@@ -426,6 +457,318 @@ async fn deferred_growth_is_granted_once_unused_bases_have_left() {
     assert!(!cached().await);
     controller.apply_growth(&reply).await.unwrap();
     assert_eq!(granted().await, 310);
+}
+
+#[tokio::test]
+async fn deferred_growth_also_takes_archives_when_bases_do_not_suffice() {
+    let (_roots, controller, cached, _other) = cached_base_beside_other_work(300 * disk::MIB).await;
+    let active = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&active, &crate::config::id(), 100 * disk::MIB);
+    let grow = async |allowance: u64| {
+        let reply = json!({
+            "grants": [{ "attemptId": active, "allowanceMiB": allowance, "reason": "granted" }],
+        });
+        // The manager repeats an ungranted request.
+        for _ in 0..3 {
+            controller.apply_growth(&reply).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), controller.base_warmer.wait_idle())
+                .await
+                .unwrap();
+        }
+        controller.capacity.lock().await.attempts[&active].bytes / disk::MIB
+    };
+    let archives = async || {
+        crate::project_archives::reclaimable(&controller.data)
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(grow(400).await, 100);
+    assert!(
+        archives().await > 0 && cached().await,
+        "nothing goes in vain"
+    );
+    assert_eq!(grow(335).await, 335);
+    assert_eq!(archives().await, 0);
+}
+
+#[tokio::test]
+async fn a_waiting_start_takes_archives_back_to_their_floor() {
+    let (_root, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    for name in ["old", "new"] {
+        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+        if name == "old" {
+            archive.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+    }
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    // The first reply holds the gate itself; the manager repeats it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while archives.join("old.zip").exists() {
+            controller
+                .apply_growth(&json!({ "startWaiting": true }))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(archives.join("new.zip").exists());
+}
+
+#[tokio::test]
+async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
+    use crate::nodes::disk_capacity::{Observation, StagingCapacity, WorkQuotaGeometry};
+    let (_root, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    let cache = |name: &str| {
+        let archive = std::fs::File::create_new(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    };
+    cache("first");
+    cache("second");
+    let cached = || {
+        let files = std::fs::read_dir(&archives).unwrap();
+        let names = files.map(|file| file.unwrap().path());
+        names.filter(|path| path.extension().is_some()).count()
+    };
+    let gib = 1024 * disk::MIB;
+    let sample = |free: u64, headroom_bytes: u64, shares_pool: bool| {
+        let observation = Observation {
+            used_bytes: 500 * gib - free,
+            independent_storage_generation: Some(String::new()),
+            staging: Some(StagingCapacity {
+                storage_policy_generation: None,
+                headroom_bytes,
+                headroom_deficit_bytes: None,
+                operating_reserve_bytes: None,
+                allocation_unit: 4096,
+                free_inodes: 1,
+                work_pool_free_inodes: 1,
+                work_quota: WorkQuotaGeometry {
+                    total_bytes: 1,
+                    workload_inodes: 1,
+                    allocation_unit: 4096,
+                },
+                shares_pool,
+            }),
+            ..Observation::default()
+        };
+        json!({ "budget": { "limits": { "diskMiB": 500 * 1024 } }, "diskGrowth": observation })
+    };
+    let expirable = |sample: &Value| {
+        serde_json::from_value::<Observation>(sample["diskGrowth"].clone())
+            .unwrap()
+            .independent_storage_generation
+            .is_some()
+    };
+    // Other tests of this process can hold the cache lock, which also blocks a trim.
+    let settle = async |sample: Value| loop {
+        let settled = controller.with_trimmed_archives(sample.clone()).await;
+        if settled.as_ref().is_none_or(expirable) {
+            return settled;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    let settled = settle(sample(100 * gib, 100 * gib, false)).await.unwrap();
+    assert!(expirable(&settled));
+    // The disk that holds the archives has no target to keep beside the pool.
+    let settled = settle(sample(100 * gib, 30 * gib, false)).await.unwrap();
+    assert!(expirable(&settled));
+    assert_eq!(cached(), 2);
+    // While other work holds the storage gate, the archives stay. No environment may
+    // expire in their place.
+    let storage = disk::lock(&controller.state).await.unwrap();
+    let blocked = controller
+        .with_trimmed_archives(sample(66 * gib, 100 * gib, false))
+        .await
+        .unwrap();
+    assert!(!expirable(&blocked));
+    assert_eq!(cached(), 2);
+    drop(storage);
+    // The target of 64 GiB is still free. The sample is then taken again.
+    assert!(settle(sample(66 * gib, 100 * gib, false)).await.is_none());
+    assert_eq!(cached(), 1);
+    // The manager can grant all the growth that a sample asks for before it receives the
+    // next one. The target must still be free then.
+    cache("grown");
+    let growing = |attempts: &[&str]| {
+        let mut sample = sample(80 * gib, 100 * gib, false);
+        let requests = attempts
+            .iter()
+            .map(|id| json!({ "attemptId": id, "currentMiB": 4096 }));
+        sample["diskGrowth"]["requests"] = requests.collect();
+        sample
+    };
+    assert!(settle(growing(&["one"])).await.is_some());
+    assert_eq!(cached(), 2);
+    assert!(settle(growing(&["one", "two"])).await.is_none());
+    assert_eq!(cached(), 1);
+    // The floor stays.
+    let settled = settle(sample(0, 0, true)).await.unwrap();
+    assert!(expirable(&settled));
+    assert_eq!(cached(), 1);
+
+    // Active work of 96 GiB owns 60 GiB, partly in blocks it shares with a base. The
+    // manager credits what remains of the pool beyond the other projects.
+    cache("third");
+    controller
+        .capacity
+        .lock()
+        .await
+        .register("attempt", "run", 96 * gib);
+    let shared = |other_projects: u64| {
+        let mut sample = sample(158 * gib, 158 * gib, false);
+        let growth = &mut sample["diskGrowth"];
+        growth["freeBytes"] = json!(158 * gib);
+        growth["ownedBytes"] = json!({ "attempt": 60 * gib });
+        growth["exclusivePoolUsage"] = json!({
+            "unownedPoolBytes": other_projects + 2 * gib, "outsidePoolBytes": 0,
+            "usablePoolBytes": 500 * gib, "matchedAttempts": ["attempt"],
+            "xfsStart": { "fixedBytes": other_projects, "poolBytes": 500 * gib, "inodeBytes": gib },
+        });
+        sample
+    };
+    assert!(settle(shared(282 * gib)).await.is_some());
+    assert_eq!(cached(), 2);
+    assert!(settle(shared(400 * gib)).await.is_none());
+    assert_eq!(cached(), 1);
+
+    // The manager's setting applies from its next reply.
+    cache("fourth");
+    let roomy = || sample(190 * gib, 190 * gib, false);
+    assert!(settle(roomy()).await.is_some());
+    controller
+        .apply_growth(&json!({ crate::nodes::FREE_SPACE_TARGET: 200 * gib }))
+        .await
+        .unwrap();
+    assert!(settle(roomy()).await.is_none());
+    assert_eq!(cached(), 1);
+}
+
+#[tokio::test]
+async fn a_new_runtime_does_not_mistake_the_disk_of_the_archives_for_the_pool() {
+    use crate::nodes::disk_capacity::Observation;
+    // Until the manager answers it, its samples do not say whether both share a disk.
+    let sample = json!({
+        "budget": { "limits": { "diskMiB": u64::MAX / disk::MIB } },
+        "diskGrowth": Observation::default(),
+    });
+    let logical = Some(u64::MAX / disk::MIB * disk::MIB);
+    let (_root, mut controller) = fixture().await;
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    let shared = controller.space_for_archives(&sample).await.unwrap();
+    assert_eq!(shared.budget, Some(shared.disk));
+
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    controller.data = memory.path().to_owned();
+    let separate = controller.space_for_archives(&sample).await.unwrap();
+    assert_eq!(separate.budget, logical);
+    assert!(Some(separate.disk) < separate.budget);
+}
+
+#[tokio::test]
+async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
+    // Installed nodes separate them; a shared memory filesystem does here.
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (_root, mut controller) = fixture().await;
+    controller.data = memory.path().to_owned();
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    assert!(!crate::native::capacity::archives_share_pool(
+        &controller.data,
+        &controller.state
+    ));
+    for name in ["old", "new"] {
+        let archive = std::fs::File::create(archives.join(format!("{name}.zip"))).unwrap();
+        archive.set_len(2 * 1024 * disk::MIB).unwrap();
+    }
+    let policy = controller.state.join("storage-policy.json");
+    let reserve = |mib: u64| {
+        std::fs::write(&policy, json!({ "reserveMiB": mib }).to_string()).unwrap();
+    };
+    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+
+    // The pool is the scarcest: whatever the archives free is of no use to it.
+    reserve(64);
+    let (_, free) = crate::storage::policy::physical_space(&controller.state).unwrap();
+    let attempt = crate::config::id();
+    let filesystem = disk::work_filesystem(&controller.state).unwrap();
+    let copy = disk::Preparation::reserve_on(&controller.state, &attempt, 2 * free, &filesystem);
+    let copy = copy.await.unwrap();
+    let storage = disk::lock(&controller.state).await.unwrap();
+    assert_eq!(controller.shrink_archives().await.unwrap(), 0);
+    drop(storage);
+    controller.shrink_for_waiting_start().await.unwrap();
+    drop(copy);
+
+    // Their own disk lacks the space in which starts receive their files.
+    reserve(16 * 1024 * 1024);
+    let cached = || std::fs::read_dir(&archives).unwrap().count();
+    // The manager repeats its reply every few seconds. Measuring each time would
+    // keep the storage gate from the work that frees the space.
+    controller.shrink_for_waiting_start().await.unwrap();
+    assert_eq!(cached(), 2);
+    *controller.archives_spent.lock().await = None;
+    controller.shrink_for_waiting_start().await.unwrap();
+    assert_eq!(cached(), 1);
+}
+
+#[tokio::test]
+async fn preloads_leave_the_room_that_trimming_keeps_for_growth() {
+    // Only the disk budget counts for archives on another disk than the pool.
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (_root, mut controller) = fixture().await;
+    controller.data = memory.path().to_owned();
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let gib = 1024 * disk::MIB;
+    controller.budget.lock().await["limits"]["diskMiB"] = (100 * 1024).into();
+    let mut capacity = controller.capacity.lock().await;
+    capacity.register("growing", "run", 4 * gib);
+    capacity.register("settled", "other", 4 * gib);
+    drop(capacity);
+    let left = async || {
+        let sample = controller.staging_sample(0).await.unwrap();
+        sample.budget_bytes.unwrap() / gib
+    };
+    assert_eq!(left().await, 91);
+    let mut capacity = controller.capacity.lock().await;
+    capacity.attempts.get_mut("growing").unwrap().requested = true;
+    drop(capacity);
+    assert_eq!(left().await, 83);
+    // A refusal withdraws the request until the work is measured again.
+    let refusal = json!({ "grants": [{
+        "attemptId": "growing", "allowanceMiB": 4096, "previousAllowanceMiB": 4096,
+        "reason": "shared-capacity",
+    }] });
+    controller.apply_growth(&refusal).await.unwrap();
+    assert!(!controller.capacity.lock().await.attempts["growing"].requested);
+    assert_eq!(left().await, 83);
 }
 
 #[test]
@@ -725,6 +1068,60 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
 }
 
 #[tokio::test]
+async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
+    let (_fixture, controller) = fixture().await;
+    let archives = controller.data.join("project-archives");
+    private_dir(&archives).await.unwrap();
+    let cached = archives.join("cached.zip");
+    let file = std::fs::File::create(&cached).unwrap();
+    file.set_len(100 * disk::MIB).unwrap();
+    let run = crate::config::id();
+    let project = controller.data.join("runs").join(&run).join("workspace");
+    private_dir(&project).await.unwrap();
+    std::fs::write(project.join("seed"), vec![1; 5 * disk::MIB as usize]).unwrap();
+    let start = async |budget: u64| {
+        let plan = json!({
+            "runId": run,
+            "projectRoot": project,
+            "resources": { "diskMiB": 16 },
+            "imports": [{ "source": project, "target": project }],
+        });
+        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        controller.check_preparation_space(&plan, false).await
+    };
+
+    // The budget decides here, not the default reserve on the disk of the host.
+    let policy = controller.state.join("storage-policy.json");
+    let small_reserve = r#"{"reserveMiB":64,"reservePercent":1}"#;
+    std::fs::write(&policy, small_reserve).unwrap();
+    // Without the archive, the seed and its copy still exceed this limit.
+    assert_eq!(start(8).await.unwrap_err().status, 507);
+    // The archive, the seed and the reserve already exceed it by 98 MiB.
+    for active in [false, true] {
+        if active {
+            disk::use_active_allowances(&controller.state)
+                .await
+                .unwrap();
+        }
+        let sample = controller.staging_sample(0).await.unwrap();
+        assert_eq!(sample.available_bytes, 0);
+        assert!((98 * disk::MIB..99 * disk::MIB).contains(&sample.overrun_bytes));
+        assert_eq!(sample.lacks(disk::MIB), disk::MIB + sample.overrun_bytes);
+        assert_eq!(sample.lacks(0), 0);
+    }
+    // So does what the disk itself lacks, here to keep a reserve of 16 TiB.
+    std::fs::write(&policy, r#"{"reserveMiB":16777216}"#).unwrap();
+    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+    let sample = controller.staging_sample(0).await.unwrap();
+    assert_eq!(sample.available_bytes, 0);
+    assert!(sample.lacks(disk::MIB) > 1024 * 1024 * disk::MIB);
+    std::fs::write(&policy, small_reserve).unwrap();
+    assert!(cached.exists());
+    start(50).await.unwrap();
+    assert!(!cached.exists());
+}
+
+#[tokio::test]
 async fn physical_shortfall_reclaims_only_unpinned_bases() {
     let (_fixture, controller) = fixture().await;
     let state = &controller.state;
@@ -948,6 +1345,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         admission: Arc::default(),
         starting: Arc::default(),
         disk_retirements: watch::channel(0).0,
+        archives_spent: Arc::default(),
         exclusive: Arc::default(),
         base_warmer: Arc::default(),
         mode: Arc::new(Mutex::new(

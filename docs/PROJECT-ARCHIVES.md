@@ -2,15 +2,18 @@
 
 Native conversations can initialize their private ext4 filesystem from a cached
 ZIP.
-The manager checks remote project branches every minute, and a GitHub push
+The manager checks remote project branches every minute, most recently used
+projects first, and a GitHub push
 [prepares its project sooner](#preparing-a-pushed-revision). Background builds
 can replace obsolete versions but never evict a current project ZIP to warm a
 different project. When a complete archive cannot fit, the manager retains its
-descriptor as a size estimate. It retries when space opens up or the revision,
-origin or project key changes. If encoding hits a hard limit, the worker
+descriptor as a size estimate. It retries when space opens up. A new revision is
+expected to be as large as the previous one, so a project that has shrunk is only
+prepared again after a start has built its archive. If encoding hits a hard limit, the worker
 remembers that version until the remote changes or the worker restarts.
 Only resident ZIPs enter the catalog. Foreground
-requests can still evict other projects to meet demand. Nodes read the complete
+requests can still evict other projects to meet demand, within
+[the retention rules](#cache-budget-and-retention). Nodes read the complete
 versions they are authorized to hold every 30 seconds, and as soon as a heartbeat
 reply shows a new `projectCatalogGeneration`. The manager changes it when a check
 finds that a project offers another archive, or none. They preload them over their
@@ -76,7 +79,7 @@ base falls back to a fresh shallow clone. Revocation or inability to fetch the
 current branch cannot select an older version.
 
 This costs a local ZIP read and space for repacking. Large replacements may
-save little. No predecessor is pinned against eviction for a future refresh.
+save little. No predecessor is pinned against a start for a future refresh.
 The node still downloads a complete ZIP on a miss. The two versions can
 exceed the cache budget together, and a speculative delta scan can make a
 miss slower. The transfer protocol, node admission and exact-hit path are
@@ -90,8 +93,8 @@ Downloads verify both encoded length and BLAKE3 before atomic publication. A
 foreground cache hit on either the master or node is rehashed before it becomes
 a conversation seed, including ZIP names and Unix permissions outside payload CRCs.
 
-The master and each node keep at most 2 GiB of encoded cache objects. A project
-set that exceeds this capacity keeps the established file-transfer path. The node
+A project set of more than 2 GiB of encoded archives keeps the established
+file-transfer path, as does a single archive above that size. The node
 also reclaims unpinned old objects against actual pool pressure, reserving room
 for missing downloads and the final extracted filesystem before admission. Initial
 home/configuration, project and inbox transfers can reclaim unused archives
@@ -150,6 +153,91 @@ caused it, the time it waited and the time it took.
 run signed deliveries through the production route, worker and Git commands against
 a local remote: `measure_push_to_ready`, `measure_push_burst` and
 `measure_start_after_push`.
+
+## Cache budget and retention
+
+The manager and each node size their cache from the space that is really free
+([ADR-0103](adr/0103-adaptive-project-archive-cache.md)). With `room` as the usable
+space plus what evicting cached archives could give back:
+
+```text
+budget = min(18 GiB, max(room / 4, min(2.25 GiB, room / 2)))
+```
+
+A node also applies this rule to its storage budget, with `(room - target) / 4` in place
+of `room / 4`, and keeps the smaller result.
+
+- **Usable space.** The manager first leaves the default storage reserve, 10 GiB or 5%
+  of a larger disk, to running work, but at most 10% of the disk. A node uses what the
+  disk of its archives and its storage budget can still give, after existing
+  reservations. Like the manager, it does not credit a reservation with blocks shared
+  between copies.
+- **Free-space target.** The manager expires idle environments when the storage budget
+  of a native node has less than its configured target left, 64 GiB by default
+  ([retention](CONVERSATION-RETENTION.md)). `target` is that value, but at least 64 GiB.
+  Only 2.25 GiB of archives may use space below it. The manager sends it with each
+  heartbeat reply, and the node records it in `free-space-target` beside its archives.
+  Without a record, a node uses 64 GiB. Little space on a disk without the native pool
+  does not expire anything, so the target does not apply to the manager.
+- **Small projects.** One ninth of the budget is out of reach of archives above
+  128 MiB, so a large project cannot push out all the small ones.
+- **Starts.** A start may always use 2.25 GiB, the largest archive plus the small
+  share, whatever the budget. Beyond its budget it evicts superseded archives, the previous
+  revision of its own project included, then the least recently used ones, and only
+  when that makes the new archive fit.
+- **Background work.** Builds, refreshes and preloads replace superseded archives
+  only. When current archives do not all fit, those of the least recently used
+  projects stay out instead of taking turns. A project whose new revision is being
+  built keeps its place for an hour, even if the first build fails. When nothing is
+  free beyond the reserve, only such a replacement is built. It may use 2.25 GiB, and
+  half of the free space for its checkout.
+- **Pins.** An archive that a run still links is never evicted. A start is not
+  charged for it either, since evicting it would free nothing. Background work is
+  charged for it only while it is current, because it then stays after the run.
+- **New revisions.** An archive that replaces one of its own project may exceed the
+  budget by half, up to where trimming starts, or use 2.25 GiB. On a node with less than
+  about 2 GiB left beyond the target, only the latter. Otherwise a push would cost a
+  project in use its place after a small loss of free space, while idle projects keep
+  theirs. A build and its archive are judged by the space free before the build, because
+  its checkout goes away when it ends.
+- **Disk pressure.** Archives beyond 2.25 GiB are trimmed back to the budget once they
+  exceed it by half, or at once when less than the target is left, superseded archives
+  and projects idle for 24 hours first. Archives of projects used since then may keep
+  2.25 GiB. The manager checks before each full pass. A node checks each measurement of
+  its disk, every three seconds, and measures again after a trim before it reports to
+  the manager. Growth that active work asks for counts as reserved, because the manager
+  can grant it at once. After a trim, preloads keep to 2.25 GiB for ten minutes, so
+  archives do not come and go with the space that active work reserves. While other work
+  holds its storage lock, the node reports the measurement without the proof that
+  expiring an environment requires. On a node, a start waiting for space takes archives back to that floor at
+  once, with the same pause. Work that still lacks space can take the remaining
+  archives. Its admission leaves them if they could not cover what is missing. Archives always count towards
+  the node's disk budget, but usually lie on another filesystem than the native pool.
+  They then stay when the pool is what lacks the most space, which evicting them would
+  not free.
+
+A project's last use is the last start that needed it, not the last build. The
+manager keeps it in `<key>.used` beside the index, so it survives eviction, new
+revisions and restarts. The project catalogue sends it with each archive, and a node dates its
+own copies with it or with a later local use.
+
+On the manager, an archive that no index names is superseded. A node records the
+catalogue in `node-catalog`, which its connector writes and its controller reads. There,
+an archive is superseded once the catalogue offers another one for the same project, or
+when it is not current and nothing has used it for a day. Being absent from the
+catalogue proves nothing: a project is absent while its archive is rebuilt, and all of
+them are while the node is paused. A node removes a replaced archive after an hour in
+which no run used it. Other superseded archives stay until their space is needed.
+
+Markers and indexes of projects that no longer exist, or now use local mode, go after a
+day without use. Those of a project whose base branch, source or location changed go at
+the next pass, since it needs another archive. Losing a marker or `node-catalog` changes
+only the order of eviction, and which archives give way to a preload. Without its index, an archive on the manager is deleted, and the
+project is cloned again.
+
+Each manager checkout logs `project_archive_checkout` and each eviction logs
+`project_archive_eviction` under the `cairn_performance` target, with bytes and
+result or reason, but no project path or URL.
 
 ## Starting without a manager checkout
 
@@ -337,6 +425,21 @@ TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
 It reports a miss, hits, four concurrent hits and an on-demand expansion with their
 elapsed time, process CPU and bytes written. The Git remote is a local directory, so
 the network part of the revision lookup is not included.
+
+Cache retention is measured with two projects of the sizes that evicted each other
+in production, 2,109 MB and 88 MB: A, B, A, a new revision of A, then B. One
+command covers the manager, the other the staging path of a node:
+
+```sh
+mkdir -p "$HOME/.cache/cairn-archive-measurement"
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_project_archive_retention -- --ignored --nocapture
+TMPDIR="$HOME/.cache/cairn-archive-measurement" pnpm test:backend --release \
+  -p cairn-installation --lib measure_node_archive_retention -- --ignored --nocapture
+```
+
+Each run is one trial and needs about 15 GB of free disk. It reports hits, archive
+bytes reused, elapsed time, process CPU, bytes written, peak memory and cache size.
 
 Plan retrieval is measured over loopback HTTP through the production routes, with
 four projects of 4,700 files:

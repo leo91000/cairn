@@ -1320,20 +1320,49 @@ pub(crate) async fn observed_lock(
     })?
 }
 
-/// Called with the storage lock held, before receiving a temporary seed. A
-/// missing or incompatible controller cannot authorize unbounded staging. When
-/// `needed` bytes do not fit, background preparation gives its space back first.
-pub(crate) async fn staging_budget(needed: u64) -> Result<u64> {
-    Ok(staging_sample(needed).await?.available_bytes)
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StagingSample {
     pub available_bytes: u64,
     pub used_bytes: Option<u64>,
+    /// By how much the node already exceeds its budget. It has to be freed before
+    /// any space becomes available. A controller of an earlier version omits it.
+    #[serde(default)]
+    pub overrun_bytes: u64,
+    /// What the archives may count on beside the pool and the growth that running work
+    /// waits for. Their own disk, if it is another one, has no free-space target to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
 }
 
+impl StagingSample {
+    pub(crate) fn of(available_bytes: u64) -> Self {
+        Self {
+            available_bytes,
+            ..Self::default()
+        }
+    }
+
+    /// What the archive cache may count on.
+    pub(crate) fn usable(&self) -> crate::project_archives::Usable {
+        crate::project_archives::Usable {
+            disk: self.available_bytes,
+            budget: Some(self.budget_bytes.unwrap_or(self.available_bytes)),
+        }
+    }
+
+    /// What must be freed before `needed` bytes fit.
+    pub(crate) fn lacks(&self, needed: u64) -> u64 {
+        match needed.saturating_sub(self.available_bytes) {
+            0 => 0,
+            missing => missing.saturating_add(self.overrun_bytes),
+        }
+    }
+}
+
+/// Called with the storage lock held, before receiving a temporary seed. A
+/// missing or incompatible controller cannot authorize unbounded staging. When
+/// `needed` bytes do not fit, background preparation gives its space back first.
 pub(crate) async fn staging_sample(needed: u64) -> Result<StagingSample> {
     staging_sample_from(&crate::nodes::local_client()?, "http://localhost", needed).await
 }
