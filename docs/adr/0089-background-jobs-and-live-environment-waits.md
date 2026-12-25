@@ -121,6 +121,10 @@ with the `cairn_workspace` tool `keep_environment`:
   control characters) are both required, and no other argument is accepted.
 - The keep ends at `now + durationSeconds`, cut to the environment's fixed
   deadline. It never moves that deadline; the answer says when it was cut.
+  A keep does not override the run's other limits: an agent time limit or an
+  account wait can still close the environment before `until`.
+  The reason is masked for known token formats before it is stored, like an
+  exclusive reservation's reason.
 - A new call replaces the keep, so it can shorten or extend it within the
   deadline. Zero ends it. A retried call (same tool-call identity) returns its
   first answer without changing the current keep; the same identity with other
@@ -171,6 +175,9 @@ Closing an environment never deletes its durable storage:
   the next environment: they stay stopped until something starts them.
   Containers started with `--rm` are deleted when they stop, with their
   anonymous volumes.
+- Native administrator is the exception: with host sudo an agent can start
+  services through the host's own systemd or Docker, outside the managed
+  fence. Closure does not stop those, as for any other administrator change.
 
 A successful Codex VM conversation can still be CPU-paused and retained for a
 short time (ADR-0020), so its frozen processes may resume when the next message
@@ -197,7 +204,8 @@ instructions and tool descriptions, for every provider and backend.
 
 No database migration is needed and the node protocol does not change.
 Rolling back to an earlier manager ignores the key, so running containers hold
-environments again. An earlier manager cannot decode timeline cards of the
-`environmentKeep` notice already stored, and Android apps older than this
-release reject that notice code: update apps and installation together, and
+environments again. An earlier manager decodes stored timeline cards strictly
+and fails to read the timeline of a conversation that has an
+`environmentKeep` card; Android apps older than this release reject that
+notice code when they decode that timeline: update apps and installation together, and
 prefer a forward fix over a rollback once keeps have been recorded.

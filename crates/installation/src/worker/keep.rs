@@ -187,6 +187,7 @@ pub(crate) async fn end_live(s: &Service, chat: &str, authorize: Authorization) 
         .store
         .transaction(move |db| {
             authorize.authorize(db)?;
+            crate::chats::require_live_in(db, &id)?;
             let chat = required(db.conversation_boundary(&id)?, "Chat not found")?;
             Ok((chat, end_in(db, &id, now())?))
         })
@@ -227,9 +228,10 @@ pub(crate) fn parse(args: &Value) -> Result<Request> {
                 && !reason.chars().any(char::is_control)
         })
         .ok_or_else(invalid)?;
+    // The reason is shown to everyone who reads the conversation.
     Ok(Request {
         seconds,
-        reason: reason.to_owned(),
+        reason: crate::run_output::redact(reason, &[]),
     })
 }
 
@@ -419,7 +421,7 @@ pub(crate) fn tool() -> Value {
             While kept, the environment, its containers and processes stay up even with nothing running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
-            a longer request is shortened to it. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
+            a longer request is shortened to it. An agent time limit can still close the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
             durationSeconds 0 ends it. A person can end it at any time. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
             but running containers and processes stop and are not restarted: start them again in a later turn. \
@@ -496,6 +498,11 @@ mod tests {
             (accepted.seconds, accepted.reason.as_str()),
             (600, "Postgres")
         );
+        let token = "sk-abcdefghijklmnop";
+        let masked =
+            parse(&json!({ "durationSeconds": 60, "reason": format!("Postgres {token}") }))
+                .unwrap();
+        assert_eq!(masked.reason, "Postgres [redacted]");
         assert_eq!(
             parse(&json!({ "durationSeconds": 0, "reason": "Done" }))
                 .unwrap()
