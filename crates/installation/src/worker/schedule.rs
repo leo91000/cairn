@@ -865,8 +865,7 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
 
             let reason = current.account_wait_reason.as_deref().unwrap_or_default();
             let notice = if reason == RETRY_AFTER_STOP
-                && RunCheckpoint::load_in(db, &id)?
-                    .is_some_and(|saved| matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))))
+                && RunCheckpoint::load_in(db, &id)?.is_some_and(|saved| saved.budget_spent())
             {
                 EXPIRED_RECOVERY_WAIT
             } else if reason == RECOVERY_WAIT_REASON || preserve_recovery_notice(reason) {
@@ -1256,7 +1255,7 @@ fn recovery_cannot_replay(
             || saved
                 .native_resume
                 .is_some_and(super::checkpoint::NativeResume::preparation_expired)
-            || matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+            || saved.budget_spent()
             || saved.finalization_error().is_some()
             || saved.output_error().is_some()
             || (saved.provider_failed()
@@ -1478,7 +1477,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         && (saved.cleanup_observation_pending()
             || (saved.terminal_code.is_none()
                 && saved.confirmed_provider_failure().is_none()
-                && !matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))))
+                && !saved.budget_spent()))
         && let Some(attempt) = saved.runner_id().map(str::to_owned)
     {
         let cancel = CancellationToken::new();
@@ -1764,7 +1763,7 @@ fn settle_capacity_refusal(
         saved.store_in(db, id)?;
         return Ok(false);
     }
-    let active_deadline_elapsed = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+    let active_deadline_elapsed = saved.budget_spent()
         || saved
             .recovery_deadline_ms
             .is_some_and(|deadline| at >= deadline);
@@ -1774,7 +1773,7 @@ fn settle_capacity_refusal(
             .is_some_and(super::checkpoint::NativeResume::preparation_expired)
     {
         let message = if active_deadline_elapsed {
-            "Run exceeded its time limit."
+            crate::run_limits::EXCEEDED_MESSAGE
         } else {
             super::checkpoint::NativeResume::PREPARATION_EXPIRED
         };
@@ -1986,7 +1985,7 @@ fn finish_recovery_in(
             // has already reserved a recovery. Apply the same distinction
             // here as for failures observed before the stop fence.
             let retrying = saved.has_controller_recovery_reservation()
-                && !matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+                && !saved.budget_spent()
                 && saved.supervision_error().is_none()
                 && !saved.antigravity_replay_refused(turn)
                 && saved.settled().is_none()
@@ -2136,10 +2135,8 @@ fn finish_recovery_in(
             return Ok(false);
         }
         let disk_failure_before_expiry = checkpoint.confirmed_disk_failure_before_expiry();
-        if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0)))
-            && !disk_failure_before_expiry
-        {
-            let settled = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
+        if checkpoint.budget_spent() && !disk_failure_before_expiry {
+            let settled = Settled::failure(RunStatus::Failed, crate::run_limits::EXCEEDED_MESSAGE);
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
@@ -2294,9 +2291,9 @@ fn finish_recovery_in(
                 &record.boundary,
             )
         {
-            let expired = matches!(checkpoint.remaining_ms, None | Some(Some(i64::MIN..=0)));
+            let expired = checkpoint.remaining_ms.is_none() || checkpoint.budget_spent();
             let message = if expired {
-                "Run exceeded its time limit."
+                crate::run_limits::EXCEEDED_MESSAGE
             } else {
                 "Execution recovery budget exhausted. Working files were preserved."
             };

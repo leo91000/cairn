@@ -51,7 +51,7 @@ pub(super) async fn schedule(
                 .ok_or_else(|| Error::not_found("Run not found"))?;
             if cancel.is_cancelled()
                 || shutdown.is_cancelled()
-                || matches!(current.remaining_ms, Some(Some(i64::MIN..=0)))
+                || current.budget_spent()
                 || current.completed()
                 || current.finalization_error().is_some()
                 || unconfirmed_managed_failure(current, &cause)
@@ -214,7 +214,7 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
     let turn = super::checkpoint::antigravity_execution_id(&record.boundary).or(Some(id));
     let needs_input = saved.is_some_and(|saved| saved.antigravity_replay_refused(turn));
     let message = if quota_expired {
-        "Run exceeded its time limit."
+        crate::run_limits::EXCEEDED_MESSAGE
     } else if needs_input {
         crate::antigravity::RETRY_UNCONFIRMED_MESSAGE
     } else {

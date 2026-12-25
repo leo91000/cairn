@@ -590,7 +590,7 @@ async fn record_failure_for_revision(
                 .ok_or_else(|| Error::not_found("Run not found"))?;
             let cancelled = cancel.is_cancelled() || run.state.cancel_requested_at.is_some();
             let restart_cleanup = shutdown.is_cancelled() && saved.cleanup_observation_pending();
-            let expired = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))) && !restart_cleanup;
+            let expired = saved.budget_spent() && !restart_cleanup;
             let selection_replaced = admission_revision.as_ref().is_some_and(|revision| run.boundary["environmentAdmissionRevision"] != *revision)
                 && run.boundary["environmentExpired"] == true
                 && !crate::environment_expiration::pending(db, &id)?;
@@ -683,7 +683,7 @@ async fn record_failure_for_revision(
             } else if cancelled {
                 "Run stopped. You can resume this conversation."
             } else if expired && !saved.confirmed_disk_failure_before_expiry() {
-                "Run exceeded its time limit."
+                crate::run_limits::EXCEEDED_MESSAGE
             } else if paused {
                 "Native turn paused. The saved conversation will resume automatically."
             } else if native_uncertain && shutdown.is_cancelled() {
@@ -946,7 +946,6 @@ async fn clear_credentials(s: &Service, run_id: &str) {
             tracing::warn!(run_id, error = %error, "Could not clear run credentials");
         }
     }
-    let directory = s.config.data_dir.join("runs").join(run_id);
     crate::execution::clear_run_credentials(&directory).await;
 }
 
