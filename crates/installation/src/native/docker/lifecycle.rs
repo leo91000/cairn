@@ -135,7 +135,7 @@ pub async fn active_current(guest: bool) -> Result<bool> {
         .await
         .map_err(|_| Error::timeout("Guest Docker activity observation timed out."))?
         .map_err(|error| {
-            tracing::warn!(%error, "Guest Docker did not answer the container activity check");
+            tracing::debug!(%error, "Guest Docker did not answer the container activity check");
             Error::unavailable("Guest Docker did not answer the container activity check.")
         })?;
         return match result {
@@ -168,7 +168,7 @@ pub async fn active_current(guest: bool) -> Result<bool> {
     };
     // The manager receives only this message, so it names the failed check.
     let unanswered = |error: reqwest::Error| {
-        tracing::warn!(%error, "Docker did not answer the container activity check");
+        tracing::debug!(%error, "Docker did not answer the container activity check");
         Error::unavailable(if error.is_timeout() {
             "Docker did not answer the container activity check in time."
         } else if error.is_connect() {
@@ -196,7 +196,7 @@ pub async fn active_current(guest: bool) -> Result<bool> {
         bytes.extend_from_slice(&chunk);
     }
     let containers: Vec<Value> = serde_json::from_slice(&bytes).map_err(|error| {
-        tracing::warn!(%error, "Docker returned an invalid container inventory");
+        tracing::debug!(%error, "Docker returned an invalid container inventory");
         Error::unavailable("Docker returned an invalid container inventory.")
     })?;
     Ok(!containers.is_empty())

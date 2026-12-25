@@ -1711,7 +1711,8 @@ impl Execution<'_> {
                 {
                     return Ok(Some(HeldTurn::Expired));
                 }
-                if let Some(reason) = reason {
+                // A stop requested meanwhile settles as cancelled instead.
+                if let Some(reason) = reason.filter(|_| run.cancel_requested_at.is_none()) {
                     db.event(&id, &EventKind::Diagnostic, reason, None)?;
                 }
                 if let Some(held) = saved.held_environment.take() {

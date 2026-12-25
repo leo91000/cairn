@@ -1480,14 +1480,32 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
 #[tokio::test]
 async fn an_unanswered_container_check_ends_an_idle_rest_at_once() {
     let fixture = fixture(Provider::Codex, WINDOW).await;
+    let mut before = 0;
     let resumed = fixture
         .hold(async {
             fixture.idle().await;
+            before = fixture.activity();
             *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
         })
         .await;
     assert!(!resumed);
     fixture.assert_closed_quietly().await;
+    // Waiting out the grace period would take at least three refused checks.
+    assert!(fixture.activity() - before <= 2, "the rest closed at once");
+    let id = fixture.id();
+    let diagnostics: i64 = fixture
+        .service
+        .store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT count(*) FROM events WHERE chat_id=? AND type='diagnostic'",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(diagnostics, 0);
 }
 
 #[tokio::test]
@@ -1550,6 +1568,7 @@ async fn a_container_check_that_answers_again_keeps_the_hold() {
             // A second poll proves the first refusal was answered by waiting.
             fixture.activity_after(2).await;
             assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            *fixture.controller.activity_refusal.lock().unwrap() = None;
             fixture.follow_up(|_| {}).await;
         })
         .await;
