@@ -301,6 +301,25 @@ pub(super) async fn pending(
     ))
 }
 
+/// Serialize membership changes on one installation that still has an owner.
+async fn lock_installation(
+    connection: &mut PgConnection,
+    installation: &str,
+) -> Result<(), ApiError> {
+    let exists: Option<(String,)> =
+        query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL FOR UPDATE")
+            .bind(installation)
+            .fetch_optional(connection)
+            .await?;
+    if exists.is_none() {
+        return Err(ApiError::Http(
+            StatusCode::NOT_FOUND,
+            "Installation not found",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn accept(
     State(service): State<Service>,
     Path(invitation): Path<String>,
@@ -323,17 +342,7 @@ pub(super) async fn accept(
         ));
     };
     // Serialize acceptance with cancellation, removal and departure on this installation.
-    let exists: Option<(String,)> =
-        query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL FOR UPDATE")
-            .bind(&installation)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    if exists.is_none() {
-        return Err(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Installation not found",
-        ));
-    }
+    lock_installation(&mut transaction, &installation).await?;
     let consumed = query(
         "DELETE FROM installation_invitations WHERE id = $1 AND email = $2 AND expires_at > now()",
     )
@@ -430,17 +439,7 @@ pub(super) async fn leave(
     let account = installations::account(&service, &headers, &Method::DELETE).await?;
     consume_limit(&service.pool, &format!("sharing:{account}"), 30).await?;
     let mut transaction = service.pool.begin().await?;
-    let exists: Option<(String,)> =
-        query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL FOR UPDATE")
-            .bind(&installation)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    if exists.is_none() {
-        return Err(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Installation not found",
-        ));
-    }
+    lock_installation(&mut transaction, &installation).await?;
 
     super::audit::record(
         &mut transaction,
