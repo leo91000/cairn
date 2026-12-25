@@ -79,7 +79,8 @@ internal fun slotState(chat: Chat): String? {
         // Pausing only holds what comes next, and a turn that failed pauses what follows it.
         chat.status in setOf("failed", "interrupted", "cancelled") -> statusLabel(chat.status)
         chat.paused && chat.status != "running" -> "En pause"
-        chat.exclusiveSuspended -> "Suspendue"
+        // A late reservation snapshot never hides a turn that waits to start.
+        chat.status == "running" && chat.exclusiveSuspended -> "Suspendue"
         isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
         chat.status == "succeeded" &&

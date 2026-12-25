@@ -606,14 +606,14 @@ function revoke() {
 
 <template>
   <div>
-    <header class="page-heading mb-[27px] flex items-center justify-between gap-5 phone:mb-[21px] phone:flex-wrap phone:gap-2.5">
-      <div>
+    <header class="page-heading mb-[27px] flex flex-wrap items-center justify-between gap-x-5 gap-y-3 phone:mb-[21px]">
+      <div class="min-w-0 flex-1 basis-60">
         <h1>Machines</h1>
         <p class="mt-2 text-sm! text-muted">
           <span class="phone:hidden">Where your agents work. </span><span v-if="loaded" data-testid="fleet-summary">{{ fleetLine }}<strong v-if="summary.attention" class="font-semibold text-danger phone:whitespace-nowrap"> · {{ summary.attention }} {{ summary.attention === 1 ? 'needs' : 'need' }} attention</strong></span>
         </p>
       </div>
-      <div class="flex items-center gap-2.5 phone:w-full phone:flex-wrap">
+      <div class="flex flex-wrap items-center gap-2.5 phone:w-full">
         <UiButton class="phone:flex-1" @click="configureRecovery">
           <Icon :name="Settings2" :size="16" />Runtime settings
         </UiButton>

@@ -143,7 +143,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   const machineName = nodeRow(page, 'Disk capacity fixture').getByText('Disk capacity fixture', { exact: true })
   await expect(machineName).toBeVisible()
   expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  const sideways = () => page.evaluate(() => [document.documentElement, document.querySelector('main .page')!].map(element => element.scrollWidth - element.clientWidth))
+  for (const width of [650, 680, 760]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(sideways, { message: `at ${width}px` }).toEqual([0, 0])
+    await expect(page.getByRole('button', { name: 'Add a machine', exact: true })).toBeInViewport({ ratio: 1 })
+  }
+
   await page.setViewportSize({ width: 1280, height: 800 })
   const panel = await openNode(page, 'Disk capacity fixture')
   // A failed action is reported inside the panel, above the page it covers.

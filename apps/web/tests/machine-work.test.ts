@@ -80,6 +80,8 @@ describe('what takes the slots of a machine', () => {
     expect(slotState(chat('works', { paused: true }))).toBe('')
     expect(slotState(chat('failed', { status: 'failed', paused: true }))).toBe('Failed')
     expect(slotState(chat('suspended', { suspendedByExclusive: {} as NonNullable<ChatView['suspendedByExclusive']> }))).toBe('Suspended for exclusive work')
+    // A late reservation snapshot never hides a turn that waits to start.
+    expect(slotState(chat('queued again', { status: 'queued', suspendedByExclusive: {} as NonNullable<ChatView['suspendedByExclusive']> }))).toBe('Queued')
     expect(slotState(chat('quota', { accountWaitReason: 'Usage exhausted.' }))).toBe('Waiting for quota')
     // The Fil says it needs a runner, which it has here.
     expect(slotState(chat('queued', { status: 'queued' }))).toBe('Queued')

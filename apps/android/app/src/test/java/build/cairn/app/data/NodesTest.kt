@@ -18,6 +18,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodesTest {
+    private val reservation =
+        ExclusiveReservation(
+            id = "reservation",
+            nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
+            ownerChatId = "owner",
+            reason = "Compilation",
+            state = "acquired",
+            createdAt = 100,
+            expiresAt = 1000,
+            renewalPending = true,
+            pausedChatIds = listOf("neighbor"),
+            minimumAvailableMemoryMiB = 4096,
+        )
+
     @Test
     fun theLastContactFollowsTheServerClock() {
         val seen = 1_700_000_000_000L
@@ -65,6 +79,10 @@ class NodesTest {
         assertNull(slotState(chats[2].copy(paused = true)))
         assertEquals("Échec", slotState(chats[2].copy(status = "failed", paused = true)))
         assertEquals("En attente", slotState(chats[2].copy(status = "queued")))
+        // A late reservation snapshot never hides a turn that waits to start.
+        val suspended = chats[2].copy(suspendedByExclusive = reservation)
+        assertEquals("Suspendue", slotState(suspended))
+        assertEquals("En attente", slotState(suspended.copy(status = "queued")))
         assertEquals(
             "Compte Claude Code requis pour continuer",
             slotState(chats[2].copy(accountRequired = "claude")),
@@ -604,19 +622,6 @@ class NodesTest {
 
     @Test
     fun exclusiveReservationSurvivesNodeAndRunSerialization() {
-        val reservation =
-            ExclusiveReservation(
-                id = "reservation",
-                nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                ownerChatId = "owner",
-                reason = "Compilation",
-                state = "acquired",
-                createdAt = 100,
-                expiresAt = 1000,
-                renewalPending = true,
-                pausedChatIds = listOf("neighbor"),
-                minimumAvailableMemoryMiB = 4096,
-            )
         val encodedNode =
             wireJson.encodeToString(
                 ExecutionNode.serializer(),
