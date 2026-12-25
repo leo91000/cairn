@@ -4,8 +4,8 @@
 //! pairs the node's WebSocket with one the installation opens and copies the
 //! bytes: TLS that ends on the manager certificate the node pinned, so Beacon
 //! cannot read them. The manager still authenticates every node request.
-use super::{Tunnel, active_slots, identity_is_current};
-use crate::{ApiError, Service, digest};
+use super::{Tunnel, active_slots, authenticate};
+use crate::{ApiError, Service};
 use axum::{
     Json,
     extract::{
@@ -125,11 +125,7 @@ pub(crate) async fn offer(
 fn current_tunnel(service: &Service, installation: &str) -> Result<Arc<Tunnel>, ApiError> {
     service
         .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned()
+        .tunnel(installation)
         .filter(|tunnel| !*tunnel.stop.borrow())
         .ok_or(OFFLINE)
 }
@@ -206,24 +202,11 @@ pub(crate) async fn accept(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !identity_is_current(&service, &installation, &digest(token)).await? {
-        return Err(ApiError::Http(
-            StatusCode::UNAUTHORIZED,
-            "Invalid installation identity",
-        ));
-    }
+    authenticate(&service, &installation, &headers).await?;
 
     let accepted = service
         .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(&installation)
+        .tunnel(&installation)
         .and_then(|tunnel| tunnel.node_channels.lock().unwrap().remove(&channel))
         .ok_or(ApiError::Http(
             StatusCode::NOT_FOUND,

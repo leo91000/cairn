@@ -69,22 +69,10 @@ async fn issue(
     )
     .await?;
 
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned();
-    let generation = tunnel.as_ref().map_or(0, |tunnel| {
-        *tunnel
-            .access
-            .lock()
-            .unwrap()
-            .generations
-            .get(&account)
-            .unwrap_or(&0)
-    });
+    let tunnel = service.relay.tunnel(installation);
+    let generation = tunnel
+        .as_ref()
+        .map_or(0, |tunnel| tunnel.access_generation(&account));
 
     let role = installations::role(service, installation, &account).await?;
     let Json(input) = input.map_err(|error| {
@@ -302,17 +290,10 @@ async fn connection(
 ) -> Result<Arc<Tunnel>, ApiError> {
     let account = installations::account(service, headers, method).await?;
     let role = installations::role(service, installation, &account).await?;
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned()
-        .ok_or(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Direct connection not found",
-        ))?;
+    let tunnel = service.relay.tunnel(installation).ok_or(ApiError::Http(
+        StatusCode::NOT_FOUND,
+        "Direct connection not found",
+    ))?;
     let access = tunnel.access.lock().unwrap();
     let permitted = access.direct.get(id).is_some_and(|connection| {
         let claims = &connection.authorization.claims;
