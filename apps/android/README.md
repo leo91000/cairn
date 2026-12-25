@@ -228,8 +228,9 @@ whose current test reports nothing for five minutes: that test is recorded as an
 error and the rest of the shard as not run, so a stuck journey fails with its name
 instead of hitting the job limit. Pull requests skip classes marked
 `@RobolectricTwin`, whose journeys already run in `testDebugUnitTest`; main, tags
-and manual runs execute every device test. Leave the annotation off a device test that checks something Robolectric
-cannot, such as the Keystore, real gestures, system insets or permissions.
+and manual runs execute every device test. Leave the annotation off a device test
+that checks something Robolectric cannot, such as the Keystore, real gestures,
+system insets or permissions.
 
 Optional native UI test captures (fixture data only):
 

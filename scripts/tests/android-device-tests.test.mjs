@@ -174,9 +174,12 @@ describe('stalled instrumentation', () => {
       const running = instrument([], undefined, { stallMs: 1000, killGraceMs: 500, start: () => child })
       await vi.advanceTimersByTimeAsync(1000)
       expect(child.kill.mock.calls).toEqual([[]])
+      child.stdout.write('late output from the stopped client\n')
       await vi.advanceTimersByTimeAsync(500)
       expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
-      expect((await running).at(-1).text).toBe('INSTRUMENTATION_FAILED: No test output for 1s; stopped the run')
+      const lines = await running
+      expect(lines.filter(line => line.text.startsWith('INSTRUMENTATION_FAILED'))).toHaveLength(1)
+      expect(lines.at(-1).text).toBe('late output from the stopped client')
     }
     finally {
       vi.useRealTimers()

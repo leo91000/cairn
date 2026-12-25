@@ -197,11 +197,16 @@ export function instrument(args, onLine, {
   const lines = []
   let watchdog = null
   let complete = false
+  let stopping = false
   const watch = () => {
+    // Lines still draining after the stop must not cancel the forced kill.
+    if (stopping)
+      return
     clearTimeout(watchdog)
     if (!stallMs || complete)
       return
     watchdog = setTimeout(() => {
+      stopping = true
       lines.push({ text: `${stalledRun} for ${Math.round(stallMs / 1000)}s; stopped the run`, time: now() })
       child.kill()
       watchdog = setTimeout(() => child.kill('SIGKILL'), killGraceMs)
