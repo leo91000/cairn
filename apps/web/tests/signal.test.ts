@@ -575,3 +575,8 @@ describe('fil sections', () => {
     expect(filSections(fil).find(section => section.key === 'waiting')?.items.map(item => item.title)).toEqual(['snoozed'])
   })
 })
+
+it('tells a conversation nobody wrote in from one that was stopped', () => {
+  const { recent } = filOf([chat('empty', { status: 'idle' }), chat('stopped', { status: 'cancelled' })], {})
+  expect(Object.fromEntries(recent.map(item => [item.title, !!item.untouched]))).toEqual({ empty: true, stopped: false })
+})

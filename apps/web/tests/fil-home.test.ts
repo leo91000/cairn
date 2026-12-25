@@ -10,6 +10,7 @@ import {
   quickQuestion,
   recentPairs,
 } from '../src/fil-home'
+import { agentActivity } from '../src/signal'
 
 const agents = [
   { id: 'main', name: 'Main agent', access: { projects: null } },
@@ -204,4 +205,16 @@ it('says the most pressing thing each agent is up to', () => {
     planner: 'Waiting for quota',
     reader: 'Waiting for quota',
   })
+})
+
+it('separates what an agent is doing from what it finished', () => {
+  const activity = agentActivity(fil({
+    forYou: [item('question', 'ops', { title: 'Asks' }), item('unread', 'ops', { title: 'New result', at: 5 }), item('failed', 'main')],
+    live: [item('running', 'ops', { title: 'Runs' }), item('running', 'main')],
+    waiting: [item('waiting', 'ops', { title: 'Waits' })],
+    recent: [item('read' as FilItem['kind'], 'ops', { title: 'Older', at: 2 }), item('read' as FilItem['kind'], 'ops', { title: 'Newest', at: 9 })],
+  }), 'ops')
+  expect(activity.now.map(entry => entry.title)).toEqual(['Asks', 'Runs', 'Waits'])
+  expect(activity.recent.map(entry => entry.title)).toEqual(['Newest', 'New result', 'Older'])
+  expect(activity.total).toBe(6)
 })

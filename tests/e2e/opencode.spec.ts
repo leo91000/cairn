@@ -48,7 +48,7 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('OpenCode workspace helper')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
@@ -69,7 +69,7 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   await createAgent(page)
   const agent = (await workspace.api('/api/agents')).find((a: { name: string }) => a.name === 'OpenCode workspace helper')!
   expect(agent).toMatchObject({ provider: 'opencode', model: 'auto/ling-3-1-flash-free', reasoning: 'high' })
-  await page.getByRole('link', { name: 'Chat with this agent' }).click()
+  await page.getByRole('link', { name: /^New task for/ }).click()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Prepare a compact workspace status panel.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)

@@ -12,7 +12,11 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { expectNewConversationFocusHandoff, openSettings } from './navigation'
+import {
+  expectNewConversationFocusHandoff,
+  openAllAgents,
+  openSettings,
+} from './navigation'
 
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
@@ -771,7 +775,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
 
     // The connection lists the agents that reach it and links to their access.
-    await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
+    await openAllAgents(page)
     await openSettings(page, 'Integrations')
     await integrations.getByRole('link', { name: 'MCPs', exact: true }).click()
     await designWorkspace.click()

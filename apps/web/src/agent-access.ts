@@ -389,6 +389,34 @@ export function runProblem(id: string, access: AgentAccess, nodes: ExecutionNode
 }
 
 /**
+ * What keeps the agent from working on a machine it may use, in a few words, or nothing when no
+ * reason is known. It follows the server's own admission of native machines.
+ */
+export function machineProblem(id: string, access: AgentAccess, nodes: ExecutionNode[], agentId: string | undefined): string {
+  const problem = runProblem(id, access, nodes)
+  if (problem)
+    return problem === 'missing' ? 'Not found' : 'Other execution backend'
+
+  const node = nodes.find(item => item.id === id)
+  if (!node)
+    return ''
+  if (nodeBackend(node) === 'native' && !node.local) {
+    if (!node.nativeEnabled)
+      return 'Native execution is off'
+    // Every person behind a conversation must be trusted on the machine.
+    if (!node.nativeAccounts?.length)
+      return 'No trusted people'
+    if (node.nativeModeRequest?.mode === 'administrator' && !node.nativeReviewedAgents?.includes(agentId ?? ''))
+      return 'Requires owner review'
+    if (node.nativeModeStatus && node.nativeModeStatus !== 'applied')
+      return node.nativeModeStatus === 'failed' ? 'Mode change failed' : 'Changing its mode'
+  }
+
+  const { state, label } = nodeState(node)
+  return state === 'online' ? '' : label
+}
+
+/**
  * Node access after allowing or forbidding a node: forbidding it also drops its exclusive
  * reservation, which could never be used.
  */

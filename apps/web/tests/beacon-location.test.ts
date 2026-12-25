@@ -128,6 +128,14 @@ it('marks a keyboard arrival in Beacon Account while preserving the installation
   expect(new URL(links.accountSettingsUrl('quiet-cedar-1234abcd')).searchParams.has(marker)).toBe(false)
 })
 
+it('returns to the tab of an agent page, and drops a value that is not one', async () => {
+  const { sanitizeWorkspaceReturnUrl } = await import('../src/beacon-location')
+  const back = (path: string) => sanitizeWorkspaceReturnUrl(new URL(path, 'https://harbor.example.test')).search
+  expect(back('/agents/agent-1?tab=access')).toBe('?tab=access')
+  expect(back('/agents/agent-1?section=nodes')).toBe('?section=nodes')
+  expect(back('/agents/agent-1?tab=a%20secret')).toBe('')
+})
+
 it('keeps drafts and transient secrets out of Account return URLs and workspace storage', async () => {
   const slug = 'quiet-cedar-1234abcd'
   const origin = `https://${slug}.cairn.test`
