@@ -308,6 +308,7 @@ mod models;
 
 pub use models::*;
 
+mod chat_resources;
 mod conversations;
 mod hook_rules;
 mod questions;
@@ -317,6 +318,7 @@ mod skills;
 pub use questions::*;
 pub use side_questions::*;
 
+pub use chat_resources::*;
 pub use conversations::*;
 pub use skills::*;
 

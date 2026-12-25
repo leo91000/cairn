@@ -581,3 +581,9 @@ pub(crate) use resources::{
 pub(crate) mod artifacts;
 
 pub(crate) use artifacts::{ARTIFACT_OPERATIONS, artifact_operation};
+
+mod chat_resources;
+
+pub(crate) use chat_resources::{
+    CHAT_RESOURCE_OPERATIONS, ChatResourceOperation, chat_resource_operation,
+};

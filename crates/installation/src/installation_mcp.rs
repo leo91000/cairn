@@ -63,6 +63,7 @@ fn outside_conversations(name: &str) -> bool {
         || plugin_package_operation(name).is_some_and(|op| op.outside_conversations)
         || node_operation(name).is_some_and(|op| op.outside_conversations)
         || account_operation(name).is_some_and(|op| op.outside_conversations)
+        || chat_resource_operation(name).is_some_and(|op| op.outside_conversations)
         || chat_operation(name).is_some_and(|op| op.outside_conversations)
         || personal_operation(name).is_some_and(|op| op.outside_conversations)
         || settings_operation(name).is_some_and(|op| op.outside_conversations)
@@ -245,19 +246,4 @@ pub(crate) async fn operation(
             .await;
     }
     call.await
-}
-
-pub(crate) async fn invoke(
-    s: &Arc<Service>,
-    bearer: &str,
-    name: &str,
-    args: Value,
-) -> Result<Value> {
-    let run = authorize(s, bearer).await?;
-    crate::native::policy::PARENT
-        .scope(
-            text(&run, "chatId").to_owned(),
-            crate::mcp_server::invoke(s, name, args, Some(bearer)),
-        )
-        .await
 }

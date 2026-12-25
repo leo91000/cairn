@@ -1,4 +1,4 @@
-mod chat_files;
+pub(crate) mod chat_files;
 pub(crate) mod chat_tools;
 pub mod code_mode;
 pub(crate) mod gateway_catalog;
@@ -12,7 +12,7 @@ use crate::{
     rpc::jsonrpc::{Frame, Message},
     service::Service,
     store::Db,
-    validation::{encoded_size, parse, text},
+    validation::{encoded_size, text},
 };
 use axum::{
     Json,
@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, LazyLock};
 
@@ -43,21 +43,6 @@ const CACHEABLE: [&str; 5] = [
 // Leave headroom below the model-facing 1 MiB result budget: MCP serializes the
 // result both as structured data and as escaped text for older clients.
 const RUN_PAGE_BYTES: usize = 256 * 1024;
-
-/// An entry of the management operation catalog (`schemas/mcp-operations.json`).
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogOperation {
-    name: String,
-    description: String,
-    scope: String,
-    #[serde(default)]
-    destructive: bool,
-    input_schema: Value,
-}
-
-static CATALOG: LazyLock<Vec<CatalogOperation>> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../schemas/mcp-operations.json")).unwrap());
 
 #[derive(Serialize)]
 struct TextContent {
@@ -498,55 +483,15 @@ async fn management(
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolAnnotations {
-    read_only_hint: bool,
-    destructive_hint: bool,
-    open_world_hint: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OperationDescriptor {
-    name: &'static str,
-    description: &'static str,
-    title: String,
-    input_schema: &'static Value,
-    #[serde(rename = "_meta")]
-    meta: Value,
-    annotations: ToolAnnotations,
-}
-
 pub(crate) fn operations() -> &'static [Value] {
     static OPERATIONS: LazyLock<Vec<Value>> = LazyLock::new(build_operations);
     &OPERATIONS
 }
 
 fn build_operations() -> Vec<Value> {
-    let mut operations: Vec<Value> = CATALOG
+    let mut operations: Vec<Value> = crate::capabilities::CHAT_RESOURCE_OPERATIONS
         .iter()
-        .map(|tool| {
-            let name = tool.name.as_str();
-            let scope = tool.scope.as_str();
-            let destructive = tool.destructive
-                || scope == "run"
-                || name.starts_with("update_")
-                || name == "save_skill";
-            serde_json::to_value(OperationDescriptor {
-                name,
-                description: &tool.description,
-                title: name.replace('_', " "),
-                input_schema: &tool.input_schema,
-                meta: json!({ "securitySchemes": [{ "type": "oauth2", "scopes": [scope] }] }),
-                annotations: ToolAnnotations {
-                    read_only_hint: scope == "read",
-                    destructive_hint: destructive,
-                    open_world_hint: scope != "read",
-                },
-            })
-            .expect("serializable tool descriptor")
-        })
+        .map(crate::capabilities::ChatResourceOperation::descriptor)
         .collect();
     operations.extend(
         crate::capabilities::AGENT_OPERATIONS
@@ -647,8 +592,8 @@ pub(crate) async fn operation(
 ) -> Result<Value> {
     use crate::capabilities::*;
 
-    if name == "manage_live_session" {
-        return crate::live_sessions::manage(s, context, args).await;
+    if let Some(op) = chat_resource_operation(name) {
+        return op.invoke(s, args, context).await;
     }
     if let Some(op) = artifact_operation(name) {
         return op.invoke(s, args, context).await;
@@ -690,23 +635,7 @@ pub(crate) async fn operation(
     if name == "manage_plugin" {
         return MANAGE_PLUGIN.invoke(s, args, context).await;
     }
-    // Only the remaining untyped operations use the legacy parser.
-    let tool = CATALOG
-        .iter()
-        .find(|tool| tool.name == name)
-        .ok_or_else(|| Error::not_found("Unknown operation"))?;
-    context.require_scope(&tool.scope)?;
-    match context {
-        ResumeContext::Public(..) => {
-            let args = parse(&format!("mcp:{name}"), args)?;
-            invoke(s, name, args, None).await
-        }
-        ResumeContext::Installation(bearer) => {
-            let args = parse(&format!("mcp:{name}"), args)?;
-            crate::installation_mcp::invoke(s, &bearer, name, args).await
-        }
-        ResumeContext::Human(_) => Err(Error::forbidden("An MCP grant is required.")),
-    }
+    Err(Error::not_found("Unknown operation"))
 }
 
 fn event_preview(event: cairn_contracts::ChatEvent) -> Result<cairn_contracts::ChatEventPage> {
@@ -984,27 +913,6 @@ pub(crate) fn chunk_chat_content(
         next_offset: (end < data.len()).then_some(end as i64),
     };
     Ok(serde_json::to_value(chunk)?)
-}
-
-pub(crate) async fn invoke(
-    s: &Arc<Service>,
-    name: &str,
-    args: Value,
-    bearer: Option<&str>,
-) -> Result<Value> {
-    let authorize = crate::installation_mcp::management_authorization(s, bearer).await?;
-    match name {
-        "get_chat_backend_migration" => {
-            crate::backend_migration::preview_live(s, text(&args, "chatId"), authorize).await
-        }
-        "migrate_chat_backend" => s.migrate_chat_backend_live(args, authorize).await,
-
-        "list_chat_attachments" | "read_chat_attachment" => {
-            chat_files::invoke(s, name, args, bearer).await
-        }
-
-        _ => Err(Error::not_found("Unknown tool")),
-    }
 }
 
 /// Once the upstream session is open, a failed request is the request's outcome,
