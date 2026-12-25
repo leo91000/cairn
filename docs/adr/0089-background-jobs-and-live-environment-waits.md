@@ -68,6 +68,9 @@ A successful controller receipt also identifies the exact completed chat turn
 if the manager restarts before publishing its outcome.
 A confirmed workspace finalization failure overrides the completed outcome.
 An outstanding wait or in-flight continuation still reports an interruption.
+If the environment cannot list its containers for 30 seconds while no job runs,
+Cairn closes it as if it held no useful work: a completed turn keeps its outcome
+and a wait continues without the environment.
 
 Native continuation refreshes existing transient bind inodes through controller-
 owned handles. Managed provider credentials are removed inside the retained environment after

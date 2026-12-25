@@ -49,6 +49,14 @@ use tracing::Instrument;
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
 
+/// How long a held environment without jobs may fail its Docker activity check
+/// before Cairn treats it as having no useful work left.
+const ACTIVITY_REFUSAL_GRACE: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(30)
+};
+
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
 mod stream_tests;
@@ -1753,6 +1761,7 @@ impl Execution<'_> {
         };
         let mut disk_results_seen = Vec::new();
         let mut resting: Option<Idle> = None;
+        let mut activity_refused_since: Option<std::time::Instant> = None;
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -1987,6 +1996,7 @@ impl Execution<'_> {
                         disk,
                         ..
                     }) => {
+                        activity_refused_since = None;
                         if let Some(disk) = disk {
                             let pending = disk.pending;
                             super::held::record_disk_activity(
@@ -2016,7 +2026,29 @@ impl Execution<'_> {
                         }
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
-                        return Err(Error::unavailable(message));
+                        // The environment refuses only while no job runs, when it
+                        // cannot list its containers. A slow Docker daemon must not
+                        // end a finished turn as failed.
+                        tracing::warn!(
+                            run_id = self.id,
+                            attempt = held.attempt,
+                            message,
+                            "Held environment could not report its activity"
+                        );
+                        if resting.is_some() || pending {
+                            return Err(Error::unavailable(message));
+                        }
+                        let since =
+                            *activity_refused_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() < ACTIVITY_REFUSAL_GRACE {
+                            continue;
+                        }
+                        // Without an answer there is no useful work to keep: close
+                        // as if the environment had reported none.
+                        if let Some(retirement) = self.close_idle_environment().await? {
+                            return Ok(retirement);
+                        }
+                        s.worker.notify();
                     }
                     Ok(_) => {
                         return Err(Error::bad_gateway(

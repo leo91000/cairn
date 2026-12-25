@@ -46,6 +46,10 @@ struct Controller {
     /// Activity requests get this status, with a code that names the failure.
     unreachable: Mutex<Option<(StatusCode, &'static str)>>,
     jobs: AtomicBool,
+    containers: AtomicBool,
+    /// The environment refuses activity requests with this message, as it does
+    /// when Docker cannot list its containers and no job runs.
+    activity_refusal: Mutex<Option<&'static str>>,
     frozen: AtomicBool,
     close_fails: AtomicBool,
     /// The agent loses access after the environment took the message.
@@ -111,11 +115,20 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                         if let Some((status, code)) = failure {
                             return (status, Json(json!({ "code": code }))).into_response();
                         }
+                        let refusal = *state.activity_refusal.lock().unwrap();
+                        if let Some(message) = refusal {
+                            let message = message.into();
+                            return Json(Event::Refused {
+                                request_id,
+                                message,
+                            })
+                            .into_response();
+                        }
                         let _reply = state.replies.lock().await;
                         Ok(Json(Event::Activity {
                             request_id,
                             jobs: state.jobs.load(Ordering::SeqCst),
-                            containers: false,
+                            containers: state.containers.load(Ordering::SeqCst),
                             disk: state.frozen.load(Ordering::SeqCst).then(|| DiskActivity {
                                 pending: true,
                                 results: Vec::new(),
@@ -1402,6 +1415,68 @@ async fn background_work_keeps_the_ordinary_hold() {
             }
             assert!(!fixture.marked().await);
             fixture.service.worker.release_idle_nodes(&node).await;
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+}
+
+impl Fixture {
+    fn activity(&self) -> usize {
+        *self.controller.activity.lock().unwrap()
+    }
+
+    async fn activity_after(&self, polls: usize) {
+        let until = self.activity() + polls;
+        while self.activity() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The message an environment returned for a Docker check that timed out.
+const INTERNAL: &str = "An internal error occurred. Check the server logs.";
+
+#[tokio::test]
+async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    // A container left by the finished turn keeps an ordinary hold.
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.activity_after(2).await;
+            assert!(!fixture.marked().await);
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+            fixture.activity_after(1).await;
+            // One slow answer from Docker does not end the hold.
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+    assert!(
+        fixture.activity() > 3,
+        "the check was retried before closing"
+    );
+}
+
+#[tokio::test]
+async fn a_container_check_that_answers_again_keeps_the_hold() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.activity_after(1).await;
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+            fixture.activity_after(1).await;
+            *fixture.controller.activity_refusal.lock().unwrap() = None;
+            // Past the grace period of the first refusal.
+            fixture.activity_after(4).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+            // A second poll proves the first refusal was answered by waiting.
+            fixture.activity_after(2).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
             fixture.follow_up(|_| {}).await;
         })
         .await;
