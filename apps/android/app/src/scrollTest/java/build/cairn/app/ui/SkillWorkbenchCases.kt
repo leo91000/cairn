@@ -550,10 +550,21 @@ abstract class SkillWorkbenchCases {
         return server
     }
 
-    private fun shown(matcher: SemanticsMatcher, timeout: Long = 15000) =
-        compose.waitUntil(timeout) {
-            compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    /** A timeout reports the screen (the sheet is its own root), so a device failure says why. */
+    private fun shown(matcher: SemanticsMatcher, timeout: Long = 15000) {
+        try {
+            compose.waitUntil(timeout) {
+                compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+            }
+        } catch (e: ComposeTimeoutException) {
+            val roots = compose.onAllNodes(isRoot())
+            val screen =
+                (0 until roots.fetchSemanticsNodes().size).joinToString("\n") {
+                    roots[it].printToString()
+                }
+            throw AssertionError("${matcher.description} not shown after $timeout ms\n$screen", e)
         }
+    }
 
     private fun gone(matcher: SemanticsMatcher) =
         compose.waitUntil(15000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isEmpty() }
