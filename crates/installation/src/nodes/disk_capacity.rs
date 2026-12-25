@@ -626,100 +626,64 @@ pub(super) struct ReflinkBacking {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Model {
-    Exclusive(PreparationCharges),
-    Partitioned {
-        preparations: PreparationCharges,
-        unowned: u64,
-        outside: u64,
-        usable: u64,
-        observed_free_bytes: Option<u64>,
-    },
+pub(super) struct Model {
+    preparations: PreparationCharges,
+    basis: Basis,
+}
+
+/// What the free and used space of a sample can be compared with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Basis {
+    Exclusive,
+    Partitioned(Partition),
     VerifiedPressure {
-        preparations: PreparationCharges,
         free_bytes: u64,
     },
     Reflink {
-        preparations: PreparationCharges,
         reusable_bytes: u64,
         backing: Option<ReflinkBacking>,
         observed_free_bytes: Option<u64>,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Partition {
+    unowned: u64,
+    outside: u64,
+    usable: u64,
+    observed_free_bytes: Option<u64>,
+}
+
 impl Model {
-    fn preparations(self) -> PreparationCharges {
-        match self {
-            Self::Exclusive(bytes)
-            | Self::VerifiedPressure {
-                preparations: bytes,
-                ..
-            }
-            | Self::Partitioned {
-                preparations: bytes,
-                ..
-            }
-            | Self::Reflink {
-                preparations: bytes,
-                ..
-            } => bytes,
+    pub(super) fn exclusive(preparations: PreparationCharges) -> Self {
+        Self {
+            preparations,
+            basis: Basis::Exclusive,
         }
+    }
+
+    pub(super) fn is_reflink(self) -> bool {
+        matches!(self.basis, Basis::Reflink { .. })
     }
 
     /// Account for staging overlap while checking whether an initial
     /// preparation can fit. This only changes the capacity estimate.
-    pub(super) fn with_initial_staging(self, bytes: u64, shares_pool: bool) -> Self {
-        let charge = |mut preparations: PreparationCharges| {
-            let target = if shares_pool {
-                &mut preparations.pool
-            } else {
-                &mut preparations.other
-            };
-            *target = target.saturating_add(bytes);
-            preparations
+    pub(super) fn with_initial_staging(mut self, bytes: u64, shares_pool: bool) -> Self {
+        let target = if shares_pool {
+            &mut self.preparations.pool
+        } else {
+            &mut self.preparations.other
         };
-        match self {
-            Self::Exclusive(preparations) => Self::Exclusive(charge(preparations)),
-            Self::Partitioned {
-                preparations,
-                unowned,
-                outside,
-                usable,
-                observed_free_bytes,
-            } => Self::Partitioned {
-                preparations: charge(preparations),
-                unowned,
-                outside,
-                usable,
-                observed_free_bytes,
-            },
-            Self::VerifiedPressure {
-                preparations,
-                free_bytes,
-            } => Self::VerifiedPressure {
-                preparations: charge(preparations),
-                free_bytes,
-            },
-            Self::Reflink {
-                preparations,
-                reusable_bytes,
-                backing,
-                observed_free_bytes,
-            } => Self::Reflink {
-                preparations: charge(preparations),
-                reusable_bytes,
-                backing,
-                observed_free_bytes,
-            },
-        }
+        *target = target.saturating_add(bytes);
+        self
     }
 
     /// Use actual available blocks and assume active grants are already backed.
     /// Controller receipts and pending preparations can overstate future writes.
     pub(super) fn pressure_floor(free_bytes: u64) -> Self {
-        Self::VerifiedPressure {
+        Self {
             preparations: PreparationCharges::default(),
-            free_bytes,
+            basis: Basis::VerifiedPressure { free_bytes },
         }
     }
 
@@ -727,37 +691,34 @@ impl Model {
     /// quota may allocate new blocks. Use observed free space and let the
     /// caller add just the incoming run's mandatory staging.
     pub(super) fn reflink_pressure_floor(self, free_bytes: u64) -> Option<Self> {
-        let Self::Reflink {
+        let Basis::Reflink {
             reusable_bytes,
             backing,
             ..
-        } = self
+        } = self.basis
         else {
             return None;
         };
-        Some(Self::Reflink {
+        Some(Self {
             preparations: PreparationCharges::default(),
-            reusable_bytes,
-            backing,
-            observed_free_bytes: Some(free_bytes),
+            basis: Basis::Reflink {
+                reusable_bytes,
+                backing,
+                observed_free_bytes: Some(free_bytes),
+            },
         })
     }
 
     /// Honor active allowances when the controller measured distinct ownership.
     /// A physical-only floor is safer when that attribution is missing.
     pub(super) fn reserve_pressure_floor(self, free_bytes: u64, reflink_verified: bool) -> Self {
-        match self {
-            Self::Partitioned {
-                unowned,
-                outside,
-                usable,
-                ..
-            } => Self::Partitioned {
+        match self.basis {
+            Basis::Partitioned(partition) => Self {
                 preparations: PreparationCharges::default(),
-                unowned,
-                outside,
-                usable,
-                observed_free_bytes: Some(free_bytes),
+                basis: Basis::Partitioned(Partition {
+                    observed_free_bytes: Some(free_bytes),
+                    ..partition
+                }),
             },
             _ if reflink_verified => self
                 .reflink_pressure_floor(free_bytes)
@@ -767,71 +728,51 @@ impl Model {
     }
 
     fn with_distinct_usage(
-        self,
-        basis: Option<&ExclusivePoolUsage>,
+        mut self,
+        usage: Option<&ExclusivePoolUsage>,
         node: &Value,
         attempts: &[super::attempts::Attempt],
     ) -> Self {
-        let Some(basis) = basis else {
+        let Some(usage) = usage else {
             return self;
         };
         let active = attempts
             .iter()
             .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
-            .filter(|attempt| basis.matched_attempts.contains(&attempt.id))
+            .filter(|attempt| usage.matched_attempts.contains(&attempt.id))
             .count();
-        if active == 0 || active != basis.matched_attempts.len() {
+        if active == 0 || active != usage.matched_attempts.len() {
             // An excluded project without a matching live allowance must
             // stay charged. Wait for the controller's next reconciled sample.
             return self;
         }
-        if let Self::Reflink {
-            preparations,
-            reusable_bytes,
-            observed_free_bytes,
-            ..
-        } = self
-        {
-            let Some(sample) = observation(node) else {
-                return self;
-            };
-            return Self::Reflink {
-                preparations,
-                reusable_bytes,
-                observed_free_bytes,
-                backing: Some(ReflinkBacking {
-                    bytes: basis.backed_bytes(sample.used_bytes, sample.free_bytes),
-                    verified_start: false,
-                }),
-            };
+        match &mut self.basis {
+            Basis::Reflink { backing, .. } => {
+                if let Some(sample) = observation(node) {
+                    *backing = Some(ReflinkBacking {
+                        bytes: usage.backed_bytes(sample.used_bytes, sample.free_bytes),
+                        verified_start: false,
+                    });
+                }
+            }
+            basis @ Basis::Exclusive => {
+                *basis = Basis::Partitioned(Partition {
+                    unowned: usage.unowned_pool_bytes,
+                    outside: usage.outside_pool_bytes,
+                    usable: usage.usable_pool_bytes,
+                    observed_free_bytes: None,
+                });
+            }
+            Basis::Partitioned(_) | Basis::VerifiedPressure { .. } => {}
         }
-        let Self::Exclusive(preparations) = self else {
-            return self;
-        };
-        Self::Partitioned {
-            preparations,
-            unowned: basis.unowned_pool_bytes,
-            outside: basis.outside_pool_bytes,
-            usable: basis.usable_pool_bytes,
-            observed_free_bytes: None,
-        }
+        self
     }
 
-    fn with_reusable_bytes(self, reusable_bytes: u64) -> Self {
-        match self {
-            Self::Reflink {
-                preparations,
-                observed_free_bytes,
-                backing,
-                ..
-            } => Self::Reflink {
-                preparations,
-                reusable_bytes,
-                backing,
-                observed_free_bytes,
-            },
-            _ => self,
+    fn with_reusable_bytes(mut self, bytes: u64) -> Self {
+        if let Basis::Reflink { reusable_bytes, .. } = &mut self.basis {
+            *reusable_bytes = bytes;
         }
+        self
     }
 }
 
@@ -947,10 +888,10 @@ impl PressureSample {
         // Only a reconciled inventory has a backing bound. Include every live
         // promise, even a new reservation absent from the controller sample.
         if self.reflink_pool_verified
-            && let Model::Reflink {
+            && let Basis::Reflink {
                 backing: Some(backing),
                 ..
-            } = &mut model
+            } = &mut model.basis
             && let Some(basis) = &self.exclusive_pool_usage
             && let Some(bytes) = basis.xfs_start_backing(
                 sample.used_bytes,
@@ -1055,15 +996,17 @@ fn model(
         }
     }
     charges.pool = charges.pool.saturating_add(pending);
-    if reflink_pool {
-        Model::Reflink {
-            preparations: charges,
-            reusable_bytes: 0,
-            backing: None,
-            observed_free_bytes: None,
-        }
-    } else {
-        Model::Exclusive(charges)
+    Model {
+        preparations: charges,
+        basis: if reflink_pool {
+            Basis::Reflink {
+                reusable_bytes: 0,
+                backing: None,
+                observed_free_bytes: None,
+            }
+        } else {
+            Basis::Exclusive
+        },
     }
 }
 
@@ -1786,38 +1729,42 @@ fn shortfall(
 ) -> DiskDeficit {
     let limit = limit_bytes(node);
     let active = || active_bytes(node, attempts);
-    if let Model::Partitioned {
-        preparations,
-        unowned,
-        outside,
-        usable,
-        observed_free_bytes,
-    } = model
-    {
-        let staging = preparations.pool.saturating_add(preparations.pending_pool);
-        let incoming = additional.saturating_add(staging);
-        let work = unowned.saturating_add(active()).saturating_add(incoming);
-        return DiskDeficit {
-            budget: work
-                .saturating_add(outside)
-                .saturating_add(preparations.other)
-                .saturating_add(preparations.pending_other)
-                .saturating_sub(limit),
-            physical: work
-                .saturating_sub(usable)
-                .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes))),
-        };
-    }
-    let (used, physical) = match model {
+    let preparations = model.preparations;
+    let staging = preparations.pool.saturating_add(preparations.pending_pool);
+    let mut free_bytes = sample.free_bytes;
+    let (used, physical) = match model.basis {
+        Basis::Partitioned(partition) => {
+            let incoming = additional.saturating_add(staging);
+            let work = partition
+                .unowned
+                .saturating_add(active())
+                .saturating_add(incoming);
+            let free_bytes = partition.observed_free_bytes.unwrap_or(free_bytes);
+            return DiskDeficit {
+                budget: work
+                    .saturating_add(partition.outside)
+                    .saturating_add(preparations.other)
+                    .saturating_add(preparations.pending_other)
+                    .saturating_sub(limit),
+                physical: work
+                    .saturating_sub(partition.usable)
+                    .max(incoming.saturating_sub(free_bytes)),
+            };
+        }
         // A quota counter and the aggregate pool usage are independent reads.
         // If a workload frees and reallocates between reads, subtracting its
         // sampled ownership can also subtract unrelated retained data.
-        Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
-        Model::Reflink {
+        Basis::Exclusive => (sample.used_bytes, active().saturating_add(additional)),
+        Basis::VerifiedPressure { free_bytes: free } => {
+            free_bytes = free;
+            (sample.used_bytes.max(active()), additional)
+        }
+        Basis::Reflink {
             backing: Some(backing),
-            observed_free_bytes: Some(_),
+            observed_free_bytes: Some(free),
             ..
         } => {
+            free_bytes = free;
             // If even the lower bound (after metadata and CoW costs) exceeds
             // the earlier quota reading, a writer raced the inventory. No
             // reservation-based deletion is justified until a fresh sample.
@@ -1842,26 +1789,18 @@ fn shortfall(
                 )
             }
         }
-        Model::Reflink { backing, .. } => {
+        Basis::Reflink {
+            backing,
+            observed_free_bytes,
+            ..
+        } => {
+            free_bytes = observed_free_bytes.unwrap_or(free_bytes);
             let (remaining, _) =
                 unused_with_credit(attempts, node, sample, backing.map_or(0, |b| b.bytes));
             (sample.used_bytes, remaining.saturating_add(allowance))
         }
-        Model::VerifiedPressure { .. } => (sample.used_bytes.max(active()), additional),
-        Model::Partitioned { .. } => unreachable!(),
     };
-    let free_bytes = match model {
-        Model::VerifiedPressure { free_bytes, .. }
-        | Model::Reflink {
-            observed_free_bytes: Some(free_bytes),
-            ..
-        } => free_bytes,
-        _ => sample.free_bytes,
-    };
-    let preparations = model.preparations();
-    let physical = physical
-        .saturating_add(preparations.pool)
-        .saturating_add(preparations.pending_pool);
+    let physical = physical.saturating_add(staging);
     DiskDeficit {
         budget: used
             .saturating_add(physical)
@@ -1910,8 +1849,8 @@ pub(super) fn admission_deficit(
     model: Model,
 ) -> DiskDeficit {
     let additional = admission_bytes(node, attempts, sample, run, allowance, reuse);
-    let physical = match model {
-        Model::Reflink { reusable_bytes, .. } if reuse => allowance.saturating_sub(reusable_bytes),
+    let physical = match model.basis {
+        Basis::Reflink { reusable_bytes, .. } if reuse => allowance.saturating_sub(reusable_bytes),
         _ => allowance,
     };
     shortfall(node, attempts, sample, additional, physical, model)
@@ -3203,7 +3142,7 @@ mod tests {
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 40 * 1024 } }),
         )
         .unwrap()];
-        let model = Model::Exclusive(PreparationCharges::default());
+        let model = Model::exclusive(PreparationCharges::default());
         assert!(!fits(&node, &attempts, 45 * gib, model));
         assert!(
             fits(&node, &attempts, 45 * gib, Model::pressure_floor(100 * gib)),
@@ -3233,7 +3172,7 @@ mod tests {
             xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
         };
-        let conservative = Model::Exclusive(PreparationCharges::default());
+        let conservative = Model::exclusive(PreparationCharges::default());
         assert!(!fits(
             &node,
             std::slice::from_ref(&holder),
@@ -3432,7 +3371,7 @@ mod tests {
         let mut node = node();
         let gib = 1024 * MIB;
         node["diskCapacity"]["freeBytes"] = (32 * gib).into();
-        let budget = Model::Exclusive(PreparationCharges {
+        let budget = Model::exclusive(PreparationCharges {
             other: 50 * gib,
             ..Default::default()
         });
@@ -3452,7 +3391,7 @@ mod tests {
             &node,
             &[],
             32_768 * MIB,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
         assert!(admission_fits(
             &node,
@@ -3460,7 +3399,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
         assert!(!admission_fits(
             &node,
@@ -3468,11 +3407,13 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Reflink {
+            Model {
                 preparations: PreparationCharges::default(),
-                reusable_bytes: 0,
-                backing: None,
-                observed_free_bytes: None,
+                basis: Basis::Reflink {
+                    reusable_bytes: 0,
+                    backing: None,
+                    observed_free_bytes: None,
+                },
             }
         ));
         let sample = observation(&node).unwrap();
@@ -3523,11 +3464,13 @@ mod tests {
             256 * MIB,
             "a confirmed preflight refusal did not replace the retained data",
         );
-        let reflink = Model::Reflink {
+        let reflink = Model {
             preparations: PreparationCharges::default(),
-            reusable_bytes: credit,
-            backing: None,
-            observed_free_bytes: None,
+            basis: Basis::Reflink {
+                reusable_bytes: credit,
+                backing: None,
+                observed_free_bytes: None,
+            },
         };
         assert!(admission_fits(
             &node,
@@ -3556,7 +3499,7 @@ mod tests {
             "different-run",
             32_768 * MIB,
             true,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
         assert!(!admission_fits(
             &node,
@@ -3564,7 +3507,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             false,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
         let attempts = [crate::attempt_fixture::attempt(
             &json!({ "id": "one", "nodeId": "node", "resources": { "diskMiB": 256 } }),
@@ -3577,7 +3520,7 @@ mod tests {
             "resuming",
             32_768 * MIB,
             true,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
     }
 
@@ -3596,7 +3539,7 @@ mod tests {
                     &node,
                     &[],
                     MIB,
-                    Model::Exclusive(PreparationCharges::default())
+                    Model::exclusive(PreparationCharges::default())
                 ));
                 Ok(())
             })
@@ -3623,14 +3566,14 @@ mod tests {
             &node,
             &attempts,
             32 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
         attempts[0].released = true;
         assert!(fits(
             &node,
             &attempts,
             32 * 1024 * MIB,
-            Model::Exclusive(PreparationCharges::default())
+            Model::exclusive(PreparationCharges::default())
         ));
     }
 }

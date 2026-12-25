@@ -1223,7 +1223,7 @@ impl Snapshot {
                 .disk_mi_b
                 .saturating_mul(super::disk_capacity::MIB);
             let model = current.map_or(
-                DiskModel::Exclusive(super::disk_capacity::PreparationCharges::default()),
+                DiskModel::exclusive(super::disk_capacity::PreparationCharges::default()),
                 |(pressure, sample)| {
                     pressure.admission_model(
                         &admission_node,
@@ -2001,7 +2001,7 @@ impl Snapshot {
                 && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
                 && retained > 0
                 && (ready.is_none() || retained >= resume_needed);
-            if matches!(model, DiskModel::Reflink { .. }) && (refresh || missing) {
+            if model.is_reflink() && (refresh || missing) {
                 let waiting =
                     super::disk_capacity::wait_for_measurement(db, id, run, true, &[run], 1)?;
                 if missing && waiting {
