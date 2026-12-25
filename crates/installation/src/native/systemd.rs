@@ -440,12 +440,13 @@ fn budget_properties(budget: &crate::microvm::budget::Budget) -> Vec<String> {
     // Above MemoryHigh the kernel reclaims instead of killing. Without swap it
     // can only drop file cache, so anonymous memory over the threshold throttles
     // every attempt indefinitely (ADR-0030). Let the host swap absorb such peaks,
-    // bounded by the RAM budget so workloads cannot fill the host's swap.
+    // bounded relative to the RAM budget so workloads cannot fill the host's swap.
+    let swap = memory.saturating_add(memory / 2);
     vec![
         format!("CPUQuota={}%", u64::from(budget.limits.cpu) * 100),
         format!("MemoryMax={memory}"),
         format!("MemoryHigh={}", memory - memory / 10),
-        format!("MemorySwapMax={memory}"),
+        format!("MemorySwapMax={swap}"),
         "CPUWeight=10".into(),
         "IOWeight=10".into(),
     ]
@@ -1555,7 +1556,7 @@ mod tests {
         let properties = budget_properties(&budget);
         assert!(properties.contains(&"CPUQuota=1200%".into()));
         assert!(properties.contains(&format!("MemoryMax={}", 32768_u64 * 1_048_576)));
-        assert!(properties.contains(&format!("MemorySwapMax={}", 32768_u64 * 1_048_576)));
+        assert!(properties.contains(&format!("MemorySwapMax={}", 49152_u64 * 1_048_576)));
         assert!(!properties.contains(&"MemorySwapMax=0".into()));
         assert!(workload_slice().unwrap().ends_with("-workloads.slice"));
     }

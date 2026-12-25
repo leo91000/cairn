@@ -116,9 +116,11 @@ attempt on the node stalled for more than two hours, including provider
 processes that had just started. Reclaim could only drop file cache, exactly
 the state this decision describes for hosts without swap.
 
-The shared slice now allows swap up to its RAM budget (`MemorySwapMax` equal to
-`MemoryMax`), and attempt units no longer forbid it, so they inherit the slice's
-bound. Peaks above `memory.high` move to the host swap and slow down instead of
+The shared slice now allows swap up to one and a half times its RAM budget
+(`MemorySwapMax` = 1.5 × `MemoryMax`), and attempt units no longer forbid it, so
+they inherit the slice's bound. An owner can thus keep most of a node's RAM for
+other uses and let swap carry the larger part of the workloads' memory: a
+40 GiB budget allows up to 60 GiB of swap. Peaks above `memory.high` move to the host swap and slow down instead of
 freezing the node, and workloads cannot fill the host's swap. Native execution
 is trusted host execution ([ADR-0050](0050-trusted-native-execution.md)): its
 memory already shares the host swap with the owner's other processes. Hosts
