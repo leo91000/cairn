@@ -102,7 +102,9 @@ jobs:
 
   # Pull requests skip @RobolectricTwin classes, whose journeys already run in
   # testDebugUnitTest; main, tags and manual runs execute every device test.
-  # Shards are balanced with apps/android/device-test-timings.json.
+  # Shards are balanced with apps/android/device-test-timings.json. Under Lavapipe
+  # the suite takes about 76 minutes of test time; six shards keep each one near
+  # 13 minutes plus boot and setup, well inside the 25-minute limit.
   device:
     name: device (${{ matrix.shard }}/${{ strategy.job-total }})
     # Not gated on build: the system image download and boot overlap with
@@ -119,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON('[1, 2, 3, 4]') }}
+        shard: ${{ fromJSON('[1, 2, 3, 4, 5, 6]') }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm
