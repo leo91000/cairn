@@ -67,7 +67,7 @@ describe('rule calendar', () => {
   it('never shows a skipped launch as a run that ended well', () => {
     const skipped = (moment: number) => ({ ...run('queue', moment), skipped: true })
     const { days } = calendarWeek(monday, [run('queue', at(21, 10)), skipped(at(21, 10, 15)), skipped(at(21, 14))], [])
-    expect(days[0]!.entries).toMatchObject([{ count: 2, state: 'done', stateCount: 1 }, { count: 1, state: 'skipped' }])
+    expect(days[0]!.entries).toMatchObject([{ count: 1, state: 'done' }, { count: 1, state: 'skipped' }])
     expect(dailyRuns([run('queue', at(21, 10)), skipped(at(21, 14))], at(21, 20), 1)).toMatchObject([{ total: 1, failed: 0 }])
   })
 

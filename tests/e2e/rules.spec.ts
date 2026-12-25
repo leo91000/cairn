@@ -194,6 +194,10 @@ test('a clock overlap links the working conversation in history and warns after 
   await expect(page.getByRole('region', { name: 'Rule list' }).getByText('Repeated overlaps')).toBeVisible()
   await expect(page.locator(`[data-rule-row="${rule.id}"]`)).toHaveAccessibleDescription(/Repeated overlaps/)
   await expect(page.getByText(/same conversation is still working/)).toBeVisible()
+  // Three launches were skipped: they are named, and counted apart from the only run.
+  await expect(page.getByRole('img', { name: '1 run, 3 skipped in the last 30 days', exact: true })).toBeVisible()
+  if (page.viewportSize()!.width > 640)
+    await expect(page.getByRole('region', { name: 'Rule list' }).getByRole('link', { name: /^This week/ })).toHaveText(/^\s*This week\s*1 run\s*$/)
   await page.getByRole('button', { name: 'History', exact: true }).click()
   const history = page.getByRole('region', { name: 'History', exact: true })
   await expect(history.getByText(/No launch. A conversation/)).toHaveCount(3)

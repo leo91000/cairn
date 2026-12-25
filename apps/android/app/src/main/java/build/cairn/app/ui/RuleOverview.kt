@@ -173,8 +173,8 @@ internal fun RuleLately(vm: CairnViewModel, ruleId: String) {
             error = ""
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            // An installation that was not updated yet keeps no such list.
-            if (e is ApiException && e.status == 404) unknown = true
+            // An installation that was not updated yet reads this path as a rule named "runs".
+            if (e is ApiException && e.status in setOf(400, 404)) unknown = true
             else error = e.message.orEmpty().ifBlank { "Le chargement a échoué." }
         }
     }

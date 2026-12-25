@@ -57,7 +57,10 @@ export function runState({ status, skipped }: Pick<HookRuleRun, 'status' | 'skip
 
 const severity: RunState[] = ['failed', 'working', 'next', 'stopped', 'done', 'skipped']
 
-function gather(key: string, moments: Array<{ ruleId: string, at: number, state: RunState }>): CalendarEntry {
+function gather(key: string, all: Array<{ ruleId: string, at: number, state: RunState }>): CalendarEntry {
+  // Beside real runs, a skipped launch is not one of them.
+  const real = all.filter(moment => moment.state !== 'skipped')
+  const moments = real.length ? real : all
   const state = severity.find(entry => moments.some(moment => moment.state === entry))!
   return {
     key,

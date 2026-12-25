@@ -265,7 +265,7 @@ const weekCount = computed(() => {
   const output = recent.runs.value
   if (!output)
     return undefined
-  const count = output.runs.filter(run => calendarIds.value.has(run.ruleId)).length
+  const count = output.runs.filter(run => !run.skipped && calendarIds.value.has(run.ruleId)).length
   return `${count}${concerns(output.runsTruncated) ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
 })
 const failed = computed(() => new Set(recent.runs.value?.latest.filter(run => run.status === 'failed').map(run => run.ruleId)))

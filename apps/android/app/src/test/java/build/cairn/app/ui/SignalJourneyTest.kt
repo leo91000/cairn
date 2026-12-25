@@ -177,6 +177,9 @@ class SignalJourneyTest {
         """{"id":"deps","creatorAccountId":"fixture-account","revision":"r","version":3,"nextRun":1796000000000,"blocks":[],"warnings":[],"repeatedOverlap":{"conversationId":"${chats.first().id}"},"allowed":{"disable":true,"edit":true,"runNow":true,"duplicate":true,"delete":true,"emergencyPause":true,"viewDetails":true},
            "definition":{"name":"Veille des dépendances","description":"Ouvre une PR par mise à jour majeure.","executionAgentId":"${designer.id}","trigger":{"type":"clock","cron":"0 9 * * 1","timezone":"UTC"},"steps":[{"type":"if","id":"free","condition":{"type":"not","condition":{"type":"ruleConversationWorking"}},"then":[{"type":"action","id":"start","action":{"type":"startAgent","agentId":"${designer.id}","prompt":{"type":"literal","value":"Mets les dépendances à jour."}}}],"otherwise":[]}]}}"""
 
+    /** Whether the installation is recent enough to list the runs of a period. */
+    private var knowsRuns = true
+
     private fun ruleRunsList(): String {
         val now = System.currentTimeMillis()
         val day = 86_400_000L
@@ -385,7 +388,9 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/hook-rules/reviews" ->
                                 json("""{"error":"Règle introuvable."}""").setResponseCode(404)
                             path == "/api/installations/fixture/api/hook-rules/runs" ->
-                                json(ruleRunsList())
+                                if (knowsRuns) json(ruleRunsList())
+                                else
+                                    json("""{"error":"UUID parsing failed"}""").setResponseCode(400)
                             path == "/api/installations/fixture/api/hook-rules/validate" -> {
                                 val body = wireJson.parseToJsonElement(calls.last().third)
                                 val proposed = body.obj("definition")
@@ -2104,6 +2109,27 @@ class SignalJourneyTest {
             // Back on the same rules as before.
             waitText("Actives")
             waitDescription("Règles · Les miennes")
+        }
+    }
+
+    @Test
+    fun `an installation not updated yet shows a rule without its last days`() {
+        otherRules = ruleSections()
+        knowsRuns = false
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Veille des dépendances")
+            compose.onNodeWithText("Veille des dépendances").performClick()
+            waitText("Terminé en 11 min")
+            waitCall("GET", "/api/installations/fixture/api/hook-rules/runs")
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("30 derniers jours").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithText("Ce qui se passe").assertExists()
+            compose
+                .onNodeWithText("n’ont pas pu être chargées", substring = true)
+                .assertDoesNotExist()
         }
     }
 
