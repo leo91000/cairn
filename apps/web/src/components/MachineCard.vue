@@ -120,7 +120,7 @@ const label = computed(() => {
         <button
           ref="opener"
           type="button"
-          class="block w-full text-left outline-none after:absolute after:inset-0 after:rounded-[20px] focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-accent"
+          class="block w-full text-left outline-none after:absolute after:inset-0 after:z-1 after:rounded-[20px] focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-accent"
           :aria-label="label"
           :data-node-id="node.id"
           @click="$emit('open')"

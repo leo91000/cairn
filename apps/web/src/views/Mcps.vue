@@ -217,7 +217,7 @@ function openFixSettings(item: McpView) {
                 :muted="!item.enabled"
               />
               <div class="min-w-0">
-                <RouterLink :to="`/mcps/${item.id}`" class="block truncate text-sm font-bold text-ink after:absolute after:inset-0 after:content-['']" :class="!item.enabled ? 'text-muted' : ''">
+                <RouterLink :to="`/mcps/${item.id}`" class="block truncate text-sm font-bold text-ink after:absolute after:inset-0 after:z-1 after:content-['']" :class="!item.enabled ? 'text-muted' : ''">
                   {{ item.name }}
                 </RouterLink>
                 <p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-2xs text-muted">

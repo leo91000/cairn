@@ -58,7 +58,7 @@ describe('what takes the slots of a machine', () => {
   })
 
   it('lists machines by name, whichever reported last', () => {
-    const names = ['Attic', 'Élan', 'host-2', 'host-10', 'Studio']
+    const names = ['Attic', 'Élan 1', 'Elan 2', 'Host 1', 'host 2', 'host 10', 'Studio']
 
     expect(machineOrder(names.map((name, id) => node({ id: String(id), name })).reverse()).map(machine => machine.name)).toEqual(names)
     expect(machineOrder([node({ id: 'b', name: 'Twin' }), node({ id: 'a', name: 'Twin' })]).map(machine => machine.id)).toEqual(['a', 'b'])

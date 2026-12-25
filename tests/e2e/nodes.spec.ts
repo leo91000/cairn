@@ -1642,6 +1642,7 @@ test('a machine names the conversations on its slots and opens them', async ({ p
     // One of them is no longer in this person's list.
     occupiedBy: [chat.id, randomUUID()] as string[] | null,
     availableSlots: 2,
+    usage: { cpu: 1, memoryMiB: 1024, diskMiB: 4096 },
     agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
     exclusiveAgents: [],
     staleDisks: { count: 2, diskMiB: 2048 },
@@ -1674,6 +1675,18 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await page.setViewportSize({ width: 320, height: 844 })
   expect(await card.evaluate(element => [...document.querySelectorAll('main, main .page')].concat(element).map(box => box.scrollWidth - box.clientWidth))).toEqual([0, 0, 0])
   await page.setViewportSize(viewport)
+
+  // Everything else on the card opens the machine, even what slides under the pointer.
+  await card.hover()
+  await page.waitForTimeout(250)
+  expect(await card.evaluate((element) => {
+    const opener = element.querySelector('button')!
+    return [...element.querySelectorAll('*')].filter(child => child.getClientRects().length && !child.closest('a, button')).flatMap((child) => {
+      const box = child.getBoundingClientRect()
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+      return hit === opener || opener.contains(hit) || hit?.closest('a, button') ? [] : [child.outerHTML.slice(0, 120)]
+    })
+  })).toEqual([])
 
   // Its own controls stay above the button that fills the card.
   await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).click()

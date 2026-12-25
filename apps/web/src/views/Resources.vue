@@ -371,7 +371,7 @@ async function remove() {
               <RouterLink
                 v-if="state.installationRole === 'owner'"
                 :to="`/agents/${agent.id}`"
-                class="block max-w-full truncate after:absolute after:inset-0 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
+                class="block max-w-full truncate after:absolute after:inset-0 after:z-1 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
                 :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
               >
                 {{ agent.name }}
@@ -388,7 +388,7 @@ async function remove() {
           <MenuButton
             v-if="state.installationRole === 'owner' && agent.id !== MAIN_AGENT_ID"
             :label="`More for ${agent.name}`"
-            :trigger-class="[iconButton, 'relative -mt-1 -mr-1.5']"
+            :trigger-class="[iconButton, 'relative z-1 -mt-1 -mr-1.5']"
             :width="220"
           >
             <template #trigger>
@@ -415,7 +415,7 @@ async function remove() {
           <NewConversationLink
             v-if="canStartChatAs(agent.id)"
             :query="{ agent: agent.id }"
-            class="press relative inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
+            class="press relative z-1 inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
           >
             <Icon :name="MessageCircle" :size="15" />New task<span class="sr-only"> for {{ agent.name }}</span>
           </NewConversationLink>

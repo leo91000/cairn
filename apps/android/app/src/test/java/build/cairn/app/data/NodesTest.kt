@@ -37,7 +37,7 @@ class NodesTest {
 
     @Test
     fun machinesKeepTheirPlaceWhicheverReportedLast() {
-        val names = listOf("Attic", "Élan", "host-2", "host-10", "Studio")
+        val names = listOf("Attic", "Élan 1", "Elan 2", "Host 1", "host 2", "host 10", "Studio")
         val listed = names.mapIndexed { index, name ->
             node.copy(id = "00000000-0000-4000-8000-00000000000$index", name = name)
         }
