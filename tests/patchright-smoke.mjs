@@ -88,8 +88,16 @@ async function main() {
       for await (const chunk of req)
         chunks.push(chunk)
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      // Like the installation, hold one exclusive lease per profile with at most one
+      // staged upload: a second browser server is refused until the first releases it.
       if (body.action === 'pull_start') {
+        if (activeLease) {
+          res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'This agent\'s browser profile is already in use by an active browser session.' }))
+          return
+        }
+
         activeLease = randomUUID()
+        upload = null
         const payload = storedArchive
           ? {
               leaseId: activeLease,
@@ -129,28 +137,38 @@ async function main() {
         return
       }
 
+      if (['push_start', 'push_chunk', 'push_commit'].includes(body.action) && body.leaseId !== activeLease) {
+        res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
+        return
+      }
+
       if (body.action === 'push_start') {
         upload = { id: randomUUID(), chunks: [], sha256: body.sha256 }
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ uploadId: upload.id }))
         return
       }
 
+      if ((body.action === 'push_chunk' || (body.action === 'push_commit' && body.uploadId)) && body.uploadId !== upload?.id) {
+        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Unknown browser profile upload.' }))
+        return
+      }
+
       if (body.action === 'push_chunk') {
-        assert.equal(body.uploadId, upload.id)
         upload.chunks.push(Buffer.from(body.data, 'base64'))
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
         return
       }
 
       if (body.action === 'push_commit') {
-        if (body.leaseId !== activeLease) {
-          res.writeHead(409, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Lease lost' }))
+        const archive = body.uploadId ? Buffer.concat(upload.chunks) : Buffer.from(body.data, 'base64')
+        if (createHash('sha256').update(archive).digest('hex') !== (body.uploadId ? upload.sha256 : body.sha256)) {
+          res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Browser profile checksum mismatch.' }))
           return
         }
 
-        storedArchive = body.uploadId ? Buffer.concat(upload.chunks) : Buffer.from(body.data, 'base64')
-        assert.equal(createHash('sha256').update(storedArchive).digest('hex'), body.uploadId ? upload.sha256 : body.sha256)
+        storedArchive = archive
         storedRevision = randomUUID()
+        upload = null
         if (body.release)
           activeLease = null
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ revision: storedRevision, sizeBytes: storedArchive.length, updatedAt: Date.now() }))
@@ -158,8 +176,11 @@ async function main() {
       }
 
       if (body.action === 'release') {
-        if (body.leaseId === activeLease)
+        if (body.leaseId === activeLease) {
           activeLease = null
+          upload = null
+        }
+
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ released: true }))
         return
       }
@@ -1414,6 +1435,9 @@ async function main() {
     assert.equal((await displayDirectories()).length, 1)
     killed.child.kill('SIGKILL')
     await displaysStopped('a killed server leaves no virtual screen behind')
+    // A killed server never releases its lease: the installation lets it expire.
+    activeLease = null
+    upload = null
 
     // A native unit stops by signalling all its processes at once, the screen's included.
     const stopped = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken })
@@ -1424,6 +1448,7 @@ async function main() {
     const unit = [stopped.child.pid]
     for (const parent of unit)
       unit.push(...processes.filter(item => item.parent === parent).map(item => item.pid))
+    const stoppedExit = new Promise(resolve => stopped.child.once('exit', (code, signal) => resolve({ code, signal })))
     for (const pid of unit) {
       try {
         process.kill(pid, 'SIGTERM')
@@ -1432,6 +1457,12 @@ async function main() {
     }
 
     await displaysStopped('a stopped unit leaves no virtual screen behind')
+    // The screen goes first: the server still saves the profile and releases its
+    // lease. The next server opens the profile only after that, as in the product.
+    const stoppedExited = await stoppedExit
+    stopped.rl.close()
+    assert.equal(stoppedExited.code, 0, `a stopped unit saves its profile and exits cleanly (code=${stoppedExited.code}, signal=${stoppedExited.signal}, stderr=${stopped.getStderr()})`)
+    assert.equal(activeLease, null, 'a stopped unit releases its browser profile lease')
 
     // Node's own directory holds the server's runtime but not Xvfb.
     const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })
