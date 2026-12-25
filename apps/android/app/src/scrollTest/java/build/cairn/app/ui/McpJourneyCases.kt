@@ -2802,7 +2802,7 @@ abstract class McpJourneyCases {
         }
 
     @Test
-    fun anotherCommandLineKeepsOnlyHandAddedVariables() =
+    fun anotherCommandLineKeepsOnlyTheNamesOfHandAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
             compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
@@ -2828,20 +2828,30 @@ abstract class McpJourneyCases {
                 .onNodeWithTag("mcp-paste")
                 .performTextReplacement("EXTRA=<TOKEN> npx other-package")
             waitForText("Other Package")
-            compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
-            compose
-                .onNodeWithTag("mcp-paste")
-                .performTextReplacement("EXTRA=literal npx other-package")
-            waitForText("Nom de la variable 2")
+            // The pasted assignment takes over the name, without the value typed for the other
+            // command.
+            compose.onNodeWithText("Nom de la variable 2").assertDoesNotExist()
             compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
-            compose.onNodeWithTag("mcp-paste").performTextClearance()
-            compose.onNodeWithTag("mcp-paste").performTextInput("npx @playwright/mcp")
+
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("npx other-package --first")
+            click("Ajouter une variable")
+            compose
+                .onNodeWithText("Nom de la variable 1")
+                .performScrollTo()
+                .performTextInput("EXTRA")
+            compose.onNodeWithText("Valeur de EXTRA").performScrollTo().performTextInput("y")
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("npx @playwright/mcp")
             waitForText("Playwright")
             compose.onNodeWithText("Valeur de GITHUB_TOKEN").assertDoesNotExist()
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Valeur de EXTRA · stockée chiffrée")
+                .performScrollTo()
+                .performTextInput("z")
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForWrite(fixture, "POST /mcps")
             assertEquals(
-                buildJsonObject { put("EXTRA", "y") },
+                buildJsonObject { put("EXTRA", "z") },
                 fixture.bodies("POST /mcps").single()["env"],
             )
         }
@@ -3791,7 +3801,7 @@ abstract class McpJourneyCases {
         }
 
     @Test
-    fun editingTheCommandKeepsTypedAndAddedVariables() =
+    fun onlyTheSameCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
             compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
@@ -3809,28 +3819,45 @@ abstract class McpJourneyCases {
                 .performTextInput("EXTRA")
             compose.onNodeWithText("Valeur de EXTRA").performScrollTo().performTextInput("x")
 
-            compose.onNodeWithTag("mcp-paste").performTextInput(" --flag")
-            waitForText("TOKEN=<t> npx -y pkg --flag")
-            compose
-                .onNodeWithTag("mcp-paste")
-                .performTextReplacement("TOKEN=<t> npx -y pkg --flag --label 'new")
+            // A temporary syntax error, then the same command written differently.
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t> npx -y 'pkg")
             waitForText("Complétez le texte entre guillemets ou échappé dans la commande.")
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t>  npx -y 'pkg'")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+
+            // One more argument makes it another command: both values are asked again.
+            compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t> npx -y pkg --flag")
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose
-                .onNodeWithTag("mcp-paste")
-                .performTextReplacement(
-                    "TOKEN=<t> npx -y pkg --flag --label 'new' --config=local.json"
-                )
+                .onNodeWithText("Valeur de TOKEN · stockée chiffrée")
+                .performScrollTo()
+                .performTextInput("new-secret")
+            compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
+            compose
+                .onNodeWithText("Valeur de EXTRA · stockée chiffrée")
+                .performScrollTo()
+                .performTextInput("new-x")
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals(
-                listOf("-y", "pkg", "--flag", "--label", "new", "--config=local.json"),
+                listOf("-y", "pkg", "--flag"),
                 created["args"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(
                 buildJsonObject {
-                    put("TOKEN", "secret")
-                    put("EXTRA", "x")
+                    put("TOKEN", "new-secret")
+                    put("EXTRA", "new-x")
                 },
                 created["env"],
             )
@@ -3862,6 +3889,13 @@ abstract class McpJourneyCases {
             paste.performTextReplacement(
                 "SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
             )
+            compose.waitUntil(15000) {
+                compose
+                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("slow-fixture")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
             paste.performTextReplacement(
                 "SERVICE_KEY=<OTHER_TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
