@@ -2041,7 +2041,7 @@ impl Execution<'_> {
                         // The environment refuses only while no job runs, when it
                         // cannot list its containers. A slow Docker daemon must not
                         // end a finished turn as failed.
-                        if !activity_refusal_logged {
+                        if resting.is_none() && !activity_refusal_logged {
                             activity_refusal_logged = true;
                             tracing::warn!(
                                 run_id = self.id,
@@ -2070,6 +2070,11 @@ impl Execution<'_> {
                             .close_environment_without_work(Some(DOCKER_UNANSWERED))
                             .await?;
                         if let Some(retirement) = closed {
+                            tracing::warn!(
+                                run_id = self.id,
+                                attempt = held.attempt,
+                                "Closing a held environment that could not report its activity"
+                            );
                             docker_unanswered = true;
                             return Ok(retirement);
                         }

@@ -96,7 +96,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
     service.worker.set_idle_window(window);
     service
         .worker
-        .set_activity_refusal_grace(Duration::from_secs(2));
+        .set_activity_refusal_grace(Duration::from_secs(3));
     let state = controller.clone();
     let router = Router::new().route(
         &format!("/internal/execution/{node}/runs/{attempt}/environment"),
@@ -1490,7 +1490,7 @@ async fn an_unanswered_container_check_ends_an_idle_rest_at_once() {
         .await;
     assert!(!resumed);
     fixture.assert_closed_quietly().await;
-    // Waiting out the grace period would take at least three refused checks.
+    // Waiting out the grace period would take at least four refused checks.
     assert!(fixture.activity() - before <= 2, "the rest closed at once");
     let id = fixture.id();
     let diagnostics: i64 = fixture
@@ -1531,7 +1531,7 @@ async fn a_job_without_a_recorded_outcome_keeps_the_hold_through_failed_checks()
             fixture.activity_after(1).await;
             *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
             // Well past the grace period of the first refusal.
-            fixture.activity_after(4).await;
+            fixture.activity_after(5).await;
             assert!(!fixture.controller.closed.load(Ordering::SeqCst));
             fixture
                 .service
@@ -1562,7 +1562,7 @@ async fn a_container_check_that_answers_again_keeps_the_hold() {
             fixture.activity_after(1).await;
             *fixture.controller.activity_refusal.lock().unwrap() = None;
             // Past the grace period of the first refusal.
-            fixture.activity_after(4).await;
+            fixture.activity_after(5).await;
             assert!(!fixture.controller.closed.load(Ordering::SeqCst));
             *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
             // A second poll proves the first refusal was answered by waiting.
