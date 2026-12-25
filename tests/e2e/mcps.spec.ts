@@ -352,6 +352,45 @@ test('MCP Overview reveals Network when its focused control moves below the view
   }
 })
 
+test('MCP Overview keeps a focused section control above the unsaved changes bar when the Overview grows', async ({ page, workspace }) => {
+  const releaseAgents = await holdAgents(page)
+  try {
+    await page.setViewportSize({ width: 1440, height: 844 })
+    const connection = await workspace.api('/api/mcps', 'POST', {
+      name: 'Unsaved Network MCP',
+      transport: 'http',
+      url: 'https://example.com/mcp',
+      auth: 'none',
+    })
+    await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+    await authenticateWorkspace(page)
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Edited Network MCP')
+    const sections = page.getByRole('navigation', { name: 'MCP sections' })
+    await sections.getByRole('button', { name: 'Overview', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
+
+    const control = sections.getByRole('button', { name: /^Network/ })
+    const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
+    await expect(agentsWithAccess).toContainText('No agent yet')
+    await control.focus()
+    await page.setViewportSize({ width: 641, height: 720 })
+    await expect(control).toBeFocused()
+    const clearance = () => page.evaluate(() => {
+      const bar = document.querySelector('[aria-label="Unsaved changes"]')!.getBoundingClientRect()
+      return bar.top - document.querySelector('[data-editor-section="network"]')!.getBoundingClientRect().bottom
+    })
+    await expect.poll(clearance).toBeGreaterThanOrEqual(0)
+
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect.poll(clearance).toBeGreaterThanOrEqual(0)
+  }
+  finally {
+    releaseAgents()
+  }
+})
+
 test('MCP Overview leaves a focused section control where the person scrolled it', async ({ page, workspace }) => {
   const releaseAgents = await holdAgents(page)
   try {
