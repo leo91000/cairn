@@ -1481,6 +1481,9 @@ async function main() {
         await new Promise(resolve => headless.child.once('exit', resolve))
     }
 
+    assert.equal(headless.child.exitCode, 0, `the last server saves its profile and exits cleanly (signal=${headless.child.signalCode}, stderr=${headless.getStderr()})`)
+    assert.equal(activeLease, null, 'the last server releases its browser profile lease')
+
     process.stdout.write('Patchright offline MCP smoke passed (run-token guard, windowed Chrome on a private virtual screen, headless fallback, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')
   }
   finally {
