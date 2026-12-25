@@ -44,7 +44,9 @@ and retires all spares on shutdown or runtime replacement. `/health` reports `re
 `preparing` within occupied slots. See [the measured comparison](adr/0019-booted-vms-with-ready-codex.md).
 
 Reservations release their slot after teardown, including abandoned HTTP requests.
-If all slots are occupied or memory/disk headroom is low, new work waits.
+If all slots are occupied or memory/disk headroom is low, new work waits. The manager
+starts people's turns first and, from four slots, keeps some of a node's free for them
+([ADR-0104](adr/0104-people-before-background-work.md)); `/health` counts those as free.
 `/health` exposes capacity, occupied slots, applied budgets, usage and pressure.
 
 Successful Codex conversations may retain their own CPU-paused VM for

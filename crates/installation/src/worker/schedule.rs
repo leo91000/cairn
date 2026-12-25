@@ -4,12 +4,14 @@ use super::{
 };
 use crate::{
     accounts::Lease,
+    admission_priority::{Before, Owed},
     config::now,
     error::{Error, Result},
     execution,
     provider::Provider,
     recovery,
     run_status::RunStatus,
+    runs::QueuedRun,
     service::{Service, run_projects},
     store::{Db, Store},
     validation::text,
@@ -109,6 +111,21 @@ impl HostCapacity {
     }
 }
 
+/// What a scheduling pass learned from the turns it already tried.
+#[derive(Default)]
+struct Pass {
+    projects: HashSet<String>,
+    /// People whose turn found no capacity.
+    refused: Vec<String>,
+    /// People who prepare next: another person's turn prepares, or a slot was just freed.
+    next: Vec<String>,
+    /// Background turns that found their lane busy. A person who comes later in the pass
+    /// is behind them.
+    deferred: Vec<String>,
+    /// Those that could start, with the node that each would take.
+    ahead: Vec<(String, String)>,
+}
+
 impl Worker {
     pub async fn tick(self: &Arc<Self>, s: &Arc<Service>) -> Result<()> {
         let Ok(_tick) = self.tick_lock.try_lock() else {
@@ -154,14 +171,15 @@ impl Worker {
             return Ok(());
         }
         let service = s.clone();
-        let (queued, mut projects) = s
+        let (queued, projects) = s
             .store
             .read_snapshot(move |db| {
-                let queued = db.queued_run_candidates()?;
+                let mut queued = db.queued_run_candidates()?;
+                order_queue(db, &service, &mut queued, &active)?;
                 let mut projects = HashSet::new();
                 if queued
                     .iter()
-                    .any(|(_, run)| !execution::uses_vm(run, &service.config))
+                    .any(|queued| !execution::uses_vm(&queued.run, &service.config))
                 {
                     for id in active {
                         projects.extend(locked_projects(&service, &db.active_scheduling_run(&id)?));
@@ -171,12 +189,16 @@ impl Worker {
             })
             .await?;
 
+        let mut pass = Pass {
+            projects,
+            ..Default::default()
+        };
         let mut capacity = HostCapacity::default();
-        for (state, run) in queued {
-            if !execution::uses_vm(&run, &s.config) && capacity.full(self, s).await? {
+        for queued in queued {
+            if !execution::uses_vm(&queued.run, &s.config) && capacity.full(self, s).await? {
                 continue;
             }
-            self.try_launch(s, run, state, &mut projects).await?;
+            self.try_launch(s, queued, &mut pass).await?;
         }
         Ok(())
     }
@@ -202,13 +224,13 @@ impl Worker {
     async fn try_launch(
         self: &Arc<Self>,
         s: &Arc<Service>,
-        run: Value,
-        state: ExecutionState,
-        projects: &mut HashSet<String>,
+        queued: QueuedRun,
+        pass: &mut Pass,
     ) -> Result<()> {
+        let QueuedRun { state, run, turn } = queued;
         let run_id = state.chat_id.clone();
         if state.status != RunStatus::Queued
-            || locked_projects(s, &run).any(|project| projects.contains(&project))
+            || locked_projects(s, &run).any(|project| pass.projects.contains(&project))
         {
             return Ok(());
         }
@@ -251,7 +273,7 @@ impl Worker {
         // A recovering run may still own its workspace, so keep it reserved even
         // when it cannot start in this pass.
         if recovering || launched {
-            projects.extend(locked_projects(s, &run));
+            pass.projects.extend(locked_projects(s, &run));
         }
         if recovering
             && state.cancel_requested_at.is_none()
@@ -335,8 +357,16 @@ impl Worker {
         }
         // Serialize only the preparation window, until placement has reserved
         // the node slot. Running VMs use node slots without a global ceiling.
+        // A background run that prepares its workspace does not hold up a person's
+        // admission, unless both could need the same last slot.
+        let mut before = Before::default();
         let preparation = if execution::uses_vm(&run, &s.config) {
-            let Ok(guard) = self.preparation.clone().try_lock_owned() else {
+            let (lane, other) = if turn.person() {
+                (&self.person_preparation, &self.preparation)
+            } else {
+                (&self.preparation, &self.person_preparation)
+            };
+            let Ok(guard) = lane.clone().try_lock_owned() else {
                 tracing::info!(
                     target: "cairn_performance",
                     operation = "manager_admission",
@@ -344,8 +374,33 @@ impl Worker {
                     phase = "preparation_lock",
                     event = "deferred"
                 );
+                if turn.person() {
+                    pass.next.push(run_id);
+                } else {
+                    pass.deferred.push(run_id);
+                }
                 return Ok(());
             };
+            if turn.person() {
+                if !pass.deferred.is_empty() {
+                    let deferred = std::mem::take(&mut pass.deferred);
+                    let ahead = crate::nodes::placement::destinations(s, deferred).await?;
+                    pass.ahead.extend(ahead);
+                }
+                before.deferred.clone_from(&pass.ahead);
+            }
+            // Only this pass starts preparations, so the other can only end from here.
+            let mut preparing = self.preparing.lock().unwrap();
+            preparing[usize::from(turn.person())].clone_from(&run_id);
+            if other.try_lock().is_err() {
+                before
+                    .preparing
+                    .push(preparing[usize::from(!turn.person())].clone());
+            }
+            drop(preparing);
+            if !turn.person() {
+                before.preparing.extend(pass.next.iter().cloned());
+            }
             Some(guard)
         } else {
             None
@@ -355,9 +410,32 @@ impl Worker {
         // Waiting here keeps the account free and retries on every tick.
         if execution::uses_vm(&run, &s.config) {
             let current = s.store.run(&run_id).await?;
-            if let Err(error) = crate::nodes::placement::check(s, &current).await
+            let promised = !before.is_empty();
+            let mut checked = crate::nodes::placement::check_after(s, &current, before).await;
+            if promised && checked.as_ref().is_err_and(Error::is_unavailable) {
+                let alone = crate::nodes::placement::check(s, &current).await;
+                if alone.is_ok() && turn.person() {
+                    // Without the slot promised to a background turn, this run could start.
+                    // The preparation in the other lane wakes the scheduler when it ends,
+                    // and so does an idle environment that gives way.
+                    if let Err(error) = checked {
+                        let nodes = error.capacity_nodes.map(Vec::from).unwrap_or_default();
+                        self.release_idle_nodes(&nodes).await;
+                    }
+                    pass.refused.push(run_id);
+                    return Ok(());
+                }
+                // Background work reports the slots kept for the people before it.
+                if alone.is_err() {
+                    checked = alone;
+                }
+            }
+            if let Err(error) = checked
                 && error.is_unavailable()
             {
+                if turn.person() {
+                    pass.refused.push(run_id.clone());
+                }
                 // A full, offline or maintained node keeps its environment: it waits.
                 // One kept only for a possible next message on it gives way.
                 let nodes = error.capacity_nodes.map(Vec::from).unwrap_or_default();
@@ -369,6 +447,17 @@ impl Worker {
                     nodes,
                 )
                 .await;
+            }
+            // A slot freed since this pass refused it to a person is theirs.
+            if !turn.person()
+                && !pass.refused.is_empty()
+                && let Some(person) =
+                    crate::nodes::placement::first_ready(s, pass.refused.clone()).await?
+            {
+                pass.refused.retain(|refused| *refused != person);
+                pass.next.push(person);
+                self.notify();
+                return Ok(());
             }
         }
         let provider = Provider::of_run(&run)?;
@@ -398,7 +487,7 @@ impl Worker {
                 return result.map(|_| ());
             }
         }
-        projects.extend(locked_projects(s, &run));
+        pass.projects.extend(locked_projects(s, &run));
         timing.next("launch");
         let worker = self.clone();
         let s = s.clone();
@@ -499,6 +588,35 @@ impl Worker {
         active.insert(run_id.to_owned(), cancel);
         Ok(true)
     }
+}
+
+/// Puts people's turns first, without starving background work.
+fn order_queue(
+    db: &Db<'_>,
+    s: &Service,
+    queue: &mut [QueuedRun],
+    active: &HashSet<String>,
+) -> Result<()> {
+    let hosted = |run: &Value| !execution::uses_vm(run, &s.config);
+    crate::admission_priority::order(
+        queue,
+        |queued| queued.turn,
+        || {
+            let mut host = Vec::new();
+            for id in active {
+                if hosted(&db.active_scheduling_run(id)?) {
+                    host.push(id.clone());
+                }
+            }
+            Owed::load(
+                db,
+                &host,
+                s.config.concurrency,
+                !s.config.runner_url.is_empty(),
+            )
+        },
+        |owed, queued| owed.covers(db, &queued.state.chat_id, hosted(&queued.run)),
+    )
 }
 
 fn eligible_run(db: &Db<'_>, id: &str) -> Result<bool> {

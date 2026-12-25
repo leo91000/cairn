@@ -1,34 +1,45 @@
 use super::*;
 
 #[tokio::test]
-async fn tick_candidates_keep_chat_order_and_include_side_questions_during_deletion() {
+async fn tick_candidates_follow_their_oldest_waiting_message_and_include_side_questions_during_deletion()
+ {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            for id in ["queued", "empty", "deleted", "sending"] {
+            for id in ["queued", "empty", "deleted", "sending", "late"] {
                 let lifecycle = if id == "deleted" { "deleted" } else { "active" };
                 db.save_conversation_boundary(&json!({
                     "id": id,
                     "lifecycle": lifecycle,
                 }))?;
             }
-            for (index, status) in ["sending", "queued", "queued"].into_iter().enumerate() {
+            for (index, (chat, status, at)) in [
+                ("late", "queued", 30),
+                ("sending", "sending", 20),
+                ("queued", "queued", 40),
+                ("queued", "queued", 10),
+                ("queued", "delivered", 5),
+                ("sending", "delivered", 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 db.put_message(&json!({
-                    "id": format!("message-{index}"),
-                    "chatId": status,
-                    "status": status,
+                    "id": format!("message-{index}"), "chatId": chat, "status": status,
+                    "createdAt": at,
                 }))?;
             }
+            // The conversation used last does not pass those that wait since earlier.
             db.0.execute(
-                "UPDATE conversations SET persisted_at=CASE WHEN id='sending' THEN 2 ELSE 1 END",
+                "UPDATE conversations SET persisted_at=CASE WHEN id='late' THEN 2 ELSE 1 END",
                 [],
             )?;
 
             let side_open = HashSet::from(["deleted".to_owned()]);
             let chats = db.chat_tick_candidates(&side_open)?;
             let ids: Vec<_> = chats.iter().map(|chat| chat.id.as_str()).collect();
-            assert_eq!(ids, ["sending", "deleted", "queued"]);
+            assert_eq!(ids, ["deleted", "queued", "sending", "late"]);
             Ok(())
         })
         .await

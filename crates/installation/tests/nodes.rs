@@ -8,6 +8,8 @@ use common::run_fixture::*;
 #[path = "nodes/backend_migration.rs"]
 mod backend_migration;
 mod common;
+#[path = "nodes/human_priority.rs"]
+mod human_priority;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;
 use common::relay_fixture::router;
@@ -3214,6 +3216,8 @@ async fn legacy_disks_wait_for_capacity_without_shrinking_and_ignore_resource_re
     let mut expanded = schedulable_node(&node, &limits(1, 1024, 196_608));
     expanded["capabilities"]["diskMiB"] = 262_144.into();
     expanded["capabilities"]["diskTotalMiB"] = 262_144.into();
+    // Four slots for background work, and the one it leaves to people.
+    expanded["slots"] = 5.into();
     owner.put_node_fixture(expanded).await;
     let selected = placement::reserve(&owner.service, &record, &id())
         .await

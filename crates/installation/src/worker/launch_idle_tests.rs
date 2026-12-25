@@ -1225,6 +1225,7 @@ async fn work_waiting_for_a_node_takes_the_place_of_its_idle_environment() {
 async fn an_idle_environment_never_uses_the_last_slot_or_a_restricted_node() {
     for restriction in [
         "slot",
+        "reserve",
         "drain",
         "maintenance",
         "pressure",
@@ -1247,6 +1248,13 @@ async fn an_idle_environment_never_uses_the_last_slot_or_a_restricted_node() {
                         match restriction {
                             "slot" => {
                                 db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+                            }
+                            // Two slots stay free, but this node keeps three for people.
+                            "reserve" => {
+                                current["slots"] = 24.into();
+                                for _ in 0..21 {
+                                    db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+                                }
                             }
                             "drain" => current["accepting"] = false.into(),
                             "maintenance" => current["maintenance"] = "update".into(),

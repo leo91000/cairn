@@ -96,6 +96,14 @@ CREATE TABLE conversation_snapshots(
 );
 "#;
 
+/// A queued run as the scheduler first sees it.
+pub(crate) struct QueuedRun {
+    pub state: ExecutionState,
+    /// Only what decides where it can run.
+    pub run: Value,
+    pub turn: crate::admission_priority::Turn,
+}
+
 const STATE_COLUMNS: &str = "e.chat_id,e.project_id,e.status,e.created_at,e.started_at,e.finished_at,e.summary,e.error,e.session_id,e.workspace,e.recovery_pending,e.resume_available,e.resume_count,e.cancel_requested_at,e.account_id,e.account_name,e.account_wait_reason,e.account_required,e.provider,e.capacity_wait_until,e.retry_attempt,e.retry_limit,e.retry_next_at,e.retry_started_at,e.retry_deadline_at,e.retry_cause,e.requested_by";
 
 pub(crate) struct NativeParent {
@@ -126,6 +134,8 @@ impl RunRecord {
         let mut value = self.boundary;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("capacityNodes");
+            fields.remove("queuedAt");
+            fields.remove("requeuedAt");
         }
         // An unavailable environment takes precedence over its retained
         // capacity reason until recovery can contact the node again.
@@ -438,15 +448,22 @@ impl Db<'_> {
 
     /// Initial scheduler scan only. Admission reloads the full record under the
     /// preparation lock, including the wakeup, placement and execution boundary.
-    pub(crate) fn queued_run_candidates(&self) -> Result<Vec<(ExecutionState, Value)>> {
+    pub(crate) fn queued_run_candidates(&self) -> Result<Vec<QueuedRun>> {
         let mut query = self.0.prepare_cached(&format!(
-            "SELECT {STATE_COLUMNS},s.snapshot
+            "SELECT {STATE_COLUMNS},s.snapshot,{}
              FROM conversation_executions e
              LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
-             WHERE e.status='queued' ORDER BY e.created_at"
+             WHERE e.status='queued' ORDER BY e.created_at",
+            crate::admission_priority::turn_columns!(),
         ))?;
         Ok(query
-            .query_map([], |row| Ok((state_row(row)?, scheduling_run(row, 27)?)))?
+            .query_map([crate::config::now()], |row| {
+                Ok(QueuedRun {
+                    state: state_row(row)?,
+                    run: scheduling_run(row, 27)?,
+                    turn: crate::admission_priority::Turn::from_row(row, 28)?,
+                })
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -646,6 +663,17 @@ impl Db<'_> {
                     }
                     db.write_run_state(&state)?;
                 }
+                let boundary = if state.status == RunStatus::Queued
+                    && previous_state.status != RunStatus::Queued
+                {
+                    let mut patch = boundary.unwrap_or_else(|| serde_json::json!({}));
+                    let interrupted = previous_state.status == RunStatus::Running
+                        || previous_state.recovery_pending;
+                    db.queue_turn(chat_id, interrupted, &mut patch)?;
+                    Some(patch)
+                } else {
+                    boundary
+                };
                 let retirement_changed = boundary.as_ref().is_some_and(|patch| {
                     patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some()
                 });
@@ -677,6 +705,28 @@ impl Db<'_> {
                 Ok(state)
             })
         })
+    }
+
+    /// How long a turn has waited decides its place in the queue. An interrupted turn
+    /// keeps its place, so that the backlog does not overtake work under way.
+    fn queue_turn(&self, chat_id: &str, interrupted: bool, patch: &mut Value) -> Result<()> {
+        let at = crate::config::now();
+        let current: Option<String> =
+            self.0
+                .prepare_cached(
+                    "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM conversation_executions WHERE chat_id=?",
+                )?
+                .query_row([chat_id], |row| row.get(0))?;
+        let next = &patch["chatExecution"]["messageId"];
+        if interrupted && (next.is_null() || next.as_str() == current.as_deref()) {
+            if patch.get("requeuedAt").is_none() {
+                patch["requeuedAt"] = at.into();
+            }
+        } else {
+            patch["queuedAt"] = at.into();
+            patch["requeuedAt"] = Value::Null;
+        }
+        Ok(())
     }
 
     fn write_run_state(&self, state: &ExecutionState) -> Result<()> {

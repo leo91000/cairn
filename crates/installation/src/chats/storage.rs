@@ -279,13 +279,14 @@ impl Db<'_> {
     }
 
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
-        self.ordered_conversations("", [])
+        self.ordered_conversations("ORDER BY persisted_at DESC,id", [])
     }
 
     /// Skip only empty or successful chats with no work. Keep all wakeups for
     /// pruning, side questions even during deletion, and every other execution
     /// for steering or settlement. This snapshot only selects candidates. The
     /// scheduler rechecks admission and later commits are visible next tick.
+    /// Messages enter the scheduler's queue in this order: first come, first served.
     pub(super) fn chat_tick_candidates(
         &self,
         side_open: &std::collections::HashSet<String>,
@@ -296,23 +297,24 @@ impl Db<'_> {
                 OR EXISTS (SELECT 1 FROM conversation_executions
                            WHERE chat_id=conversations.id AND status!='succeeded')
                 OR EXISTS (SELECT 1 FROM chat_messages
-                           WHERE chat_id=conversations.id AND status IN ('queued','sending'))",
+                           WHERE chat_id=conversations.id AND status IN ('queued','sending'))
+             ORDER BY (SELECT min(created_at) FROM chat_messages
+                       WHERE chat_id=conversations.id AND status IN ('queued','sending')),
+                      persisted_at DESC,id",
             [serde_json::to_string(side_open)?],
         )
     }
 
     fn ordered_conversations(
         &self,
-        filter: &'static str,
+        selection: &'static str,
         params: impl rusqlite::Params,
     ) -> Result<Vec<Conversation>> {
         self.read_consistent(|db| {
             let mut records =
-                db.0.prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM conversations {filter} ORDER BY persisted_at DESC,id"
-                ))?
-                .query_map(params, row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations {selection}"))?
+                    .query_map(params, row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
             if records.is_empty() {
                 return Ok(records);
             }

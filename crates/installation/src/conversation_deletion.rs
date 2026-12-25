@@ -494,6 +494,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     db.0.execute(
         "DELETE FROM kv WHERE key IN (SELECT 'message-returned:'||id FROM chat_messages WHERE chat_id=?1)
                         OR key IN (SELECT 'message-approval:'||id FROM chat_messages WHERE chat_id=?1)
+                        OR key IN (SELECT 'message-plugin-person:'||id FROM chat_messages WHERE chat_id=?1)
                         OR key IN (SELECT 'delivery-resolved:'||id FROM chat_messages WHERE chat_id=?1)
                         OR key IN (SELECT 'retained-followup:'||id FROM chat_messages WHERE chat_id=?1)",
         [cid],

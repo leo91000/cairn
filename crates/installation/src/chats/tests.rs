@@ -1879,8 +1879,10 @@ async fn later_turns_and_steering_return_only_what_never_left() {
             // Only the author of a returned message takes it back.
             let refused = edit_as(db, "chat", "second", None, &Origin::Human("bob".into())).unwrap_err();
             assert!(refused.message.contains("person who wrote it"), "{}", refused.message);
+            crate::admission_priority::record_plugin_person(db, "second")?;
             edit_as(db, "chat", "second", None, &Origin::Human("alice".into()))?;
             assert!(find_message(db, "chat", "second")?.is_none());
+            assert!(db.kv("message-plugin-person:second")?.is_none());
             Ok(())
         })
         .await

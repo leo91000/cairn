@@ -607,6 +607,10 @@ async fn record_failure_for_revision(
                         recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
+                        // It never started: it has waited since the same time.
+                        boundary: Some(serde_json::json!({
+                            "requeuedAt": run.boundary["requeuedAt"],
+                        })),
                         ..Default::default()
                     },
                 )?;

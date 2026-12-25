@@ -31,8 +31,10 @@ between turns, so its model, effort, speed and account can change.
 
 An idle environment gives way to everything else:
 
-- It never uses the last free slot of its node. Work refused for capacity also
-  closes the idle environments on the nodes that refused it, and no others.
+- It never uses the last free slot of its node, nor a slot kept for people
+  ([ADR-0104](0104-people-before-background-work.md)), and does not count as
+  background work there. Work refused for capacity also closes the idle
+  environments on the nodes that refused it, and no others.
 - It takes no node from other work. If a start would fit a better-ranked node, or
   the only node left, without the idle environments there, they close and Cairn
   chooses again, once. Between nodes of equal rank an idle environment
