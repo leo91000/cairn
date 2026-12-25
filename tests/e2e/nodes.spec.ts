@@ -1407,6 +1407,84 @@ test('a silent built-in runner needs attention, and cards open and return focus 
   await expect(open).toBeFocused()
 })
 
+test('trusted people read more slowly than the machines still arrive', async ({ page, workspace: _workspace }) => {
+  await useRelayForHttpMocks(page)
+  const machine = {
+    id: randomUUID(),
+    name: 'Studio',
+    revision: 'fixture',
+    local: false,
+    accepting: true,
+    revoked: false,
+    status: 'online',
+    executionReady: true,
+    tags: [],
+    systemTags: [],
+    slots: 2,
+    occupiedSlots: 0,
+    availableSlots: 2,
+    agents: [],
+    exclusiveAgents: [],
+    staleDisks: { count: 0, diskMiB: 0 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    nativeEnabled: true,
+    nativeAccounts: [],
+    capabilities: {
+      os: 'linux',
+      arch: 'x86_64',
+      backend: 'native',
+      kvm: false,
+      cpu: 4,
+      memoryMiB: 8192,
+      diskMiB: 65536,
+      diskTotalMiB: 65536,
+    },
+    lastSeen: Date.now(),
+  }
+  const slow = Promise.withResolvers<string>()
+  const newer = Promise.withResolvers<string>()
+  const pending = Promise.withResolvers<string>()
+  const answers = [slow.promise, newer.promise]
+  let listings = 0
+  let reads = 0
+  await page.clock.install()
+  await page.route('**/api/nodes', (route) => {
+    listings++
+    return route.fulfill({ json: [{ ...machine, name: `Studio ${listings}` }] })
+  })
+  await page.route('**/api/nodes/native-callers', async (route) => {
+    const email = await (answers[reads++] ?? pending.promise)
+    await route.fulfill({ json: [{ id: randomUUID(), email }] })
+  })
+
+  try {
+    await page.goto(workspacePath('/nodes'))
+    await authenticateWorkspace(page)
+    await expect.poll(() => reads).toBe(1)
+    for (const poll of [2, 3]) {
+      await page.clock.fastForward(10_000)
+      await expect(nodeRow(page, `Studio ${poll}`)).toBeVisible()
+      await expect.poll(() => reads).toBe(poll)
+    }
+
+    // The first answer comes after two newer listings, and still names the people.
+    const panel = await openNode(page, 'Studio 3', 'Settings')
+    await panel.getByRole('button', { name: 'Configure', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Configure machine' })
+    await expect(dialog).toContainText('No current people are available.')
+    slow.resolve('first@example.test')
+    await expect(dialog.getByLabel('first@example.test', { exact: true })).toBeVisible()
+    newer.resolve('second@example.test')
+    await expect(dialog.getByLabel('second@example.test', { exact: true })).toBeVisible()
+  }
+  finally {
+    for (const answer of [slow, newer, pending])
+      answer.resolve('later@example.test')
+    await page.unrouteAll({ behavior: 'wait' })
+  }
+})
+
 test('slow listings still show the machines, and an older answer never replaces a newer one', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
   const machine = {

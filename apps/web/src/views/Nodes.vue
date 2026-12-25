@@ -180,6 +180,8 @@ let grantAfterConfigure: string | null = null
 let started = 0
 let applied = 0
 let failed = 0
+// Read after each listing, and possibly slower than the next one: they keep their own order.
+let callersAnswered = 0
 
 async function load() {
   const request = ++started
@@ -210,22 +212,24 @@ async function load() {
   if (nodes.value.some(node => node.capabilities.backend === 'native')) {
     try {
       const callers = await listNativeCallers(api, {})
-      if (disposed || request < applied)
-        return
-      nativeCallers.value = callers
-      callersError.value = ''
+      if (!disposed && request > callersAnswered) {
+        callersAnswered = request
+        nativeCallers.value = callers
+        callersError.value = ''
+      }
     }
     catch (e) {
-      if (disposed || request < applied)
-        return
-      callersError.value = `Trusted people could not be loaded: ${(e as Error).message}`
+      if (!disposed && request > callersAnswered) {
+        callersAnswered = request
+        callersError.value = `Trusted people could not be loaded: ${(e as Error).message}`
+      }
     }
   }
   else {
     callersError.value = ''
   }
 
-  if (!enrollment.value)
+  if (disposed || !enrollment.value)
     return
   const invitation = enrollment.value
   const connected = nodes.value.find(node => !node.local && !node.revoked
