@@ -135,7 +135,7 @@ takes a consistent copy of `data/opencode/opencode.db`, keeps the snapshot as
 on a separate database. A failed import stops resumption. Cairn does not
 silently start a replacement conversation.
 
-The v2 server keeps the full native session in `cairn-v2*.db`. Cairn v0.99.0 and
+The v2 server keeps the full native session in `cairn-v2*.db`. Cairn v0.99.1 and
 earlier also copied v2 turns to `opencode.db` so an older release could resume
 them. Current releases write no such copy: returning to a release that runs
 OpenCode v1 loses the v2 turns. Cairn still recognizes the earlier copies and

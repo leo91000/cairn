@@ -55,7 +55,7 @@ work and update separately through their existing host supervisor.
 
 New installations create schema 50. The manager opens only that schema: it refuses
 any other version without changing the database. To upgrade a database on schemas
-39 to 49, start Cairn v0.99.0 on it once, then install the current release. Before
+39 to 49, start Cairn v0.99.1 on it once, then install the current release. Before
 updating, stop the manager and keep a consistent database/WAL backup together
 with its installation identity, configuration, data roots and node state.
 Restore that backup with the manager of its schema version to roll back.
