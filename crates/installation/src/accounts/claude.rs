@@ -629,14 +629,6 @@ impl Driver for Claude {
         Ok(true)
     }
 
-    fn home(&self, s: &Service, run_id: &str) -> PathBuf {
-        s.config
-            .data_dir
-            .join("runs")
-            .join(run_id)
-            .join("home/.claude")
-    }
-
     async fn prepare(&self, s: &Service, id: &str, home: &Path) -> Result<()> {
         private_dir(home).await?;
         copy_private(&account_home(&s.config, id).join(STATE), &home.join(STATE)).await?;
@@ -645,10 +637,6 @@ impl Driver for Claude {
 
     async fn clear(&self, home: &Path) -> Result<()> {
         remove_file(&home.join(CREDENTIALS)).await
-    }
-
-    async fn recover(&self, s: &Service, run_id: &str) -> Result<()> {
-        self.clear(&self.home(s, run_id)).await
     }
 
     async fn access(

@@ -130,17 +130,11 @@ pub trait Driver: Send + Sync {
         false
     }
 
-    /// The private home a run's CLI reads its credentials from.
-    fn home(&self, s: &Service, run_id: &str) -> PathBuf;
-
     /// Prepares `home` for a lease. Refresh credentials never enter it.
     async fn prepare(&self, s: &Service, id: &str, home: &Path) -> Result<()>;
 
     /// Removes credentials a run may have left in `home`.
     async fn clear(&self, home: &Path) -> Result<()>;
-
-    /// Removes credentials left in any home of a run interrupted by a restart.
-    async fn recover(&self, s: &Service, run_id: &str) -> Result<()>;
 
     /// Answers a run's broker request with access-only credentials.
     async fn access(&self, s: &Service, lease: &Lease, request: &broker::Request) -> Result<Value>;
@@ -149,6 +143,26 @@ pub trait Driver: Send + Sync {
 
     /// Deletes the credentials of a removed account.
     async fn forget(&self, s: &Service, id: &str) -> Result<()>;
+}
+
+/// Every private home a run's CLI may have read credentials from. Codex uses a
+/// different one inside an isolated workspace.
+fn run_homes(provider: Provider, directory: &Path) -> Vec<PathBuf> {
+    let adapter = provider.adapter();
+    let mut homes = vec![
+        adapter.state_home(directory, false),
+        adapter.state_home(directory, true),
+    ];
+    homes.dedup();
+    homes
+}
+
+/// Removes credentials `provider` may have left in any home of an interrupted run.
+pub(crate) async fn clear_run_homes(provider: Provider, directory: &Path) -> Result<()> {
+    for home in run_homes(provider, directory) {
+        provider.driver().clear(&home).await?;
+    }
+    Ok(())
 }
 
 impl Provider {
@@ -587,7 +601,9 @@ impl Accounts {
                 provider,
                 run_id: run_id.into(),
                 model: model.into(),
-                home: driver.home(s, run_id),
+                home: provider
+                    .adapter()
+                    .state_home(&s.config.data_dir.join("runs").join(run_id), false),
             };
             timing.next("prepare_home");
             driver.prepare(s, &lease.account_id, &lease.home).await?;
@@ -708,9 +724,10 @@ impl Accounts {
         } else {
             Some(self.lock(account).await)
         };
+        let directory = s.config.data_dir.join("runs").join(run_id);
         // A conversation can switch coding agents, so clear every provider's run home.
         for provider in Provider::ALL {
-            provider.driver().recover(s, run_id).await?;
+            clear_run_homes(provider, &directory).await?;
         }
         let run_id = run_id.to_owned();
         s.store
@@ -1315,5 +1332,25 @@ fn view(account: &Account, leases: &[Lease], next: bool) -> CodingAgentAccount {
         active_chat_ids: runs,
         max_concurrent_runs: account.parallel_runs() as u64,
         exhausted: account.exhausted.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path missing here would leave an interrupted run's credentials behind.
+    #[test]
+    fn recovery_clears_every_home_a_run_can_use() {
+        for (provider, homes) in [
+            (Provider::Codex, &["codex", "home/.codex"][..]),
+            (Provider::Claude, &["home/.claude"]),
+            (Provider::Opencode, &["home/.opencode"]),
+            (Provider::Antigravity, &["home/.antigravity"]),
+        ] {
+            let run = Path::new("/data/runs/run");
+            let expected = homes.iter().map(|home| run.join(home)).collect::<Vec<_>>();
+            assert_eq!(run_homes(provider, run), expected);
+        }
     }
 }

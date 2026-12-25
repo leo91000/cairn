@@ -940,8 +940,9 @@ pub(super) async fn release(
 }
 
 async fn clear_credentials(s: &Service, run_id: &str) {
+    let directory = s.config.data_dir.join("runs").join(run_id);
     for provider in Provider::ALL {
-        if let Err(error) = provider.driver().recover(s, run_id).await {
+        if let Err(error) = crate::accounts::clear_run_homes(provider, &directory).await {
             tracing::warn!(run_id, error = %error, "Could not clear run credentials");
         }
     }

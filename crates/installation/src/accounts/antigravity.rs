@@ -843,14 +843,6 @@ impl Driver for Antigravity {
         true
     }
 
-    fn home(&self, s: &Service, run_id: &str) -> PathBuf {
-        s.config
-            .data_dir
-            .join("runs")
-            .join(run_id)
-            .join("home/.antigravity")
-    }
-
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await
     }
@@ -866,10 +858,6 @@ impl Driver for Antigravity {
         // A plan turn's home only links the conversations, which stay in place.
         super::remove_directory(&home.join(crate::antigravity::SIDE_QUESTIONS)).await?;
         super::remove_directory(&home.join(crate::antigravity::PLAN_HOME)).await
-    }
-
-    async fn recover(&self, s: &Service, run_id: &str) -> Result<()> {
-        self.clear(&self.home(s, run_id)).await
     }
 
     async fn access(
