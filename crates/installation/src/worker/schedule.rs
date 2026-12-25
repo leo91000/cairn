@@ -355,8 +355,8 @@ impl Worker {
         }
         // Serialize only the preparation window, until placement has reserved
         // the node slot. Running VMs use node slots without a global ceiling.
-        // A person never waits for a background run to prepare its workspace,
-        // unless both would need the same last slot.
+        // A background run that prepares its workspace does not hold up a person's
+        // admission, unless both could need the same last slot.
         let mut before = Before::default();
         let preparation = if execution::uses_vm(&run, &s.config) {
             let (lane, other) = if turn.person() {

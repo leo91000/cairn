@@ -48,7 +48,8 @@ grants no access.
 People go first, then background work, each by the time its turn was first queued. A
 turn that loses its slot before it starts, or that a restart or a failure interrupts,
 keeps its place: the backlog does not overtake work under way. Messages that wait
-together enter the queue in the order in which they were written.
+together enter the queue in the order in which they were written. Turns queued in the
+same millisecond can start in any order.
 
 When less than five minutes remain before a deadline that ends a queued turn, that turn
 goes first. The deadline is the one of its automatic retries, of the environment it
@@ -90,9 +91,9 @@ with more than one place, under the same share.
 
 ### Preparation
 
-One background run and one person's turn can prepare at the same time. When both
-could need the same last slot of a node, the second waits for the first to reserve, as
-before. A person does not wait for a preparation that cannot use the reserve. If they
+One background run and one person's turn can prepare at the same time. When both could
+need the same last slot of a node, the second waits for the first to reserve, as before.
+A preparation that cannot use the reserve does not hold up a person's admission. If they
 reserve first and only the reserve is left, that background turn returns to its place
 and tries again after 30 seconds.
 
@@ -125,7 +126,10 @@ no other slot is free. Of several overdue turns, one per node does.
 - A node saturated by background work alone runs one eighth fewer turns at eight
   slots, and one quarter fewer at four.
 - The reserve covers slots. Memory or disk pressure, accounts and delegation limits
-  can still delay a person.
+  can still delay a person. So can the project archive cache
+  ([ADR-0103](0103-adaptive-project-archive-cache.md)): it packs one archive at a time, so
+  a new environment whose archive is not cached waits for the one being packed, even for
+  a background run of another project.
 - Nothing is interrupted, moved or replayed. No setting and no database migration is
   added. The queue time is part of the execution payload; an execution without it
   uses its creation time, and an older version ignores it.
