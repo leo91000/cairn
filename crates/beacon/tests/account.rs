@@ -2,7 +2,7 @@ mod common;
 
 use common::TestRequest;
 
-use cairn_beacon::router;
+use cairn_beacon::{BeaconConfig, InstallationHosts, router};
 use common::Fixture;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -276,9 +276,13 @@ async fn email_delivery_is_limited_across_processes_and_pending_codes_keep_worki
     assert_eq!(app.mail.0.lock().unwrap().len(), 1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second_url = format!("http://{}", listener.local_addr().unwrap());
-    let second_router = router(app.pool.clone(), app.mail.clone(), second_url.clone())
-        .await
-        .unwrap();
+    let (second_router, _) = router(BeaconConfig::new(
+        app.pool.clone(),
+        app.mail.clone(),
+        InstallationHosts::new(&second_url, false).unwrap(),
+    ))
+    .await
+    .unwrap();
     let second = tokio::spawn(async move {
         axum::serve(
             listener,

@@ -238,7 +238,7 @@ restarts; a compatible authenticated Hello clears it. The web displays
 explanation. The selector and account actions remain available. Only the current
 version is accepted for API requests, streams, push and direct control.
 
-Access management uses the same `Relay` handle supplied to `router_with_relay`.
+Access management uses the same `Relay` handle supplied to `BeaconConfig::relay`.
 After committing a detachment, call `revoke_access(installation, None)`; after
 removing a member, call it with that account ID. It immediately closes the
 corresponding browser bodies, including idle or backpressured streams. Account

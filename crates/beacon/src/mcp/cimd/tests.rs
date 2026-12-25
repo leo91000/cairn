@@ -235,7 +235,7 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         pool: relay.app.pool.clone(),
         sender: relay.app.mail.clone(),
         origin: origin.clone(),
-        hosts: crate::InstallationHosts::disabled(&origin),
+        hosts: crate::InstallationHosts::new(&origin, false).unwrap(),
         oauth: crate::OAuthProviders::default(),
         mcp_clients: Arc::default(),
         relay: relay.app.relay.clone(),
@@ -258,11 +258,11 @@ async fn consent_issues_cimd_tokens_and_refresh_revalidates_the_approved_redirec
         .headers()
         .clone();
 
-    let router = crate::router(
+    let (router, _) = crate::router(crate::BeaconConfig::new(
         service.pool.clone(),
         service.sender.clone(),
-        "https://beacon.example".into(),
-    )
+        crate::InstallationHosts::new("https://beacon.example", false).unwrap(),
+    ))
     .await
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
