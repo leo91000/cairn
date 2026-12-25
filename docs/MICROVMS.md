@@ -71,6 +71,7 @@ thread/MCP configuration. CPU pause and retention share the attempt's safety-con
 no guest process runs while retained. Background guest processes pause with the
 VM and can resume on its next turn. The retained ext4 image holds the durable
 workspace after eviction or a controller crash. RAM retention is an optimization. See [the retention decision](adr/0020-paused-conversation-retention.md).
+Native environments follow [a separate policy](NATIVE-NODES.md#between-two-messages).
 
 Archive imports use length-prefixed binary chunks of at most 64 KiB and an
 explicit zero-length end marker. Control messages remain bounded JSON. Imports

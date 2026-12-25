@@ -399,6 +399,7 @@ pub(crate) async fn change_live(
         for attempt in db.attempts()? {
             if attempt.node_id == node_id && super::is_active_attempt(&attempt)
                 && db.run(&attempt.run_id)?.is_some()
+                && !crate::worker::idle::only_environment_remains(db, &attempt.run_id)?
             {
                 db.update_run_placement(&attempt.run_id, crate::nodes::run_placement::PlacementChanges {native_mode_interruption: Some(serde_json::from_value(serde_json::json!(generation))?), node_state: Some(serde_json::from_value(serde_json::json!("updating"))?), ..Default::default() })?;
             }

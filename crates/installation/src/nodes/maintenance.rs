@@ -252,25 +252,7 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
             diagnostic.counters.stale_attempts += 1;
             continue;
         }
-        s.store
-            .update_run_placement(
-                run_id,
-                crate::nodes::run_placement::PlacementChanges {
-                    node_state: Some(serde_json::from_value(serde_json::json!(
-                        NodeState::Updating
-                    ))?),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        s.store
-            .event(
-                run_id,
-                &EventKind::Status,
-                "Node maintenance: pausing the environment before restart.",
-                None,
-            )
-            .await?;
+        announce_pause(s, run_id).await?;
         // Every slot shares the same drain deadline. Signal all current
         // providers before waiting for a slow relay or environment deletion.
         let pause = if native {
@@ -309,6 +291,32 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
         release_placement(s, &attempt.id, diagnostic).await?;
     }
     failure.map_or(Ok(()), Err)
+}
+
+/// Tells the reader that maintenance interrupts this conversation. A finished
+/// turn loses only its idle environment, so it has nothing to announce.
+async fn announce_pause(s: &Service, run: &str) -> Result<()> {
+    let id = run.to_owned();
+    s.store
+        .transaction(move |db| {
+            if crate::worker::idle::only_environment_remains(db, &id)? {
+                return Ok(());
+            }
+            db.update_run_placement(
+                &id,
+                crate::nodes::run_placement::PlacementChanges {
+                    node_state: Some(serde_json::from_value(json!(NodeState::Updating))?),
+                    ..Default::default()
+                },
+            )?;
+            db.event(
+                &id,
+                &EventKind::Status,
+                "Node maintenance: pausing the environment before restart.",
+                None,
+            )
+        })
+        .await
 }
 
 async fn release_placement(s: &Service, attempt: &str, diagnostic: &mut Drain) -> Result<()> {

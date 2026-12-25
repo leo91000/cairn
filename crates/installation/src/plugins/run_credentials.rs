@@ -157,6 +157,11 @@ impl Authorization {
         self.credentials.authorize_in(db)
     }
 
+    /// The non-secret proofs of the credentials this execution received.
+    pub(crate) fn supplied(&self) -> RunCredentials {
+        self.credentials.clone()
+    }
+
     pub(crate) async fn recheck(&self) -> Result<()> {
         self.authority.recheck(&self.service).await?;
         self.credentials.authorize(&self.service).await?;
@@ -178,6 +183,33 @@ impl RunCredentials {
             ..Self::default()
         };
         s.store.read(move |db| proof.authorize_in(db)).await
+    }
+
+    /// Whether every connection that supplied credentials is granted unchanged.
+    pub(crate) fn still_granted(&self, db: &crate::store::Db<'_>) -> Result<bool> {
+        match self.authorize_in(db) {
+            Ok(()) => Ok(true),
+            Err(error) if matches!(error.status, 403 | 404) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn supplied_by(agent: &str, agent_revision: &str, connection: &Connection) -> Self {
+        Self {
+            authorizations: vec![CredentialGrant {
+                agent: agent.into(),
+                agent_revision: agent_revision.into(),
+                instance: connection.id.clone(),
+                instance_revision: connection.revision.clone(),
+                plugin: connection.plugin_id.clone(),
+                digest: String::new(),
+                version: String::new(),
+                builtin: true,
+                supplying: false,
+            }],
+            ..Self::default()
+        }
     }
 
     pub(crate) fn authorize_in(&self, db: &crate::store::Db<'_>) -> Result<()> {

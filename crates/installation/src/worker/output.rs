@@ -746,12 +746,32 @@ pub(super) async fn record(
             .await
     {
         let message = message.to_owned();
+        let took_idle = checkpoint.took_idle();
         checkpoint
             .decide(move |saved, _| {
                 if saved.native_recovery_turn.is_some()
                     && saved.launched_turn.as_deref() == Some(message.as_str())
                 {
-                    saved.acknowledge_native_input();
+                    if took_idle {
+                        saved.acknowledge_idle_input();
+                    } else {
+                        saved.acknowledge_native_input();
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+    }
+    // The adapter that reports a failed turn did receive the message. A failure
+    // to start needs its receipt first, and its retry settles the rest.
+    if event["type"] == "turn.failed"
+        && event["error"]["recoveryPhase"] != "startup"
+        && checkpoint.took_idle()
+    {
+        checkpoint
+            .decide(|saved, _| {
+                if saved.native_recovery_turn.is_some() {
+                    saved.acknowledge_idle_input();
                 }
                 Ok(())
             })

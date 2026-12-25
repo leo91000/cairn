@@ -693,27 +693,7 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                     .flatten()
                     .filter_map(Value::as_str)
                     .collect();
-                current.paused_chat_ids = db
-                    .attempts()?
-                    .iter()
-                    .filter(|attempt| attempts.contains(attempt.id.as_str()))
-                    .map(|attempt| attempt.run_id.clone())
-                    .collect::<Vec<_>>();
-                for run in &current.paused_chat_ids {
-                    if let Some(run_record) = db.run(run.as_str())?
-                        && run_record["suspendedByExclusive"] != public(&current)
-                    {
-                        db.update_run_placement(
-                            run.as_str(),
-                            crate::nodes::run_placement::PlacementChanges {
-                                suspended_by_exclusive: Some(serde_json::from_value(
-                                    serde_json::json!(public(&current)),
-                                )?),
-                                ..Default::default()
-                            },
-                        )?;
-                    }
-                }
+                suspend(db, &mut current, &attempts)?;
             }
             if !releasing && expiry.is_none() {
                 current.state = ExclusiveState::Releasing;
@@ -776,8 +756,53 @@ pub async fn maintain(s: Arc<Service>) {
     }
 }
 
+/// Record the conversations whose work the controller paused in `attempts`. A
+/// finished turn has only its idle environment there, and that one is closing.
+fn suspend(db: &Db<'_>, record: &mut Reservation, attempts: &HashSet<&str>) -> Result<()> {
+    let mut paused = Vec::new();
+    for attempt in db.attempts()? {
+        if attempts.contains(attempt.id.as_str())
+            && super::is_active_attempt(&attempt)
+            && !crate::worker::idle::rests_in(db, &attempt.run_id, &attempt.id)?
+        {
+            paused.push(attempt.run_id.clone());
+        }
+    }
+    // The controller keeps the attempts it paused until the release, also once
+    // they ended. The next turn of such a conversation is not suspended.
+    let previous = std::mem::replace(&mut record.paused_chat_ids, paused);
+    let ended = previous
+        .iter()
+        .filter(|run| !record.paused_chat_ids.contains(run));
+    clear_suspended(db, record, ended)?;
+    for run in &record.paused_chat_ids {
+        if let Some(run_record) = db.run(run.as_str())?
+            && run_record["suspendedByExclusive"] != public(record)
+        {
+            db.update_run_placement(
+                run.as_str(),
+                crate::nodes::run_placement::PlacementChanges {
+                    suspended_by_exclusive: Some(serde_json::from_value(serde_json::json!(
+                        public(record)
+                    ))?),
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn clear_suspensions(db: &Db<'_>, record: &Reservation) -> Result<()> {
-    for run_id in &record.paused_chat_ids {
+    clear_suspended(db, record, record.paused_chat_ids.iter())
+}
+
+fn clear_suspended<'a>(
+    db: &Db<'_>,
+    record: &Reservation,
+    runs: impl Iterator<Item = &'a String>,
+) -> Result<()> {
+    for run_id in runs {
         if let Some(run) = db.run(run_id)?
             && run["suspendedByExclusive"]["id"] == record.id
         {
@@ -892,5 +917,93 @@ mod tests {
                 .unwrap()
         );
         assert!(delegated_proofs(&f.s, participants).await.is_err());
+    }
+
+    /// The controller pauses every other environment, and names each of them
+    /// until the release. Only a conversation with work there is suspended.
+    #[tokio::test]
+    async fn only_paused_work_marks_its_conversation_as_suspended() {
+        use crate::{
+            attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture,
+            run_fixture::DbRunFixture,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::config::Config::for_test(root.path()))
+            .await
+            .unwrap();
+        s.store
+            .transaction(|db| {
+                let node = id();
+                db.put_node_fixture(&json!({ "id": node, "slots": 4 }))?;
+                // The marker of an idle environment names its attempt, and the
+                // one of an environment that took a message names the message.
+                let [working, resting, queued, resumed] = [(); 4].map(|()| (id(), id()));
+                for (status, (run, attempt), marker) in [
+                    ("running", &working, Value::Null),
+                    ("succeeded", &resting, json!({ "attempt": resting.1 })),
+                    ("queued", &queued, json!({ "attempt": queued.1 })),
+                    ("running", &resumed, json!({ "message": id() })),
+                ] {
+                    db.add_run_fixture(&json!({ "chatId": run, "status": status }))?;
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": node,
+                    }))?;
+                    if !marker.is_null() {
+                        db.set(&format!("idle-environment:{run}"), &marker, None)?;
+                    }
+                }
+                let mut record: Reservation = serde_json::from_value(json!({
+                    "id": id(), "nodeId": node, "ownerChatId": id(), "ownerAttemptId": id(),
+                    "memberAttemptIds": [], "reason": "Benchmark",
+                    "input": { "reason": "Benchmark", "durationSeconds": 60, "waitSeconds": 60 },
+                    "createdAt": now(), "order": 1, "waitUntil": now() + 60_000,
+                    "state": "acquired",
+                }))?;
+                let all = [&working, &resting, &queued, &resumed];
+                let paused = all.iter().map(|(_, attempt)| attempt.as_str()).collect();
+                let suspended = |record: &Reservation| -> Result<Vec<String>> {
+                    let mut marked = Vec::new();
+                    for (run, _) in all {
+                        let run = db.run(run)?.unwrap();
+                        if run["suspendedByExclusive"]["id"] == record.id {
+                            marked.push(text(&run, "chatId").to_owned());
+                        }
+                    }
+                    Ok(marked)
+                };
+                suspend(db, &mut record, &paused)?;
+                let expected = HashSet::from([working.0.clone(), resumed.0.clone()]);
+                assert_eq!(
+                    suspended(&record)?.into_iter().collect::<HashSet<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    record
+                        .paused_chat_ids
+                        .iter()
+                        .cloned()
+                        .collect::<HashSet<_>>(),
+                    expected
+                );
+
+                // These environments ended, and their conversations run elsewhere.
+                for (run, attempt) in [&queued, &resumed] {
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": node, "released": true,
+                    }))?;
+                    db.set(&format!("idle-environment:{run}"), &Value::Null, None)?;
+                }
+                suspend(db, &mut record, &paused)?;
+                assert_eq!(suspended(&record)?, [working.0.as_str()]);
+                assert_eq!(record.paused_chat_ids, [working.0.as_str()]);
+
+                clear_suspensions(db, &record)?;
+                assert!(suspended(&record)?.is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        s.shutdown.cancel();
     }
 }

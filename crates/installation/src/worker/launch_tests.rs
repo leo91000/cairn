@@ -1,7 +1,7 @@
 use super::*;
 use crate::{capabilities::plugin_packages::Authority, plugins::run_credentials::RunCredentials};
 
-async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
+pub(super) async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
     use crate::run_fixture::DbRunFixture;
     let config = serde_json::from_value(json!({
         "dataDir": root.join("data"),
@@ -117,6 +117,7 @@ async fn disk_wait_survives_remeasurement_and_preparation_until_controller_start
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -275,6 +276,7 @@ async fn disk_wait_clears_when_live_access_selects_a_shared_workspace() {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -341,6 +343,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -453,6 +456,7 @@ async fn an_unplaced_archive_seed_is_expanded_unless_a_remote_native_node_takes_
             attempt_id: String::new(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
@@ -1172,6 +1176,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             attempt_id: crate::config::id(),
             reservation: None,
             retained: true,
+            construction: None,
             turn: turn.clone(),
             output_probe: None,
         };
@@ -1313,7 +1318,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let saved = checkpoint.snapshot().await;
         if attachment_refused {
             assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert!(result.unwrap_err().message.contains("message was not sent"));
+            let error = result.unwrap_err();
+            assert!(error.message.contains("message was not sent"));
+            // Background work can depend on this hold, so its owner decides.
+            assert!(error.is_conflict());
             assert!(launch.args.is_empty());
             assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
             assert_eq!(saved.native_resume, None);
@@ -1577,6 +1585,7 @@ async fn queued_turn_wins_over_an_idle_environment_close() {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -1927,12 +1936,13 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
             attempt_id: retiring_attempt,
             reservation: None,
             retained: true,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, &mut None)
+                .wait_for_next_turn(&mut workspace, &mut ResumeWindow::default())
                 .await
                 .unwrap()
         );
@@ -2128,6 +2138,7 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -2220,12 +2231,13 @@ async fn held_deadline_failure_survives_successful_physical_close() {
             attempt_id: String::new(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, &mut None)
+                .wait_for_next_turn(&mut workspace, &mut ResumeWindow::default())
                 .await
                 .unwrap()
         );
@@ -2316,6 +2328,7 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
             attempt_id: "attempt".into(),
             reservation: None,
             retained: true,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
@@ -2500,6 +2513,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         attempt_id: attempt.clone(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -2663,6 +2677,7 @@ async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -2745,6 +2760,7 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
             attempt_id: "attempt".into(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
@@ -2807,6 +2823,7 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
         attempt_id: String::new(),
         reservation: None,
         retained: true,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -3025,6 +3042,7 @@ async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -3242,6 +3260,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -3406,6 +3425,7 @@ async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: "wire".into(),
         output_probe: None,
     };
@@ -3431,6 +3451,9 @@ async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
     assert_eq!(saved.launched_turn.as_deref(), Some("first"));
     assert!(saved.native_codex_turn.is_none());
     assert_eq!(saved.initial_native_input(), Some("wire"));
+    // Without this record the environment would always close with its turn.
+    let launched = service.store.run(&id).await.unwrap();
+    assert_eq!(execution.construction, Some(idle::identity(&launched)));
     service.shutdown.cancel();
 }
 
@@ -3548,6 +3571,7 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             attempt_id: crate::config::id(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: crate::config::id(),
             output_probe: None,
         };
@@ -3728,6 +3752,7 @@ async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
             attempt_id: String::new(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
@@ -3851,6 +3876,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -3947,6 +3973,7 @@ async fn active_clean_exit_requires_managed_provider_completion() {
                 attempt_id: String::new(),
                 reservation: None,
                 retained: false,
+                construction: None,
                 turn: String::new(),
                 output_probe: None,
             };
@@ -4058,6 +4085,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -4182,6 +4210,7 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
             attempt_id: String::new(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: None,
         };
@@ -4423,10 +4452,11 @@ async fn check_held_wait_after_save(shutdown: bool) {
         attempt_id: "attempt".into(),
         reservation: None,
         retained: true,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
-    let mut slot = None;
+    let mut window = ResumeWindow::default();
     let hook = save_during_fetch(service.clone(), false);
     if shutdown {
         let save = hook.take().unwrap();
@@ -4438,7 +4468,7 @@ async fn check_held_wait_after_save(shutdown: bool) {
     }
     let wait = AFTER_REVISION.scope(
         hook,
-        execution.wait_for_next_turn(&mut workspace, &mut slot),
+        execution.wait_for_next_turn(&mut workspace, &mut window),
     );
     tokio::select! {
         result = wait => {
@@ -4537,6 +4567,7 @@ async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_a
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -4729,6 +4760,7 @@ async fn check_stale_admission(provider: bool) {
         attempt_id: String::new(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -4974,6 +5006,7 @@ async fn check_accepted_relay(backend: &str) {
         attempt_id: crate::config::id(),
         reservation: None,
         retained: true,
+        construction: None,
         turn: turn.clone(),
         output_probe: None,
     };
@@ -5287,6 +5320,7 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
             attempt_id: String::new(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: "turn".into(),
             output_probe: None,
         };

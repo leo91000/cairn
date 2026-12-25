@@ -1028,9 +1028,11 @@ fn cancel(
     let key = text_input(input, "key", "conversation key")?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
     let state = db.run_state(&chat.id)?;
-    let held = acting.executing.contains(&chat.id)
-        && crate::worker::checkpoint::RunCheckpoint::load_in(db, &chat.id)?
-            .is_some_and(|saved| saved.held_environment.is_some());
+    let held = crate::worker::control::executing_background_work(
+        db,
+        &chat.id,
+        acting.executing.contains(&chat.id),
+    )?;
     let active = state.is_some_and(|state| state.status.is_active()) || held;
     let record_stop = |id: &str| -> Result<()> {
         extend_chain_depth(db, id, acting.depth)?;

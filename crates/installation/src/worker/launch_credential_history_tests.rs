@@ -276,6 +276,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
             attempt_id: crate::config::id(),
             reservation: None,
             retained: false,
+            construction: None,
             turn: String::new(),
             output_probe: Some(probe.clone()),
         };
