@@ -1,4 +1,4 @@
-use super::super::capacity::Capacity;
+use super::super::capacity::{Capacity, Shortage, archives_share_pool};
 use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::super::spares::SpareUse;
@@ -35,6 +35,9 @@ struct DiskRecoverySample {
     startup_space: NativeStartupSpace,
     observed_boot_ms: u64,
 }
+
+/// How long a waiting start leaves an archive cache alone that could not help it.
+const ARCHIVES_RECHECK: Duration = Duration::from_secs(60);
 
 impl Controller {
     pub(super) async fn attempt_storage(
@@ -488,16 +491,29 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
+        if let Some(target) = reply[crate::nodes::FREE_SPACE_TARGET].as_u64()
+            && let Err(error) =
+                crate::project_archives::follow_free_space_target(&self.data, target).await
+        {
+            tracing::warn!(status = error.status, "Free-space target not recorded");
+        }
         if reply["startWaiting"] == true {
             // Background reservations count against it, and a running copy
             // withholds the generation that expiring environments requires.
-            let (warmer, state) = (self.base_warmer.clone(), self.state.clone());
+            let controller = self.clone();
             tokio::spawn(async move {
-                warmer.yield_space().await;
-                if let Err(error) = crate::project_archives::stop_prefetch(&state).await {
+                let state = &controller.state;
+                controller.base_warmer.yield_space().await;
+                if let Err(error) = crate::project_archives::stop_prefetch(state).await {
                     tracing::warn!(
                         status = error.status,
                         "Project archive preload did not stop"
+                    );
+                }
+                if let Err(error) = controller.shrink_for_waiting_start().await {
+                    tracing::warn!(
+                        status = error.status,
+                        "Project archives did not make room for a waiting start"
                     );
                 }
             });
@@ -559,10 +575,12 @@ impl Controller {
         let increase = proposed
             .promised_bytes()
             .saturating_sub(current.promised_bytes());
+        let mut shortage = Shortage::default();
         let room = if increase == 0 {
             0
         } else {
             let room = self.allowance_headroom(current, limit, None).await?;
+            shortage = Shortage::new(increase, room.logical, room.physical);
             room.logical.min(room.physical)
         };
         let budget = u64::try_from(room.max(0)).unwrap_or(u64::MAX);
@@ -573,9 +591,8 @@ impl Controller {
             );
             // The manager repeats an ungranted request. Free prepared
             // environments for it without holding the gate during deletion.
-            let needed = u64::try_from(i128::from(increase) - room).unwrap_or(u64::MAX);
             self.base_warmer
-                .relieve(self.bases(), needed, self.stop.clone());
+                .relieve(self.bases(), shortage, self.stop.clone());
         }
         self.capacity
             .lock()
@@ -601,13 +618,14 @@ impl Controller {
         .map_err(Error::internal)?
     }
 
-    async fn check_start_allowance(
+    /// What the grant of this start lacks.
+    async fn start_shortage(
         &self,
         plan: &Value,
         incoming: u64,
         usage: disk::Usage,
         capacity: Arc<Capacity>,
-    ) -> Result<()> {
+    ) -> Result<Shortage> {
         let limit = self.disk_limit().await?;
         let run = text(plan, "runId");
         let granted = self.disk_budget(plan);
@@ -624,17 +642,11 @@ impl Controller {
             )
             .await?;
         let additional = granted.saturating_sub(headroom.reuse).max(incoming);
-        if !headroom.fits(additional) {
-            let deficit = |available: i128| {
-                let missing = (i128::from(additional) - available).max(0);
-                u64::try_from(missing).unwrap_or(u64::MAX)
-            };
-            return Err(crate::nodes::disk_capacity::preparation_refusal(
-                deficit(headroom.logical),
-                deficit(headroom.physical),
-            ));
-        }
-        Ok(())
+        Ok(Shortage::new(
+            additional,
+            headroom.logical,
+            headroom.physical,
+        ))
     }
 
     /// The caller owns the storage gate and is about to stage `needed` bytes.
@@ -653,46 +665,67 @@ impl Controller {
             return Ok(disk::StagingSample {
                 available_bytes: disk::available(limit, used),
                 used_bytes: Some(used),
+                overrun_bytes: used
+                    .saturating_add(disk::METADATA_RESERVE)
+                    .saturating_sub(limit),
+                budget_bytes: None,
             });
         }
         let (logical, physical, used) = self
             .independent_copy_headroom(&self.data, &storage::policy::Policy::default(), limit)
             .await?;
+        let budget = logical - i128::from(disk::METADATA_RESERVE);
+        let headroom = budget.min(physical);
+        let shared = archives_share_pool(&self.data, &self.state);
+        let for_archives = if shared { headroom } else { budget };
+        // Trimming counts this growth too. A preload that did not would fetch again what
+        // the next measurement removes.
+        let growth = self.capacity.lock().await.awaited_growth_bytes();
+        let bytes = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
         Ok(disk::StagingSample {
-            available_bytes: logical.min(physical),
+            available_bytes: bytes(headroom),
             used_bytes: Some(used),
+            overrun_bytes: bytes(-headroom),
+            budget_bytes: Some(bytes(for_archives - i128::from(growth))),
         })
     }
 
     /// The caller owns the storage gate and can promise the returned bytes
-    /// before another independent writer or workload is admitted.
+    /// before another independent writer or workload is admitted. Both parts are
+    /// negative when overdrawn. Only the physical one includes the metadata reserve.
     async fn independent_copy_headroom(
         &self,
         filesystem: &Path,
         policy: &storage::policy::Policy,
         limit: u64,
-    ) -> Result<(u64, u64, u64)> {
+    ) -> Result<(i128, i128, u64)> {
         let capacity = Arc::new(self.capacity.lock().await.clone());
         let headroom = self.allowance_headroom(capacity, limit, None).await?;
+        let physical = self.filesystem_headroom(filesystem, policy, &headroom)?;
+        Ok((headroom.logical, physical, headroom.used))
+    }
+
+    /// The physical part of `independent_copy_headroom`.
+    fn filesystem_headroom(
+        &self,
+        filesystem: &Path,
+        policy: &storage::policy::Policy,
+        headroom: &AllowanceHeadroom,
+    ) -> Result<i128> {
         let same_pool = std::fs::metadata(filesystem)?.dev() == headroom.work_device;
-        let physical = if same_pool {
-            disk::physical_headroom_after_preparations(
-                &self.state,
-                filesystem,
-                policy,
-                headroom.pending_pool,
-            )?
-            .saturating_sub(disk::METADATA_RESERVE)
-            .min(headroom.physical.max(0) as u64)
+        let peers = if same_pool {
+            headroom.pending_pool
         } else {
-            disk::physical_headroom(&self.state, filesystem, policy, None)?
-                .saturating_sub(disk::METADATA_RESERVE)
+            disk::physical_preparations(&self.state, filesystem, None)?
         };
-        Ok((
-            (headroom.logical.max(0) as u64).saturating_sub(disk::METADATA_RESERVE),
-            physical,
-            headroom.used,
-        ))
+        let (free, deficit, _) =
+            disk::physical_headroom_and_deficit(&self.state, filesystem, policy, peers)?;
+        let mut physical =
+            i128::from(free) - i128::from(deficit) - i128::from(disk::METADATA_RESERVE);
+        if same_pool {
+            physical = physical.min(headroom.physical);
+        }
+        Ok(physical)
     }
 
     #[cfg(test)]
@@ -725,14 +758,66 @@ impl Controller {
     /// space: deleted bases can still share blocks with retained clones.
     async fn release_prepared(
         &self,
-        needed: u64,
+        shortage: Shortage,
         spare: Option<&str>,
         base: Option<&str>,
     ) -> Result<bool> {
+        let needed = shortage.needed();
         let bases = self.bases();
         let unused = bases.unused_bytes(base).await?;
-        Ok(self.release_spares(needed, unused, spare).await?
-            || self.base_warmer.trim_covering(&bases, needed, base).await? > 0)
+        let archives = shortage.archive_bytes(&self.data, &self.state, unused);
+        let other = unused.saturating_add(archives.await?);
+        if self.release_spares(needed, other, spare).await?
+            || self.base_warmer.trim_covering(&bases, needed, base).await? > 0
+        {
+            return Ok(true);
+        }
+        // The archive cache follows free space, so it can hold what is missing.
+        let archives = shortage.reclaim_archives(&self.data, &self.state, unused);
+        Ok(archives.await? > 0)
+    }
+
+    /// The manager repeats its reply while a start waits, so a busy gate only delays
+    /// this. The full measurement is not repeated as often: it would keep the gate
+    /// from the work that frees the space.
+    pub(super) async fn shrink_for_waiting_start(&self) -> Result<()> {
+        if !crate::project_archives::exceeds_floor(&self.data).await? {
+            crate::project_archives::pause_preloads(&self.state);
+            return Ok(());
+        }
+        let mut spent = self.archives_spent.lock().await;
+        if spent.is_some_and(|at| at.elapsed() < ARCHIVES_RECHECK) {
+            return Ok(());
+        }
+        let Ok(_storage) = disk::try_storage_lock(
+            &self.state,
+            "native_storage_archive_shrink",
+            "",
+            "Native storage is busy.",
+        ) else {
+            return Ok(());
+        };
+        let freed = self.shrink_archives().await?;
+        *spent = (freed == 0).then(tokio::time::Instant::now);
+        Ok(())
+    }
+
+    /// Caller holds the storage gate. A waiting start only gains from archives
+    /// on another disk while that disk or the node's budget is scarcer than the pool.
+    pub(super) async fn shrink_archives(&self) -> Result<u64> {
+        if !archives_share_pool(&self.data, &self.state)
+            && crate::project_archives::exceeds_floor(&self.data).await?
+        {
+            let capacity = Arc::new(self.capacity.lock().await.clone());
+            let limit = self.disk_limit().await?;
+            let headroom = self.allowance_headroom(capacity, limit, None).await?;
+            let policy = storage::policy::Policy::default();
+            let archives = self.filesystem_headroom(&self.data, &policy, &headroom)?;
+            if headroom.physical < headroom.logical.min(archives) {
+                return Ok(0);
+            }
+        }
+        crate::project_archives::shrink(&self.data, &self.state).await
     }
 
     /// Ceilings are not preallocated reservations. Charge actual retained
@@ -870,9 +955,16 @@ impl Controller {
             }
         };
         let mut missing = shortfall(usage).await?;
+        // A node already over its limit lacks that overrun as well.
         let excess = |usage: disk::Usage| {
-            let growth = disk::available(limit, usage.used_with_uncovered_preparations());
-            incoming.saturating_sub(growth)
+            let used = usage.used_with_uncovered_preparations();
+            if incoming == 0 && used <= limit {
+                return 0;
+            }
+            let required = used
+                .saturating_add(incoming)
+                .saturating_add(disk::METADATA_RESERVE);
+            required.saturating_sub(limit)
         };
         if excess(usage) > 0 || missing > 0 {
             let mut released = self.stop_background_copies().await?;
@@ -882,8 +974,12 @@ impl Controller {
                     missing = shortfall(usage).await?;
                 }
                 if missing > 0 {
+                    let shortage = Shortage {
+                        logical: 0,
+                        physical: missing,
+                    };
                     released = self
-                        .release_prepared(missing, spare_key.as_deref(), base_key.as_deref())
+                        .release_prepared(shortage, spare_key.as_deref(), base_key.as_deref())
                         .await?;
                 } else if excess(usage) > 0 {
                     // Cached archives and bases follow below.
@@ -906,8 +1002,10 @@ impl Controller {
         }
         let needed = excess(usage);
         if needed > 0 {
-            let mut reclaimed =
-                crate::project_archives::reclaim_archives(&self.data, needed, &[]).await?;
+            let unused = self.bases().unused_bytes(base_key.as_deref()).await?;
+            let archives =
+                crate::project_archives::reclaim_covering(&self.data, &self.state, needed, unused);
+            let mut reclaimed = archives.await?;
             if reclaimed < needed {
                 reclaimed += self
                     .base_warmer
@@ -918,41 +1016,34 @@ impl Controller {
                 usage = load_usage().await?;
             }
         }
-        if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
-            || usage.used_with_uncovered_preparations() > limit
-        {
-            let required = usage
-                .used_with_uncovered_preparations()
-                .saturating_add(incoming)
-                .saturating_add(disk::METADATA_RESERVE);
-            return Err(crate::nodes::disk_capacity::preparation_refusal(
-                required.saturating_sub(limit),
-                0,
-            ));
+        let needed = excess(usage);
+        if needed > 0 {
+            return Err(crate::nodes::disk_capacity::preparation_refusal(needed, 0));
         }
         if let Some(active) = &active {
-            let mut admitted = self
-                .check_start_allowance(plan, incoming, usage, active.clone())
-                .await;
+            let mut shortage = self
+                .start_shortage(plan, incoming, usage, active.clone())
+                .await?;
             // Prepared environments and unused bases never outrank a grant.
-            let mut released = admitted.is_err() && self.stop_background_copies().await?;
-            while let Err(refusal) = &admitted {
-                let needed = refusal.disk_shortfall_bytes.unwrap_or(u64::MAX);
+            let mut released = shortage.needed() > 0 && self.stop_background_copies().await?;
+            while shortage.needed() > 0 {
                 if !released {
                     released = self
-                        .release_prepared(needed, spare_key.as_deref(), base_key.as_deref())
+                        .release_prepared(shortage, spare_key.as_deref(), base_key.as_deref())
                         .await?;
                 }
                 if !released {
-                    break;
+                    return Err(crate::nodes::disk_capacity::preparation_refusal(
+                        shortage.logical,
+                        shortage.physical,
+                    ));
                 }
                 usage = load_usage().await?;
-                admitted = self
-                    .check_start_allowance(plan, incoming, usage, active.clone())
-                    .await;
+                shortage = self
+                    .start_shortage(plan, incoming, usage, active.clone())
+                    .await?;
                 released = false;
             }
-            admitted?;
         }
         Ok(PreparationSpace {
             incoming,
@@ -1025,7 +1116,11 @@ impl Controller {
                 let (growth, physical, _) = self
                     .independent_copy_headroom(filesystem, policy, self.disk_limit().await?)
                     .await?;
-                (growth, physical)
+                let growth = growth.saturating_sub(disk::METADATA_RESERVE.into());
+                (
+                    u64::try_from(growth).unwrap_or(0),
+                    u64::try_from(physical).unwrap_or(0),
+                )
             } else {
                 let physical = disk::physical_headroom(&self.state, filesystem, policy, None)?;
                 (

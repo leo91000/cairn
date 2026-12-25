@@ -1,7 +1,8 @@
 //! Expensive diagnostics never own the controller liveness path.
-use super::super::capacity::NATIVE_CAPACITY_SAMPLE_PERIOD;
+use super::super::capacity::{NATIVE_CAPACITY_SAMPLE_PERIOD, archives_share_pool};
 use super::*;
 use crate::nodes::disk_capacity::{STAGING_PRESSURE, StagingCapacity};
+use crate::project_archives::Trim;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::MetadataExt,
@@ -351,12 +352,91 @@ impl Controller {
         Ok((value, offer_focused_proof))
     }
 
+    /// Archives are disposable and the environments that the manager expires for lack
+    /// of space are not. None when archives went, so the sample is out of date.
+    pub(super) async fn with_trimmed_archives(&self, mut sample: Value) -> Option<Value> {
+        match self.trim_archives(&sample).await {
+            Ok(Trim::Freed) => return None,
+            Ok(Trim::Settled) => return Some(sample),
+            Ok(Trim::Blocked) => {}
+            Err(error) => tracing::warn!(
+                status = error.status,
+                "Project archives did not follow the lost disk space"
+            ),
+        }
+        // Without it, the manager cannot expire an environment on this sample.
+        sample["diskGrowth"]["independentStorageGeneration"] = Value::Null;
+        Some(sample)
+    }
+
+    async fn trim_archives(&self, sample: &Value) -> Result<Trim> {
+        let usable = self.space_for_archives(sample).await?;
+        crate::project_archives::trim(&self.data, &self.state, usable).await
+    }
+
+    pub(super) async fn space_for_archives(
+        &self,
+        sample: &Value,
+    ) -> Result<crate::project_archives::Usable> {
+        let observation: crate::nodes::disk_capacity::Observation =
+            serde_json::from_value(sample["diskGrowth"].clone())?;
+        let limit = sample["budget"]["limits"]["diskMiB"].as_u64().unwrap_or(0);
+        let owned = observation
+            .owned_bytes
+            .values()
+            .fold(0, |total: u64, bytes| total.saturating_add(*bytes));
+        // The manager reserves the growth that it grants on this sample at once. The next
+        // sample would be too late to remove archives instead of an idle environment.
+        let requested = (observation.requests.len() as u64)
+            .saturating_mul(crate::nodes::disk_capacity::STEP_MIB * disk::MIB);
+        let promised = self.capacity.lock().await.promised_bytes();
+        let promised = promised.saturating_add(requested);
+        // Files that active work shares with a base or another copy count as owned, yet
+        // rewriting them needs new blocks. The manager only credits its own blocks.
+        let kept = crate::project_archives::kept_free(&self.data);
+        let backed = observation.exclusive_pool_usage.as_ref().map(|usage| {
+            let grants = promised.saturating_add(kept);
+            usage.start_backing(observation.used_bytes, observation.free_bytes, grants)
+        });
+        let unspent = promised.saturating_sub(owned.min(backed.unwrap_or(owned)));
+        let logical = limit
+            .saturating_mul(disk::MIB)
+            .saturating_sub(observation.used_bytes)
+            .saturating_sub(unspent);
+        // On a disk that they share, the archives take the same space as the pool. Low
+        // space on a separate disk does not expire environments.
+        let (disk, shared) = match observation.staging {
+            Some(staging) => {
+                let headroom = staging.headroom_bytes;
+                let shared = staging.shares_pool;
+                (headroom, shared.then(|| headroom.saturating_sub(unspent)))
+            }
+            // A new runtime only measures staging once the manager has answered it.
+            None => {
+                let (_, free) = crate::storage::policy::physical_space(&self.data)?;
+                let shared = archives_share_pool(&self.data, &self.state);
+                (free, shared.then_some(free))
+            }
+        };
+        Ok(crate::project_archives::Usable {
+            disk: shared.unwrap_or(disk),
+            budget: Some(shared.map_or(logical, |physical| logical.min(physical))),
+        })
+    }
+
     pub(super) async fn sample_health(self) {
         let telemetry_wakeup = self.capacity.lock().await.telemetry_wakeup();
         loop {
             let started = Instant::now();
             match self.sample_health_once().await {
-                Ok((value, has_proof)) => self.telemetry.0.lock().await.publish(value, has_proof),
+                Ok((value, has_proof)) => {
+                    let Some(value) = self.with_trimmed_archives(value).await else {
+                        continue;
+                    };
+                    let has_proof =
+                        has_proof && !value["diskGrowth"]["independentStorageGeneration"].is_null();
+                    self.telemetry.0.lock().await.publish(value, has_proof);
+                }
                 Err(error) => tracing::warn!(
                     target: "cairn_performance",
                     status = error.status,

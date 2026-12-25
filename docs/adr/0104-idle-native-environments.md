@@ -33,9 +33,9 @@ An idle environment gives way to everything else:
 
 - It never uses the last free slot of its node. Work refused for capacity also
   closes the idle environments on the nodes that refused it, and no others.
-- It never sends other work to a node the agent ranks lower. If such work would
-  fit its preferred node without the idle environments there, they close and
-  Cairn chooses again, once. Between nodes of equal rank an idle environment
+- It takes no node from other work. If a start would fit a better-ranked node, or
+  the only node left, without the idle environments there, they close and Cairn
+  chooses again, once. Between nodes of equal rank an idle environment
   counts as load, so new work spreads as it would beside a running turn.
 - Its disk allowance counts while it is idle. It closes before pressure or the
   disk reserve deletes the files of an inactive conversation on its node, and

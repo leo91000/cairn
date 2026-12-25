@@ -205,7 +205,7 @@ fn preparation_bound(
         1
     };
     let archive_bytes = if archives > 0 {
-        crate::project_archives::CACHE_BYTES + crate::native::disk::MIB
+        crate::project_archives::MAX_ARCHIVE_BYTES + crate::native::disk::MIB
     } else {
         0
     };

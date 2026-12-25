@@ -276,3 +276,28 @@ async fn refused_disk_growth_closes_idle_environments_on_that_node() {
     .expect("the idle environment was not asked to close")
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_native_node_learns_the_free_space_target_with_each_heartbeat() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let node = id();
+            let reply = with_disk_needs(db, &node, json!({}))?;
+            assert_eq!(reply, json!({ FREE_SPACE_TARGET: 64u64 << 30 }));
+            let mut policy = db.conversation_retention()?;
+            policy.native_reserve_gi_b = Some(200);
+            db.save_conversation_retention(&policy)?;
+            let reply = with_disk_needs(db, &node, json!({ "grants": [] }))?;
+            assert_eq!(
+                reply,
+                json!({ "grants": [], FREE_SPACE_TARGET: 200u64 << 30 })
+            );
+            // Other backends have no native disk.
+            assert!(with_disk_needs(db, &node, Value::Null)?.is_null());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

@@ -1393,7 +1393,7 @@ fn reserve_in(
 enum Reservation {
     Ready(Result<Value>),
     Pressure(Pressure, Result<CandidateReports>),
-    /// A better node would be chosen without its idle environments.
+    /// This node would be chosen without its idle environments.
     Idle(String),
 }
 
@@ -2155,8 +2155,8 @@ fn check_in(
     Ok((selection.map(|candidate| candidate.rejected), pressure))
 }
 
-/// The node that would be chosen over the current one, by the agent's own order,
-/// if the environments of the `idle` runs were already closed (ADR-0103).
+/// The node that would be chosen instead of a lower-ranked one, or of none, if
+/// the environments of the `idle` runs were already closed (ADR-0104).
 fn idle_ahead(
     db: &Db<'_>,
     run: &Value,
@@ -2176,8 +2176,8 @@ fn idle_ahead(
     let mut request = Request::new(run, &access, &checkpoint);
     request.preparation = proof;
     let chosen = match snapshot.select(db, &request, configured) {
-        Ok(chosen) => chosen,
-        Err(error) if is_no_capacity(&error) => return Ok(None),
+        Ok(chosen) => Some(chosen.preference()),
+        Err(error) if is_no_capacity(&error) => None,
         Err(error) => return Err(error),
     };
     snapshot
@@ -2186,7 +2186,7 @@ fn idle_ahead(
     Ok(snapshot
         .select(db, &request, configured)
         .ok()
-        .filter(|better| better.preference() > chosen.preference())
+        .filter(|better| chosen.is_none_or(|chosen| better.preference() > chosen))
         .map(|better| text(&better.node, "id").to_owned()))
 }
 
@@ -3669,6 +3669,8 @@ mod tests {
     enum FirstNode {
         LacksSlot,
         LacksDisk,
+        /// As above, and the agent may use no other node.
+        Alone,
         /// Closing the idle environment does not return its allowance.
         KeepsDisk,
         /// The idle environment is not what the node lacks.
@@ -3678,10 +3680,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_idle_environment_does_not_send_other_work_to_a_lower_priority_node() {
+    async fn an_idle_environment_does_not_take_a_node_from_other_work() {
         for (first, closes, chosen) in [
             (FirstNode::LacksSlot, true, 0),
             (FirstNode::LacksDisk, true, 0),
+            (FirstNode::Alone, true, 0),
             (FirstNode::KeepsDisk, true, 1),
             (FirstNode::TooSmall, false, 1),
             (FirstNode::Unranked, false, 1),
@@ -3710,9 +3713,10 @@ mod tests {
                 let at = now();
                 let gib = 1024 * MIB;
                 let principal = id();
+                let allowed = if first == FirstNode::Alone { &ids[..1] } else { &ids[..] };
                 let agent = crate::agent_fixture::profile(json!({
                     "id": id(),
-                    "access": { "backend": "native", "nodes": ids },
+                    "access": { "backend": "native", "nodes": allowed },
                     "nodePriorities": if first == FirstNode::Unranked { json!([]) } else { json!(ids) },
                 }))?;
                 db.save_agent(&agent)?;
@@ -3786,7 +3790,9 @@ mod tests {
                 }
             })
             .await;
-        check(&service, &incoming).await.unwrap();
+        // Without another node, the first check already refuses this size.
+        let checked = check(&service, &incoming).await;
+        assert_eq!(checked.is_err(), first == FirstNode::Alone);
         assert!(service.worker.active.lock().await.contains_key(&idle));
 
         let seed = tempfile::tempdir().unwrap();

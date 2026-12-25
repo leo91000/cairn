@@ -1,4 +1,4 @@
-use super::{bases::*, disk};
+use super::{bases::*, capacity::Shortage, disk};
 use crate::{
     project_archives::Archive,
     skills::private_dir,
@@ -828,7 +828,7 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
 
     // A request that nothing here can satisfy leaves the spare in place.
     let warmer = std::sync::Arc::new(super::bases_warmer::Warmer::default());
-    warmer.relieve(bases.clone(), u64::MAX, stop.clone());
+    warmer.relieve(bases.clone(), Shortage::new(u64::MAX, 0, 0), stop.clone());
     tokio::time::timeout(std::time::Duration::from_secs(20), warmer.wait_idle())
         .await
         .unwrap();
@@ -836,7 +836,7 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
 
     // Growth decides under the gate, so removal waits until it is released.
     let growth = disk::lock(&bases.state).await.unwrap();
-    warmer.relieve(bases.clone(), 1, stop.clone());
+    warmer.relieve(bases.clone(), Shortage::new(1, 0, 0), stop.clone());
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(super::spares::is_prepared(&bases.state, &ready.key).unwrap());
     drop(growth);

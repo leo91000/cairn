@@ -262,7 +262,7 @@ fn copy_pack(file: File, objects: &Path, revision: &str) -> Result<Option<PathBu
         }
         format!("pack-{hash}")
     };
-    let mut remaining = super::CACHE_BYTES;
+    let mut remaining = super::MAX_ARCHIVE_BYTES;
     for ext in ["pack", "idx"] {
         let filename = format!("{name}.{ext}");
         let entry = zip

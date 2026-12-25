@@ -1,5 +1,5 @@
 //! A finished native turn can leave its environment ready for the next message
-//! of the same conversation (ADR-0103). The environment keeps its original
+//! of the same conversation (ADR-0104). The environment keeps its original
 //! owner, slot and deadline. It runs no engine and holds no account or MCP
 //! token, and gives way as soon as anything else needs its place.
 use super::{

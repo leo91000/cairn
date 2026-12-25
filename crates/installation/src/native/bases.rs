@@ -149,6 +149,12 @@ pub(super) struct Evicted {
     pub(super) spares: Vec<super::spares::Withdrawn>,
 }
 
+impl Evicted {
+    pub(super) fn is_empty(&self) -> bool {
+        self.contents.is_empty() && self.spares.is_empty()
+    }
+}
+
 /// Why a cached base may make way for another one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Eviction {
