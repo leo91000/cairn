@@ -15,6 +15,7 @@ import {
   conversationFilOrigin,
   focusAfterAsyncAction,
   focusAndReveal,
+  focusIsClipped,
   focusNavigationDestination,
   focusPhoneFilOrigin,
   focusResponsiveControl,
@@ -692,14 +693,19 @@ it('reveals the focused editor control when content grows around it until the pe
     disconnect = vi.fn()
   })
 
+  const view = new EventTarget()
   const document = Object.assign(new EventTarget(), {
     activeElement: null as Element | null,
     body: {},
     documentElement: { clientWidth: 640, clientHeight: 700 },
-    defaultView: null,
+    defaultView: view,
   })
-  const page = { parentElement: document.body } as unknown as HTMLElement
   const control = focusTarget()
+  const button = { matches: (selector: string) => selector.startsWith('button'), closest: () => null }
+  const text = { matches: () => false, closest: () => null }
+  const sidebar = { matches: () => false, closest: () => null }
+  const inPage = new Set<unknown>([control.element, button, text])
+  const page = { parentElement: document.body, contains: (node: unknown) => inPage.has(node) } as unknown as HTMLElement
   Object.assign(control.element, {
     ownerDocument: { ...document, defaultView: { getComputedStyle: () => ({ overflowX: 'visible', overflowY: 'visible' }) } },
     parentElement: null,
@@ -710,7 +716,11 @@ it('reveals the focused editor control when content grows around it until the pe
       bottom: 711,
     })),
   })
-  const editor = markRaw({ contains: (element: Element) => element === control.element, parentElement: page } as unknown as HTMLElement)
+  const editor = markRaw({
+    contains: (element: Element) => element === control.element,
+    closest: (selector: string) => selector === '.page' ? page : null,
+    parentElement: page,
+  } as unknown as HTMLElement)
   const scope = effectScope()
   const { sectionList, editorRoot } = scope.run(() => useEditorSectionReturn(ref()))!
   try {
@@ -720,42 +730,49 @@ it('reveals the focused editor control when content grows around it until the pe
     const content = observers.find(observer => observer.targets.includes(editor))!
     expect(content.targets).toEqual([editor, page])
     const grow = () => content.callback([], {} as ResizeObserver)
-
     const dispatch = (type: string, target: unknown, init: object = {}) => {
       const event = Object.assign(new Event(type), init)
       Object.defineProperty(event, 'target', { value: target })
       document.dispatchEvent(event)
     }
 
-    const button = { matches: (selector: string) => selector.startsWith('button'), closest: () => null }
-
     document.activeElement = control.element
     dispatch('focusin', control.element)
     grow()
-    expect(control.scrollIntoView).toHaveBeenCalledOnce()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(1)
 
-    dispatch('wheel', document)
-    grow()
-    expect(control.scrollIntoView).toHaveBeenCalledOnce()
-
-    // Coming back to the window refocuses the same control.
-    dispatch('focusin', control.element)
-    grow()
-    expect(control.scrollIntoView).toHaveBeenCalledOnce()
-
-    dispatch('focusin', button)
-    dispatch('focusin', control.element)
-    dispatch('keydown', control.element, { key: 'Tab' })
-    dispatch('keydown', button, { key: ' ' })
+    // Scrolling the sidebar leaves the page where it was.
+    dispatch('wheel', sidebar)
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+
+    dispatch('wheel', control.element)
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+
+    // Coming back to the window refocuses the same control.
+    view.dispatchEvent(new Event('blur'))
+    dispatch('focusin', control.element)
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+
+    // Focusing it again deliberately follows it again.
+    dispatch('pointerdown', text)
+    dispatch('focusin', control.element)
+    dispatch('keydown', control.element, { key: 'Tab' })
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(3)
+
+    dispatch('keydown', button, { key: ' ' })
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(4)
 
     dispatch('keydown', control.element, { key: 'Home' })
     grow()
-    expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(4)
 
     const field = focusTarget()
-    Object.assign(field.element, { matches: (selector: string) => selector === 'input, textarea, select' })
+    Object.assign(field.element, { matches: (selector: string) => selector.startsWith('textarea') })
     editor.contains = () => true
     document.activeElement = field.element
     dispatch('focusin', field.element)
@@ -765,4 +782,36 @@ it('reveals the focused editor control when content grows around it until the pe
   finally {
     scope.stop()
   }
+})
+
+it('can treat the scroll padding of a scroll container as hidden', () => {
+  const scroller = {
+    parentElement: null,
+    clientLeft: 0,
+    clientTop: 0,
+    clientWidth: 640,
+    clientHeight: 700,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  }
+  const style = {
+    overflowX: 'auto',
+    overflowY: 'auto',
+    scrollPaddingTop: '0px',
+    scrollPaddingBottom: '80px',
+    scrollPaddingLeft: 'auto',
+    scrollPaddingRight: 'auto',
+  }
+  const target = {
+    parentElement: scroller,
+    ownerDocument: { defaultView: { getComputedStyle: () => style }, documentElement: { clientWidth: 640, clientHeight: 700 } },
+    getBoundingClientRect: () => ({
+      left: 20,
+      right: 600,
+      top: 600,
+      bottom: 650,
+    }),
+  } as unknown as Element
+
+  expect(focusIsClipped(target)).toBe(false)
+  expect(focusIsClipped(target, { scrollPadding: true })).toBe(true)
 })
