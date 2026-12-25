@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import type { Account, ApiKeyProvider, Provider } from '../../../../packages/contracts/accounts'
+import type {
+  Account,
+  ApiKeyProvider,
+  Provider,
+  SignIn,
+} from '../../../../packages/contracts/accounts'
 import type { AccountsState } from '../accounts'
 import { computed, ref, watch } from 'vue'
 import { providers } from '../../../../packages/contracts/accounts'
@@ -64,7 +69,16 @@ const code = ref('')
 const submitted = ref(false)
 const copied = ref(false)
 const copyError = ref('')
-const flow = computed(() => props.accounts.signIn.value?.state === 'pending' || props.accounts.signIn.value?.state === 'failed' ? props.accounts.signIn.value : null)
+const waits = (signIn: SignIn | null) => signIn?.state === 'pending' || signIn?.state === 'failed'
+// Opened for a sign-in that already waits, this window follows whichever is current. Opened to add an account, it
+// follows only the one it starts: another, started elsewhere, must neither replace the form nor be cancelled with it.
+const followsAny = waits(props.accounts.signIn.value)
+const started = ref<string>()
+const followed = computed(() => {
+  const signIn = props.accounts.signIn.value
+  return signIn && (followsAny || signIn.accountId === started.value) ? signIn : null
+})
+const flow = computed(() => waits(followed.value) ? followed.value : null)
 const busy = computed(() => props.accounts.busy.value)
 const title = computed(() => {
   if (!flow.value) {
@@ -118,7 +132,7 @@ watch(modelProvider, () => {
   location.value = ''
   credentialsError.value = ''
 })
-watch(() => props.accounts.signIn.value?.state, (state) => {
+watch(() => followed.value?.state, (state) => {
   if (state === 'complete')
     emit('close')
 })
@@ -164,7 +178,7 @@ async function add() {
     }
   }
   else {
-    await props.accounts.add(chosen.value, accountName)
+    started.value = (await props.accounts.add(chosen.value, accountName))?.accountId
   }
 }
 

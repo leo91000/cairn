@@ -480,8 +480,10 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     @close="opened = undefined"
     @reconnect="reconnect(detail)"
   />
+  <!-- The form that closes leaves a sign-in waiting behind it a window of its own. -->
   <AccountSignIn
     v-if="signingIn"
+    :key="adding === undefined ? 'waiting' : 'form'"
     :accounts="accounts"
     :provider="adding === 'any' ? undefined : adding"
     :account="replacing"

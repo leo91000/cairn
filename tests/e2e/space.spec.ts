@@ -336,6 +336,21 @@ test('a sign-in started elsewhere waits for the form in use to close', async ({ 
   await expect(pendingWindow).toBeVisible()
   expect(cancelled).toBe(0)
 
+  // So does the form of another account, with what was typed in it.
+  started = false
+  await page.reload()
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const add = page.getByRole('dialog', { name: 'Add an account' })
+  await add.getByRole('textbox', { name: 'Name', exact: true }).fill('Night shift')
+  started = true
+  polls = 0
+  await expect.poll(() => polls, { timeout: 15000 }).toBeGreaterThan(1)
+  await expect(add.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('Night shift')
+  await expect(pendingWindow).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(pendingWindow).toBeVisible()
+  expect(cancelled).toBe(0)
+
   // The details of an account hold it back too, until that account is gone.
   started = false
   await page.reload()
