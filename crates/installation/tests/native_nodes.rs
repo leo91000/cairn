@@ -441,6 +441,26 @@ impl Fixture {
             "snapshot": { "agent": self.agent },
         })
     }
+
+    /// Records that a person wrote the message that `run` answers.
+    async fn answer_person(&self, run: &Value) {
+        let (chat, message) = (text(run, "chatId").to_owned(), id());
+        self.service
+            .store
+            .transaction(move |db| {
+                db.put_message(&json!({
+                    "id": message, "chatId": chat, "text": "Go", "status": "sending",
+                    "createdAt": now(),
+                }))?;
+                db.0.execute(
+                    "INSERT INTO conversation_entry_writers(message_id,chat_id,digest,writer) VALUES(?,?,?,'person')",
+                    [&message, &chat, &"0".repeat(64)],
+                )?;
+                db.update_run_boundary(&chat, &json!({ "chatExecution": { "messageId": message } }))
+            })
+            .await
+            .unwrap();
+    }
 }
 
 async fn delegate(f: &Fixture, provenance: bool) -> (Value, Value) {
