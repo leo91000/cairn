@@ -1270,7 +1270,7 @@ pub(super) fn save_observation(
         && sample.independent_storage_generation.is_some()
         && observed_allowance_release == current_allowance_release
     {
-        crate::environment_expiration::observe_pressure_release(
+        crate::nodes::capacity_release::observe_pressure_release(
             db,
             node_id,
             Some(stamp),
@@ -1351,7 +1351,7 @@ fn usable_for_admission(
     sample: Option<&Observation>,
     pressure: Option<&PressureSample>,
 ) -> Result<bool> {
-    use crate::environment_expiration::{
+    use crate::nodes::capacity_release::{
         ReclaimState, pressure_reclaim_state, usable_capacity_sample,
     };
 
@@ -1590,8 +1590,8 @@ fn estimated_starts(
         || node["exclusiveReservation"].is_object()
         || node["runtimeId"] != super::component_runtime()
         || !super::seen_within(node, super::placement::FRESH_HEARTBEAT_MS)
-        || crate::environment_expiration::background_disk_deletion(db, text(node, "id"))?
-            == Some(crate::environment_expiration::BackgroundDeletion::InFlight)
+        || crate::nodes::capacity_release::background_disk_deletion(db, text(node, "id"))?
+            == Some(crate::nodes::capacity_release::BackgroundDeletion::InFlight)
     {
         return Ok(0);
     }
@@ -2654,7 +2654,7 @@ mod tests {
 
     #[tokio::test]
     async fn deletion_keeps_the_verified_growth_budget_through_newer_heartbeats() {
-        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+        use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
@@ -2682,17 +2682,17 @@ mod tests {
                 Ok(capacity.growth_fits(&[], additional_gib * gib))
             };
             report_free(&mut node, 1, 24, 0)?;
-            expiration::begin_disk_deletion(db, "first", &id, None)?;
+            release::begin_disk_deletion(db, "first", &id, None)?;
             report_free(&mut node, 2, 80, 0)?;
-            expiration::begin_disk_deletion(db, "second", &id, Some("retirement"))?;
+            release::begin_disk_deletion(db, "second", &id, Some("retirement"))?;
             assert!(admits(&node, 16)?);
             assert!(!admits(&node, 32)?);
 
-            expiration::finish_purge_release(db, "first", &id, Some(&stamp(3)))?;
+            release::finish_purge_release(db, "first", &id, Some(&stamp(3)))?;
             report_free(&mut node, 4, 80, 12)?;
             assert!(admits(&node, 8)?);
             assert!(!admits(&node, 16)?);
-            expiration::finish_disk_deletion(db, "second", &id, Some("retirement"), Some(&stamp(5)))?;
+            release::finish_disk_deletion(db, "second", &id, Some("retirement"), Some(&stamp(5)))?;
             report_free(&mut node, 5, 80, 0)?;
             assert!(!admits(&node, 32)?);
             report_free(&mut node, 6, 80, 0)?;
@@ -2701,7 +2701,7 @@ mod tests {
             // Ten GiB of unacknowledged deletion can hide a new four GiB
             // cache allocation in both the raw used and free counters.
             report_free(&mut node, 7, 34, 0)?;
-            expiration::begin_disk_deletion(db, "masked", &id, None)?;
+            release::begin_disk_deletion(db, "masked", &id, None)?;
             report(db, &mut node, &json!({
                 "capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
                 "ownedBytes":{},"requests":[],"stamp":stamp(8),
@@ -2739,7 +2739,7 @@ mod tests {
 
     #[tokio::test]
     async fn partial_deletion_keeps_reflink_credit_on_the_pre_delete_budget() {
-        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+        use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
@@ -2765,7 +2765,7 @@ mod tests {
                 }))?;
                 db.put_node_fixture(&node)?;
                 if boot_ms == 1 {
-                    expiration::begin_disk_deletion(db, "victim", &id, None)?;
+                    release::begin_disk_deletion(db, "victim", &id, None)?;
                 }
                 let capacity = admission_capacity(db, &node)?.unwrap();
                 assert!(capacity.growth_fits(&attempts, 8 * gib));
@@ -2786,8 +2786,8 @@ mod tests {
     #[tokio::test]
     async fn releasing_an_active_grant_fences_the_pre_delete_budget() {
         use crate::{
-            attempt_fixture::DbAttemptFixture, environment_expiration as expiration,
-            node_fixture::DbNodeFixture,
+            attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture,
+            nodes::capacity_release as release,
         };
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
@@ -2814,7 +2814,7 @@ mod tests {
                 Ok::<_, crate::error::Error>(())
             };
             report_free(&mut node, 1, 34, None)?;
-            expiration::begin_disk_deletion(db, "old", &id, None)?;
+            release::begin_disk_deletion(db, "old", &id, None)?;
             assert!(admission_capacity(db, &node)?.is_some());
             super::super::placement::release_in(db, &peer)?;
             assert!(admission_capacity(db, &node)?.is_none());
@@ -2822,7 +2822,7 @@ mod tests {
             // ten GiB unlink disguises them in both aggregate counters.
             report_free(&mut node, 2, 38, None)?;
             assert!(admission_capacity(db, &node)?.is_none());
-            expiration::finish_purge_release(db, "old", &id, Some(&stamp(3)))?;
+            release::finish_purge_release(db, "old", &id, Some(&stamp(3)))?;
             let release_ack = AllowanceReleaseAck {
                 epoch: allowance_release_epoch(db, &id)?.unwrap(),
                 seen_at: stamp(4),
@@ -2837,7 +2837,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_capacity_report_requires_a_causal_allowance_release_ack() {
-        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+        use crate::{node_fixture::DbNodeFixture, nodes::capacity_release as release};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
@@ -2867,7 +2867,7 @@ mod tests {
                     if previously_reported {
                         report_sample(&mut node, 1, None)?;
                     }
-                    expiration::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
+                    release::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
                     note_reservation_release(db, &id)?;
                     let epoch = allowance_release_epoch(db, &id)?.unwrap();
                     let current = AllowanceReleaseAck {
@@ -2892,7 +2892,7 @@ mod tests {
                         (6, Some(other_boot)),
                     ] {
                         report_sample(&mut node, boot_ms, ack)?;
-                        assert!(!expiration::usable_capacity_sample(
+                        assert!(!release::usable_capacity_sample(
                             db,
                             &id,
                             Some(&stamp(boot_ms)),
@@ -2900,7 +2900,7 @@ mod tests {
                         )?);
                     }
                     report_sample(&mut node, 7, Some(current))?;
-                    assert!(expiration::usable_capacity_sample(
+                    assert!(release::usable_capacity_sample(
                         db,
                         &id,
                         Some(&stamp(7)),

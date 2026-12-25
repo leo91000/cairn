@@ -1,6 +1,7 @@
 //! Trusted node identities. Enrollment and revocation are serialized with heartbeats.
 pub mod alerts;
 pub mod attempts;
+pub(crate) mod capacity_release;
 pub(crate) mod cleanup;
 pub mod connector;
 pub mod coordination;
@@ -286,9 +287,9 @@ pub(crate) fn queue_stale_disks<'a>(
     volumes: &[Value],
     attempts: &[attempts::Attempt],
 ) -> Result<bool> {
-    use crate::environment_expiration::{
-        queue_stale_disk, retiring_nodes, stale_cleanup_available,
-    };
+    use crate::environment_expiration::{queue_stale_disk, retiring_nodes};
+
+    use crate::nodes::capacity_release::stale_cleanup_available;
 
     let mut eligible = std::collections::HashSet::new();
     for node in nodes {
@@ -1086,7 +1087,7 @@ pub(crate) async fn revoke_live(
                 }
             }
             db.save_node(&record)?;
-            crate::environment_expiration::abandon_revoked_reclaim(db, &node)?;
+            crate::nodes::capacity_release::abandon_revoked_reclaim(db, &node)?;
             // Agent revocation updates the authoritative grant relations in this transaction.
             record = db
                 .node(&node)?

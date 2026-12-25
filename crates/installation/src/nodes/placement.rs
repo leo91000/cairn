@@ -6,8 +6,8 @@ use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_acti
 use crate::{
     admission_priority::{Before, Claims},
     config::now,
-    environment_expiration::BackgroundDeletion,
     error::{Error, Result},
+    nodes::capacity_release::BackgroundDeletion,
     run_status::RunStatus,
     service::{Service, allowed, policy},
     storage::{policy::Policy, status::StorageMode},
@@ -847,7 +847,7 @@ async fn reserve_with_preparation(
                     ));
                 }
                 crate::delegation::authorize_run(db, &current)?;
-                crate::environment_expiration::reclaim_under_pressure(
+                crate::nodes::capacity_release::reclaim_under_pressure(
                     db,
                     &selected.0,
                     &selected.1,
@@ -1160,7 +1160,7 @@ impl Snapshot {
         node: &Value,
     ) -> std::result::Result<(Candidate, Option<BackgroundDeletion>), Rejection> {
         use super::disk_capacity::{AdmissionCapacity, admission_capacity, observation};
-        use crate::environment_expiration::{
+        use crate::nodes::capacity_release::{
             ReclaimState, background_disk_deletion, pressure_reclaim_state,
         };
 
@@ -1775,14 +1775,14 @@ impl Snapshot {
         ready: Option<&Candidate>,
         excluded: &HashSet<String>,
     ) -> Result<Option<Pressure>> {
-        use crate::environment_expiration::{
+        use crate::nodes::capacity_release::{
             ReclaimState, ScheduledRetirement, pressure_reclaim_state, scheduled_retirement,
         };
 
         // An unconfirmed retirement still belongs to this request when its
         // node drops out of the eligible fleet. A ready destination can be
         // used if that first node is no longer able to run the request.
-        for id in crate::environment_expiration::requesting_reclaims(db, request.run)? {
+        for id in crate::nodes::capacity_release::requesting_reclaims(db, request.run)? {
             let node = self.nodes.iter().find(|node| node["id"] == id);
             let sample = node.and_then(super::disk_capacity::observation);
             let pressure = node
@@ -1958,7 +1958,7 @@ impl Snapshot {
                 }
                 continue;
             };
-            if !crate::environment_expiration::usable_capacity_sample(
+            if !crate::nodes::capacity_release::usable_capacity_sample(
                 db,
                 id,
                 Some(&pressure.stamp),
@@ -2184,7 +2184,7 @@ impl Snapshot {
                                 && request.available(other, configured)
                                 && !self.retiring.iter().any(|retiring| retiring == destination)
                                 && self.available_slots(other) > 0
-                                && crate::environment_expiration::awaiting_detached_capacity(
+                                && crate::nodes::capacity_release::awaiting_detached_capacity(
                                     db,
                                     destination,
                                 )?
@@ -4406,7 +4406,7 @@ mod tests {
             .store
             .read(move |db| {
                 assert_eq!(
-                    crate::environment_expiration::requesting_reclaims(db, &incoming)?,
+                    crate::nodes::capacity_release::requesting_reclaims(db, &incoming)?,
                     vec![node],
                 );
                 Ok(())
@@ -4582,7 +4582,7 @@ mod tests {
 
     async fn cleanup_fallback_until_measured(with_baseline: bool) {
         use super::super::disk_capacity::{MIB, PoolStamp, report};
-        use crate::environment_expiration::{begin_disk_deletion, finish_disk_deletion};
+        use crate::nodes::capacity_release::{begin_disk_deletion, finish_disk_deletion};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
@@ -4913,18 +4913,18 @@ mod tests {
                 deferred["error"] = Value::Null;
                 deferred["retryAfter"] = Value::Null;
                 db.put("environment-retirements", &deferred)?;
-                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                assert!(crate::nodes::capacity_release::awaiting_detached_capacity(db, &fallback)?);
                 let mut vm = backup.clone();
                 vm["capabilities"]["backend"] = "firecracker".into();
                 db.put_node_fixture(&vm)?;
-                crate::environment_expiration::finish_disk_deletion(db, &old, &fallback, Some(&retirement), None)?;
+                crate::nodes::capacity_release::finish_disk_deletion(db, &old, &fallback, Some(&retirement), None)?;
                 db.remove("environment-retirements", &retirement)?;
-                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                assert!(crate::nodes::capacity_release::awaiting_detached_capacity(db, &fallback)?);
                 vm["lastSeen"] = (now() + 1).into();
                 db.put_node_fixture(&vm)?;
-                assert!(crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                assert!(crate::nodes::capacity_release::awaiting_detached_capacity(db, &fallback)?);
                 db.set(&format!("vm-disk-release:{fallback}"), &json!(stamp), Some(now() - 1))?;
-                assert!(!crate::environment_expiration::awaiting_detached_capacity(db, &fallback)?);
+                assert!(!crate::nodes::capacity_release::awaiting_detached_capacity(db, &fallback)?);
                 snapshot.priorities.reverse();
                 snapshot.nodes[1] = backup;
                 db.0.execute_batch("ROLLBACK TO detached_fallback; RELEASE detached_fallback")?;
@@ -5878,7 +5878,7 @@ mod tests {
                     "nodeId": fallback, "materialized": true, "diskMiB": 32 * 1024,
                 }))?;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, None)?;
+                crate::nodes::capacity_release::reclaim_under_pressure(db, &primary, &oldest, None)?;
                 let retirement = db.run(&oldest)?.unwrap()["environmentRetirementId"].as_str().unwrap().to_owned();
 
                 refresher.stamp = Some(serde_json::from_value(json!({"bootId": "fixture", "bootMs": 90}))?);
@@ -5896,7 +5896,7 @@ mod tests {
                     "id": id(), "runId": queued, "nodeId": primary, "createdAt": stamp + 1,
                     "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
                 }))?;
-                let deferred = crate::environment_expiration::begin_disk_deletion(
+                let deferred = crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &primary, Some(&retirement),
                 ).unwrap_err();
                 assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
@@ -5904,12 +5904,12 @@ mod tests {
                     "id": id(), "runId": queued, "nodeId": fallback, "createdAt": stamp + 1,
                     "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
                 }))?;
-                let deferred = crate::environment_expiration::begin_disk_deletion(
+                let deferred = crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &fallback, Some(&retirement),
                 ).unwrap_err();
                 assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
                 db.0.execute_batch("ROLLBACK TO starting_before_delete; RELEASE starting_before_delete")?;
-                crate::environment_expiration::begin_disk_deletion(
+                crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &primary, Some(&retirement),
                 )?;
                 let ready_during_cleanup = snapshot.select(db, &request, true)?;
@@ -5918,7 +5918,7 @@ mod tests {
                     snapshot.pressure(db, &request, true, Some(&ready_during_cleanup), &HashSet::new())?.is_none(),
                     "background retirement does not delay a ready fallback"
                 );
-                crate::environment_expiration::set_background_deletion_in_flight(
+                crate::nodes::capacity_release::set_background_deletion_in_flight(
                     db, &oldest, &primary, Some(&retirement), false,
                 )?;
                 assert_eq!(
@@ -5931,29 +5931,29 @@ mod tests {
                     "the only eligible node can admit from the baseline after a failed delete request",
                 );
                 snapshot.nodes.extend(alternatives);
-                crate::environment_expiration::begin_disk_deletion(
+                crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &primary, Some(&retirement),
                 )?;
-                crate::environment_expiration::restore_interrupted_deletion_fences(db)?;
+                crate::nodes::capacity_release::restore_interrupted_deletion_fences(db)?;
                 assert!(matches!(
-                    crate::environment_expiration::background_disk_deletion(db, &primary)?,
-                    Some(crate::environment_expiration::BackgroundDeletion::Unacknowledged)
+                    crate::nodes::capacity_release::background_disk_deletion(db, &primary)?,
+                    Some(crate::nodes::capacity_release::BackgroundDeletion::Unacknowledged)
                 ));
                 db.0.execute_batch("SAVEPOINT starting_before_retry")?;
                 db.put_attempt_fixture(&json!({
                     "id": id(), "runId": queued, "nodeId": primary, "createdAt": stamp + 1,
                     "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
                 }))?;
-                let deferred = crate::environment_expiration::begin_disk_deletion(
+                let deferred = crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &primary, Some(&retirement),
                 ).unwrap_err();
                 assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
                 db.0.execute_batch("ROLLBACK TO starting_before_retry; RELEASE starting_before_retry")?;
-                crate::environment_expiration::begin_disk_deletion(
+                crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &primary, Some(&retirement),
                 )?;
                 let receipt = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 100}))?;
-                crate::environment_expiration::finish_disk_deletion(
+                crate::nodes::capacity_release::finish_disk_deletion(
                     db, &oldest, &primary, Some(&retirement), Some(&receipt),
                 )?;
                 let alternatives = snapshot.nodes.split_off(1);
@@ -5963,7 +5963,7 @@ mod tests {
                 );
                 snapshot.nodes.extend(alternatives);
 
-                crate::environment_expiration::begin_disk_deletion(
+                crate::nodes::capacity_release::begin_disk_deletion(
                     db, &oldest, &fallback, Some(&retirement),
                 )?;
                 let preferred = snapshot.nodes.remove(0);
@@ -5994,7 +5994,7 @@ mod tests {
                 db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
                 snapshot.nodes = original;
 
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, Some(&run))?;
+                crate::nodes::capacity_release::reclaim_under_pressure(db, &primary, &oldest, Some(&run))?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,
@@ -6185,7 +6185,7 @@ mod tests {
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Waiting(primary.clone().into())),
                 );
-                crate::environment_expiration::abandon_revoked_reclaim(db, &primary)?;
+                crate::nodes::capacity_release::abandon_revoked_reclaim(db, &primary)?;
                 assert_eq!(
                     snapshot.pressure(db, &request, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim { node: fallback.clone(), name: fallback, victim: newer }),

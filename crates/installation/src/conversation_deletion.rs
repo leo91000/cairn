@@ -72,13 +72,13 @@ async fn disk_on(
         let (run, node, retirement) = (run.to_owned(), node.to_owned(), retirement_id.clone());
         s.store
             .transaction(move |db| {
-                crate::environment_expiration::begin_disk_deletion(
+                crate::nodes::capacity_release::begin_disk_deletion(
                     db,
                     &run,
                     &node,
                     retirement.as_deref(),
                 )?;
-                Ok(purge && crate::environment_expiration::begin_purge_release(db, &run, &node)?)
+                Ok(purge && crate::nodes::capacity_release::begin_purge_release(db, &run, &node)?)
             })
             .await?
     };
@@ -132,12 +132,17 @@ async fn disk_on(
                 return Ok(());
             }
             if orphan {
-                crate::environment_expiration::finish_orphan_purge(db, &run, &node)?;
+                crate::nodes::capacity_release::finish_orphan_purge(db, &run, &node)?;
             }
             if purge {
-                crate::environment_expiration::finish_purge_release(db, &run, &node, stamp.as_ref())
+                crate::nodes::capacity_release::finish_purge_release(
+                    db,
+                    &run,
+                    &node,
+                    stamp.as_ref(),
+                )
             } else {
-                crate::environment_expiration::finish_disk_deletion(
+                crate::nodes::capacity_release::finish_disk_deletion(
                     db,
                     &run,
                     &node,
@@ -177,7 +182,7 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str, disk: &str) -> 
                         }),
                     )?;
                 }
-                crate::environment_expiration::forget_purge_release(db, &run_id, &node_id)
+                crate::nodes::capacity_release::forget_purge_release(db, &run_id, &node_id)
             })
             .await?;
         tracing::info!(
@@ -259,7 +264,7 @@ fn purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
             nodes.push(node);
         }
     }
-    for node in crate::environment_expiration::pending_purge_nodes(db, run)? {
+    for node in crate::nodes::capacity_release::pending_purge_nodes(db, run)? {
         if !nodes.contains(&node) {
             nodes.push(node);
         }
@@ -281,7 +286,7 @@ pub(crate) fn fence_purge_nodes(db: &Db<'_>, run: &Value) -> Result<()> {
         );
     }
     for node in nodes {
-        crate::environment_expiration::begin_purge_release(db, run_id, &node)?;
+        crate::nodes::capacity_release::begin_purge_release(db, run_id, &node)?;
     }
     Ok(())
 }

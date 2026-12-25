@@ -587,7 +587,7 @@ impl Service {
                     current.retry_after = Some(now() + PURGE_RETRY_MS);
                     db.save_conversation(&current)?;
                     if db.run_state(&current.id)?.is_some() {
-                        crate::environment_expiration::defer_purge_releases(db, &current.id)?;
+                        crate::nodes::capacity_release::defer_purge_releases(db, &current.id)?;
                     }
                 }
                 Ok(())
@@ -670,8 +670,8 @@ mod tests {
 
     #[tokio::test]
     async fn claiming_a_purge_fences_every_known_node_before_cleanup() {
-        use crate::environment_expiration::{ScheduledRetirement, scheduled_retirement};
         use crate::node_fixture::DbNodeFixture;
+        use crate::nodes::capacity_release::{ScheduledRetirement, scheduled_retirement};
 
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -710,7 +710,7 @@ mod tests {
         service
             .store
             .read(move |db| {
-                let pending = crate::environment_expiration::pending_purge_nodes(db, &run)?;
+                let pending = crate::nodes::capacity_release::pending_purge_nodes(db, &run)?;
                 assert_eq!(pending.len(), nodes.len());
                 for node in &nodes {
                     assert!(pending.contains(node));
