@@ -243,12 +243,14 @@ history, and lifting an exhausted budget gives subsequent triggerings a fresh wi
 `list_hook_rule_runs` answers for a period instead of a rule: the retained
 triggerings created between `from` and `to` (Unix milliseconds, at most 42 days
 apart), with only their rule, state and times, and the next runs of the enabled Clock
-rules, at most 200 for each. An event that led to no action leaves no run there either.
-`latest` is the newest run of each rule, whatever the period. `ruleId` narrows the answer
-to one rule. `runsTruncated` names the rules whose runs of the period may be gone from
+rules, at most 200 for each. An event that led to no action leaves no run there either,
+unless it recorded an overlap: that run has `skipped` set when it did nothing else.
+`latest` is the newest run of each rule that was not skipped, whatever the period.
+`ruleId` narrows the answer to one rule. `runsTruncated` names the rules whose runs of the period may be gone from
 the history, and `upcomingTruncated` those with more planned than returned. Every member
-may read it, like the states above. The web week calendar and the 30 days shown on a rule
-come from it.
+may read it, like the states above. The web week calendar and the 30 days shown on a rule,
+on the web and Android, come from it; skipped runs are told apart and left out of their
+counts.
 
 Both history operations include `overlap` for the last launch skipped by
 `unlessRuleWorking` or when a positive working check ends without any action.

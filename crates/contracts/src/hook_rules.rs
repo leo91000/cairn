@@ -1123,6 +1123,8 @@ pub struct HookRuleRun {
     #[schemars(range(min = 0, max = 9007199254740991_i64))]
     #[ts(optional = nullable, type = "number")]
     pub finished_at: Option<i64>,
+    /// It launched nothing: a conversation of the rule was still working.
+    pub skipped: bool,
 }
 
 /// A scheduled run still to come.
@@ -1138,11 +1140,12 @@ pub struct HookRuleOccurrence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListHookRuleRunsOutput {
-    /// Oldest first. An event that led to no action leaves no run.
+    /// Oldest first. An event that led to no action leaves no run, unless the rule skipped
+    /// a launch.
     pub runs: Vec<HookRuleRun>,
     /// What the active clock rules still have to run in the period, soonest first.
     pub upcoming: Vec<HookRuleOccurrence>,
-    /// The newest run of each rule, whatever the period.
+    /// The newest run of each rule that was not skipped, whatever the period.
     pub latest: Vec<HookRuleRun>,
     /// Rules whose runs of the period may be missing: Cairn keeps the 200 newest
     /// triggerings of each rule.

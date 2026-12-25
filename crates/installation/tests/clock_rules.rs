@@ -967,7 +967,31 @@ async fn check_clock_overlap(handler: Option<&str>) {
             assert_eq!(rule["repeatedOverlap"], expected);
         }
     }
-    if handler.is_some_and(|code| code.contains("unlessRuleWorking")) {
+    let continues = handler.is_some_and(|code| code.contains("unlessRuleWorking"));
+
+    // The calendar tells a launch that was skipped from one that ran, and a skip never hides
+    // how the last real run ended. A handler that went on to store a value did act.
+    let (_, period) = app
+        .request(
+            &app.owner,
+            "GET",
+            &format!(
+                "/api/hook-rules/runs?from={}&to={}",
+                now() - 3_600_000,
+                now() + 60_000
+            ),
+            Value::Null,
+        )
+        .await;
+    let runs = period["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 4);
+    let skipped = runs.iter().filter(|run| run["skipped"] == true).count();
+    assert_eq!(skipped, if continues { 0 } else { 3 }, "{period}");
+    if !continues {
+        let launched = runs.iter().find(|run| run["skipped"] == false).unwrap();
+        assert_eq!(period["latest"], json!([launched]));
+    }
+    if continues {
         let rule = rule_id.clone();
         let started: String = app
             .service

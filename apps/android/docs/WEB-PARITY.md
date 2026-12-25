@@ -30,13 +30,18 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   failed latest run and finds a rule with `/`, then the arrows. A rule is turned on or
   off on its page; the agenda of phones keeps the switch on its rows.
 - **A rule's page** has four tabs: Overview, History, Code and Versions. Overview reads
-  the code as steps and shows the last 30 days. Android keeps its own rule page.
-- **The editor** takes the whole window: the code with line numbers and the lines
-  changed since the saved version, and beside it the name, the trigger, the schedule, the
-  execution agent and the hourly limits as fields. The JSON of the trigger and settings
-  stays under Advanced. Phones stack the same parts.
-- A sentence given to the main agent, from the week or the editor, opens a conversation
-  that starts with it. Nothing is saved until the agent does it there.
+  the code as steps and shows the last 30 days. Android's single page shows the same steps
+  (**Ce qui se passe**) and the same 30 days above its history, and keeps the code and the
+  versions one tap away. A launch skipped because a conversation of the rule still worked
+  is told apart in both and is not counted as a run.
+- **The editor** has fields for the name, the description, the trigger, the schedule, the
+  execution agent and the hourly limits. The JSON of the trigger and settings stays under
+  Advanced (**Réglages avancés**). On the web it takes the whole window, with line numbers
+  and the lines changed since the saved version beside the code: phones and Android stack
+  the same parts, and Android does not mark the changed lines.
+- A sentence given to the main agent opens a conversation that starts with it: from the week
+  or the editor on the web, from the editor or the sheet that creates a rule on Android.
+  Nothing is saved until the agent does it there.
 
 ## Web redesign, second step: agents (2026-12-24)
 
@@ -1090,9 +1095,10 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `set_hook_rule_enabled` operation under their respective grants.
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
-Both editors default to an event handler with separate name, execution agent,
-trigger JSON and advanced settings (limits, description and allowed targets).
-Android accepts the execution agent ID from the reference, web offers a selector.
+Both editors default to an event handler with a field for its name, description,
+trigger, schedule, execution agent and hourly limits. The trigger and the settings
+stay readable as JSON, with the allowed targets. A limit that is not a whole number
+stays in its field and blocks saving.
 Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls,
 including `ruleConversationWorking()`, `valueEquals(name, expected)` and the
 `unlessRuleWorking` option of `startAgent`. Both

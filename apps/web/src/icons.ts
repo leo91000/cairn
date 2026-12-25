@@ -165,3 +165,4 @@ export const UserCheck = 'i-lucide-user-check' as const
 export const PanelLeft = 'i-lucide-panel-left' as const
 export const PanelRight = 'i-lucide-panel-right' as const
 export const CircleSlash = 'i-lucide-circle-slash' as const
+export const SkipForward = 'i-lucide-skip-forward' as const

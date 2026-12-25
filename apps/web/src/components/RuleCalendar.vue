@@ -262,7 +262,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
                   :to="{ query: { ...route.query, rule: entry.ruleId } }"
                   class="entry"
                   :data-rule-entry="entry.ruleId"
-                  :class="{ 'text-muted!': entry.state === 'done' || entry.state === 'stopped' }"
+                  :class="{ 'text-muted!': ['done', 'stopped', 'skipped'].includes(entry.state) }"
                   :style="tint(entry)"
                   :title="`${byId.get(entry.ruleId)!.name}, ${time.format(entry.at)}`"
                 >

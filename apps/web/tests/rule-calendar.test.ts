@@ -22,6 +22,7 @@ function run(ruleId: string, createdAt: number, status: HookRuleRun['status'] = 
     status,
     createdAt,
     finishedAt: createdAt + 1000,
+    skipped: false,
   }
 }
 
@@ -61,6 +62,39 @@ describe('rule calendar', () => {
   it('counts the runs that are in the state it shows', () => {
     const { days } = calendarWeek(monday, [run('queue', at(21, 10), 'failed'), run('queue', at(21, 10, 15)), run('queue', at(21, 10, 30))], [])
     expect(days[0]!.entries).toMatchObject([{ count: 3, state: 'failed', stateCount: 1 }])
+  })
+
+  it('never shows a skipped launch as a run that ended well', () => {
+    const skipped = (moment: number) => ({ ...run('queue', moment), skipped: true })
+    const { days } = calendarWeek(monday, [run('queue', at(21, 10)), skipped(at(21, 10, 15)), skipped(at(21, 14))], [])
+    expect(days[0]!.entries).toMatchObject([{ count: 2, state: 'done', stateCount: 1 }, { count: 1, state: 'skipped' }])
+    expect(dailyRuns([run('queue', at(21, 10)), skipped(at(21, 14))], at(21, 20), 1)).toMatchObject([{ total: 1, failed: 0 }])
+  })
+
+  it('keeps every day on its own date where clocks move forward at midnight', () => {
+    const zone = process.env.TZ
+    process.env.TZ = 'Africa/Cairo'
+    try {
+      // Friday 24 April 2026 starts at 01:00 there.
+      expect(new Date(2026, 3, 24).getHours()).toBe(1)
+      const friday = new Date(2026, 3, 24, 10)
+      const start = startOfWeek(friday)
+      expect(start).toEqual(new Date(2026, 3, 20))
+      const nightly = Array.from({ length: 7 }, (_, index) => run('nightly', new Date(2026, 3, 20 + index, 1, 5).getTime()))
+      const { days } = calendarWeek(start, nightly, [])
+      expect(days.map(day => day.date.getDate())).toEqual([20, 21, 22, 23, 24, 25, 26])
+      expect(days.map(day => day.entries.map(entry => entry.at))).toEqual(nightly.map(entry => [entry.createdAt]))
+      const early = run('early', new Date(2026, 3, 25, 0, 5).getTime())
+      expect(calendarWeek(start, [early], []).days.map(day => day.entries.length)).toEqual([0, 0, 0, 0, 0, 1, 0])
+      expect(dailyRuns([early], new Date(2026, 3, 26, 10).getTime(), 4).map(day => day.total)).toEqual([0, 0, 1, 0])
+      expect(dailyRuns(nightly.slice(3, 5), friday.getTime(), 3).map(day => day.total)).toEqual([0, 1, 1])
+    }
+    finally {
+      if (zone == null)
+        delete process.env.TZ
+      else
+        process.env.TZ = zone
+    }
   })
 
   it('keeps what ran apart from what is planned in the same hour', () => {

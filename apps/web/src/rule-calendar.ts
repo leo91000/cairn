@@ -2,7 +2,7 @@ import type { HookRuleOccurrence } from '../../../packages/contracts/generated/t
 import type { HookRuleRun } from '../../../packages/contracts/generated/typescript/HookRuleRun'
 
 /** What a calendar entry says at a glance: what most deserves a look among the runs it gathers. */
-export type RunState = 'failed' | 'working' | 'stopped' | 'done' | 'next'
+export type RunState = 'failed' | 'working' | 'stopped' | 'skipped' | 'done' | 'next'
 
 export interface CalendarEntry {
   key: string
@@ -37,26 +37,25 @@ const OFTEN = 4
 
 /** Local midnight at the start of the week of a date. */
 export function startOfWeek(date: Date, offset = 0) {
-  const monday = new Date(date)
-  monday.setHours(0, 0, 0, 0)
-  monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7 + offset * 7)
-  return monday
+  return nextDay(date, offset * 7 - (date.getDay() + 6) % 7)
 }
 
-/** The first moment of the next day, which can be 23 or 25 hours away. */
+/** The first moment of the next day. It can be 23 or 25 hours away, and later than midnight where clocks change then. */
 export function nextDay(day: Date, count = 1) {
   const next = new Date(day)
+  next.setHours(12)
   next.setDate(next.getDate() + count)
+  next.setHours(0, 0, 0, 0)
   return next
 }
 
-export function runState(status: HookRuleRun['status']): RunState {
+export function runState({ status, skipped }: Pick<HookRuleRun, 'status' | 'skipped'>): RunState {
   if (status === 'completed')
-    return 'done'
+    return skipped ? 'skipped' : 'done'
   return status === 'failed' || status === 'stopped' ? status : 'working'
 }
 
-const severity: RunState[] = ['failed', 'working', 'next', 'stopped', 'done']
+const severity: RunState[] = ['failed', 'working', 'next', 'stopped', 'done', 'skipped']
 
 function gather(key: string, moments: Array<{ ruleId: string, at: number, state: RunState }>): CalendarEntry {
   const state = severity.find(entry => moments.some(moment => moment.state === entry))!
@@ -78,7 +77,7 @@ function minutes(at: number) {
 /** Seven days of runs, those of a rule within one hour gathered together. */
 export function calendarWeek(monday: Date, runs: HookRuleRun[], upcoming: HookRuleOccurrence[]) {
   const moments = [
-    ...runs.map(run => ({ ruleId: run.ruleId, at: run.createdAt, state: runState(run.status) })),
+    ...runs.map(run => ({ ruleId: run.ruleId, at: run.createdAt, state: runState(run) })),
     ...upcoming.map(run => ({ ruleId: run.ruleId, at: run.at, state: 'next' as const })),
   ].sort((a, b) => a.at - b.at)
 
@@ -135,14 +134,14 @@ export function calendarOffset(at: number, first: number, last: number) {
   return hour < first || hour > last ? undefined : (hour - first) * HOUR_HEIGHT
 }
 
-/** The runs of the last days, today included, one count per local day. */
+/** The runs of the last days, today included, one count per local day. Skipped launches are not runs. */
 export function dailyRuns(runs: HookRuleRun[], now: number, count = 30) {
   const today = new Date(now)
   today.setHours(0, 0, 0, 0)
   return Array.from({ length: count }, (_, index) => {
     const date = nextDay(today, index - count + 1)
     const end = nextDay(date).getTime()
-    const own = runs.filter(run => run.createdAt >= date.getTime() && run.createdAt < end)
+    const own = runs.filter(run => !run.skipped && run.createdAt >= date.getTime() && run.createdAt < end)
     return { date, total: own.length, failed: own.filter(run => run.status === 'failed').length }
   })
 }

@@ -542,6 +542,19 @@ private fun WorkspaceApp(
         savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
     }
 
+    val mainUsable =
+        state.agents.any { it.id == MAIN_AGENT_ID } &&
+            canUseAgent(state.usableAgents, MAIN_AGENT_ID)
+
+    /** The main agent writes rules: these words wait in a new conversation with it. */
+    fun askMain(text: String) {
+        val draft = newDraftKey()
+        vm.chatDrafts[draft] = ChatDraft(text = text)
+        backdrop.request()
+        nav.navigate("new-chat?agent=$MAIN_AGENT_ID&project=&draft=${segment(draft)}")
+        focusComposer()
+    }
+
     fun create() {
         // Without both lists there is nothing to propose yet: the page does it once they load.
         val loaded = state.agents.isNotEmpty() && state.knownProjects != null
@@ -897,6 +910,7 @@ private fun WorkspaceApp(
                                         savedRuleShown = {
                                             entry.savedStateHandle[SAVED_RULE] = ""
                                         },
+                                        ask = ::askMain.takeIf { mainUsable },
                                     ) { id ->
                                         nav.navigate(
                                             "rules/edit/${id.ifBlank { "new" }}?agent=${segment(agent)}&instance=${segment(instance)}"
@@ -924,6 +938,7 @@ private fun WorkspaceApp(
                                     id,
                                     entry.arguments?.getString("agent").orEmpty(),
                                     entry.arguments?.getString("instance").orEmpty(),
+                                    ask = ::askMain.takeIf { mainUsable },
                                     saved = { saved ->
                                         // The editor only opens from the rules: they stay as they
                                         // were, with the saved rule open.

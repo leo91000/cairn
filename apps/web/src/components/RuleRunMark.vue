@@ -7,6 +7,7 @@ import {
   CircleSlash,
   CircleX,
   LoaderCircle,
+  SkipForward,
 } from '../icons'
 import Icon from './Icon.vue'
 
@@ -21,6 +22,7 @@ const marks: Record<Exclude<RunState, 'next'>, { icon: IconName, tone: string, l
   failed: { icon: CircleX, tone: 'text-danger', label: 'failed' },
   working: { icon: LoaderCircle, tone: 'text-accent', label: 'in progress' },
   stopped: { icon: CircleSlash, tone: 'text-muted', label: 'stopped' },
+  skipped: { icon: SkipForward, tone: 'text-muted', label: 'skipped, a conversation was still working' },
   done: { icon: Check, tone: 'text-success', label: 'completed' },
 }
 const label = computed(() => {

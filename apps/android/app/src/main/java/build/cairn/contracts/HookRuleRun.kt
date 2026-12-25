@@ -11,6 +11,7 @@ data class HookRuleRun(
     val finishedAt: Long? = null,
     val id: String,
     val ruleId: String,
+    val skipped: Boolean,
     val status: String,
 ) {
     init {

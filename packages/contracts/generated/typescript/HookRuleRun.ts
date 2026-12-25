@@ -11,4 +11,8 @@ export interface HookRuleRun {
   status: HookRuleTriggeringStatus
   createdAt: number
   finishedAt?: number
+  /**
+   * It launched nothing: a conversation of the rule was still working.
+   */
+  skipped: boolean
 }

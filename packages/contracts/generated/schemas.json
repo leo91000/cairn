@@ -15795,6 +15795,10 @@
           "format": "uuid",
           "type": "string"
         },
+        "skipped": {
+          "description": "It launched nothing: a conversation of the rule was still working.",
+          "type": "boolean"
+        },
         "status": {
           "pattern": "^(running|waiting|retrying|completed|failed|stopped)$",
           "type": "string"
@@ -15804,7 +15808,8 @@
         "id",
         "ruleId",
         "status",
-        "createdAt"
+        "createdAt",
+        "skipped"
       ],
       "type": "object"
     },
@@ -16490,14 +16495,14 @@
       "additionalProperties": false,
       "properties": {
         "latest": {
-          "description": "The newest run of each rule, whatever the period.",
+          "description": "The newest run of each rule that was not skipped, whatever the period.",
           "items": {
             "$ref": "#/definitions/HookRuleRun"
           },
           "type": "array"
         },
         "runs": {
-          "description": "Oldest first. An event that led to no action leaves no run.",
+          "description": "Oldest first. An event that led to no action leaves no run, unless the rule skipped\na launch.",
           "items": {
             "$ref": "#/definitions/HookRuleRun"
           },

@@ -101,11 +101,14 @@ const icons: Record<FlowStep['kind'], IconName> = {
 
 const days = computed(() => dailyRuns(runs.value?.runs ?? [], now.value, DAYS))
 const most = computed(() => Math.max(1, ...days.value.map(day => day.total)))
+// A launch skipped while a conversation still worked is told apart: it did nothing.
+const launched = computed(() => (runs.value?.runs ?? []).filter(run => !run.skipped))
 const summary = computed(() => {
-  const all = runs.value?.runs ?? []
+  const all = launched.value
   const done = all.filter(run => run.status === 'completed' && run.finishedAt != null)
   return {
     total: all.length,
+    skipped: (runs.value?.runs.length ?? 0) - all.length,
     failed: all.filter(run => run.status === 'failed').length,
     average: done.length ? duration(done.reduce((sum, run) => sum + run.finishedAt! - run.createdAt, 0) / done.length) : '',
   }
@@ -113,9 +116,10 @@ const summary = computed(() => {
 const summaryText = computed(() => [
   `${summary.value.total} ${summary.value.total === 1 ? 'run' : 'runs'}`,
   summary.value.failed ? `${summary.value.failed} failed` : '',
+  summary.value.skipped ? `${summary.value.skipped} skipped` : '',
 ].filter(Boolean).join(', '))
-const summaryDetail = computed(() => `${summary.value.failed ? `, ${summary.value.failed} failed` : ''}${summary.value.average ? ` · ${summary.value.average} on average` : ''}`)
-const recent = computed(() => (runs.value?.runs ?? []).slice(-4).reverse())
+const summaryDetail = computed(() => `${summary.value.failed ? `, ${summary.value.failed} failed` : ''}${summary.value.average ? ` · ${summary.value.average} on average` : ''}${summary.value.skipped ? ` · ${summary.value.skipped} skipped` : ''}`)
+const recent = computed(() => launched.value.slice(-4).reverse())
 const nextRunText = computed(() => props.rule.nextRun == null ? '' : new Date(props.rule.nextRun).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))
 
 const more = ref(false)
@@ -254,11 +258,11 @@ watch(error, async (next) => {
             Some may be missing: Cairn keeps the 200 latest runs of a rule.
           </p>
           <p class="mt-1 text-xs text-muted">
-            An event that led to no action leaves no run here.
+            {{ summary.skipped ? 'A launch is skipped while a conversation of the rule still works. ' : '' }}An event that led to no action leaves no run here.
           </p>
           <ul v-if="recent.length" class="mt-3 divide-y divide-line border-y border-line">
             <li v-for="run in recent" :key="run.id" class="flex min-h-10 items-center gap-2.5 text-[13px]">
-              <RuleRunMark :state="runState(run.status)" :size="17" />
+              <RuleRunMark :state="runState(run)" :size="17" />
               <span aria-hidden="true" class="min-w-0 flex-1 truncate font-semibold text-ink">{{ statusTitles[run.status] }}</span>
               <span v-if="run.finishedAt" class="shrink-0 text-muted">{{ duration(run.finishedAt - run.createdAt) }}</span>
               <time :datetime="new Date(run.createdAt).toISOString()" class="w-20 shrink-0 text-right text-muted">{{ relativeTime(run.createdAt, now) }}</time>

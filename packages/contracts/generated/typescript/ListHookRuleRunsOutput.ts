@@ -5,7 +5,8 @@ import type { HookRuleRun } from './HookRuleRun'
 
 export interface ListHookRuleRunsOutput {
 /**
- * Oldest first. An event that led to no action leaves no run.
+ * Oldest first. An event that led to no action leaves no run, unless the rule skipped
+ * a launch.
  */
   runs: Array<HookRuleRun>
   /**
@@ -13,7 +14,7 @@ export interface ListHookRuleRunsOutput {
    */
   upcoming: Array<HookRuleOccurrence>
   /**
-   * The newest run of each rule, whatever the period.
+   * The newest run of each rule that was not skipped, whatever the period.
    */
   latest: Array<HookRuleRun>
   /**

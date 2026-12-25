@@ -1472,7 +1472,7 @@ pub(crate) fn list(
 
 pub(crate) struct RunHistory {
     pub(crate) runs: Vec<cairn_contracts::HookRuleRun>,
-    /// The newest one kept, whatever the period.
+    /// The newest one kept that was not skipped, whatever the period.
     pub(crate) latest: Option<cairn_contracts::HookRuleRun>,
     /// Whether runs of the period may already have been forgotten.
     pub(crate) truncated: bool,
@@ -1480,7 +1480,10 @@ pub(crate) struct RunHistory {
 
 /// The triggerings of a rule kept for a period.
 pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<RunHistory> {
-    const COLUMNS: &str = "id,rule_id,status,created_at,finished_at";
+    // Finished without any effect but a launch skipped while a conversation still worked.
+    const SKIPPED: &str = "CASE WHEN status='completed' AND json_valid(cursor) \
+         THEN json_extract(cursor,'$.overlap') IS NOT NULL \
+         AND actions=coalesce(json_extract(cursor,'$.skipped'),0) ELSE 0 END";
 
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<cairn_contracts::HookRuleRun> {
         Ok(cairn_contracts::HookRuleRun {
@@ -1489,9 +1492,11 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
             status: columns::tag(row, 2)?,
             created_at: row.get(3)?,
             finished_at: row.get(4)?,
+            skipped: row.get(5)?,
         })
     }
 
+    let columns = format!("id,rule_id,status,created_at,finished_at,{SKIPPED}");
     let collect = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<_>> {
         let mut found = Vec::new();
         let mut statement = db.0.prepare_cached(sql)?;
@@ -1509,15 +1514,15 @@ pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<Ru
     };
     let runs = collect(
         &format!(
-            "SELECT {COLUMNS} FROM hook_rule_triggerings \
+            "SELECT {columns} FROM hook_rule_triggerings \
              WHERE rule_id=?1 AND created_at>=?2 AND created_at<?3"
         ),
         &[&rule.id, &from, &to],
     )?;
     let latest = collect(
         &format!(
-            "SELECT {COLUMNS} FROM hook_rule_triggerings \
-             WHERE rule_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1"
+            "SELECT {columns} FROM hook_rule_triggerings \
+             WHERE rule_id=?1 AND NOT {SKIPPED} ORDER BY created_at DESC,id DESC LIMIT 1"
         ),
         &[&rule.id],
     )?
