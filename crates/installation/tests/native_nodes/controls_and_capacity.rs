@@ -1727,10 +1727,19 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
     assert!(placement::reserve(&f.service, &run, &id()).await.is_err());
     assert_eq!(send(6).await.status(), StatusCode::OK);
     let mut attempts = Vec::new();
-    for _ in 0..6 {
+    for index in 0..6 {
         let mut run = f.run();
         run["resources"] = json!({"cpu": 1, "memoryMiB": 512, "diskMiB": 2048});
         common::add_run(&f.service.store, &run).await;
+        if index == 5 {
+            // Background work leaves the last slot to people.
+            assert!(placement::is_no_capacity(
+                &placement::reserve(&f.service, &run, &id())
+                    .await
+                    .unwrap_err()
+            ));
+            f.answer_person(&run).await;
+        }
         let attempt = id();
         placement::reserve(&f.service, &run, &attempt)
             .await
@@ -1740,6 +1749,7 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
     let mut overflow = f.run();
     overflow["resources"] = json!({"cpu": 1, "memoryMiB": 512, "diskMiB": 2048});
     common::add_run(&f.service.store, &overflow).await;
+    f.answer_person(&overflow).await;
     assert!(
         placement::reserve(&f.service, &overflow, &id())
             .await
