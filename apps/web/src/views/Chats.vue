@@ -28,7 +28,6 @@ import { compactChat } from '../../../../packages/contracts/generated/compactCha
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
-import { forkChat } from '../../../../packages/contracts/generated/forkChat'
 import { resolveChatDelivery } from '../../../../packages/contracts/generated/resolveChatDelivery'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
@@ -88,6 +87,7 @@ import ComposerAttachments from '../components/ComposerAttachments.vue'
 import ComposerTarget from '../components/ComposerTarget.vue'
 import ConnectionSheet from '../components/ConnectionSheet.vue'
 import ConversationDeletion from '../components/ConversationDeletion.vue'
+import ConversationFork from '../components/ConversationFork.vue'
 import ConversationPanel from '../components/ConversationPanel.vue'
 import ConversationRename from '../components/ConversationRename.vue'
 import ConversationSharing from '../components/ConversationSharing.vue'
@@ -112,6 +112,7 @@ import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
+import { useConversationSide } from '../conversation-side'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
@@ -153,7 +154,6 @@ import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { focusAndReveal } from '../navigation-focus'
-import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
 import {
@@ -298,11 +298,8 @@ const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
 const showLive = ref(false)
 const sharing = ref(false)
-const forking = ref(false)
-const forkRequest = ref('')
-const forkPoint = ref<number | null>(null)
-const forkError = ref('')
-const forkBusy = ref(false)
+// The message a fork was asked from; null forks the whole conversation.
+const forking = ref<{ from: number | null }>()
 const forkSources = computed(() => {
   const chat = detail.value
   if (!chat || inactive.value || !canUseAgent(state.usableAgents, chat.agentId))
@@ -322,50 +319,6 @@ const forkSources = computed(() => {
   return sources
 })
 
-const forkPoints = computed(() => timeline.value.flatMap(({ id, source, content }) => {
-  if (!forkSources.value?.has(id))
-    return []
-  if (content.kind === 'userMessage') {
-    const preview = questionAnswerText(content.text, content.questionId).slice(0, 100)
-    return [{ source, label: `You · ${preview || 'Attachment'}` }]
-  }
-
-  if (content.kind === 'agentMessage')
-    return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
-  return []
-}).reverse())
-
-function openFork(source: number | null) {
-  forkError.value = ''
-  forkPoint.value = source
-  forkRequest.value = crypto.randomUUID()
-  forking.value = true
-}
-
-watch(forkPoint, () => {
-  forkRequest.value = crypto.randomUUID()
-})
-
-async function createFork() {
-  const chatId = detail.value?.id
-  if (!chatId || forkBusy.value)
-    return
-  forkBusy.value = true
-  forkError.value = ''
-  try {
-    const fork = await forkChat(api, { chatId, eventId: forkPoint.value, requestId: forkRequest.value })
-    analytics.track('conversation_forked')
-    if (detail.value?.id === chatId) {
-      forking.value = false
-      await router.push(chatPath(fork))
-    }
-  }
-  catch (e) {
-    forkError.value = (e as Error).message
-  }
-  finally { forkBusy.value = false }
-}
-
 const renaming = ref(false)
 const renameOpener = ref<HTMLElement>()
 const titleControl = ref<InstanceType<typeof ConversationTitle>>()
@@ -373,7 +326,17 @@ const detailsButton = ref<HTMLButtonElement>()
 const activity = ref<InstanceType<typeof ActivityFeed>>()
 const sideQuestions = ref<InstanceType<typeof ChatSideQuestions>>()
 const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
-const sideOpen = computed(() => !!sideQuestions.value?.open)
+const {
+  panelOpen,
+  openedSubagent,
+  sideOpen,
+  fileBeside,
+  ...side
+} = useConversationSide({
+  questionsOpen: () => !!sideQuestions.value?.open,
+  closeQuestions: () => sideQuestions.value?.close(),
+  closeFiles: () => activity.value?.closeFiles(),
+})
 
 // How many side questions each reply has, for its badge in the conversation.
 const sideQuestionCounts = computed(() => {
@@ -401,10 +364,8 @@ const files = computed(() => latestArtifacts(deliverables.value).sort((a, b) => 
 
 // A subagent's full activity opens beside the conversation on wide screens, in a drawer otherwise.
 // The overview and subagent activity share the same space beside the transcript.
-const openedSubagent = ref<string | null>(null)
 let subagentOpener: HTMLElement | null = null
 const overview = ref<InstanceType<typeof ConversationPanel>>()
-const panelOpen = ref(false)
 const panelQuery = window.matchMedia('(width > 1200px) and (height >= 520px)')
 const panelFits = ref(panelQuery.matches)
 const onPanelResize = () => panelFits.value = panelQuery.matches
@@ -417,58 +378,21 @@ const fileFits = ref(fileQuery.matches)
 const onFileResize = () => fileFits.value = fileQuery.matches
 fileQuery.addEventListener('change', onFileResize)
 onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
-const fileBeside = ref(false)
 // A window that becomes too narrow shows the file alone, not under the sheet of what it covered.
 watch(docked, (fits) => {
-  if (fits || (!fileBeside.value && !activity.value?.filesOpen))
-    return
-
-  panelOpen.value = false
-  openedSubagent.value = null
-  if (sideOpen.value)
-    sideQuestions.value?.close()
+  if (!fits && (fileBeside.value || activity.value?.filesOpen))
+    side.clear()
 }, { flush: 'sync' })
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
   panelTrigger = trigger
-  // A file covers what the side showed: the button brings that back in its place.
-  const covered = fileBeside.value
-  if (covered)
-    activity.value?.closeFiles()
-
-  if (sideOpen.value) {
-    if (!covered)
-      sideQuestions.value?.close()
-    return
-  }
-
-  if (covered && openedSubagent.value)
-    return
-
-  panelOpen.value = covered || !panelOpen.value
-  openedSubagent.value = null
-  if (panelOpen.value) {
+  if (side.toggle())
     analytics.track('conversation_panel_opened')
-  }
 }
-
-function uncoverSide() {
-  if (fileBeside.value)
-    activity.value?.closeFiles()
-}
-
-watch(sideOpen, (open) => {
-  if (open) {
-    if (fileBeside.value)
-      activity.value?.closeFiles()
-    panelOpen.value = false
-    openedSubagent.value = null
-  }
-}, { flush: 'sync' })
 
 async function backToPanel() {
-  panelOpen.value = true
+  side.openPanel()
   await nextTick()
   // The phone dialog opens on its own next tick, after the overview mounts.
   if (!docked.value)
@@ -477,14 +401,14 @@ async function backToPanel() {
 }
 
 function closePanel() {
-  panelOpen.value = false
+  side.closePanel()
   panelTrigger?.focus({ preventScroll: true })
 }
 
 function resetConversationTools() {
   titleControl.value?.dismiss()
   history.value = false
-  panelOpen.value = false
+  side.closePanel()
   panelTrigger = null
 }
 
@@ -536,12 +460,8 @@ async function openSubagent(id: string, opener?: HTMLElement) {
     return
   }
 
-  if (sideOpen.value)
-    sideQuestions.value?.close()
-  if (fileBeside.value)
-    activity.value?.closeFiles()
+  side.openSubagent(id)
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  openedSubagent.value = id
   if (panelOpen.value && docked.value) {
     await nextTick()
     const target = subagentActivity.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"], button:not([role="tab"])')
@@ -550,7 +470,7 @@ async function openSubagent(id: string, opener?: HTMLElement) {
 }
 
 async function closeSubagent() {
-  openedSubagent.value = null
+  side.closeSubagent()
   await nextTick()
   if (subagentOpener?.isConnected && subagentOpener.getClientRects().length)
     subagentOpener.focus()
@@ -1517,7 +1437,7 @@ const conversationActions = computed(() => {
       tile: 'Fork',
       icon: GitFork,
       dialog: true,
-      run: () => openFork(null),
+      run: () => forking.value = { from: null },
     })
   }
 
@@ -1927,11 +1847,11 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   if (!id && (submitting.value || (!previousId && draftKey)))
     replaceComposition()
 
-  openedSubagent.value = null
+  side.closeSubagent()
   resetConversationTools()
   showLive.value = false
   sharing.value = false
-  forking.value = false
+  forking.value = undefined
   renaming.value = false
   deletingConversation.value = undefined
   compacting.value = false
@@ -2018,30 +1938,15 @@ function key(event: KeyboardEvent) {
     :chat-id="detail.id"
     @close="sharing = false"
   />
-  <Modal v-if="forking && detail" title="Fork conversation" @close="!forkBusy && (forking = false)">
-    <form class="grid min-w-0 gap-4 p-6 phone:p-5" @submit.prevent="createFork">
-      <p>Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here.</p>
-      <label class="min-w-0">Copy through
-        <select v-model="forkPoint" class="w-full min-w-0" :disabled="forkBusy">
-          <option :value="null">Latest message</option>
-          <option v-for="point in forkPoints" :key="point.source" :value="point.source">
-            {{ point.label }}
-          </option>
-        </select>
-      </label>
-      <p v-if="forkError" role="alert" class="text-sm text-danger">
-        {{ forkError }}
-      </p>
-      <div class="flex justify-end gap-3">
-        <UiButton :disabled="forkBusy" @click="forking = false">
-          Cancel
-        </UiButton>
-        <UiButton type="submit" variant="primary" :disabled="forkBusy">
-          Fork
-        </UiButton>
-      </div>
-    </form>
-  </Modal>
+  <ConversationFork
+    v-if="forking && detail"
+    :key="detail.id"
+    :chat-id="detail.id"
+    :timeline="timeline"
+    :sources="forkSources"
+    :from="forking.from"
+    @close="forking = undefined"
+  />
   <ConversationRename
     v-if="renaming && detail"
     :chat="detail"
@@ -2163,7 +2068,7 @@ function key(event: KeyboardEvent) {
         :provider="detail.provider"
         :docked="docked"
         :covered="fileBeside"
-        @show="uncoverSide"
+        @show="side.uncover"
         @back="backToPanel"
         @close="closePanel"
         @reveal="revealSideReply"
@@ -2191,7 +2096,7 @@ function key(event: KeyboardEvent) {
           :team="subagentTeam"
           :selected="openedSubagent!"
           :active="runActive"
-          @select="openedSubagent = $event"
+          @select="side.openSubagent"
           @close="closeSubagent"
         />
       </aside>
@@ -2391,7 +2296,7 @@ function key(event: KeyboardEvent) {
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
             @toggle-panel="togglePanel"
             @file-beside="fileBeside = $event"
-            @fork="openFork"
+            @fork="forking = { from: $event }"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
             @resume-quota="resumeQuota"
@@ -2837,7 +2742,7 @@ function key(event: KeyboardEvent) {
       :team="subagentTeam"
       :selected="openedSubagent!"
       :active="runActive"
-      @select="openedSubagent = $event"
+      @select="side.openSubagent"
       @close="closeSubagent"
     />
   </Modal>

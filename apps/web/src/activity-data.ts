@@ -130,20 +130,6 @@ export function contentParts(source: string): ContentPart[] {
   return parts.length ? parts : [{ kind: 'text', text: source }]
 }
 
-/** Describe saved results without putting serialized data in the collapsed card. */
-export function outputSummary(source: string) {
-  const parts = contentParts(source)
-  const results = parts.filter(part => part.kind === 'data')
-  const incomplete = parts.some(part => part.kind === 'incomplete')
-  if (results.length === 1)
-    return { title: dataTitle(results[0].value), subtitle: `${dataSummary(results[0].value)}${incomplete ? ' · Additional output incomplete' : ''}` }
-  if (results.length > 1)
-    return { title: 'Saved results', subtitle: `${results.length} results${incomplete ? ' · Additional output incomplete' : ''}` }
-  if (incomplete)
-    return { title: 'Incomplete result', subtitle: 'The saved JSON ends before the result is complete' }
-  return { title: 'Recorded output', subtitle: source.split('\n').find(line => line.trim())?.slice(0, 180) || 'No output recorded' }
-}
-
 export function fieldLabel(key: string) {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ').replace(/^./, char => char.toUpperCase())
 }

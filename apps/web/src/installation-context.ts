@@ -28,7 +28,7 @@ export interface InstallationControls {
 export const installationKey: InjectionKey<InstallationControls> = Symbol('current installation')
 
 export function routeLabel(route: 'direct' | 'relay') {
-  return route === 'direct' ? 'Direct' : 'Relais'
+  return route === 'direct' ? 'Direct' : 'Relay'
 }
 
 // Green when online in direct, amber through the relay (or while an update is required), grey offline.

@@ -12,12 +12,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import {
-  catalogHook,
-  describeTrigger,
-  relativeTime,
-  statusTitles,
-} from '../hook-rules'
+import { catalogHook, describeTrigger, statusTitles } from '../hook-rules'
 import {
   Bookmark,
   CalendarClock,
@@ -31,15 +26,11 @@ import {
 } from '../icons'
 import { focusAndReveal, restoreUnclaimedFocus } from '../navigation-focus'
 import { scheduleSentence } from '../rule-agenda'
-import {
-  dailyRuns,
-  duration,
-  nextDay,
-  runState,
-} from '../rule-calendar'
+import { dailyRuns, nextDay, runState } from '../rule-calendar'
 import { flowSteps } from '../rule-flow'
 import { useRuleRuns } from '../rule-runs'
 import { scheduleTimeFormatter } from '../schedule-time'
+import { duration, relativeTime } from '../time'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'

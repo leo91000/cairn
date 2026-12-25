@@ -16,6 +16,20 @@ pub const SOCKET: &str = "cairn-mcp.sock";
 /// attempt, so connections are bounded in number rather than in duration.
 pub(crate) const CONNECTIONS: usize = 32;
 
+/// Point every MCP URL in a plan value at another origin.
+pub(crate) fn replace_origin(value: &mut serde_json::Value, origin: &str) {
+    match value {
+        serde_json::Value::String(text) => *text = text.replace(ORIGIN, origin),
+        serde_json::Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| replace_origin(value, origin)),
+        serde_json::Value::Object(values) => values
+            .values_mut()
+            .for_each(|value| replace_origin(value, origin)),
+        _ => {}
+    }
+}
+
 /// Guest side: relays loopback connections to the host for the VM's lifetime.
 pub(super) async fn serve_guest(stop: CancellationToken) {
     use tokio_vsock::{VsockAddr, VsockStream};

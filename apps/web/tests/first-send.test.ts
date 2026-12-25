@@ -3,7 +3,6 @@ import {
   flight,
   FLIGHT_MS,
   flightOf,
-  launchFirstMessage,
   launchMessage,
   RISE_MS,
   riseOf,
@@ -12,7 +11,7 @@ import { DURATION, EASE_SETTLE } from '../src/motion'
 
 describe('the first message rise', () => {
   it('belongs to the launched message and continues across a remount until it ends', () => {
-    launchFirstMessage('one', 600, 1000)
+    launchMessage('one', 600, { first: true }, 1000)
     expect(riseOf('other', 1010)).toBeNull()
     expect(riseOf('one', 1050)).toEqual({ top: 600, elapsed: 0 })
     expect(riseOf('one', 1150)).toEqual({ top: 600, elapsed: 100 })
@@ -20,7 +19,7 @@ describe('the first message rise', () => {
   })
 
   it('expires when the conversation opens too late to show it', () => {
-    launchFirstMessage('late', 600, 1000)
+    launchMessage('late', 600, { first: true }, 1000)
     expect(riseOf('late', 7000)).toBeNull()
   })
 

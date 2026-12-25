@@ -197,7 +197,7 @@ fn production_cookies_require_https_and_scope_only_the_shared_session() {
     assert!(InstallationHosts::new("http://127.0.0.1:4311", true).is_err());
     assert!(InstallationHosts::new("http://localhost:4311", true).is_err());
     let hosts = InstallationHosts::new("https://cairn.example", true).unwrap();
-    let shell = hosts.shell("<div id=\"app\" data-beacon></div>");
+    let shell = hosts.shell("<div id=\"app\" data-beacon></div>", None);
     assert!(shell.contains("data-beacon-origin=\"https://cairn.example\""));
     assert!(shell.contains("data-beacon-subdomains=\"true\""));
 }

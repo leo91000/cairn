@@ -7,6 +7,7 @@ import type {
 } from '../../../packages/contracts/chats'
 import type { ChatWaitResume } from '../../../packages/contracts/generated/typescript/ChatWaitResume'
 import type { ActivityWait } from './activity'
+import { timeLeft } from './time'
 
 /** What a conversation waits for: a timer, a plugin's condition, another Cairn run, or several of them. */
 export type WaitKind = 'timer' | 'condition' | 'run' | 'task' | 'group'
@@ -42,28 +43,6 @@ export function wakeTime(at: number, now = Date.now()) {
         hour: '2-digit',
         minute: '2-digit',
       })
-}
-
-/** Time left before a deadline, rounded up so it never reads zero early. */
-export function timeLeft(ms: number) {
-  const seconds = Math.ceil(ms / 1000)
-  if (seconds <= 0)
-    return 'any moment'
-  if (seconds < 60)
-    return `${seconds} s`
-  const minutes = Math.ceil(seconds / 60)
-  if (minutes < 60)
-    return `${minutes} min`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24)
-    return minutes % 60 ? `${hours} h ${String(minutes % 60).padStart(2, '0')}` : `${hours} h`
-  return `${Math.round(hours / 24)} d`
-}
-
-/** How long a finished wait lasted. */
-export function waited(ms: number) {
-  const minutes = Math.round(ms / 60000)
-  return minutes < 1 ? 'under a minute' : timeLeft(minutes * 60000)
 }
 
 /** One condition of a group, as its card lists it. */

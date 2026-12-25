@@ -57,8 +57,6 @@ import {
   beaconAccountRequest,
   beaconInstallationRequest,
   buildInstallationOptions,
-  formatInstallationCommand,
-  INSTALLATION_INSTRUCTIONS as installationInstructions,
   installationStatus,
   signedOutSession,
 } from './beacon-session'
@@ -67,11 +65,12 @@ import AccountMenu from './components/AccountMenu.vue'
 import AccountMethods from './components/AccountMethods.vue'
 import AccountSecurity from './components/AccountSecurity.vue'
 import AuthStage from './components/AuthStage.vue'
+import EmailSignIn from './components/EmailSignIn.vue'
 import Icon from './components/Icon.vue'
+import InstallationClaimCode from './components/InstallationClaimCode.vue'
 import InstallationSharing from './components/InstallationSharing.vue'
 import Modal from './components/Modal.vue'
 import NotificationSettings from './components/NotificationSettings.vue'
-import OtpCodeInput from './components/OtpCodeInput.vue'
 import PendingInvitations from './components/PendingInvitations.vue'
 import SocialBrandIcon from './components/SocialBrandIcon.vue'
 import UiAlert from './components/UiAlert.vue'
@@ -82,10 +81,9 @@ import { restoreInstallationDrafts, transferInstallationDrafts, transferParamete
 import { resetFilView } from './fil-view'
 import {
   KeyRound,
-  Mail,
-  Pencil,
   Settings,
 } from './icons'
+import { useInstallationAvailability } from './installation-availability'
 import { installationKey } from './installation-context'
 import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
@@ -123,38 +121,6 @@ const showPerformance = ref(false)
 const ready = ref(false)
 const navigationPending = ref(false)
 const email = ref('')
-const code = ref('')
-const challenge = ref('')
-const resendCooldown = ref(0)
-let resendTimer: ReturnType<typeof setTimeout> | undefined
-let resendAvailableAt = 0
-
-function stopResendTimer() {
-  clearTimeout(resendTimer)
-  resendTimer = undefined
-  resendAvailableAt = 0
-  resendCooldown.value = 0
-}
-
-function tickResendCooldown() {
-  const remaining = resendAvailableAt - Date.now()
-  if (remaining <= 0) {
-    stopResendTimer()
-    return
-  }
-
-  resendCooldown.value = Math.ceil(remaining / 1000)
-  resendTimer = setTimeout(tickResendCooldown, Math.min(remaining, 1000))
-}
-
-function startResendCooldown() {
-  stopResendTimer()
-  resendAvailableAt = Date.now() + 30_000
-  tickResendCooldown()
-}
-
-onScopeDispose(stopResendTimer)
-
 const hasAlternativeSignIn = computed(() => options.value.passkeys || options.value.google || options.value.github)
 const hasBothOAuthProviders = computed(() => options.value.google && options.value.github)
 const busy = ref(false)
@@ -162,8 +128,7 @@ const methodBusy = ref(false)
 const error = ref('')
 const claimCode = ref('')
 const claimPending = ref(false)
-const installationCommandField = ref<HTMLTextAreaElement>()
-const installationCommand = computed(() => formatInstallationCommand(claimCode.value))
+const claimCodePanel = ref<InstanceType<typeof InstallationClaimCode>>()
 const showSharing = ref(false)
 const showInvitations = ref(false)
 const confirmLeave = ref(false)
@@ -172,7 +137,6 @@ const editingName = ref(false)
 const installationName = ref('')
 const subdomain = ref(installationHost)
 const subdomainError = ref('')
-const addressChanged = ref(false)
 const domainSuffix = new URL(beaconOrigin).host
 const deviceCode = ref('')
 const deviceReview = ref<DeviceReview | null>(null)
@@ -201,9 +165,7 @@ const accountWorkspaceReturn = accountUrlParams.get('workspace_return')
 
 watch(deviceCode, () => deviceReview.value = null)
 
-let availabilityFailures = 0
 watch(session, (value) => {
-  availabilityFailures = 0
   const previousAccount = state.accountId
   const previousInstallation = state.installationId
   state.accountId = value?.account?.id || ''
@@ -386,52 +348,6 @@ async function loadSession() {
   }
 }
 
-async function submit() {
-  if (busy.value || (challenge.value && !/^\d{8}$/.test(code.value)))
-    return
-
-  busy.value = true
-  error.value = ''
-  try {
-    if (challenge.value) {
-      session.value = await accountRequest('verify', { challenge: challenge.value, code: code.value })
-      code.value = ''
-      challenge.value = ''
-      stopResendTimer()
-    }
-    else {
-      analytics.track('sign_in_started', { method: 'email' })
-      const value = await accountRequest('email-code', { email: email.value })
-      challenge.value = value.challenge
-      startResendCooldown()
-    }
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to reach Cairn. Please try again.'
-  }
-  finally {
-    busy.value = false
-  }
-}
-
-async function resendCode() {
-  if (busy.value || resendCooldown.value > 0 || !email.value)
-    return
-  busy.value = true
-  error.value = ''
-  try {
-    const value = await accountRequest('email-code', { email: email.value })
-    challenge.value = value.challenge
-    startResendCooldown()
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to reach Cairn. Please try again.'
-  }
-  finally {
-    busy.value = false
-  }
-}
-
 async function signOut() {
   if (state.signingOut)
     return
@@ -454,8 +370,6 @@ async function signOut() {
     confirmForget.value = false
     state.installationId = ''
     email.value = ''
-    code.value = ''
-    challenge.value = ''
     if (leavingInstallation)
       window.location.assign(`${beaconOrigin}/`)
   }
@@ -505,8 +419,6 @@ async function passkey() {
       credential: credential.toJSON(),
     })
     session.value = result
-    challenge.value = ''
-    code.value = ''
   }
   catch (cause) {
     error.value = cause instanceof DOMException
@@ -628,7 +540,7 @@ async function addInstallation(event: MouseEvent) {
   if (keyboard) {
     // Keep focus on the command while it is populated and the picker is disabled.
     await nextTick()
-    focusAfterAsyncAction(document, opener, installationCommandField.value)
+    focusAfterAsyncAction(document, opener, claimCodePanel.value?.commandField)
   }
 
   busy.value = true
@@ -801,104 +713,7 @@ async function renameInstallation() {
   }
 }
 
-let availabilityTimer: ReturnType<typeof setTimeout> | undefined
-let availabilityRequest: AbortController | undefined
-let availabilityStopped = false
-
-async function refreshAvailability() {
-  clearTimeout(availabilityTimer)
-  if (availabilityStopped || !session.value?.authenticated || document.hidden || state.redirecting || state.signingOut)
-    return
-  availabilityRequest?.abort()
-  const controller = new AbortController()
-  availabilityRequest = controller
-  const current = session.value
-  let timedOut = false
-  const deadline = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, 10_000)
-  try {
-    const response = await fetch('/api/installations', { credentials: 'same-origin', signal: controller.signal })
-    if (controller.signal.aborted)
-      return
-    if (response.status === 401 && session.value === current && !availabilityStopped) {
-      availabilityStopped = true
-      endUnauthenticatedBeaconSession()
-      redirect(window.location.href)
-      return
-    }
-
-    if (installationHost && response.status === 410 && session.value === current) {
-      addressChanged.value = true
-      return
-    }
-
-    if (!response.ok)
-      throw new Error('Installation status unavailable')
-    const statuses = await response.json() as AccountSession['installations']
-    if (controller.signal.aborted || session.value !== current || availabilityStopped)
-      return
-    addressChanged.value = false
-    for (const item of current.installations) {
-      const status = statuses.find(status => status.id === item.id)
-      if (status?.slug && status.slug !== item.slug) {
-        // Account pages stay on Beacon and still have the old slug in their route.
-        if (item.id === state.installationId)
-          addressChanged.value = true
-        else
-          item.slug = status.slug
-      }
-
-      item.online = status?.online ?? false
-      item.updateRequired = status?.updateRequired ?? false
-    }
-
-    const currentInstallation = current.installations.find(item => item.id === state.installationId)
-    state.installationOnline = currentInstallation?.online
-    state.installationUpdateRequired = currentInstallation?.updateRequired ?? false
-
-    availabilityFailures = 0
-  }
-  catch {
-    if (availabilityRequest !== controller || (controller.signal.aborted && !timedOut) || session.value !== current)
-      return
-    // A single lost Beacon poll says nothing about a working direct channel.
-    availabilityFailures++
-    if (availabilityFailures >= 2) {
-      for (const item of current.installations)
-        item.online = false
-      state.installationOnline = false
-    }
-  }
-  finally {
-    clearTimeout(deadline)
-    if (availabilityRequest === controller) {
-      availabilityRequest = undefined
-      if (!availabilityStopped && (!controller.signal.aborted || timedOut) && !state.signingOut && session.value?.authenticated)
-        availabilityTimer = setTimeout(refreshAvailability, Math.min(15000, 3000 * 2 ** Math.min(availabilityFailures, 3)))
-    }
-  }
-}
-
-watch(() => [session.value?.authenticated, state.signingOut, state.redirecting], () => {
-  if (state.signingOut || state.redirecting || !session.value?.authenticated)
-    availabilityRequest?.abort()
-  void refreshAvailability()
-}, { flush: 'sync' })
-
-function visibleAvailability() {
-  if (!document.hidden)
-    void refreshAvailability()
-}
-
-document.addEventListener('visibilitychange', visibleAvailability)
-onScopeDispose(() => {
-  availabilityStopped = true
-  availabilityRequest?.abort()
-  clearTimeout(availabilityTimer)
-  document.removeEventListener('visibilitychange', visibleAvailability)
-})
+const { addressChanged } = useInstallationAvailability(session)
 
 function selectInstallation(id: string) {
   const selected = session.value?.installations.find(item => item.id === id)
@@ -940,13 +755,6 @@ provide(installationKey, {
   },
   signOut,
 })
-
-function changeEmail() {
-  challenge.value = ''
-  code.value = ''
-  error.value = ''
-  stopResendTimer()
-}
 
 onMounted(async () => {
   // The public privacy policy never needs or reveals the account session.
@@ -1028,7 +836,7 @@ onMounted(async () => {
         @action="addInstallation"
       />
       <span v-else class="min-w-0 truncate font-semibold" :title="installation.name">{{ installation.name }}</span>
-      <span class="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted" :title="`${installationStatus(installation)} · ${state.transportRoute === 'direct' ? 'Direct' : 'Relais'}`">
+      <span class="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted" :title="`${installationStatus(installation)} · ${state.transportRoute === 'direct' ? 'Direct' : 'Relay'}`">
         <span
           role="status"
           aria-label="Installation availability"
@@ -1041,7 +849,7 @@ onMounted(async () => {
           aria-label="Connection route"
           :data-transport-route="state.transportRoute"
           class="text-xs text-muted"
-        >{{ state.transportRoute === 'direct' ? 'Direct' : 'Relais' }}</span>
+        >{{ state.transportRoute === 'direct' ? 'Direct' : 'Relay' }}</span>
       </span>
       <UiButton
         class="size-11 p-0"
@@ -1059,38 +867,19 @@ onMounted(async () => {
         @sign-out="signOut"
       />
     </header>
-    <div v-if="claimCode || claimPending" class="grid gap-3 border-b border-line px-4 py-3">
-      <label>Installation command<textarea
-        ref="installationCommandField"
-        :value="claimCode ? installationCommand : ''"
-        placeholder="Generating installation command…"
-        readonly
-        autocomplete="off"
-        rows="4"
-        spellcheck="false"
-        class="w-full font-mono text-xs"
-      /></label>
-      <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-      <p v-if="claimCode" class="text-sm text-muted">
-        {{ installationInstructions }}
-      </p>
-      <UiButton
-        v-if="claimCode"
-        size="small"
-        :disabled="busy"
-        @click="loadSession"
-      >
+    <InstallationClaimCode
+      v-if="claimCode || claimPending"
+      ref="claimCodePanel"
+      :code="claimCode"
+      class="border-b border-line px-4 py-3"
+    >
+      <UiButton size="small" :disabled="busy" @click="loadSession">
         Refresh installations
       </UiButton>
-      <UiButton
-        v-if="claimCode"
-        size="small"
-        :disabled="busy"
-        @click="claimCode = ''"
-      >
+      <UiButton size="small" :disabled="busy" @click="claimCode = ''">
         Close
       </UiButton>
-    </div>
+    </InstallationClaimCode>
     <UiAlert v-if="addressChanged" class="mx-4 my-2">
       This installation moved. Copy any unsent drafts before opening its new address.
       <UiButton size="small" @click="openCurrentAddress">
@@ -1101,7 +890,7 @@ onMounted(async () => {
       {{ error }}
     </UiAlert>
     <UiAlert v-if="installation.updateRequired || state.protocolError" class="mx-4 my-2">
-      {{ state.protocolError || 'Mise à jour nécessaire. This installation must finish updating before it can be used here.' }}
+      {{ state.protocolError || 'Update required. This installation must finish updating before it can be used here.' }}
     </UiAlert>
     <p v-if="navigationPending" role="status" class="px-6 py-4 text-muted">
       Opening installation…
@@ -1387,7 +1176,7 @@ onMounted(async () => {
       @oauth="oauth"
       @session-updated="session = $event"
       @signed-out="accountSessionEnded"
-      @close="showMethods = false; changeEmail()"
+      @close="showMethods = false; error = ''"
     />
     <template v-else-if="session?.authenticated">
       <h1 class="font-heading text-2xl mb-3">
@@ -1464,22 +1253,12 @@ onMounted(async () => {
             {{ claimStatus }}
           </p>
         </form>
-        <div v-if="claimCode || claimPending" class="grid gap-3 mb-6 rounded-xl border border-line bg-inset p-4">
-          <label>Installation command<textarea
-            ref="installationCommandField"
-            :value="claimCode ? installationCommand : ''"
-            placeholder="Generating installation command…"
-            readonly
-            autocomplete="off"
-            rows="4"
-            spellcheck="false"
-            class="w-full font-mono text-xs"
-          /></label>
-          <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-          <p v-if="claimCode" class="text-xs text-muted">
-            {{ installationInstructions }}
-          </p>
-        </div>
+        <InstallationClaimCode
+          v-if="claimCode || claimPending"
+          ref="claimCodePanel"
+          :code="claimCode"
+          class="mb-6 rounded-xl border border-line bg-inset p-4"
+        />
       </div>
       <UiAlert v-if="error">
         {{ error }}
@@ -1502,14 +1281,14 @@ onMounted(async () => {
         </UiButton>
       </div>
     </template>
-    <template v-else-if="!challenge">
-      <h1 class="font-heading text-[23px] font-bold tracking-tight mb-1.5">
-        Sign in to Cairn
-      </h1>
-      <p class="text-sm text-muted mb-6">
-        Create your Cairn account or sign in to reach your installations and agents.
-      </p>
-
+    <EmailSignIn
+      v-else
+      v-model:email="email"
+      v-model:busy="busy"
+      v-model:error="error"
+      :request="accountRequest"
+      @signed-in="session = $event"
+    >
       <div v-if="hasAlternativeSignIn" class="grid gap-2.5 mb-5">
         <UiButton
           v-if="options.passkeys"
@@ -1549,96 +1328,7 @@ onMounted(async () => {
       <div v-if="hasAlternativeSignIn" class="auth-divider mb-5" aria-hidden="true">
         or by email
       </div>
-
-      <form class="grid gap-4" @submit.prevent="submit">
-        <label>
-          Email address
-          <input
-            v-model="email"
-            type="email"
-            autocomplete="email"
-            placeholder="you@example.com"
-            required
-            maxlength="254"
-            :disabled="busy"
-          >
-        </label>
-        <UiAlert v-if="error" class="my-0!">
-          {{ error }}
-        </UiAlert>
-        <UiButton
-          type="submit"
-          variant="primary"
-          class="h-11 w-full rounded-[11px]"
-          :disabled="busy"
-        >
-          {{ busy ? 'Please wait…' : 'Send code' }}
-        </UiButton>
-      </form>
-    </template>
-    <template v-else>
-      <span class="mb-4 grid size-10.5 place-items-center rounded-xl bg-soft text-accent" aria-hidden="true">
-        <Icon :name="Mail" :size="18" />
-      </span>
-      <h1 class="font-heading text-[23px] font-bold tracking-tight mb-1.5">
-        Check your email
-      </h1>
-      <p class="text-sm text-muted mb-3">
-        Enter the 8-digit code sent to:
-      </p>
-      <button
-        type="button"
-        class="mb-5 inline-flex max-w-full items-center gap-2 rounded-full border border-line bg-inset px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
-        :aria-label="`Change email address (${email})`"
-        :disabled="busy"
-        @click="changeEmail"
-      >
-        <span class="truncate">{{ email }}</span>
-        <Icon :name="Pencil" :size="12" class="shrink-0 text-muted" />
-      </button>
-
-      <form class="grid gap-4" @submit.prevent="submit">
-        <OtpCodeInput
-          v-model="code"
-          label="Email code"
-          :length="8"
-          :disabled="busy"
-        />
-        <p class="-mt-2 text-xs text-subtle">
-          Codes are valid for up to 10 minutes after sending. Cairn sends a new code after the previous one expires.
-        </p>
-        <UiAlert v-if="error" class="my-0!">
-          {{ error }}
-        </UiAlert>
-        <UiButton
-          type="submit"
-          variant="primary"
-          class="h-11 w-full rounded-[11px]"
-          :disabled="busy || !/^\d{8}$/.test(code)"
-        >
-          {{ busy ? 'Please wait…' : 'Sign in' }}
-        </UiButton>
-      </form>
-
-      <div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-        <button
-          type="button"
-          class="font-medium transition-colors enabled:text-ink enabled:hover:text-accent disabled:opacity-60"
-          :disabled="busy || resendCooldown > 0"
-          @click="resendCode"
-        >
-          {{ resendCooldown > 0 ? `Try again in ${resendCooldown}s` : 'Request a code' }}
-        </button>
-        <button
-          type="button"
-          class="font-semibold text-accent hover:underline"
-          :disabled="busy"
-          @click="changeEmail"
-        >
-          Use another email
-        </button>
-      </div>
-    </template>
+    </EmailSignIn>
 
     <template v-if="ready && !session?.authenticated" #footer>
       <div class="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1">

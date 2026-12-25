@@ -3,6 +3,7 @@ import type { NodeConfiguration } from '../../../../packages/contracts/generated
 import type { StaleDiskCleanup } from '../../../../packages/contracts/generated/typescript/StaleDiskCleanup'
 import type {
   ExecutionNode,
+  NativeCaller,
   NodeEnrollment,
   NodeRuntimeSettings,
   RunnerObservation,
@@ -20,9 +21,12 @@ import { createNodeEnrollment } from '../../../../packages/contracts/generated/c
 import { deleteStaleDisks } from '../../../../packages/contracts/generated/deleteStaleDisks'
 import { getNodeRuntimeSettings } from '../../../../packages/contracts/generated/getNodeRuntimeSettings'
 import { getStaleDiskCleanup } from '../../../../packages/contracts/generated/getStaleDiskCleanup'
+import { listNativeCallers } from '../../../../packages/contracts/generated/listNativeCallers'
+import { listNodes } from '../../../../packages/contracts/generated/listNodes'
 import { releaseNodeReservation } from '../../../../packages/contracts/generated/releaseNodeReservation'
 import { revokeNode } from '../../../../packages/contracts/generated/revokeNode'
 import { saveNodeRuntimeSettings } from '../../../../packages/contracts/generated/saveNodeRuntimeSettings'
+import { updateNode } from '../../../../packages/contracts/generated/updateNode'
 import {
   diskCapacity,
   fleetClock,
@@ -59,7 +63,7 @@ import { shareSpaceRead } from '../space-status'
 
 const nodes = ref<ExecutionNode[]>([])
 const share = shareSpaceRead('nodes')
-const nativeCallers = ref<Array<{ id: string, email: string }>>([])
+const nativeCallers = ref<NativeCaller[]>([])
 const enrollmentBackend = ref<'firecracker' | 'native'>('firecracker')
 
 // Stops before deleting while a conversation disk is mounted and keeps the unit until the rest is gone, so it can be rerun.
@@ -163,7 +167,7 @@ let failed = 0
 async function load() {
   const request = ++started
   try {
-    const listed = await api<ExecutionNode[]>('/nodes')
+    const listed = await listNodes(api, {})
     if (request < applied)
       return
     applied = request
@@ -188,7 +192,7 @@ async function load() {
 
   if (nodes.value.some(node => node.capabilities.backend === 'native')) {
     try {
-      nativeCallers.value = await api('/nodes/native-callers')
+      nativeCallers.value = await listNativeCallers(api, {})
       callersError.value = ''
     }
     catch (e) {
@@ -349,7 +353,7 @@ function save() {
       browserGpuDisabled: node.capabilities.backend === 'native' ? node.browserGpuDisabled : null,
       confirmNativeAdministration: node.capabilities.backend === 'native' && node.nativeModeRequest?.mode === 'administrator',
     }
-    await api(`/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify(configuration) })
+    await updateNode(api, { nodeId: node.id, node: configuration })
     editing.value = null
     notify('Node saved')
     if (grantAfterConfigure === node.id) {

@@ -8,8 +8,9 @@ recorded in Cairn's lockfile before this patch. Upstream revision:
 Compared with the archive, this directory patches only
 `src/peer_connection/mod.rs`, `src/peer_connection/driver.rs` and
 `src/data_channel/mod.rs`, adds this file,
-replaces the local `.gitignore`, and omits packaging metadata (`.cargo*`) and the
-archive's `Cargo.lock`. The upstream MIT/Apache licenses are preserved. Every
+replaces the local `.gitignore`, and omits packaging metadata (`.cargo*`), the
+archive's `Cargo.lock`, `examples/` and `tests/`. `Cargo.toml` drops the matching
+targets and the dev-dependencies that the library's unit tests do not use. The upstream MIT/Apache licenses are preserved. Every
 other file is byte-identical to the archive. Cairn's root lockfile pins the
 production dependency graph.
 
@@ -59,7 +60,7 @@ establishes the real RTC cores by exchanging byte buffers and virtual deadlines;
 it opens no sockets and uses no wall-clock sleeps.
 
 Seed the ignored standalone lockfile from the root and retain the pinned local
-protocol patches; pin the upstream-only signal development dependency separately:
+protocol patches:
 
 ```sh
 cp Cargo.lock vendor/webrtc/Cargo.lock
@@ -67,10 +68,6 @@ cargo metadata --manifest-path vendor/webrtc/Cargo.toml --format-version 1 \
   --config 'patch.crates-io.rtc.path="vendor/rtc"' \
   --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
   --config 'patch.crates-io.rtc-dtls.path="vendor/rtc-dtls"' >/dev/null
-cargo update --manifest-path vendor/webrtc/Cargo.toml -p rtc-signal --precise 0.21.0 \
-  --config 'patch.crates-io.rtc.path="vendor/rtc"' \
-  --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
-  --config 'patch.crates-io.rtc-dtls.path="vendor/rtc-dtls"'
 pnpm test:backend --manifest-path vendor/webrtc/Cargo.toml -p webrtc --lib \
   --config 'patch.crates-io.rtc.path="vendor/rtc"' \
   --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
@@ -78,5 +75,5 @@ pnpm test:backend --manifest-path vendor/webrtc/Cargo.toml -p webrtc --lib \
 ```
 
 Verify provenance by extracting the pinned `.crate` and comparing its tree with
-this directory; only the files listed above may differ. Remove this patch when an
+this directory; only the differences listed above may appear. Remove this patch when an
 approved pinned upstream release contains the fix, retaining the regressions.

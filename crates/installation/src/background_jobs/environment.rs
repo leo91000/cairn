@@ -216,7 +216,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
     let policy = immutable_policy(&initial);
     let deadline = jobs.deadline_boot_ms();
     let allow_sudo = initial["backend"] == "firecracker"
-        || (initial["backend"] == "native" && initial["nativeMode"]["mode"] == "administrator");
+        || (initial["backend"] == "native" && crate::native::administrator(&initial));
     jobs.allow_sudo = allow_sudo;
     let poisoned = jobs.poisoned();
     let executable = jobs.executable().to_owned();

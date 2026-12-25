@@ -56,6 +56,7 @@ function pageSetup(preview: Record<string, unknown> = {}) {
     '../analytics': { analytics: { track() {} } },
     '../discard-navigation': discardNavigation,
     '../navigation-focus': navigationFocus,
+    '../shortcuts': { useSaveShortcut() {} },
     '../sticky-save-bar': stickySaveBar,
     // The owner's member list is not part of these save paths.
     '../agent-people': {

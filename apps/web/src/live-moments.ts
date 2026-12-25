@@ -18,9 +18,6 @@ import { DURATION, EASE_SETTLE } from './motion'
  */
 export const OPENING_GRACE = 700
 
-/** Mirrors `--ease-spring` in `signal.css`, which the Web Animations API cannot read. */
-export const EASE_SPRING = 'cubic-bezier(0.34, 1.4, 0.64, 1)'
-
 const liveMomentsKey: InjectionKey<() => boolean> = Symbol('live moments')
 const restoringMotionKey: InjectionKey<ComputedRef<boolean>> = Symbol('restoring motion')
 

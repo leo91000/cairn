@@ -373,7 +373,7 @@ so a failed/panicking job releases its authorization and peer registry entry.
 The beacon document starts every request and live subscription on the existing
 HTTPS relay. Native `RTCPeerConnection` establishes one reliable ordered `cairn.v4`
 channel in the background, using the beacon grant, signal routes and STUN URLs.
-A discreet **Direct / Relais** indicator describes the current default route;
+A discreet **Direct / Relay** indicator describes the current default route;
 individual successful API responses and accepted live batches emit a
 `cairn-transport-observation` event containing only route, method, path and cursor.
 The bench observes these application events, never infers a route from ICE state.

@@ -13,10 +13,9 @@ import {
   expect,
   it,
 } from 'vitest'
-import { artifactName, recordBuild, verifyBuild } from '../android/android-build.mjs'
+import { recordBuild, verifyBuild } from '../android/android-build.mjs'
 import { smokeProbe } from '../android/android-release-smoke.mjs'
 import { androidVersion } from '../android/android-release.mjs'
-import { AndroidValidationPendingError, resolveAndroidRelease, trustedAndroidRun } from '../android/resolve-android-release.mjs'
 
 const config = {
   repository: 'leo91000/cairn',
@@ -24,16 +23,6 @@ const config = {
   tag: 'v0.31.0',
   runId: 123,
   beaconOrigin: 'https://cairn.example',
-}
-const run = {
-  id: config.runId,
-  event: 'push',
-  head_branch: 'main',
-  head_sha: config.commit,
-  head_repository: { full_name: config.repository },
-  path: '.github/workflows/android.yaml',
-  status: 'completed',
-  conclusion: 'success',
 }
 const directories = []
 
@@ -63,7 +52,7 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })))
 })
 
-describe('validated Android build reuse', () => {
+describe('validated Android build', () => {
   it('requires smoke evidence for the exact unsigned APK and rejects legacy or missing validation', async () => {
     const directory = await temporaryBuild()
     const evidencePath = path.join(directory, 'validation.json')
@@ -92,7 +81,7 @@ describe('validated Android build reuse', () => {
       await expect(verifyBuild(directory, { ...config, beaconOrigin })).rejects.toThrow()
   })
 
-  it('refuses cached APKs with different public Firebase configuration', async () => {
+  it('refuses APKs with different public Firebase configuration', async () => {
     const directory = await temporaryBuild()
     const firebaseConfiguration = {
       APP_ID: '1:123:android:abc',
@@ -122,104 +111,5 @@ describe('validated Android build reuse', () => {
       await writeFile(path.join(directory, 'validation.json'), JSON.stringify({ ...evidence, ...change }))
       await expect(verifyBuild(directory, config)).rejects.toThrow('evidence')
     }
-  })
-
-  it('accepts validation only from the Android push workflow on main at the exact commit', () => {
-    expect(trustedAndroidRun(run, config)).toBe(true)
-    expect(trustedAndroidRun({ ...run, event: 'schedule' }, config)).toBe(true)
-    expect(trustedAndroidRun({ ...run, event: 'schedule', head_sha: 'b'.repeat(40) }, config)).toBe(false)
-    for (const change of [{ event: 'pull_request' }, { event: 'workflow_dispatch' }, { head_branch: 'other' }, { head_sha: 'b'.repeat(40) }, { path: '.github/workflows/ci.yaml' }, { head_repository: { full_name: 'other/repo' } }])
-      expect(trustedAndroidRun({ ...run, ...change }, config)).toBe(false)
-  })
-
-  it('waits for nightly qualification and verifies the APK before reuse', async () => {
-    let polls = 0
-    expect(await resolveAndroidRelease(config, {
-      gh: async (args) => {
-        if (args[0] === 'api') {
-          const query = new URLSearchParams(args[1].split('?')[1])
-          expect(query.has('event')).toBe(false)
-          return JSON.stringify({ workflow_runs: [{ ...run, event: 'schedule', status: polls ? 'completed' : 'in_progress' }] })
-        }
-
-        await fixture(args.at(-1))
-        return ''
-      },
-      sleep: async () => { polls++ },
-    })).toEqual({ runId: run.id })
-    expect(polls).toBe(1)
-  })
-
-  it('waits for concurrent main validation and verifies its artifact before skipping any checks', async () => {
-    let queries = 0
-    let sleeps = 0
-    const result = await resolveAndroidRelease(config, {
-      gh: async (args) => {
-        if (args[0] === 'api')
-          return JSON.stringify({ workflow_runs: [{ ...run, status: ++queries === 1 ? 'in_progress' : 'completed' }] })
-        expect(args.slice(0, -1)).toEqual(['run', 'download', '123', '--repo', config.repository, '--name', artifactName, '--dir'])
-        await fixture(args.at(-1))
-        return ''
-      },
-      sleep: async () => { sleeps++ },
-    })
-    expect(result).toEqual({ runId: 123 })
-    expect(sleeps).toBe(1)
-  })
-
-  it('allows an atomic main and tag push to become discoverable', async () => {
-    let queries = 0
-    expect(await resolveAndroidRelease(config, {
-      gh: async (args) => {
-        if (args[0] === 'api')
-          return JSON.stringify({ workflow_runs: ++queries === 1 ? [] : [run] })
-        await fixture(args.at(-1))
-        return ''
-      },
-      sleep: async () => {},
-    })).toEqual({ runId: 123 })
-  })
-
-  it.each(['failure', 'cancelled', 'timed_out'])('does not reuse a %s main run', async (conclusion) => {
-    expect(await resolveAndroidRelease(config, {
-      gh: async () => JSON.stringify({ workflow_runs: [{ ...run, conclusion }] }),
-    })).toBeNull()
-  })
-
-  it('falls back to full validation when there is no trusted main run', async () => {
-    for (const runs of [[], [{ ...run, head_branch: 'other' }]]) {
-      expect(await resolveAndroidRelease(config, {
-        gh: async () => JSON.stringify({ workflow_runs: runs }),
-        sleep: async () => {},
-      })).toBeNull()
-    }
-  })
-
-  it('cannot reuse expired artifacts or an APK built for a different version', async () => {
-    await expect(resolveAndroidRelease(config, {
-      gh: async (args) => {
-        if (args[0] === 'api')
-          return JSON.stringify({ workflow_runs: [run] })
-        throw new Error('artifact expired')
-      },
-    })).rejects.toThrow('artifact expired')
-    await expect(resolveAndroidRelease(config, {
-      gh: async (args) => {
-        if (args[0] === 'api')
-          return JSON.stringify({ workflow_runs: [run] })
-        await fixture(args.at(-1), { ...config, tag: 'v0.30.0' })
-        return ''
-      },
-    })).rejects.toThrow('does not match')
-  })
-
-  it('does not launch duplicate validation when main is still pending at the deadline', async () => {
-    let time = 0
-    await expect(resolveAndroidRelease(config, {
-      gh: async () => JSON.stringify({ workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] }),
-      now: () => time,
-      sleep: async () => { time += 10000 },
-      timeoutMs: 10000,
-    })).rejects.toBeInstanceOf(AndroidValidationPendingError)
   })
 })

@@ -7,7 +7,6 @@ import {
   liveWakeup,
   observedTarget,
   recordedTitle,
-  timeLeft,
   waitCountdown,
   waitLeft,
   waitMembers,
@@ -20,6 +19,7 @@ import {
   wakeTime,
 } from '../src/chat-wait'
 import { filOf } from '../src/signal'
+import { timeLeft } from '../src/time'
 import { fixtureEntries } from './timeline-fixture'
 
 const sha = '0b2ddce3a1b2c3d4e5f60718293a4b5c6d7e8f90'

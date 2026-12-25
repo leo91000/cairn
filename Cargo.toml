@@ -5,6 +5,7 @@ members = [
   "crates/installation",
   "crates/beacon",
   "crates/node-gateway",
+  "crates/node-transport",
   "crates/protocol",
   "crates/plugin-api",
   "crates/plugin-host",
@@ -33,6 +34,7 @@ cairn-node-gateway = { path = "crates/node-gateway" }
 cairn-plugin-api = { path = "crates/plugin-api" }
 cairn-plugin-host = { path = "crates/plugin-host" }
 cairn-plugin-runtime = { path = "crates/plugin-runtime" }
+cairn-node-transport = { path = "crates/node-transport" }
 cairn-protocol = { path = "crates/protocol" }
 cairn-rules-eval = { path = "crates/rules-eval" }
 async-trait = "0.1.92"

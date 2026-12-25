@@ -735,6 +735,9 @@ pub async fn connect_with_direct(
     }
 }
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 #[derive(Default)]
 struct NotificationSchedule {
     recently_sent: HashMap<String, tokio::time::Instant>,
@@ -743,18 +746,13 @@ struct NotificationSchedule {
     poll: bool,
 }
 
-async fn connected(
-    identity: &Identity,
+/// A WebSocket request to Beacon, authenticated as this installation.
+fn socket_request(
     beacon: &url::Url,
-    router: Router,
-    service: &crate::service::Service,
-    direct: crate::direct::DirectConnections,
-    nodes: &nodes::NodePeers,
-) -> Result<()> {
-    service.synchronize_task_authors().await?;
-    let mut url = beacon
-        .join(&format!("api/relay/{}/connect", identity.installation_id))
-        .map_err(Error::internal)?;
+    path: &str,
+    token: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut url = beacon.join(path).map_err(Error::internal)?;
     let scheme = if beacon.scheme() == "https" {
         "wss"
     } else {
@@ -768,9 +766,37 @@ async fn connected(
         .map_err(Error::internal)?;
     request.headers_mut().insert(
         "authorization",
-        HeaderValue::from_str(&format!("Bearer {}", identity.token))
+        HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::bad("Invalid installation identity."))?,
     );
+
+    Ok(request)
+}
+
+async fn send_frame(socket: &mut Socket, frame: Frame) -> Result<()> {
+    let message = serde_json::to_string(&frame)?;
+    // Keep only the encoded copy of a large body while Beacon is slow.
+    drop(frame);
+    socket
+        .send(Message::Text(message.into()))
+        .await
+        .map_err(Error::internal)
+}
+
+async fn connected(
+    identity: &Identity,
+    beacon: &url::Url,
+    router: Router,
+    service: &crate::service::Service,
+    direct: crate::direct::DirectConnections,
+    nodes: &nodes::NodePeers,
+) -> Result<()> {
+    service.synchronize_task_authors().await?;
+    let request = socket_request(
+        beacon,
+        &format!("api/relay/{}/connect", identity.installation_id),
+        &identity.token,
+    )?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
@@ -788,15 +814,10 @@ async fn connected(
         }
     })?;
 
-    socket
-        .send(Message::Text(
-            serde_json::to_string(&Frame::Hello {
-                version: PROTOCOL_VERSION,
-            })?
-            .into(),
-        ))
-        .await
-        .map_err(Error::internal)?;
+    let hello = Frame::Hello {
+        version: PROTOCOL_VERSION,
+    };
+    send_frame(&mut socket, hello).await?;
 
     let welcome = tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
@@ -878,12 +899,7 @@ async fn connected(
 
                 for event in events {
                     let id = event.id.clone();
-                    socket
-                        .send(Message::Text(
-                            serde_json::to_string(&Frame::Notification(event))?.into(),
-                        ))
-                        .await
-                        .map_err(Error::internal)?;
+                    send_frame(&mut socket, Frame::Notification(event)).await?;
                     notification_schedule.cursor = id.clone();
                     notification_schedule.in_flight.insert(id.clone());
                     notification_schedule
@@ -921,26 +937,14 @@ async fn connected(
                     Err(error) => request_failure(request_id, error.status, &error.message),
                 };
 
-                let frame = serde_json::to_string(&Frame::Response(response))?;
-                socket
-                    .send(Message::Text(frame.into()))
-                    .await
-                    .map_err(Error::internal)?;
+                send_frame(&mut socket, Frame::Response(response)).await?;
             }
             Some(frame) = frames.recv() => {
-                let message = serde_json::to_string(&frame)?;
-                socket
-                    .send(Message::Text(message.into()))
-                    .await
-                    .map_err(Error::internal)?;
+                send_frame(&mut socket, frame).await?;
             }
             Some(_) = node_channels.join_next(), if !node_channels.is_empty() => {}
             Some(frame) = direct_frames.recv() => {
-                let message = serde_json::to_string(&frame)?;
-                socket
-                    .send(Message::Text(message.into()))
-                    .await
-                    .map_err(Error::internal)?;
+                send_frame(&mut socket, frame).await?;
             }
             message = tokio::time::timeout(Duration::from_secs(45), socket.next()) => {
                 let message = message.map_err(|_| Error::unavailable("Relay heartbeat lost."))?;
@@ -955,21 +959,13 @@ async fn connected(
                             Frame::DirectAuthorize { id, authorization } => {
                                 let accepted = direct.authorize(authorization, false);
                                 let acknowledgement = Frame::DirectAuthorized { id, accepted };
-                                let message = serde_json::to_string(&acknowledgement)?;
-                                socket
-                                    .send(Message::Text(message.into()))
-                                    .await
-                                    .map_err(Error::internal)?;
+                                send_frame(&mut socket, acknowledgement).await?;
                                 continue;
                             }
                             Frame::DirectRenew { id, authorization } => {
                                 let accepted = direct.authorize(authorization, true);
                                 let acknowledgement = Frame::DirectAuthorized { id, accepted };
-                                let message = serde_json::to_string(&acknowledgement)?;
-                                socket
-                                    .send(Message::Text(message.into()))
-                                    .await
-                                    .map_err(Error::internal)?;
+                                send_frame(&mut socket, acknowledgement).await?;
                                 continue;
                             }
                             Frame::DirectRevoke { scope } => {
@@ -980,11 +976,7 @@ async fn connected(
                                 let accepted = direct.receive_signal(id, signal);
                                 if let Some(id) = request_id {
                                     let acknowledgement = Frame::DirectSignalAck { id, accepted };
-                                    let message = serde_json::to_string(&acknowledgement)?;
-                                    socket
-                                        .send(Message::Text(message.into()))
-                                        .await
-                                        .map_err(Error::internal)?;
+                                    send_frame(&mut socket, acknowledgement).await?;
                                 }
                                 continue;
                             }
@@ -1081,11 +1073,7 @@ async fn connected(
                             Err(_) => {
                                 let response =
                                     request_failure(request.id, 503, "Installation busy.");
-                                let frame = serde_json::to_string(&Frame::Response(response))?;
-                                socket
-                                    .send(Message::Text(frame.into()))
-                                    .await
-                                    .map_err(Error::internal)?;
+                                send_frame(&mut socket, Frame::Response(response)).await?;
                                 continue;
                             }
                         };

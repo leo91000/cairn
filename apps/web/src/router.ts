@@ -115,18 +115,10 @@ export function workspaceRouter(base = '/') {
       { path: '/rules', component: loadRules },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },
-      {
-        path: '/agents',
-        component: () => import('./views/Resources.vue'),
-        props: { kind: 'agents' },
-      },
+      { path: '/agents', component: () => import('./views/Agents.vue') },
       { path: '/agents/:id', component: () => import('./views/AgentPage.vue') },
       { path: '/agents/:id/configuration/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
-      {
-        path: '/projects',
-        component: () => import('./views/Resources.vue'),
-        props: { kind: 'projects' },
-      },
+      { path: '/projects', component: () => import('./views/Projects.vue') },
       { path: '/skills', component: () => import('./views/Skills.vue') },
       {
         path: '/connections',

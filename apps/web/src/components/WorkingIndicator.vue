@@ -7,7 +7,7 @@ import {
   watch,
 } from 'vue'
 import { Terminal, Zap } from '../icons'
-import { liveElapsed } from '../signal'
+import { liveElapsed } from '../time'
 import Icon from './Icon.vue'
 
 // « Souffle »: a breathing halo, a light sweeping across the current step, its command and the

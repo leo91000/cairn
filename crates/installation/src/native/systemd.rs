@@ -771,7 +771,7 @@ pub(super) const BWRAP: &[u8] = b"#!/bin/sh\nexec /usr/bin/setpriv --inh-caps=-a
 // the socket directory its own filesystem so bwrap needs no host alias.
 // A retained Codex environment can enter Plan even after an unrestricted turn.
 fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
-    if plan["nativeMode"]["mode"] != "administrator" || plan["chat"]["provider"] != "codex" {
+    if !super::administrator(plan) || plan["chat"]["provider"] != "codex" {
         return None;
     }
 
@@ -839,7 +839,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
                     .as_str())
         ),
     ];
-    let administrator = launch.plan["nativeMode"]["mode"] == "administrator";
+    let administrator = super::administrator(launch.plan);
     let mut property = |value: String| args.push(format!("--property={value}"));
     for value in UNIT_PROPERTIES {
         let restriction = value.starts_with("Protect")

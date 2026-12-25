@@ -197,6 +197,9 @@ tasks.withType<Test>().configureEach {
     val diagramCorpus = rootProject.file("../../tests/fixtures/diagrams.json")
     inputs.file(diagramCorpus)
     systemProperty("cairn.diagramCorpus", diagramCorpus.absolutePath)
+    val mcpInputCorpus = rootProject.file("../../tests/fixtures/mcp-input.json")
+    inputs.file(mcpInputCorpus)
+    systemProperty("cairn.mcpInputCorpus", mcpInputCorpus.absolutePath)
     // Robolectric's Android 16 shared-memory emulation uses JDK file descriptors.
     jvmArgs(
         "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",

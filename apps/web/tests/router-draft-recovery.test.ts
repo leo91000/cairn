@@ -17,7 +17,7 @@ vi.mock('vue-router', async (importOriginal) => {
 
 vi.mock('../src/views/Chats.vue', () => ({ default: { render: () => null } }))
 vi.mock('../src/views/Settings.vue', () => ({ default: { render: () => null } }))
-vi.mock('../src/views/Resources.vue', () => ({ default: { render: () => null } }))
+vi.mock('../src/views/Agents.vue', () => ({ default: { render: () => null } }))
 
 function storage(full = false) {
   const entries = new Map<string, string>()

@@ -13,7 +13,6 @@ import {
   listStatus,
   notify,
   refreshAgentList,
-  relative,
   state,
 } from '../api'
 import AgentAvatar from '../components/AgentAvatar.vue'
@@ -54,6 +53,7 @@ import {
   needsAttention,
 } from '../mcp-tools'
 import { keepFocusOn, useSteadyFocus } from '../navigation-focus'
+import { relativeTime } from '../time'
 
 type Filter = 'all' | 'attention' | 'connected' | 'off'
 
@@ -168,7 +168,7 @@ function reason(item: McpView) {
   if (health === 'credentials')
     return credentialsReason(item)
 
-  const when = item.checkedAt ? ` · ${relative(item.checkedAt)}` : ''
+  const when = item.checkedAt ? ` · ${relativeTime(item.checkedAt)}` : ''
   return `${item.error || 'The connection failed.'}${when}`
 }
 

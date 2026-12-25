@@ -154,8 +154,7 @@ and is absent from the production image.
 [Agent diagnostics](docs/AGENT-PERFORMANCE.md)
 
 [PR validation](docs/agents/pr-validation.md) runs locally. Version tags start
-container and Android qualification. Publication requires passing checks or
-compatible historical evidence for the release.
+container and Android qualification. Publication requires passing checks.
 See the [production release runbook](docs/PRODUCTION-CAIRN.md).
 
 ## Chats

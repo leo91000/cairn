@@ -236,7 +236,6 @@ fn save_disk_deletion(
             "id": key,
             "nodeId": node,
             "before": before,
-            "wholeRetirement": true,
             "background": background,
         }),
     )?;

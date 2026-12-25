@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use cairn_beacon::{InstallationHosts, OAuthProviders, PostHog, Relay, TrustedProxies};
+use cairn_beacon::{BeaconConfig, InstallationHosts, PostHog};
 use common::{Mailbox, TestRequest};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -110,20 +110,14 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
     let address = listener.local_addr().unwrap();
     let origin = format!("http://localhost:{}", address.port());
     let hosts = InstallationHosts::new(&origin, false).unwrap();
-    let shell = hosts.shell_with_posthog(r#"<div id="app"></div>"#, posthog.public_key());
+    let shell = hosts.shell(r#"<div id="app"></div>"#, posthog.public_key());
     assert!(shell.contains(r#"data-posthog-key="phc_test_beacon_key""#));
 
     let mail = Arc::new(Mailbox::default());
-    let (app, push_pool) = cairn_beacon::router_and_push_pool_with_posthog(
-        pool.clone(),
-        mail.clone(),
-        hosts,
-        OAuthProviders::default(),
-        Relay::default(),
-        TrustedProxies::default(),
-        None,
-        posthog.clone(),
-    )
+    let (app, push_pool) = cairn_beacon::router(BeaconConfig {
+        posthog: posthog.clone(),
+        ..BeaconConfig::new(pool.clone(), mail.clone(), hosts)
+    })
     .await
     .unwrap();
     let server = tokio::spawn(async move {
@@ -322,16 +316,11 @@ async fn posthog_events_config_opt_out_and_first_party_proxy() {
     let disabled_addr = disabled_listener.local_addr().unwrap();
     let disabled_origin = format!("http://localhost:{}", disabled_addr.port());
     let disabled_hosts = InstallationHosts::new(&disabled_origin, false).unwrap();
-    let (disabled_app, disabled_push_pool) = cairn_beacon::router_and_push_pool_with_posthog(
+    let (disabled_app, disabled_push_pool) = cairn_beacon::router(BeaconConfig::new(
         pool.clone(),
         mail.clone(),
         disabled_hosts,
-        OAuthProviders::default(),
-        Relay::default(),
-        TrustedProxies::default(),
-        None,
-        PostHog::disabled(),
-    )
+    ))
     .await
     .unwrap();
     let disabled_server = tokio::spawn(async move {

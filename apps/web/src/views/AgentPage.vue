@@ -20,7 +20,6 @@ import {
   computed,
   inject,
   nextTick,
-  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -35,6 +34,7 @@ import { getAgent } from '../../../../packages/contracts/generated/getAgent'
 import { getAgentBrowserProfile } from '../../../../packages/contracts/generated/getAgentBrowserProfile'
 import { getAgentPluginGrants } from '../../../../packages/contracts/generated/getAgentPluginGrants'
 import { listAgents } from '../../../../packages/contracts/generated/listAgents'
+import { listNodes } from '../../../../packages/contracts/generated/listNodes'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { previewAgent } from '../../../../packages/contracts/generated/previewAgent'
 import { replaceAgent } from '../../../../packages/contracts/generated/replaceAgent'
@@ -136,7 +136,7 @@ import {
 import { pluginRequest } from '../plugin-operations'
 import { cachedPluginResourcePath, resolvePluginResourcePath } from '../plugin-resource-paths'
 import { useResourceSave } from '../resourceSave'
-import { modifier } from '../shortcuts'
+import { modifier, useSaveShortcut } from '../shortcuts'
 import { identityColor } from '../signal'
 import { useStickySaveBar } from '../sticky-save-bar'
 import { workspaceFilKey } from '../workspace-actions'
@@ -526,7 +526,7 @@ async function retryCatalog() {
 // Like plugins, nodes that cannot be loaded leave the rest of the page usable.
 async function loadNodes() {
   try {
-    const nodeList = await api<ExecutionNode[]>('/nodes')
+    const nodeList = await listNodes(api, {})
     nodesError.value = ''
     return nodeList
   }
@@ -940,20 +940,6 @@ async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) 
   return createAgent(api, input)
 }
 
-async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<T> {
-  const payload = JSON.parse(options.body as string)
-  if (options.method === 'POST') {
-    const creation = payload as CreateAgentInput
-    remember(creation.settings)
-    return (replaying ? await retryAgentCreation(creation, createBody, remember) : await createAgent(api, creation)) as T
-  }
-
-  const update = payload as ReplaceAgentInput
-  if (update.settings.provider !== agent.value?.provider)
-    await requireCodingAgentConnection(update.settings.provider)
-  return await replaceAgent(api, update) as T
-}
-
 async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? draft.value) {
   // What is typed while the save is on its way stays in the draft, as a change not saved yet.
   let submitted: AgentDraft = JSON.parse(JSON.stringify(reviewed))
@@ -977,16 +963,28 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
       const replaying = creation.pendingCreation.value
       if (!agent.value && !replaying)
         await requireCodingAgentConnection(submitted.provider)
-      const createBody = (creationId: string) => {
-        const profile = body(reapprove, nativeNodes, submitted)
-        return { creationId, settings: profile.settings, review: profile.review }
+      const latestCreation = (creationId: string): CreateAgentInput => {
+        const { settings, review } = body(reapprove, nativeNodes, submitted)
+        return { creationId, settings, review }
       }
 
       let original = submitted
-      result = await creation.save<Agent>('/agents', {
-        body: () => body(reapprove, nativeNodes, submitted),
-        request: (_path, options) => agentRequest(options, replaying, createBody, (settings) => { original = settings }),
-        createBody,
+      const remember = (settings: AgentDraft) => {
+        original = settings
+      }
+
+      result = await creation.save<Agent, CreateAgentInput>({
+        creation: latestCreation,
+        create: (input) => {
+          remember(input.settings)
+          return replaying ? retryAgentCreation(input, latestCreation, remember) : createAgent(api, input)
+        },
+        update: async () => {
+          const input = body(reapprove, nativeNodes, submitted)
+          if (input.settings.provider !== agent.value?.provider)
+            await requireCodingAgentConnection(input.settings.provider)
+          return replaceAgent(api, input)
+        },
         // A replayed creation updates the agent it created, at that agent's revision.
         onCreated: (created) => {
           agent.value = created
@@ -1217,26 +1215,11 @@ watch(creating, (value) => {
     creatingFrom.focus({ preventScroll: true })
 }, { flush: 'post' })
 
-function saveShortcut(event: KeyboardEvent) {
-  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's')
-    return
-  if (document.querySelector('dialog:modal') || (!dirty.value && !isNew.value))
-    return
+useSaveShortcut(() => dirty.value || isNew.value, requestSave)
 
-  event.preventDefault()
-  void requestSave()
-}
-
-guardEditorNavigation(() => leaving.value || !dirty.value ? true : confirmLeave(), 'id')
-
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value && !leaving.value)
-    event.preventDefault()
-}
+guardEditorNavigation(() => dirty.value && !leaving.value, confirmLeave, 'id')
 
 onMounted(async () => {
-  window.addEventListener('beforeunload', beforeUnload)
-  window.addEventListener('keydown', saveShortcut)
   if (isNew.value && !section.value && route.query.tab !== 'access')
     await router.replace({ query: { section: 'identity' } })
   await load()
@@ -1244,10 +1227,6 @@ onMounted(async () => {
   // A link straight to a section written further down a tab shows it.
   if (section.value && section.value !== 'identity')
     page.value?.querySelector(`#agent-section-${section.value}`)?.scrollIntoView({ block: 'start' })
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', beforeUnload)
-  window.removeEventListener('keydown', saveShortcut)
 })
 
 const barButton = 'press min-h-9 shrink-0 rounded-xl px-3.5 text-[13px] font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-canvas disabled:opacity-50 phone:min-h-11'

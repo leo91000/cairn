@@ -1,18 +1,12 @@
 <script setup lang="ts">
 import type { Fil } from '../signal'
-import {
-  computed,
-  onBeforeUnmount,
-  onMounted,
-  ref,
-} from 'vue'
+import { computed, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { state } from '../api'
 import { agentStatuses, agentStatusTones } from '../fil-home'
 import { Plus, Search } from '../icons'
-import { focusAndReveal } from '../navigation-focus'
-import { typingTarget } from '../shortcuts'
+import { useListSearch } from '../list-search'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
@@ -24,48 +18,18 @@ const statuses = computed(() => agentStatuses(props.fil))
 const selected = computed(() => route.path.startsWith('/agents/') ? route.params.id : undefined)
 
 const query = ref('')
-const search = ref<HTMLInputElement>()
-const list = ref<HTMLElement>()
+const {
+  search,
+  list,
+  move,
+  clear,
+} = useListSearch(query)
 const agents = computed(() => {
   const words = query.value.trim().toLowerCase()
   return state.agents
     .filter(agent => !words || `${agent.name} ${agent.description ?? ''}`.toLowerCase().includes(words))
     .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID))
 })
-
-function searchKey(event: KeyboardEvent) {
-  if (event.key !== '/' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey
-    || typingTarget(event.target) || document.querySelector('dialog:modal, [popover]:popover-open')) {
-    return
-  }
-
-  if (focusAndReveal(search.value))
-    event.preventDefault()
-}
-
-// The arrows walk the names from the field, as in the Fil and in search.
-function move(event: KeyboardEvent, step: number) {
-  // The same keys choose a word being composed.
-  if (event.isComposing)
-    return
-
-  const links = [...list.value?.querySelectorAll<HTMLElement>('a') ?? []]
-  const at = links.indexOf(document.activeElement as HTMLElement)
-  if (at < 0 && step < 0)
-    return
-  event.preventDefault()
-  focusAndReveal(at + step < 0 ? search.value : links[Math.min(at + step, links.length - 1)])
-}
-
-function clear(event: KeyboardEvent) {
-  if (!query.value || event.isComposing)
-    return
-  event.stopPropagation()
-  query.value = ''
-}
-
-onMounted(() => document.addEventListener('keydown', searchKey))
-onBeforeUnmount(() => document.removeEventListener('keydown', searchKey))
 </script>
 
 <template>

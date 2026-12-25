@@ -3,16 +3,10 @@
 //! manager's DTLS certificate must match the pin, so an answer altered on the
 //! way cannot put anyone else in the middle.
 use crate::Config;
+use cairn_node_transport::{GATHERING, SEND_BUFFER};
 use cairn_protocol::nodes::{CONTROL_CHANNEL, DATA_CHANNEL, MAX_SDP, certificate_pin};
-use rtc::{
-    ice::{mdns::MulticastDnsMode, network_type::NetworkType},
-    peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder},
-};
-use std::{net::IpAddr, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Notify, RwLock, watch},
-};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{Notify, RwLock, watch};
 use tokio_util::sync::CancellationToken;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
@@ -22,12 +16,6 @@ use webrtc::{
     },
 };
 
-// WebRTC delivers binary messages of at most this size.
-const MESSAGE: usize = 16_384;
-// A disk transfer needs a wide window: 4 MiB covers 80 MB/s at 50 ms.
-const RECEIVE_WINDOW: u32 = 4 << 20;
-const SEND_BUFFER: usize = 1 << 20;
-const GATHERING: Duration = Duration::from_secs(5);
 const CONNECTING: Duration = Duration::from_secs(15);
 const OPENING: Duration = Duration::from_secs(5);
 // At start, connections wait this long for the first direct attempt.
@@ -117,18 +105,7 @@ impl Direct {
                 .await
                 .ok()?
                 .ok()?;
-        let opened = tokio::time::timeout(OPENING, async {
-            while let Some(event) = channel.poll().await {
-                match event {
-                    DataChannelEvent::OnOpen => return true,
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => return false,
-                    _ => {}
-                }
-            }
-            false
-        })
-        .await;
-        if matches!(opened, Ok(true)) {
+        if opens(channel.as_ref()).await {
             Some(channel)
         } else {
             let _ = channel.close().await;
@@ -160,31 +137,20 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-/// The UDP sockets to gather on: one per address family with a usable interface.
-fn udp_bindings() -> Result<Vec<(&'static str, NetworkType)>, String> {
-    let interfaces = rtc::shared::ifaces::ifaces().map_err(|error| error.to_string())?;
-    let (mut ipv4, mut ipv6) = (false, false);
-    for address in interfaces
-        .into_iter()
-        .filter_map(|interface| interface.addr.map(|address| address.ip()))
-        .filter(|address| cairn_protocol::direct::usable_candidate_address(*address))
-    {
-        match address {
-            IpAddr::V4(_) => ipv4 = true,
-            IpAddr::V6(_) => ipv6 = true,
+/// Whether `channel` opens in time.
+async fn opens(channel: &dyn DataChannel) -> bool {
+    tokio::time::timeout(OPENING, async {
+        while let Some(event) = channel.poll().await {
+            match event {
+                DataChannelEvent::OnOpen => return true,
+                DataChannelEvent::OnClose | DataChannelEvent::OnError => return false,
+                _ => {}
+            }
         }
-    }
-    let bindings: Vec<_> = [
-        (ipv4, "0.0.0.0:0", NetworkType::Udp4),
-        (ipv6, "[::]:0", NetworkType::Udp6),
-    ]
-    .into_iter()
-    .filter_map(|(available, bind, family)| available.then_some((bind, family)))
-    .collect();
-    if bindings.is_empty() {
-        return Err("no usable network interface".into());
-    }
-    Ok(bindings)
+        false
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn connect(config: &Config) -> Result<(Arc<dyn PeerConnection>, CancellationToken), String> {
@@ -219,15 +185,14 @@ async fn connect(config: &Config) -> Result<(Arc<dyn PeerConnection>, Cancellati
         .take(4)
         .collect();
 
-    let (udp_addrs, network_types): (Vec<_>, Vec<_>) = udp_bindings()?.into_iter().unzip();
+    let (udp_addrs, network_types) =
+        cairn_node_transport::udp_bindings().map_err(|error| error.to_string())?;
+    if udp_addrs.is_empty() {
+        return Err("no usable network interface".into());
+    }
     let gathered = Arc::new(Notify::new());
     let connected = Arc::new(Notify::new());
     let closed = CancellationToken::new();
-    let settings = SettingEngineBuilder::new()
-        .with_network_types(network_types)
-        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-        .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MESSAGE as u32))
-        .with_sctp_max_receive_buffer_size(RECEIVE_WINDOW);
     let connection: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
             .with_configuration(
@@ -238,7 +203,7 @@ async fn connect(config: &Config) -> Result<(Arc<dyn PeerConnection>, Cancellati
                     }])
                     .build(),
             )
-            .with_setting_engine(settings.build())
+            .with_setting_engine(cairn_node_transport::settings(network_types))
             .with_handler(Arc::new(Handler {
                 gathered: gathered.clone(),
                 connected: connected.clone(),
@@ -329,34 +294,13 @@ async fn connect(config: &Config) -> Result<(Arc<dyn PeerConnection>, Cancellati
             return Err("the manager's certificate does not match this node".into());
         }
 
-        let opened = tokio::time::timeout(OPENING, async {
-            while let Some(event) = control.poll().await {
-                match event {
-                    DataChannelEvent::OnOpen => return true,
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => return false,
-                    _ => {}
-                }
-            }
-            false
-        })
-        .await;
-        if !matches!(opened, Ok(true)) {
+        if !opens(control.as_ref()).await {
             return Err("the manager did not open the connection".into());
         }
         // Losing SCTP also ends this peer even if ICE and DTLS still look up.
         let lifetime = closed.clone();
         tokio::spawn(async move {
-            while let Some(event) = control.poll().await {
-                if matches!(
-                    event,
-                    DataChannelEvent::OnClosing
-                        | DataChannelEvent::OnClose
-                        | DataChannelEvent::OnError
-                ) {
-                    break;
-                }
-            }
-
+            cairn_node_transport::control_ended(control.as_ref()).await;
             lifetime.cancel();
         });
         Ok(())
@@ -369,70 +313,4 @@ async fn connect(config: &Config) -> Result<(Arc<dyn PeerConnection>, Cancellati
             Err(reason)
         }
     }
-}
-
-/// Carries one local connection over `channel`, in both directions.
-pub async fn splice<L>(local: L, channel: Arc<dyn DataChannel>)
-where
-    L: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut from_local, mut to_local) = tokio::io::split(local);
-    let inbound = {
-        let channel = channel.clone();
-        async move {
-            while let Some(event) = channel.poll().await {
-                match event {
-                    DataChannelEvent::OnMessage(message) if !message.is_string => {
-                        if to_local.write_all(&message.data).await.is_err() {
-                            break;
-                        }
-                    }
-                    DataChannelEvent::OnClose
-                    | DataChannelEvent::OnClosing
-                    | DataChannelEvent::OnError
-                    | DataChannelEvent::OnMessage(_) => break,
-                    _ => {}
-                }
-            }
-            let _ = to_local.shutdown().await;
-        }
-    };
-    let outbound = {
-        let channel = channel.clone();
-        async move {
-            let mut buffer = vec![0; MESSAGE];
-            loop {
-                match from_local.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if channel
-                            .send(bytes::BytesMut::from(&buffer[..read]))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
-            close_when_sent(channel.as_ref()).await;
-        }
-    };
-    tokio::join!(inbound, outbound);
-}
-
-/// Closing resets the stream at once; let the peer acknowledge what was
-/// queued first, so the end of a response is never lost.
-async fn close_when_sent(channel: &dyn DataChannel) {
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
-        while channel
-            .outstanding_bytes()
-            .await
-            .is_ok_and(|bytes| bytes > 0)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let _ = channel.close().await;
 }

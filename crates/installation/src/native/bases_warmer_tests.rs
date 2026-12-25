@@ -7,7 +7,7 @@ use super::{
     disk,
     spares::{self, SpareUse},
 };
-use crate::{project_archives::Archive, skills::private_dir};
+use crate::{microvm::budget::Budget, project_archives::Archive, skills::private_dir};
 use serde_json::{Value, json};
 use std::{io::Write, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -20,7 +20,7 @@ struct Node {
     bases: Bases,
     capacity: Arc<Mutex<Capacity>>,
     warmer: Arc<Warmer>,
-    budget: Arc<Mutex<Value>>,
+    budget: Arc<Mutex<Budget>>,
     stop: CancellationToken,
 }
 
@@ -75,7 +75,7 @@ impl Node {
             warmer: Arc::new(Warmer::new(capacity.clone())),
             capacity,
             bases,
-            budget: Arc::new(Mutex::new(budget)),
+            budget: Arc::new(Mutex::new(super::native_budget(&budget).unwrap())),
             stop: CancellationToken::new(),
         }
     }
@@ -266,7 +266,7 @@ async fn kernel_every_catalogue_project_keeps_a_stable_spare() {
 async fn kernel_small_node_repeats_the_size_of_its_last_start() {
     const STARTED_MIB: u64 = 8192;
     let node = Node::new().await;
-    node.budget.lock().await["limits"]["diskMiB"] = json!(2 * STARTED_MIB);
+    node.budget.lock().await.limits.disk_mi_b = 2 * STARTED_MIB;
     let first = node.project(32, "first");
     let ready = |archive: &Archive| {
         let archives = std::slice::from_ref(archive);

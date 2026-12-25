@@ -34,7 +34,7 @@ async function screenshotLayout(page: Page, testInfo: TestInfo, name: string, co
   await page.evaluate(() => document.fonts.ready)
   await fits(page)
   if (colorScheme === 'dark') {
-    const brightSurfaces = await page.locator('.run-facts, .settings-section, .project-card, li[data-agent-card], .skill-card, .connection-card, dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
+    const brightSurfaces = await page.locator('.run-facts, .settings-section, .project-card, li[data-agent-card], .skill-card, dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
       const color = getComputedStyle(el).backgroundColor.match(/[\d.]+/g)?.map(Number)
       return color && color.length >= 3 && (color[3] ?? 1) > 0.5 && Math.min(...color.slice(0, 3)) > 180
     }).map(el => el.className))

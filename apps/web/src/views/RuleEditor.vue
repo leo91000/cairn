@@ -401,23 +401,14 @@ async function saveDraftOverLatest() {
   await save()
 }
 
-onMounted(() => {
-  window.addEventListener('beforeunload', beforeUnload)
-  void load()
-})
+onMounted(load)
 
-guardEditorNavigation(() => leavingAfterSave || !dirty.value || confirmLeave(), 'id')
-
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (!leavingAfterSave && dirty.value)
-    event.preventDefault()
-}
+guardEditorNavigation(() => dirty.value && !leavingAfterSave, confirmLeave, 'id')
 
 onBeforeUnmount(() => {
   disposed = true
   generation++
   clearTimeout(timer)
-  window.removeEventListener('beforeunload', beforeUnload)
 })
 </script>
 

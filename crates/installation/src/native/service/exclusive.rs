@@ -60,9 +60,7 @@ impl Reservations for Controller {
 
     async fn qualify_exclusive_memory(&self, _ledger: &Ledger, required: u64) -> Result<()> {
         let memory = systemd::memory_current().await?.div_ceil(1_048_576);
-        let budget = self.budget.lock().await["limits"]["memoryMiB"]
-            .as_u64()
-            .ok_or_else(|| Error::unavailable("Native shared memory budget is unavailable."))?;
+        let budget = self.budget.lock().await.limits.memory_mi_b;
         let host = crate::microvm::hibernation::available_host_memory_mib()?;
         if budget.saturating_sub(memory).min(host) < required {
             return Err(Error::unavailable(

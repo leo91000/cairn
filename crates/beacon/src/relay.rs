@@ -99,16 +99,13 @@ struct Tunnel {
 }
 
 impl Tunnel {
+    fn access_generation(&self, account: &str) -> u64 {
+        let access = self.access.lock().unwrap();
+        access.generations.get(account).copied().unwrap_or(0)
+    }
+
     fn access_revoked(&self, account: &str, generation: u64) -> bool {
-        *self
-            .access
-            .lock()
-            .unwrap()
-            .generations
-            .get(account)
-            .unwrap_or(&0)
-            != generation
-            || *self.stop.borrow()
+        self.access_generation(account) != generation || *self.stop.borrow()
     }
 }
 
@@ -149,11 +146,14 @@ impl Relay {
         self
     }
 
+    /// The installation's current connection. Capture it before checking access
+    /// in the database, so a concurrent revocation still ends this generation.
+    fn tunnel(&self, installation: &str) -> Option<Arc<Tunnel>> {
+        self.connections.lock().unwrap().get(installation).cloned()
+    }
+
     pub(super) fn webhook_ready(&self, installation: &str) -> Option<Arc<Notify>> {
-        self.connections
-            .lock()
-            .unwrap()
-            .get(installation)
+        self.tunnel(installation)
             .map(|tunnel| tunnel.webhook_ready.clone())
     }
 
@@ -265,10 +265,7 @@ impl Relay {
     }
 
     pub(super) fn online(&self, installation: &str) -> bool {
-        self.connections
-            .lock()
-            .unwrap()
-            .get(installation)
+        self.tunnel(installation)
             .is_some_and(|tunnel| !*tunnel.stop.borrow() && !tunnel.commands.is_closed())
     }
 }
@@ -294,24 +291,30 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let token = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let token_digest = digest(token);
-    if !identity_is_current(&service, &installation, &token_digest).await? {
-        return Err(ApiError::Http(
-            StatusCode::UNAUTHORIZED,
-            "Invalid installation identity",
-        ));
-    }
+    let token_digest = authenticate(&service, &installation, &headers).await?;
 
     Ok(ws
         .max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
         .on_upgrade(move |socket| serve_socket(service, installation, token_digest, socket))
         .into_response())
+}
+
+/// Requires the installation's current bearer and returns its digest.
+pub(super) async fn authenticate(
+    service: &Service,
+    installation: &str,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
+    let token_digest = digest(super::bearer_token(headers).unwrap_or(""));
+    if !identity_is_current(service, installation, &token_digest).await? {
+        return Err(ApiError::Http(
+            StatusCode::UNAUTHORIZED,
+            "Invalid installation identity",
+        ));
+    }
+
+    Ok(token_digest)
 }
 
 async fn identity_is_current(
@@ -376,12 +379,11 @@ async fn serve_socket(
             .await;
         return;
     }
-    let welcome = serde_json::to_string(&Frame::Welcome {
+    let welcome = Frame::Welcome {
         version: PROTOCOL_VERSION,
         turn_alerts: true,
-    })
-    .unwrap();
-    if socket.send(Message::Text(welcome.into())).await.is_err() {
+    };
+    if send_frame(&mut socket, welcome).await.is_err() {
         return;
     }
 
@@ -429,11 +431,7 @@ async fn serve_socket(
             public_key: direct::public_key(&tunnel),
             stun_url: service.relay.stun_url(&service.origin),
         };
-        if socket
-            .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
-            .await
-            .is_err()
-        {
+        if send_frame(&mut socket, frame).await.is_err() {
             return;
         }
     }
@@ -466,69 +464,12 @@ async fn serve_socket(
         ))
     });
 
-    // A database check must not block expiry or cancellation in the socket loop.
-    let check_service = service.clone();
-    let check_installation = installation.clone();
-    let check_token = token_digest.clone();
-    let check_tunnel = tunnel.clone();
-    let mut check_stopped = tunnel.stop.subscribe();
-    let mut revocation = tokio::spawn(async move {
-        let interval = Duration::from_secs(30);
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut failures = 0;
-        while !*check_stopped.borrow() {
-            tokio::select! {
-                biased;
-
-                _ = check_stopped.changed() => break,
-                _ = ticks.tick() => {
-                    #[cfg(test)]
-                    {
-                        check_service.relay.identity_monitor.lock().unwrap().started += 1;
-                    }
-
-                    let current = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        identity_is_current(&check_service, &check_installation, &check_token),
-                    ).await;
-
-                    #[cfg(test)]
-                    {
-                        use session_stream_tests::CheckOutcome;
-
-                        let outcome = match &current {
-                            Ok(Ok(true)) => CheckOutcome::Current,
-                            Ok(Ok(false)) => CheckOutcome::Revoked,
-                            Ok(Err(_)) => CheckOutcome::DatabaseError,
-                            Err(_) => CheckOutcome::TimedOut,
-                        };
-                        check_service.relay.identity_monitor.lock().unwrap().completed.push(outcome);
-                    }
-
-                    let end_connection = match current {
-                        Ok(Ok(true)) => {
-                            failures = 0;
-                            false
-                        }
-                        Ok(Ok(false)) => {
-                            check_tunnel.installation_revoked.store(true, Ordering::SeqCst);
-                            true
-                        },
-                        _ => {
-                            failures += 1;
-                            tracing::warn!(failures, "Relay identity check unavailable");
-                            failures >= 3
-                        }
-                    };
-                    if end_connection {
-                        check_tunnel.stop.send_replace(true);
-                        break;
-                    }
-                }
-            }
-        }
-    });
+    let mut revocation = tokio::spawn(monitor_identity(
+        service.clone(),
+        installation.clone(),
+        token_digest.clone(),
+        tunnel.clone(),
+    ));
     let mut pending = HashMap::<String, Pending>::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -563,8 +504,7 @@ async fn serve_socket(
                     let frame = Frame::DirectRevoke {
                         scope: DirectRevocation::Installation,
                     };
-                    let message = serde_json::to_string(&frame).unwrap();
-                    let _ = socket.send(Message::Text(message.into())).await;
+                    let _ = send_frame(&mut socket, frame).await;
                 }
                 break;
             },
@@ -611,12 +551,12 @@ async fn serve_socket(
                 let Some(id) = notification_ids.remove(&task_id) else {
                     break;
                 };
-                let frame = serde_json::to_string(&Frame::NotificationAck {
+                let frame = Frame::NotificationAck {
                     id,
                     delivered: outbox_complete,
-                }).unwrap();
+                };
 
-                if socket.send(Message::Text(frame.into())).await.is_err() {
+                if send_frame(&mut socket, frame).await.is_err() {
                     break;
                 }
             }
@@ -625,8 +565,7 @@ async fn serve_socket(
                     .direct_revocations.drain(..).collect();
                 for scope in revocations {
                     let frame = Frame::DirectRevoke { scope };
-                    let message = serde_json::to_string(&frame).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
+                    if send_frame(&mut socket, frame).await.is_err() {
                         break 'connection;
                     }
                 }
@@ -647,8 +586,7 @@ async fn serve_socket(
                     if pending.remove(&id).is_none() {
                         continue;
                     }
-                    let message = serde_json::to_string(&Frame::Cancel { id }).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
+                    if send_frame(&mut socket, Frame::Cancel { id }).await.is_err() {
                         break 'connection;
                     }
                 }
@@ -675,8 +613,7 @@ async fn serve_socket(
                     if let Some(stream) = tunnel.access.lock().unwrap().streams.remove(&id) {
                         stream.revoked.send_replace(true);
                     }
-                    let message = serde_json::to_string(&Frame::Cancel { id }).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
+                    if send_frame(&mut socket, Frame::Cancel { id }).await.is_err() {
                         break 'connection;
                     }
                 }
@@ -719,9 +656,8 @@ async fn serve_socket(
                 }
 
                 let id = command.request.id.clone();
-                let message = serde_json::to_string(&Frame::Request(command.request)).unwrap();
                 pending.insert(id, command.pending);
-                if socket.send(Message::Text(message.into())).await.is_err() {
+                if send_frame(&mut socket, Frame::Request(command.request)).await.is_err() {
                     break;
                 }
             }
@@ -735,14 +671,12 @@ async fn serve_socket(
                 if matches!(frame, Frame::Cancel { .. }) {
                     pending.remove(id);
                 }
-                let message = serde_json::to_string(&frame).unwrap();
-                if socket.send(Message::Text(message.into())).await.is_err() {
+                if send_frame(&mut socket, frame).await.is_err() {
                     break;
                 }
             }
             Some(frame) = node_frames.recv() => {
-                let message = serde_json::to_string(&frame).unwrap();
-                if socket.send(Message::Text(message.into())).await.is_err() {
+                if send_frame(&mut socket, frame).await.is_err() {
                     break;
                 }
             }
@@ -768,11 +702,8 @@ async fn serve_socket(
                     && let Some(reply) = tunnel.signal_replies.lock().unwrap().remove(id) {
                     let _ = reply.send(false);
                 }
-                if current {
-                    let message = serde_json::to_string(&frame).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
-                        break;
-                    }
+                if current && send_frame(&mut socket, frame).await.is_err() {
+                    break;
                 }
             }
             message = socket.next() => {
@@ -786,12 +717,12 @@ async fn serve_socket(
                             Frame::Notification(event) => {
                                 let duplicate = notification_ids.values().any(|id| id == &event.id);
                                 if notification_jobs.len() >= MAX_NOTIFICATION_IN_FLIGHT || duplicate {
-                                    let frame = serde_json::to_string(&Frame::NotificationAck {
+                                    let frame = Frame::NotificationAck {
                                         id: event.id,
                                         delivered: false,
-                                    }).unwrap();
+                                    };
 
-                                    if socket.send(Message::Text(frame.into())).await.is_err() {
+                                    if send_frame(&mut socket, frame).await.is_err() {
                                         break;
                                     }
                                 } else {
@@ -889,8 +820,7 @@ async fn serve_socket(
                         };
                         if let Some(id) = cancel {
                             pending.remove(&id);
-                            let message = serde_json::to_string(&Frame::Cancel { id }).unwrap();
-                            if socket.send(Message::Text(message.into())).await.is_err() {
+                            if send_frame(&mut socket, Frame::Cancel { id }).await.is_err() {
                                 break;
                             }
                         }
@@ -913,6 +843,80 @@ async fn serve_socket(
         .is_some_and(|current| Arc::ptr_eq(current, &tunnel))
     {
         connections.remove(&installation);
+    }
+}
+
+async fn send_frame(socket: &mut WebSocket, frame: Frame) -> Result<(), axum::Error> {
+    let message = serde_json::to_string(&frame).unwrap();
+    // Keep only the encoded copy of a large body while the peer is slow.
+    drop(frame);
+    socket.send(Message::Text(message.into())).await
+}
+
+/// Ends the tunnel once its installation identity is replaced or cannot be
+/// confirmed. Runs beside the socket loop: a database check must not block
+/// expiry or cancellation there.
+async fn monitor_identity(
+    service: Service,
+    installation: String,
+    token_digest: String,
+    tunnel: Arc<Tunnel>,
+) {
+    let mut stopped = tunnel.stop.subscribe();
+    let interval = Duration::from_secs(30);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut failures = 0;
+    while !*stopped.borrow() {
+        tokio::select! {
+            biased;
+
+            _ = stopped.changed() => break,
+            _ = ticks.tick() => {
+                #[cfg(test)]
+                {
+                    service.relay.identity_monitor.lock().unwrap().started += 1;
+                }
+
+                let current = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    identity_is_current(&service, &installation, &token_digest),
+                ).await;
+
+                #[cfg(test)]
+                {
+                    use session_stream_tests::CheckOutcome;
+
+                    let outcome = match &current {
+                        Ok(Ok(true)) => CheckOutcome::Current,
+                        Ok(Ok(false)) => CheckOutcome::Revoked,
+                        Ok(Err(_)) => CheckOutcome::DatabaseError,
+                        Err(_) => CheckOutcome::TimedOut,
+                    };
+                    service.relay.identity_monitor.lock().unwrap().completed.push(outcome);
+                }
+
+                let end_connection = match current {
+                    Ok(Ok(true)) => {
+                        failures = 0;
+                        false
+                    }
+                    Ok(Ok(false)) => {
+                        tunnel.installation_revoked.store(true, Ordering::SeqCst);
+                        true
+                    },
+                    _ => {
+                        failures += 1;
+                        tracing::warn!(failures, "Relay identity check unavailable");
+                        failures >= 3
+                    }
+                };
+                if end_connection {
+                    tunnel.stop.send_replace(true);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -972,22 +976,10 @@ pub(super) async fn forward(
     let account = installations::account(&service, request.headers(), request.method()).await?;
     // Snapshot the access generation before checking ownership. Revocation
     // racing a slow upload must also prevent that stream from opening later.
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(&installation)
-        .cloned();
-    let access_generation = tunnel.as_ref().map_or(0, |tunnel| {
-        *tunnel
-            .access
-            .lock()
-            .unwrap()
-            .generations
-            .get(&account)
-            .unwrap_or(&0)
-    });
+    let tunnel = service.relay.tunnel(&installation);
+    let access_generation = tunnel
+        .as_ref()
+        .map_or(0, |tunnel| tunnel.access_generation(&account));
     let role = installations::role(&service, &installation, &account).await?;
     if tunnel.is_none() {
         require_current_protocol(&service, &installation).await?;
@@ -1024,13 +1016,7 @@ pub(super) async fn forward(
 /// Access has already committed. A lost refresh is reconciled before any future
 /// scheduled admission and on reconnect, including a removal followed by re-invitation.
 pub(super) async fn refresh_task_authors(service: &Service, installation: &str) {
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned();
+    let tunnel = service.relay.tunnel(installation);
     if tunnel.is_none() {
         return;
     }
@@ -1056,6 +1042,11 @@ pub(super) async fn refresh_task_authors(service: &Service, installation: &str) 
     }
 }
 
+const RECIPIENTS_UNAVAILABLE: ApiError = ApiError::Http(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Notification recipients unavailable",
+);
+
 /// Ask the current installation immediately before a member's question push is admitted.
 pub(super) async fn notification_recipients(
     service: &Service,
@@ -1063,13 +1054,7 @@ pub(super) async fn notification_recipients(
     chat: &str,
     question: &str,
 ) -> Result<cairn_protocol::NotificationRecipients, ApiError> {
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned();
+    let tunnel = service.relay.tunnel(installation);
     let request = Request::builder()
         .method("GET")
         .body(Body::empty())
@@ -1087,38 +1072,20 @@ pub(super) async fn notification_recipients(
         ),
     )
     .await
-    .map_err(|_| {
-        ApiError::Http(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Notification recipients unavailable",
-        )
-    })??;
+    .map_err(|_| RECIPIENTS_UNAVAILABLE)??;
     if !response.status().is_success() {
-        return Err(ApiError::Http(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Notification recipients unavailable",
-        ));
+        return Err(RECIPIENTS_UNAVAILABLE);
     }
     let body = to_bytes(response.into_body(), MAX_BODY)
         .await
-        .map_err(|_| {
-            ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Notification recipients unavailable",
-            )
-        })?;
+        .map_err(|_| RECIPIENTS_UNAVAILABLE)?;
     decode_notification_recipients(&body)
 }
 
 fn decode_notification_recipients(
     body: &[u8],
 ) -> Result<cairn_protocol::NotificationRecipients, ApiError> {
-    serde_json::from_slice(body).map_err(|_| {
-        ApiError::Http(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Notification recipients unavailable",
-        )
-    })
+    serde_json::from_slice(body).map_err(|_| RECIPIENTS_UNAVAILABLE)
 }
 
 #[cfg(test)]
@@ -1158,13 +1125,7 @@ pub(super) async fn mcp(
         return Ok(super::mcp::unauthorized(service));
     }
     let request = Request::from_parts(parts, Body::from(body));
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(&grant.installation)
-        .cloned();
+    let tunnel = service.relay.tunnel(&grant.installation);
     if tunnel.is_none() {
         require_current_protocol(service, &grant.installation).await?;
     }
@@ -1203,6 +1164,9 @@ pub(super) struct PublicOfflinePage;
 #[derive(Clone)]
 pub(super) struct PublicConversationPage;
 
+const PUBLIC_FILE_NOT_FOUND: ApiError =
+    ApiError::Http(StatusCode::NOT_FOUND, "Public file not found");
+
 pub(super) async fn public_artifact(
     State(service): State<Service>,
     Path(parameters): Path<std::collections::HashMap<String, String>>,
@@ -1214,10 +1178,7 @@ pub(super) async fn public_artifact(
     let conversation = request.uri().path().contains("/conversations/");
     let artifact = parameters.get("artifact");
     if artifact.is_some_and(|artifact| uuid::Uuid::parse_str(artifact).is_err()) {
-        return Err(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Public file not found",
-        ));
+        return Err(PUBLIC_FILE_NOT_FOUND);
     }
     super::consume_limit(
         &service.pool,
@@ -1229,10 +1190,7 @@ pub(super) async fn public_artifact(
     )
     .await?;
     if uuid::Uuid::parse_str(installation).is_err() || uuid::Uuid::parse_str(token).is_err() {
-        return Err(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Public file not found",
-        ));
+        return Err(PUBLIC_FILE_NOT_FOUND);
     }
     let claimed: Option<(String,)> =
         query_as("SELECT id FROM installations WHERE id = $1 AND owner_id IS NOT NULL")
@@ -1240,18 +1198,9 @@ pub(super) async fn public_artifact(
             .fetch_optional(&service.pool)
             .await?;
     if claimed.is_none() {
-        return Err(ApiError::Http(
-            StatusCode::NOT_FOUND,
-            "Public file not found",
-        ));
+        return Err(PUBLIC_FILE_NOT_FOUND);
     }
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned();
+    let tunnel = service.relay.tunnel(installation);
     if tunnel.is_none() || tunnel.as_ref().is_some_and(|tunnel| *tunnel.stop.borrow()) {
         let page = Html(
             r#"<!doctype html>

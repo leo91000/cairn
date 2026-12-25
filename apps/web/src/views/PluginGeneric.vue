@@ -19,12 +19,7 @@ import {
 import { useRoute } from 'vue-router'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { analytics } from '../analytics'
-import {
-  api,
-  notify,
-  relative,
-  state,
-} from '../api'
+import { api, notify, state } from '../api'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import PersonAvatar from '../components/PersonAvatar.vue'
@@ -99,6 +94,7 @@ import {
   personName,
 } from '../plugins'
 import { shareSpaceRead } from '../space-status'
+import { relativeTime } from '../time'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 
 const route = useRoute()
@@ -849,7 +845,7 @@ onBeforeUnmount(() => {
                     <RouterLink :to="`/chats/${item.chatId}`" class="flex items-center gap-3 px-3.5 py-2.5 hover:bg-hover/40">
                       <PersonAvatar :name="item.name || item.userId" :identity="item.userId" :size="26" />
                       <span class="min-w-0 flex-1">
-                        <span class="block truncate text-xs font-semibold">{{ item.name || item.userId }} <span class="font-normal text-muted">· {{ relative(item.createdAt) }}</span></span>
+                        <span class="block truncate text-xs font-semibold">{{ item.name || item.userId }} <span class="font-normal text-muted">· {{ relativeTime(item.createdAt) }}</span></span>
                         <span class="block truncate text-2xs text-muted">“{{ item.preview }}”</span>
                       </span>
                       <span class="inline-flex h-5.5 items-center rounded-full px-2.25 text-2xs font-semibold" :class="activityTones[item.status][0]">{{ activityTones[item.status][1] }}</span>

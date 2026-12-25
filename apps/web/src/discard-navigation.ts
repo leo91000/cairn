@@ -35,8 +35,10 @@ function historyPosition() {
   return typeof position === 'number' ? position : undefined
 }
 
-export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ...params: string[]) {
+/** Asks before a navigation, a reload or a closed tab loses the editor's unsaved changes. */
+export function guardEditorNavigation(hasUnsavedChanges: () => boolean, confirmLeave: () => Promise<boolean>, ...params: string[]) {
   const router = useRouter()
+  const confirm = () => hasUnsavedChanges() ? confirmLeave() : true
   const confirmUpdate = editorUpdateGuard(confirm, params)
   let bypass: { fullPath: string, position?: number } | undefined
   let disposed = false
@@ -49,10 +51,19 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
       bypass = undefined
     }
   })
+  const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+    if (hasUnsavedChanges())
+      event.preventDefault()
+  }
+
+  if (typeof window !== 'undefined')
+    window.addEventListener('beforeunload', warnBeforeUnload)
   onScopeDispose(() => {
     disposed = true
     bypass = undefined
     stopTrackingPosition?.()
+    if (typeof window !== 'undefined')
+      window.removeEventListener('beforeunload', warnBeforeUnload)
   })
 
   function consumeBypass(to: RouteLocationNormalized) {

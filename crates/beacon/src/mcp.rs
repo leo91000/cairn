@@ -249,24 +249,7 @@ pub(super) async fn plugin_authorization(
     ),
     ApiError,
 > {
-    let token = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let valid: Option<(String,)> = query_as(
-        "SELECT id FROM installations WHERE id = $1 AND token_digest = $2 AND owner_id IS NOT NULL",
-    )
-    .bind(&installation)
-    .bind(digest(token))
-    .fetch_optional(&service.pool)
-    .await?;
-    if valid.is_none() {
-        return Err(ApiError::Http(
-            StatusCode::UNAUTHORIZED,
-            "Invalid installation identity",
-        ));
-    }
+    relay::authenticate(&service, &installation, &headers).await?;
     let authorized = access(&service, &input.credential_digest)
         .await?
         .is_some_and(|grant| {

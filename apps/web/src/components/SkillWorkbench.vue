@@ -42,6 +42,7 @@ import {
   Upload,
   X,
 } from '../icons'
+import { isSaveShortcut } from '../shortcuts'
 import {
   base64ToBytes,
   basename,
@@ -696,7 +697,7 @@ function requestClose() {
 }
 
 function keydown(event: KeyboardEvent) {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+  if (isSaveShortcut(event)) {
     event.preventDefault()
     void save()
   }

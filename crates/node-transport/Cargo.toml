@@ -1,0 +1,23 @@
+[package]
+name = "cairn-node-transport"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+publish = { workspace = true }
+
+[dependencies]
+bytes = { workspace = true }
+cairn-protocol = { workspace = true }
+rtc = { workspace = true, features = [ "crypto-aws-lc-rs" ] }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "time"
+] }
+webrtc = { workspace = true, features = [
+  "runtime-tokio",
+  "crypto-aws-lc-rs"
+] }
+
+[lints]
+workspace = true

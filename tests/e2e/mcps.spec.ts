@@ -2350,105 +2350,97 @@ test('removing credentials preserves pending values and still detects concurrent
   await expect(save).toBeHidden()
 })
 
-test('editing a pasted command keeps edits to unchanged environment assignments', async ({ page }) => {
+test('only the exact pasted command keeps the values typed for it', async ({ page }) => {
   await page.goto(workspacePath('/mcps'))
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const paste = dialog.getByLabel('Server URL, command or JSON config')
   const value = dialog.getByLabel('Variable 1 value')
+  const add = dialog.getByRole('button', { name: 'Add and test' })
 
   await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
   await expect(dialog.getByText('Command tests run in the installation manager’s home directory.')).toBeVisible()
   await value.fill('edited-fixture')
-  await paste.fill('SERVICE_KEY=original-fixture npx tools --second')
+
+  // The same command written differently, including after a temporary syntax error.
+  await paste.fill('SERVICE_KEY=original-fixture  npx \'tools\' --first')
   await expect(value).toHaveValue('edited-fixture')
-  await paste.fill('SERVICE_KEY=original-fixture npx tools --config=local.json')
-  await expect(value).toHaveValue('edited-fixture')
-  await paste.fill('SERVICE_KEY=original-fixture npx tools --label \'new')
+  await paste.fill('SERVICE_KEY=original-fixture npx tools \'--first')
   await expect(dialog.getByText('Complete the quoted or escaped text in the command.')).toBeVisible()
-  await paste.fill('SERVICE_KEY=original-fixture npx tools --label \'new\'')
+  await paste.fill('SERVICE_KEY=original-fixture npx tools \'--first\'')
   await expect(value).toHaveValue('edited-fixture')
-  await paste.fill('SERVICE_KEY=new-fixture npx tools --second')
-  await expect(value).toHaveValue('new-fixture')
+  await paste.fill('SERVICE_KEY=original-fixture npx tools --second')
+  await expect(value).toHaveValue('original-fixture')
 
   await dialog.getByRole('button', { name: 'Add variable' }).click()
   await dialog.getByLabel('Variable 2 name').fill('SERVICE_KEY')
   await dialog.getByLabel('Variable 2 value').fill('duplicate-fixture')
   await expect(dialog.getByText('Use a unique name for each environment variable.')).toBeVisible()
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await expect(add).toBeDisabled()
   await dialog.getByRole('button', { name: 'Remove variable 2' }).click()
-  await paste.fill('SERVICE_KEY=<TOKEN> node another-server.js')
+
+  await paste.fill('SERVICE_KEY=<TOKEN> node server.js')
   await expect(value).toHaveValue('')
   await expect(dialog.getByLabel('Variable 1 name')).toBeDisabled()
   await expect(dialog.getByRole('button', { name: 'Remove variable 1' })).toBeDisabled()
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await value.fill('typed-for-node-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> python -u different-server.py --mode fast')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await value.fill('typed-for-python-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> python -u different-server.py --mode slow')
-  await expect(value).toHaveValue('typed-for-python-fixture')
-  await paste.fill('SERVICE_KEY=<OTHER_TOKEN> python -u different-server.py --mode slow')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await paste.fill('SERVICE_KEY= python -u different-server.py --mode slow')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
+  await expect(add).toBeDisabled()
 
-  await paste.fill('SERVICE_KEY=<TOKEN> npm exec mcp-server --package=alpha')
-  await value.fill('typed-for-alpha-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> npm exec mcp-server --package=beta')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  // Every other program, argument, variable or placeholder starts again.
+  for (const command of [
+    'SERVICE_KEY=<TOKEN> node another-server.js',
+    'SERVICE_KEY=<TOKEN> node another-server.js --mode slow',
+    'SERVICE_KEY=<OTHER_TOKEN> node another-server.js --mode slow',
+    'SERVICE_KEY=<OTHER_TOKEN> PATH=/opt/provider-a node another-server.js --mode slow',
+    'SERVICE_KEY=<OTHER_TOKEN> PATH=/opt/provider-b node another-server.js --mode slow',
+  ]) {
+    await value.fill('typed-for-the-previous-command-fixture')
+    await expect(add).toBeEnabled()
+    await paste.fill(command)
+    await expect(value).toHaveValue('')
+    await expect(add).toBeDisabled()
+  }
 
+  await paste.fill('SERVICE_KEY= node another-server.js --mode slow')
+  await expect(add).toBeEnabled()
+
+  // An empty assignment asks again for the value typed for the earlier command.
+  await value.fill('typed-for-an-empty-assignment-fixture')
+  await paste.fill('SERVICE_KEY= node another-server.js --mode f')
+  await paste.fill('SERVICE_KEY= node another-server.js --mode fast')
+  await expect(value).toHaveValue('')
+  await expect(add).toBeDisabled()
+})
+
+test('editing a lookup variable in the form asks for the other values again', async ({ page }) => {
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const value = dialog.getByLabel('Variable 1 value')
+  const add = dialog.getByRole('button', { name: 'Add and test' })
+
+  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp')
   await dialog.getByRole('button', { name: 'Add variable' }).click()
-  await dialog.getByLabel('Variable 2 name').fill('EXTRA')
-  await dialog.getByLabel('Variable 2 value').fill('hand-added-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> pnpm exec npm run start --prefix alpha')
-  await value.fill('typed-for-project-alpha-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> pnpm exec npm run start --prefix beta')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-
-  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp')
-  await value.fill('typed-for-provider-a-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-b python -m vendor_mcp')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await paste.fill('PYTHONPATH=/opt/provider-b python -m vendor_mcp')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
-
-  await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp')
+  await dialog.getByLabel('Variable 3 name').fill('EXTRA')
+  await dialog.getByLabel('Variable 3 value').fill('hand-added-fixture')
   await value.fill('typed-before-lookup-edit-fixture')
   await dialog.getByLabel('Variable 2 value').fill('/opt/provider-b')
   await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('')
+  await dialog.getByRole('button', { name: 'Remove variable 3' }).click()
   await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('/opt/provider-b')
-  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await expect(add).toBeDisabled()
 
+  await value.fill('typed-before-removal-fixture')
   await dialog.getByRole('button', { name: 'Remove variable 2' }).click()
+  await expect(value).toHaveValue('')
   await value.fill('typed-for-default-lookup-fixture')
   await paste.fill('SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -m vendor_mcp --mode second')
   await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('/opt/provider-a')
   await expect(value).toHaveValue('')
-  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-
-  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=alpha exec service-mcp --config=local.json')
-  await value.fill('typed-for-workspace-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=alpha exec service-mcp --config=other.json')
-  await expect(value).toHaveValue('typed-for-workspace-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> pnpm --filter=beta exec service-mcp --config=other.json')
-  await expect(value).toHaveValue('')
-
-  await paste.fill('SERVICE_KEY=<TOKEN> TSX_TSCONFIG_PATH=/opt/a/tsconfig.json tsx watch ./server.ts')
-  await value.fill('typed-for-tsx-fixture')
-  await paste.fill('SERVICE_KEY=<TOKEN> TSX_TSCONFIG_PATH=/opt/b/tsconfig.json tsx watch ./server.ts')
-  await expect(value).toHaveValue('')
-  await expect(dialog.getByLabel('Variable 3 value')).toHaveValue('hand-added-fixture')
+  await expect(add).toBeDisabled()
 })
 
 for (const kind of ['command', 'configuration'] as const) {
@@ -2487,31 +2479,35 @@ for (const kind of ['command', 'configuration'] as const) {
   })
 }
 
-test('a pasted placeholder can borrow a manual value without owning its row', async ({ page }) => {
+test('another command keeps the names of hand-added variables and asks for their values', async ({ page }) => {
   await page.goto(workspacePath('/mcps'))
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const value = dialog.getByLabel('Variable 1 value')
+  const add = dialog.getByRole('button', { name: 'Add and test' })
   await paste.fill('node first.js')
   await dialog.getByRole('button', { name: 'Add variable' }).click()
   await dialog.getByLabel('Variable 1 name').fill('SERVICE_KEY')
-  const value = dialog.getByLabel('Variable 1 value')
   await value.fill('hand-added-fixture')
+  await expect(add).toBeEnabled()
 
-  await paste.fill('SERVICE_KEY=<TOKEN> node second.js')
-  await expect(value).toHaveValue('hand-added-fixture')
-  await value.clear()
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
+  await paste.fill('node second.js')
+  await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('SERVICE_KEY')
+  await expect(value).toHaveValue('')
+  await expect(add).toBeDisabled()
   await value.fill('hand-added-fixture')
+  await expect(add).toBeEnabled()
+
+  // A pasted assignment takes over the name.
+  await paste.fill('SERVICE_KEY=<TOKEN> node second.js')
+  await expect(value).toHaveValue('')
+  await expect(dialog.getByLabel('Variable 2 value')).toHaveCount(0)
+  await expect(add).toBeDisabled()
   await paste.fill('SERVICE_KEY=literal-fixture node second.js')
   await expect(value).toHaveValue('literal-fixture')
-  await expect(dialog.getByLabel('Variable 2 value')).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeDisabled()
-  await paste.fill('node third.js')
-  await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('SERVICE_KEY')
-  await expect(value).toHaveValue('hand-added-fixture')
-  await expect(dialog.getByRole('button', { name: 'Add and test' })).toBeEnabled()
+  await expect(add).toBeEnabled()
 })
 
 test('pasted endpoints and commands mark unresolved values before probing or adding', async ({ page }) => {

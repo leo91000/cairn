@@ -52,30 +52,10 @@ body:has(dialog[open]) {
   line-height: 1.8;
 }
 
-.mini-empty p {
-  font-size: 12px;
-  color: light-dark(#706d8e, var(--dark-muted));
-  margin-top: 12px;
-}
-
-.mini-empty small {
-  font-size: 12px;
-  margin-top: 3px;
-  color: light-dark(#5c5a75, var(--dark-muted));
-}
-
 @keyframes spin {
   to {
     transform: rotate(360deg);
   }
-}
-
-.schedule-preview > span {
-  background: light-dark(#eae9f5, var(--dark-surface));
-  padding: 8px;
-  border-radius: 5px;
-  font-size: 12px;
-  color: light-dark(#6e6a98, var(--dark-muted));
 }
 
 .toast-enter-active, .toast-leave-active {

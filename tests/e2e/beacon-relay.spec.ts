@@ -265,8 +265,8 @@ test('claims an installation and sends after relay restarts and beacon session r
     service = beacon()
     await expect.poll(() => fetch(`${url}/health`).then(response => response.ok).catch(() => false)).toBe(true)
     await page.goto(`${url}/installations/${identity.installationId}/`)
-    await expect(page.getByRole('status', { name: 'Installation availability' })).toHaveText('Mise à jour nécessaire')
-    await expect(page.getByRole('alert')).toContainText('Mise à jour nécessaire')
+    await expect(page.getByRole('status', { name: 'Installation availability' })).toHaveText('Update required')
+    await expect(page.getByRole('alert')).toContainText('Update required')
     await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toHaveCount(0)
     for (const width of [1440, 390, 320]) {
       await page.setViewportSize({ width, height: 900 })

@@ -222,7 +222,7 @@ build tools. It also includes the OS libraries required by Chromium, Firefox, an
 WebKit. Projects install browser binaries using their own pinned Playwright version
 in the persistent worker home. Container CI launches and renders with all three
 engines as the normal worker user, without custom library paths. This dependency
-layer is cached independently of application code; validated tags reuse the image.
+layer is cached independently of application code; version tags refresh that cache.
 Install project-specific toolchains such as Rust in a derived image
 or in the persistent worker home before scheduling projects that require them.
 YOLO is the default inside each private Firecracker microVM. All production agents,
@@ -272,14 +272,12 @@ images. [PR validation](agents/pr-validation.md) runs locally. All quality,
 browser, network and installation/VM smoke checks remain
 publication prerequisites, alongside the exact beacon-image smoke with
 Postgres, bundled SPA, sign-in, persistence and readiness checks. Both images
-carry SBOM/provenance. A fresh tag run deploys the paired digest outputs from
-its `image` and `beacon-image` jobs. Only historical reuse uses a schema-3 record
-covering both digests. Manual runs cannot supply reusable release provenance.
+carry SBOM/provenance. A tag run deploys the paired digest outputs from
+its `image` and `beacon-image` jobs.
 
-A `v*` tag promotes both immutable digests without rebuilding if a trusted run
-validated that exact tree and current installation CLI versions, and production
-still serves the engine releases its rollback checks used. Otherwise the full
-pipeline runs. Production deployment jobs remain serialized and require a tag push.
+Every `v*` tag runs the full pipeline, then promotes both immutable digests. The
+deployment requires production to still serve the engine releases the rollback
+checks used. Production deployment jobs remain serialized and require a tag push.
 
 The GitHub `production` environment uses `CAIRN_RELEASE_COOLIFY_TOKEN`, a
 restricted release SSH identity and pinned host key, and the Coolify/Beacon
@@ -298,8 +296,7 @@ pair and fails without restart; an unrecoverable API failure requires freezing
 manual restarts and repairing both values. The token needs `read:sensitive` to
 verify the pair. Only beacon is restarted. It waits up to ten minutes for
 `/health` to report the tested image's commit/runtime identity and
-`/install/release` to approve the paired installation image. Reused PR images
-report the tested merge commit with the released tree. Existing installations
+`/install/release` to approve the paired installation image. Existing installations
 update through their host timer; the release job also verifies the configured host has both approved images and
 execution readiness. See [failed releases](PRODUCTION-CAIRN.md#failed-releases)
 for operator intervention.
@@ -433,8 +430,7 @@ node scripts/android/nested-android-validation.mjs record /path/to/intel.json ht
 
 The recorded commit status documents the result; CI does not wait for it.
 
-Tag releases run complete qualification unless exact, compatible historical
-evidence supports image promotion.
+Tag releases always run complete qualification.
 
 ### Task-author security and coordinated upgrades (#59)
 

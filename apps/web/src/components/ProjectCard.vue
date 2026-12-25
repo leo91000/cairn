@@ -3,7 +3,7 @@ import type { Project } from '../../../../packages/contracts/contracts'
 import type { FilItem } from '../signal'
 import { computed, inject, ref } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { listKnown, relative, state } from '../api'
+import { listKnown, state } from '../api'
 import { chatListKnown } from '../chat-list'
 import {
   CircleAlert,
@@ -18,6 +18,7 @@ import {
 import { useSteadyFocus } from '../navigation-focus'
 import { repositoryLabel } from '../repository-label'
 import { identityColor } from '../signal'
+import { relativeTime } from '../time'
 import { iconButton } from '../ui'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
@@ -157,7 +158,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
         >
           {{ last.title }}
         </RouterLink>
-        <span class="ml-auto shrink-0 text-xs text-subtle"><template v-if="unread"><span class="font-semibold text-accent">Unread</span> · </template>{{ relative(last.at) }}</span>
+        <span class="ml-auto shrink-0 text-xs text-subtle"><template v-if="unread"><span class="font-semibold text-accent">Unread</span> · </template>{{ relativeTime(last.at) }}</span>
       </template>
       <span v-else class="text-muted">{{ chatListKnown ? 'No recent conversation' : 'Reading its conversations…' }}</span>
     </p>

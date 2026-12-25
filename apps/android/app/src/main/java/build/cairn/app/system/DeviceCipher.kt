@@ -9,32 +9,53 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Seals short private text that has to wait on disk, such as a reply sent without a network. */
-internal class DeviceCipher(private val key: () -> SecretKey = { deviceKey("cairn.replies.v1") }) {
-    /** [context] names what the text belongs to: it opens for nothing else. */
-    fun seal(text: String, context: String): String {
+/**
+ * Seals private data that has to wait on disk with a non-exportable key of this device.
+ *
+ * What was sealed opens only with the same key alias and context, in the same layout: changing any
+ * of them loses sessions, drafts, histories and waiting replies already on people's devices.
+ */
+internal class DeviceCipher(private val key: () -> SecretKey) {
+    constructor(alias: String) : this({ deviceKey(alias) })
+
+    /** The IV followed by the sealed bytes. [context] names what they belong to. */
+    fun seal(bytes: ByteArray, context: String): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
         cipher.updateAAD(context.toByteArray())
-        val sealed = cipher.doFinal(text.toByteArray())
-        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) +
-            "\n" +
-            Base64.encodeToString(sealed, Base64.NO_WRAP)
+        return cipher.iv + cipher.doFinal(bytes)
     }
 
-    fun open(sealed: String, context: String): String {
-        val (iv, content) = sealed.split('\n')
+    fun open(sealed: ByteArray, context: String): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(
             Cipher.DECRYPT_MODE,
             key(),
-            GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)),
+            GCMParameterSpec(128, sealed.copyOfRange(0, IV_BYTES)),
         )
         cipher.updateAAD(context.toByteArray())
-        return cipher.doFinal(Base64.decode(content, Base64.NO_WRAP)).decodeToString()
+        return cipher.doFinal(sealed.copyOfRange(IV_BYTES, sealed.size))
+    }
+
+    /** Text as two Base64 lines: the IV, then the sealed bytes. */
+    fun sealText(text: String, context: String): String {
+        val sealed = seal(text.toByteArray(), context)
+        return Base64.encodeToString(sealed.copyOfRange(0, IV_BYTES), Base64.NO_WRAP) +
+            "\n" +
+            Base64.encodeToString(sealed.copyOfRange(IV_BYTES, sealed.size), Base64.NO_WRAP)
+    }
+
+    fun openText(sealed: String, context: String): String {
+        val (iv, content) = sealed.split('\n')
+        return open(
+                Base64.decode(iv, Base64.NO_WRAP) + Base64.decode(content, Base64.NO_WRAP),
+                context,
+            )
+            .decodeToString()
     }
 }
 
+private const val IV_BYTES = 12
 private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
 private fun deviceKey(alias: String): SecretKey {

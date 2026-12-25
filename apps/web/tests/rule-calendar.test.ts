@@ -4,12 +4,12 @@ import {
   calendarOffset,
   calendarWeek,
   dailyRuns,
-  duration,
   ENTRY_HEIGHT,
   HOUR_HEIGHT,
   nextDay,
   startOfWeek,
 } from '../src/rule-calendar'
+import { duration } from '../src/time'
 
 const monday = new Date(2026, 11, 21)
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()

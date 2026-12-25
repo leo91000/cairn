@@ -63,8 +63,8 @@ import {
   filThread,
   filViews,
   isUnread,
-  shortAge,
 } from '../signal'
+import { shortAge } from '../time'
 import { useFilPreview } from '../use-fil-preview'
 import { readAhead, warmHistory } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
