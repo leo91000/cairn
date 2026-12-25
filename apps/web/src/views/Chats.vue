@@ -112,6 +112,7 @@ import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { drawerSwipe } from '../conversation-drawers'
+import { useConversationSide } from '../conversation-side'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
@@ -325,7 +326,17 @@ const detailsButton = ref<HTMLButtonElement>()
 const activity = ref<InstanceType<typeof ActivityFeed>>()
 const sideQuestions = ref<InstanceType<typeof ChatSideQuestions>>()
 const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
-const sideOpen = computed(() => !!sideQuestions.value?.open)
+const {
+  panelOpen,
+  openedSubagent,
+  sideOpen,
+  fileBeside,
+  ...side
+} = useConversationSide({
+  questionsOpen: () => !!sideQuestions.value?.open,
+  closeQuestions: () => sideQuestions.value?.close(),
+  closeFiles: () => activity.value?.closeFiles(),
+})
 
 // How many side questions each reply has, for its badge in the conversation.
 const sideQuestionCounts = computed(() => {
@@ -353,10 +364,8 @@ const files = computed(() => latestArtifacts(deliverables.value).sort((a, b) => 
 
 // A subagent's full activity opens beside the conversation on wide screens, in a drawer otherwise.
 // The overview and subagent activity share the same space beside the transcript.
-const openedSubagent = ref<string | null>(null)
 let subagentOpener: HTMLElement | null = null
 const overview = ref<InstanceType<typeof ConversationPanel>>()
-const panelOpen = ref(false)
 const panelQuery = window.matchMedia('(width > 1200px) and (height >= 520px)')
 const panelFits = ref(panelQuery.matches)
 const onPanelResize = () => panelFits.value = panelQuery.matches
@@ -369,58 +378,21 @@ const fileFits = ref(fileQuery.matches)
 const onFileResize = () => fileFits.value = fileQuery.matches
 fileQuery.addEventListener('change', onFileResize)
 onBeforeUnmount(() => fileQuery.removeEventListener('change', onFileResize))
-const fileBeside = ref(false)
 // A window that becomes too narrow shows the file alone, not under the sheet of what it covered.
 watch(docked, (fits) => {
-  if (fits || (!fileBeside.value && !activity.value?.filesOpen))
-    return
-
-  panelOpen.value = false
-  openedSubagent.value = null
-  if (sideOpen.value)
-    sideQuestions.value?.close()
+  if (!fits && (fileBeside.value || activity.value?.filesOpen))
+    side.clear()
 }, { flush: 'sync' })
 let panelTrigger: HTMLElement | null = null
 
 function togglePanel(trigger: HTMLElement) {
   panelTrigger = trigger
-  // A file covers what the side showed: the button brings that back in its place.
-  const covered = fileBeside.value
-  if (covered)
-    activity.value?.closeFiles()
-
-  if (sideOpen.value) {
-    if (!covered)
-      sideQuestions.value?.close()
-    return
-  }
-
-  if (covered && openedSubagent.value)
-    return
-
-  panelOpen.value = covered || !panelOpen.value
-  openedSubagent.value = null
-  if (panelOpen.value) {
+  if (side.toggle())
     analytics.track('conversation_panel_opened')
-  }
 }
-
-function uncoverSide() {
-  if (fileBeside.value)
-    activity.value?.closeFiles()
-}
-
-watch(sideOpen, (open) => {
-  if (open) {
-    if (fileBeside.value)
-      activity.value?.closeFiles()
-    panelOpen.value = false
-    openedSubagent.value = null
-  }
-}, { flush: 'sync' })
 
 async function backToPanel() {
-  panelOpen.value = true
+  side.openPanel()
   await nextTick()
   // The phone dialog opens on its own next tick, after the overview mounts.
   if (!docked.value)
@@ -429,14 +401,14 @@ async function backToPanel() {
 }
 
 function closePanel() {
-  panelOpen.value = false
+  side.closePanel()
   panelTrigger?.focus({ preventScroll: true })
 }
 
 function resetConversationTools() {
   titleControl.value?.dismiss()
   history.value = false
-  panelOpen.value = false
+  side.closePanel()
   panelTrigger = null
 }
 
@@ -488,12 +460,8 @@ async function openSubagent(id: string, opener?: HTMLElement) {
     return
   }
 
-  if (sideOpen.value)
-    sideQuestions.value?.close()
-  if (fileBeside.value)
-    activity.value?.closeFiles()
+  side.openSubagent(id)
   subagentOpener = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
-  openedSubagent.value = id
   if (panelOpen.value && docked.value) {
     await nextTick()
     const target = subagentActivity.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"], button:not([role="tab"])')
@@ -502,7 +470,7 @@ async function openSubagent(id: string, opener?: HTMLElement) {
 }
 
 async function closeSubagent() {
-  openedSubagent.value = null
+  side.closeSubagent()
   await nextTick()
   if (subagentOpener?.isConnected && subagentOpener.getClientRects().length)
     subagentOpener.focus()
@@ -1879,7 +1847,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   if (!id && (submitting.value || (!previousId && draftKey)))
     replaceComposition()
 
-  openedSubagent.value = null
+  side.closeSubagent()
   resetConversationTools()
   showLive.value = false
   sharing.value = false
@@ -2100,7 +2068,7 @@ function key(event: KeyboardEvent) {
         :provider="detail.provider"
         :docked="docked"
         :covered="fileBeside"
-        @show="uncoverSide"
+        @show="side.uncover"
         @back="backToPanel"
         @close="closePanel"
         @reveal="revealSideReply"
@@ -2128,7 +2096,7 @@ function key(event: KeyboardEvent) {
           :team="subagentTeam"
           :selected="openedSubagent!"
           :active="runActive"
-          @select="openedSubagent = $event"
+          @select="side.openSubagent"
           @close="closeSubagent"
         />
       </aside>
@@ -2774,7 +2742,7 @@ function key(event: KeyboardEvent) {
       :team="subagentTeam"
       :selected="openedSubagent!"
       :active="runActive"
-      @select="openedSubagent = $event"
+      @select="side.openSubagent"
       @close="closeSubagent"
     />
   </Modal>
