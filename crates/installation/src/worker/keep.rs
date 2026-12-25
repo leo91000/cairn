@@ -38,6 +38,10 @@ struct Record {
     /// Set once the keep ended before its environment did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended: Option<EnvironmentKeepEnd>,
+    /// A later turn started after a person ended the keep: that end no longer
+    /// shortens the environment's idle window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
     /// Calls already applied to this environment, with their arguments and answer.
     #[serde(default)]
     calls: Vec<Call>,
@@ -93,11 +97,23 @@ pub(crate) fn hold(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<Ho
         return Ok(Hold::None);
     };
     Ok(match record.ended {
-        Some(EnvironmentKeepEnd::Person) => Hold::EndedByPerson,
+        Some(EnvironmentKeepEnd::Person) if !record.superseded => Hold::EndedByPerson,
         Some(_) => Hold::None,
         None if record.active(at) => Hold::Kept,
         None => Hold::Lapsed,
     })
+}
+
+/// A new turn starts in the environment `attempt`: a person's earlier end of its
+/// keep applied to the turns before it, and this one ends with the usual idle window.
+pub(crate) fn turn_started(db: &Db<'_>, chat: &str, attempt: &str) -> Result<()> {
+    let Some(mut record) = current(db, chat)?.filter(|record| {
+        record.attempt == attempt && record.ended == Some(EnvironmentKeepEnd::Person)
+    }) else {
+        return Ok(());
+    };
+    record.superseded = true;
+    db.set_as(&key(chat), &record, None)
 }
 
 /// What a conversation shows of its keep while it lasts.
@@ -349,6 +365,7 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
                 reason: String::new(),
                 kept_at: at,
                 ended: Some(EnvironmentKeepEnd::Agent),
+                superseded: false,
                 calls: Vec::new(),
             },
         };
@@ -374,6 +391,7 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
             reason: request.reason,
             kept_at: at,
             ended: None,
+            superseded: false,
             calls: Vec::new(),
         };
         (answer, next)
@@ -394,7 +412,7 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
 pub(crate) fn tool() -> Value {
     json!({
         "name": "keep_environment",
-        "description": format!("Keep this conversation's live environment for durationSeconds (1 to {MAX_SECONDS}), \
+        "description": format!("Keep this conversation's live environment for durationSeconds (0 to {MAX_SECONDS}; 0 ends the keep), \
             with a short reason shown to the person, such as \"Postgres and the dev server for the next step\". \
             Without a keep, Cairn stops running containers and processes shortly after the turn ends (about two minutes, or at once \
             when the environment cannot wait for the next message), unless a managed job (start_job) or a pending wait_for still holds it. \
@@ -578,6 +596,9 @@ mod tests {
                 Hold::EndedByPerson,
                 "an ended keep cannot expire"
             );
+            // The end applies to the turns before the next one: that turn rests as usual.
+            turn_started(db, CHAT, ATTEMPT)?;
+            assert_eq!(hold(db, CHAT, ATTEMPT, at)?, Hold::None);
 
             let ends: Vec<_> = keep_events(db)?
                 .into_iter()

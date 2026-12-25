@@ -1592,11 +1592,8 @@ internal fun ChatPage(
                         chat?.environmentKeep?.let { keep ->
                             EnvironmentKeepNotice(
                                 keep,
-                                onEnd =
-                                    if (readOnly) null
-                                    else {
-                                        { if (!state.busy) endEnvironmentKeep(chat) }
-                                    },
+                                onEnd = if (readOnly) null else ({ endEnvironmentKeep(chat) }),
+                                enabled = !state.busy,
                             )
                         }
                         val unconfirmed =

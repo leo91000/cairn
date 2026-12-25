@@ -2337,14 +2337,21 @@ async fn ending_a_keep_closes_the_environment_without_an_idle_period() {
     let resumed = fixture
         .hold(async {
             fixture.observed(2).await;
-            let chat = keep::end_live(
+            keep::end_live(
                 &fixture.service,
                 &fixture.id(),
                 crate::authorization::Authorization::default(),
             )
             .await
             .unwrap();
-            assert!(chat["environmentKeep"].is_null(), "{chat}");
+            let id = fixture.id();
+            let shown = fixture
+                .service
+                .store
+                .read(move |db| keep::view(db, &id, now()))
+                .await
+                .unwrap();
+            assert!(shown.is_none());
         })
         .await;
     assert!(!resumed);

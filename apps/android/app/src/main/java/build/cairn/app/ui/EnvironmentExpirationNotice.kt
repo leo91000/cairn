@@ -41,7 +41,11 @@ internal fun EnvironmentCleanupError(error: String) {
  * containers and processes, unless a job or wait still needs them.
  */
 @Composable
-internal fun EnvironmentKeepNotice(keep: ChatEnvironmentKeep, onEnd: (() -> Unit)?) {
+internal fun EnvironmentKeepNotice(
+    keep: ChatEnvironmentKeep,
+    onEnd: (() -> Unit)?,
+    enabled: Boolean = true,
+) {
     Row(
         Modifier.fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 8.dp)
@@ -59,6 +63,6 @@ internal fun EnvironmentKeepNotice(keep: ChatEnvironmentKeep, onEnd: (() -> Unit
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (onEnd != null) TextButton(onEnd) { Text("Arrêter le maintien") }
+        if (onEnd != null) TextButton(onEnd, enabled = enabled) { Text("Arrêter le maintien") }
     }
 }

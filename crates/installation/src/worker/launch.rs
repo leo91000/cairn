@@ -1891,6 +1891,10 @@ impl Execution<'_> {
                         continue;
                     }
                     self.checkpoint.adopt_continuation().await?;
+                    let (id, attempt) = (self.id.clone(), held.attempt.clone());
+                    s.store
+                        .transaction(move |db| super::keep::turn_started(db, &id, &attempt))
+                        .await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();
                     if !can_reuse_environment(self.provider, self.run)? {
                         // Keep the accepted fresh-session turn queued while this

@@ -147,7 +147,9 @@ who ends it (`end_chat_environment_keep`, the **End keep** action on web and
 Android) closes the environment at once, without the idle window, unless a job
 or pending wait still holds it. Ended while a turn runs, it closes the
 environment when that turn ends, also without the idle window: the owner reads
-the end from the stored keep. Stop still stops those.
+the end from the stored keep. A later turn in that environment ends with the
+usual idle window. The agent may keep the environment again afterwards; the
+person sees that new keep and can end it too. Stop still stops those.
 
 The timeline shows each keep and its end through the shared reducer
 (ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
