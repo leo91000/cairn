@@ -1,55 +1,42 @@
 <script setup lang="ts">
-import type {
-  Agent,
-  PluginProject,
-  Project,
-} from '../../../../packages/contracts/contracts'
+import type { PluginProject, Project } from '../../../../packages/contracts/contracts'
+import type { CreateProjectInput } from '../../../../packages/contracts/generated/typescript/CreateProjectInput'
+import type { ImportProjectInput } from '../../../../packages/contracts/generated/typescript/ImportProjectInput'
 import type { ProjectSettings } from '../../../../packages/contracts/generated/typescript/ProjectSettings'
 import type { Catalog } from '../plugins'
 import {
   computed,
-  inject,
   nextTick,
   onMounted,
   ref,
-  watch,
 } from 'vue'
-import { providers as codingAgents } from '../../../../packages/contracts/accounts'
-import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { createProject } from '../../../../packages/contracts/generated/createProject'
-import { deleteAgent } from '../../../../packages/contracts/generated/deleteAgent'
 import { deleteProject } from '../../../../packages/contracts/generated/deleteProject'
-import { getAgentPluginGrants } from '../../../../packages/contracts/generated/getAgentPluginGrants'
 import { importProject } from '../../../../packages/contracts/generated/importProject'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { replaceProject } from '../../../../packages/contracts/generated/replaceProject'
-import { accessSummary } from '../agent-access'
 import { analytics } from '../analytics'
 import {
   api,
-  canStartChatAs,
   listStatus,
   notify,
   refresh,
   state,
 } from '../api'
-import AgentAvatar from '../components/AgentAvatar.vue'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
-import MenuButton from '../components/MenuButton.vue'
 import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
+import RemovalDialog from '../components/RemovalDialog.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
-import { agentStatuses, agentStatusTones } from '../fil-home'
 import {
   FolderGit2,
   GitBranch,
   MessageCircle,
-  MoreHorizontal,
   Pencil,
   Plus,
   Trash2,
@@ -58,59 +45,7 @@ import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
 import { useResourceSave } from '../resourceSave'
-import { identityColor } from '../signal'
-import {
-  buttonBase,
-  buttonSizes,
-  buttonVariants,
-  iconButton,
-} from '../ui'
-import { workspaceFilKey } from '../workspace-actions'
-
-// Agents open their own page; projects are edited in a dialog.
-const props = defineProps<{
-  kind: 'agents' | 'projects'
-}>()
-const isAgent = computed(() => props.kind === 'agents')
-const items = computed(() => state[props.kind])
-const shell = inject(workspaceFilKey, undefined)
-// The main agent first, each with what it is doing now.
-const agentCards = computed(() => {
-  const statuses = shell ? agentStatuses(shell.fil.value) : undefined
-  return [...state.agents]
-    .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID))
-    .map(agent => ({ ...agent, status: statuses?.get(agent.id) }))
-})
-const pluginGrantSummaries = ref<Record<string, 'loading' | 'selected' | 'none' | 'unavailable'>>({})
-let pluginGrantSummaryGeneration = 0
-
-async function loadPluginGrantSummaries() {
-  const generation = ++pluginGrantSummaryGeneration
-  if (!isAgent.value || state.installationRole !== 'owner') {
-    pluginGrantSummaries.value = {}
-    return
-  }
-
-  const agents = state.agents
-  pluginGrantSummaries.value = Object.fromEntries(agents.map(agent => [agent.id, 'loading']))
-  const summaries = await Promise.all(agents.map(async (agent) => {
-    try {
-      const grants = await getAgentPluginGrants(api, { agentId: agent.id })
-      return [agent.id, grants.grants.some(grant => grant.access.type === 'selected') ? 'selected' : 'none'] as const
-    }
-    catch {
-      return [agent.id, 'unavailable'] as const
-    }
-  }))
-  if (generation === pluginGrantSummaryGeneration)
-    pluginGrantSummaries.value = Object.fromEntries(summaries)
-}
-
-watch(
-  [isAgent, () => state.installationRole, () => JSON.stringify(state.agents.map(agent => [agent.id, agent.revision]))],
-  () => void loadPluginGrantSummaries(),
-  { immediate: true },
-)
+import { iconButton } from '../ui'
 
 function repositoryLabel(origin?: string) {
   if (!origin)
@@ -131,7 +66,7 @@ let openedId: string | null = null
 const saveAlert = ref<InstanceType<typeof UiAlert>>()
 const open = ref(false)
 const revision = ref('')
-const deleting = ref<Agent | Project | null>(null)
+const deleting = ref<Project | null>(null)
 const busy = ref(false)
 const error = ref('')
 const form = ref<ProjectSettings>({
@@ -146,21 +81,8 @@ const projectMode = ref('local')
 const instance = ref('')
 const picked = ref('')
 
-// Plugin names for the agents' access summary and project sources; members do not see plugins.
+// Members do not see plugins, nor the project sources they offer.
 const catalog = ref<Catalog>({ packages: [], capabilities: [], connections: [] })
-
-function agentAccessText(agent: Agent) {
-  const summary = accessSummary(agent, catalog.value)
-  const grantSummary = pluginGrantSummaries.value[agent.id]
-  if (!grantSummary || grantSummary === 'none')
-    return summary
-  const detail = {
-    loading: 'Plugin access loading',
-    selected: 'Selected plugin access',
-    unavailable: 'Plugin access unavailable',
-  }[grantSummary]
-  return `${summary} · ${detail}`
-}
 
 const sources = computed(() => pluginSources(catalog.value, 'projectSources'))
 const importSource = computed(() => editing.value ? undefined : sources.value.find(source => source.key === projectMode.value))
@@ -190,8 +112,6 @@ function selectProject(project: PluginProject) {
   form.value.description = project.description.slice(0, 500)
   form.value.baseBranch = project.defaultBranch || form.value.baseBranch
 }
-
-const primaryLink = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 
 function edit(item?: Project) {
   if (state.installationRole === 'member')
@@ -226,29 +146,16 @@ function edit(item?: Project) {
   open.value = true
 }
 
-async function projectRequest<T>(path: string, options: RequestInit): Promise<T> {
-  const payload = JSON.parse(options.body as string)
-  if (path === '/projects/import') {
-    // Imports recover by their source identity; the generic form's creation ID
-    // belongs only to locally registered projects.
-    delete payload.creationId
-    return await importProject(pluginRequest, payload) as T
-  }
+type ProjectCreation = { registered: CreateProjectInput } | { imported: ImportProjectInput }
 
-  const saved = options.method === 'PUT'
-    ? await replaceProject(api, { projectId: editing.value!, revision: revision.value, settings: form.value })
-    : await createProject(api, {
-        creationId: payload.creationId,
-        settings: {
-          name: payload.name,
-          path: payload.path,
-          description: payload.description,
-          baseBranch: payload.baseBranch,
-          sourceMode: payload.sourceMode,
-        },
-      })
+function createdProject(creation: ProjectCreation): Promise<Project> {
+  return 'imported' in creation ? importProject(pluginRequest, creation.imported) : createProject(api, creation.registered)
+}
+
+async function updateProject(projectId: string) {
+  const saved = await replaceProject(api, { projectId, revision: revision.value, settings: form.value })
   revision.value = saved.revision
-  return saved as T
+  return saved
 }
 
 async function save() {
@@ -260,21 +167,23 @@ async function save() {
   try {
     const importing = importSource.value
     const wasNew = !editing.value
-    await resourceSave.save<Project>(`/${props.kind}`, {
-      body: () => form.value,
-      request: projectRequest,
-      createPath: importing ? '/projects/import' : undefined,
-      createBody: importing
-        ? () => ({
-            pluginId: importing.pluginId,
-            source: importing.source,
-            instance: instance.value,
-            id: picked.value,
-            name: form.value.name,
-            description: form.value.description,
-            baseBranch: form.value.baseBranch,
-          })
-        : undefined,
+    await resourceSave.save<Project, ProjectCreation>({
+      // Imports recover by their source identity; the creation ID belongs only to registered projects.
+      creation: creationId => importing
+        ? {
+            imported: {
+              pluginId: importing.pluginId,
+              source: importing.source,
+              instance: instance.value,
+              id: picked.value,
+              name: form.value.name,
+              description: form.value.description,
+              baseBranch: form.value.baseBranch,
+            },
+          }
+        : { registered: { creationId, settings: form.value } },
+      create: createdProject,
+      update: updateProject,
       onCreated: (created) => {
         revision.value = created.revision
         if (importing) {
@@ -316,15 +225,8 @@ async function remove() {
     return
 
   try {
-    if (isAgent.value) {
-      await deleteAgent(api, { agentId: deleting.value.id })
-      analytics.track('agent_deleted')
-    }
-    else {
-      await deleteProject(api, { projectId: deleting.value.id })
-      analytics.track('project_deleted')
-    }
-
+    await deleteProject(api, { projectId: deleting.value.id })
+    analytics.track('project_deleted')
     await refresh()
     deleting.value = null
     notify('Removed')
@@ -338,96 +240,17 @@ async function remove() {
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>{{ isAgent ? "Agents" : "Projects" }}</h1>
+      <h1>Projects</h1>
     </div>
-    <template v-if="state.installationRole === 'owner'">
-      <RouterLink v-if="isAgent" to="/agents/new" :class="primaryLink">
-        <Icon :name="Plus" :size="17" />New agent
-      </RouterLink>
-      <UiButton v-else variant="primary" @click="edit()">
-        <Icon :name="Plus" :size="17" />Add project
-      </UiButton>
-    </template>
+    <UiButton v-if="state.installationRole === 'owner'" variant="primary" @click="edit()">
+      <Icon :name="Plus" :size="17" />Add project
+    </UiButton>
   </div>
   <UiAlert v-if="error && !open">
     {{ error }}
   </UiAlert>
-  <ResourceListStatus :kind="props.kind" />
-  <div v-if="isAgent && items.length" class="@container">
-    <ul class="grid grid-cols-2 gap-3 @max-[680px]:grid-cols-1">
-      <li
-        v-for="agent in agentCards"
-        :key="agent.id"
-        class="agent-card relative flex min-w-0 flex-col gap-4 overflow-hidden rounded-[18px] border border-line bg-surface p-5 phone:p-4"
-        :style="{ '--agent-color': identityColor(agent.id) }"
-        data-agent-card
-      >
-        <div class="flex min-w-0 items-start gap-3.5">
-          <AgentAvatar
-            :name="agent.name"
-            :identity="agent.id"
-            :size="52"
-            :working="agent.status?.kind === 'working'"
-          />
-          <div class="min-w-0 flex-1">
-            <h2 class="text-[15px]! leading-snug! font-bold!">
-              <!-- The whole card opens the agent; its own controls stay above. -->
-              <RouterLink
-                v-if="state.installationRole === 'owner'"
-                :to="`/agents/${agent.id}`"
-                class="block max-w-full truncate after:absolute after:inset-0 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
-                :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
-              >
-                {{ agent.name }}
-              </RouterLink>
-              <span v-else class="block truncate">{{ agent.name }}</span>
-            </h2>
-            <p v-if="agent.description" class="mt-0.5 line-clamp-2 text-[13px] leading-snug text-muted" :title="agent.description">
-              {{ agent.description }}
-            </p>
-            <p v-if="agent.status" class="mt-0.5 truncate text-[13px] font-semibold" :class="agentStatusTones[agent.status.kind]">
-              {{ agent.status.label }}
-            </p>
-          </div>
-          <MenuButton
-            v-if="state.installationRole === 'owner' && agent.id !== MAIN_AGENT_ID"
-            :label="`More for ${agent.name}`"
-            :trigger-class="[iconButton, 'relative -mt-1 -mr-1.5']"
-            :width="220"
-          >
-            <template #trigger>
-              <Icon :name="MoreHorizontal" :size="17" />
-            </template>
-            <template #default="{ select }">
-              <button
-                type="button"
-                role="menuitem"
-                tabindex="-1"
-                class="menu-item text-danger"
-                @click="select(() => deleting = agent)"
-              >
-                <Icon :name="Trash2" :size="16" />Delete {{ agent.name }}
-              </button>
-            </template>
-          </MenuButton>
-        </div>
-        <div class="mt-auto flex min-w-0 items-end gap-3">
-          <p class="grid min-w-0 flex-1 gap-0.5 text-xs text-muted">
-            <span class="truncate" :title="agent.model || 'Provider default'">{{ `${codingAgents[agent.provider || 'codex'].label} · ${agent.model || 'Provider default'}` }}</span>
-            <span>{{ agentAccessText(agent) }}</span>
-          </p>
-          <NewConversationLink
-            v-if="canStartChatAs(agent.id)"
-            :query="{ agent: agent.id }"
-            class="press relative inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
-          >
-            <Icon :name="MessageCircle" :size="15" />New task<span class="sr-only"> for {{ agent.name }}</span>
-          </NewConversationLink>
-        </div>
-      </li>
-    </ul>
-  </div>
-  <div v-else-if="items.length" class="@container">
+  <ResourceListStatus kind="projects" />
+  <div v-if="state.projects.length" class="@container">
     <div class="resource-grid grid grid-cols-1 border-t border-line">
       <article
         v-for="item in state.projects"
@@ -483,23 +306,15 @@ async function remove() {
     </div>
   </div>
   <Empty
-    v-else-if="listStatus[props.kind].phase === 'ready'"
-    :title="isAgent ? 'Meet your first agent' : 'Where should the work happen?'"
-    :description="
-      isAgent
-        ? 'Create a profile with the right instructions and model for the job.'
-        : 'Choose an existing directory on your server, or import a project through a plugin such as GitHub. Agents work on private copies in their workspaces.'
-    "
+    v-else-if="listStatus.projects.phase === 'ready'"
+    title="Where should the work happen?"
+    description="Choose an existing directory on your server, or import a project through a plugin such as GitHub. Agents work on private copies in their workspaces."
   >
-    <template v-if="state.installationRole === 'owner'">
-      <RouterLink v-if="isAgent" to="/agents/new" :class="primaryLink">
-        <Icon :name="Plus" :size="16" />Create an agent
-      </RouterLink>
-      <UiButton v-else @click="edit()">
-        <Icon :name="Plus" :size="16" />Add a project
-      </UiButton>
-    </template>
-  </Empty><Modal
+    <UiButton v-if="state.installationRole === 'owner'" @click="edit()">
+      <Icon :name="Plus" :size="16" />Add a project
+    </UiButton>
+  </Empty>
+  <Modal
     v-if="open"
     :title="`${editing ? 'Edit' : 'New'} project`"
     @close="!busy && (open = false)"
@@ -570,26 +385,12 @@ async function remove() {
         </UiButton>
       </footer>
     </form>
-  </Modal><Modal v-if="deleting" title="Remove this item?" @close="deleting = null">
-    <div class="modal-body px-6.5 py-6 phone:p-5">
-      <p>
-        Remove “{{ deleting.name }}” from your workspace? Referenced items must
-        be removed from tasks first.
-      </p>
-      <UiAlert v-if="error">
-        {{ error }}
-      </UiAlert>
-    </div>
-    <footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-      <UiButton @click="deleting = null">
-        Cancel
-      </UiButton><UiButton variant="danger" @click="remove">
-        Remove
-      </UiButton>
-    </footer>
   </Modal>
+  <RemovalDialog
+    v-if="deleting"
+    :name="deleting.name"
+    :error="error"
+    @close="deleting = null"
+    @remove="remove"
+  />
 </template>
-
-<style scoped>
-.agent-card { background-image: radial-gradient(70% 90% at 0 0, color-mix(in srgb, var(--agent-color) 11%, transparent), transparent); }
-</style>

@@ -939,20 +939,6 @@ async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) 
   return createAgent(api, input)
 }
 
-async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput, remember: (settings: AgentDraft) => void): Promise<T> {
-  const payload = JSON.parse(options.body as string)
-  if (options.method === 'POST') {
-    const creation = payload as CreateAgentInput
-    remember(creation.settings)
-    return (replaying ? await retryAgentCreation(creation, createBody, remember) : await createAgent(api, creation)) as T
-  }
-
-  const update = payload as ReplaceAgentInput
-  if (update.settings.provider !== agent.value?.provider)
-    await requireCodingAgentConnection(update.settings.provider)
-  return await replaceAgent(api, update) as T
-}
-
 async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? draft.value) {
   // What is typed while the save is on its way stays in the draft, as a change not saved yet.
   let submitted: AgentDraft = JSON.parse(JSON.stringify(reviewed))
@@ -976,16 +962,28 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
       const replaying = creation.pendingCreation.value
       if (!agent.value && !replaying)
         await requireCodingAgentConnection(submitted.provider)
-      const createBody = (creationId: string) => {
-        const profile = body(reapprove, nativeNodes, submitted)
-        return { creationId, settings: profile.settings, review: profile.review }
+      const latestCreation = (creationId: string): CreateAgentInput => {
+        const { settings, review } = body(reapprove, nativeNodes, submitted)
+        return { creationId, settings, review }
       }
 
       let original = submitted
-      result = await creation.save<Agent>('/agents', {
-        body: () => body(reapprove, nativeNodes, submitted),
-        request: (_path, options) => agentRequest(options, replaying, createBody, (settings) => { original = settings }),
-        createBody,
+      const remember = (settings: AgentDraft) => {
+        original = settings
+      }
+
+      result = await creation.save<Agent, CreateAgentInput>({
+        creation: latestCreation,
+        create: (input) => {
+          remember(input.settings)
+          return replaying ? retryAgentCreation(input, latestCreation, remember) : createAgent(api, input)
+        },
+        update: async () => {
+          const input = body(reapprove, nativeNodes, submitted)
+          if (input.settings.provider !== agent.value?.provider)
+            await requireCodingAgentConnection(input.settings.provider)
+          return replaceAgent(api, input)
+        },
         // A replayed creation updates the agent it created, at that agent's revision.
         onCreated: (created) => {
           agent.value = created
