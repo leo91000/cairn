@@ -1297,6 +1297,15 @@ test('following stays at the end when an older message shrinks as a reply arrive
   const scroller = page.getByRole('region', { name: 'Activity output' })
   const messages = scroller.locator('.activity-message')
   await expect(messages.nth(1)).toBeAttached()
+  // The composer docks once the conversation loads, but the feed keeps the
+  // undocked composer's taller overlap until the dock's next resize report.
+  // That report comes before paint, so readers never see it; a test can.
+  // The docked composer can also still be settling into its compact size.
+  await expect.poll(() => scroller.evaluate((el) => {
+    const dock = document.querySelector<HTMLElement>('.chat-dock')
+    return !!dock && !dock.getAnimations({ subtree: true }).some(animation => animation instanceof CSSTransition)
+      && Number.parseFloat(getComputedStyle(el).getPropertyValue('--dock-overlap')) === dock.offsetHeight
+  })).toBe(true)
 
   // The old reply briefly fits when the composer shrinks. Force that layout
   // before more text arrives, without waiting for the clamped scroll event.
