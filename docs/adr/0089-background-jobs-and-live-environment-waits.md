@@ -128,7 +128,8 @@ with the `cairn_workspace` tool `keep_environment`:
 - A new call replaces the keep, so it can shorten or extend it within the
   deadline. Zero ends it. A retried call (same tool-call identity) returns its
   first answer without changing the current keep; the same identity with other
-  arguments is refused.
+  arguments is refused. The environment remembers its last 16 keep calls for
+  this.
 - Planning and read-only turns cannot keep an environment, as they cannot
   start jobs.
 - While it lasts, the keep holds the environment whether or not anything runs

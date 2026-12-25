@@ -1850,7 +1850,8 @@ async function resumeWait(wakeupId: string) {
 
 /** Ends the agent's environment keep; its running containers and processes then stop. */
 async function endEnvironmentKeep() {
-  if (!detail.value || busy.value || readOnly.value)
+  // Like Stop, a member who cannot direct the conversation can still end it.
+  if (!detail.value || busy.value)
     return
   busy.value = true
   error.value = ''
@@ -2571,7 +2572,7 @@ function key(event: KeyboardEvent) {
               data-testid="environment-keep"
             >
               <p>{{ detail.environmentKeep.reason }}</p>
-              <template v-if="!readOnly" #action>
+              <template #action>
                 <UiButton
                   size="small"
                   class="shrink-0"

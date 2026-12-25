@@ -8,8 +8,8 @@ agent asks for it with `keep_environment`
 Both apps show the keep and how it ended as an `environmentKeep` timeline notice
 from the shared reducer, and a notice above the composer while it lasts: the end
 time and the agent's reason, with **End keep** on the web and **Arrêter le
-maintien** on Android. Read-only members see the notice without the action. Ending
-it calls `end_chat_environment_keep`, also in the public MCP and
+maintien** on Android. Like Stop, the action is also offered to members who cannot
+direct the conversation. Ending it calls `end_chat_environment_keep`, also in the public MCP and
 `cairn_installation`, and records `conversation_environment_keep_ended` without
 properties. Neither app asks for confirmation, as for Stop: the agent can start its
 services again in a later turn. There is no platform difference.

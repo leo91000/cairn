@@ -69,11 +69,18 @@ abstract class BackgroundWaitCases {
         }
 
     @Test
-    fun aReadOnlyMemberSeesTheEnvironmentKeepWithoutEndingIt() =
-        conversation("succeeded", kept = true, readOnly = true) { _, _ ->
+    fun aReadOnlyMemberEndsTheEnvironmentKeepLikeStop() =
+        conversation("succeeded", kept = true, readOnly = true) { server, _ ->
             val notice = compose.onNodeWithTag("environment-keep")
             compose.waitUntil(5000) { notice.isDisplayed() }
-            compose.onNodeWithText("Arrêter le maintien").assertDoesNotExist()
+            compose.onNodeWithText("Arrêter le maintien").performClick()
+            val request = generateSequence {
+                server.takeRequest(2, TimeUnit.SECONDS)
+            }
+                .firstOrNull {
+                    it.method == "POST" && it.path?.endsWith("/environment-keep/end") == true
+                }
+            assertTrue(request?.path?.contains("/api/chats/") == true)
         }
 
     @Test

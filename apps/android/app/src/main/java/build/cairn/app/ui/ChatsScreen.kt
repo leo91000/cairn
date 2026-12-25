@@ -1592,7 +1592,8 @@ internal fun ChatPage(
                         chat?.environmentKeep?.let { keep ->
                             EnvironmentKeepNotice(
                                 keep,
-                                onEnd = if (readOnly) null else ({ endEnvironmentKeep(chat) }),
+                                // Like Stop, offered to members who cannot direct the chat.
+                                onEnd = { endEnvironmentKeep(chat) },
                                 enabled = !state.busy,
                             )
                         }
