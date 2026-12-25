@@ -56,7 +56,9 @@ interface FocusClipOptions {
 }
 
 function scrollPaddingOf(style: CSSStyleDeclaration, side: 'Top' | 'Bottom' | 'Left' | 'Right') {
-  return Number.parseFloat(style[`scrollPadding${side}`]) || 0
+  // Computed lengths are pixels; `auto` and percentages are not used by the app's scrollers.
+  const value = style[`scrollPadding${side}`]
+  return value.endsWith('px') ? Number.parseFloat(value) : 0
 }
 
 export function focusIsClipped(target: Element, { scrollPadding = false }: FocusClipOptions = {}) {
@@ -252,8 +254,10 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
 const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '])
 // Fields that take typing or arrow keys themselves.
 const editable = 'textarea, select, input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="range"], [type="color"], [type="file"])'
+// Arrow keys change these instead of scrolling.
+const arrowControlled = 'input[type="range"], input[type="radio"]'
 // Space activates these instead of scrolling.
-const spaceActivated = 'button, summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"]'
+const spaceActivated = 'button, summary, input[type="checkbox"], input[type="radio"], input[type="button"], input[type="submit"], input[type="reset"], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"]'
 
 function isEditable(target: Partial<HTMLElement> | null) {
   return !!(target?.isContentEditable || target?.matches?.(editable))
@@ -267,7 +271,9 @@ function scrollsPage(event: Event) {
   const target = event.target as Partial<HTMLElement> | null
   if (!scrollKeys.has(key) || isEditable(target))
     return false
-  return key !== ' ' || !target?.matches?.(spaceActivated)
+  if (key === ' ')
+    return !target?.matches?.(spaceActivated)
+  return !(key.startsWith('Arrow') && target?.matches?.(arrowControlled))
 }
 
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
@@ -342,7 +348,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
 
       if (focused.getClientRects().length) {
         if (document.activeElement === focused && editor.contains(focused))
-          revealClippedFocus(focused)
+          revealClippedFocus(focused, { scrollPadding: true })
         return
       }
 

@@ -361,6 +361,7 @@ test('MCP Overview leaves a focused section control where the person scrolled it
     await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0)
     await expect(control).not.toBeInViewport()
 
+    // The reveal runs in the ResizeObserver callback, before the viewport check below can observe the frame.
     releaseAgents()
     await expect(agentsWithAccess).not.toContainText('No agent yet')
     await expect(control).toBeFocused()

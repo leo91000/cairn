@@ -767,9 +767,18 @@ it('reveals the focused editor control when content grows around it until the pe
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledTimes(4)
 
+    const checkbox = { matches: (selector: string) => selector.includes('input[type="checkbox"]'), closest: () => null }
+    const range = { matches: (selector: string) => selector.startsWith('input[type="range"]'), closest: () => null }
+    inPage.add(checkbox)
+    inPage.add(range)
+    dispatch('keydown', checkbox, { key: ' ' })
+    dispatch('keydown', range, { key: 'ArrowUp' })
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(5)
+
     dispatch('keydown', control.element, { key: 'Home' })
     grow()
-    expect(control.scrollIntoView).toHaveBeenCalledTimes(4)
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(5)
 
     const field = focusTarget()
     Object.assign(field.element, { matches: (selector: string) => selector.startsWith('textarea') })
