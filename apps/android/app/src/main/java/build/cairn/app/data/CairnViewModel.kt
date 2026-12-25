@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
@@ -1502,6 +1503,7 @@ internal constructor(
     }
 }
 
+@Serializable
 data class ChatDraft(
     val text: String = "",
     val model: String = "",
@@ -1529,7 +1531,7 @@ data class ChatDraft(
 }
 
 /** Where a conversation starts: an agent, and a project or every project it may use. */
-data class ConversationTarget(val agent: String, val project: String)
+@Serializable data class ConversationTarget(val agent: String, val project: String)
 
 /** A conversation's first message, sent from this device when it opened the conversation. */
 data class FirstMessage(val message: ChatMessage, val openedAt: Long)
