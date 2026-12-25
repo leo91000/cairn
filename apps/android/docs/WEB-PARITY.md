@@ -48,7 +48,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   of the three.
 - An account's row shows what is left of its two shortest general quotas with their next
   reset, and how many of its slots are in use. The other quotas are in its details.
-  Android keeps the bars and resets on the account's page.
+  On Android the row says in words what is left, and when an account out of quota starts
+  again; the bars and the reset of each quota are on the account's page.
 
 ## Web redesign, third step: rules (2026-12-25)
 
