@@ -118,7 +118,7 @@ previews to 8,000,000 serialized bytes per turn. Completed items and replay
 keep the full answer.
 
 Cairn limits the serialized receipt (answer, timeline items and delivery
-records together) to 8,000,000 bytes for compatibility with the v1 reader.
+records together) to 8,000,000 bytes.
 An unreadable receipt blocks automatic resubmission. If a response exceeds
 the receipt limit, the turn fails explicitly before reporting completion.
 Older v1 releases could write larger receipts. On a distinct new turn,
@@ -126,7 +126,7 @@ Cairn can recover delivery acknowledgements from a legacy receipt up to
 40,000,000 bytes. It never replays an oversized answer or resubmits that
 same request automatically.
 
-### Session upgrades and rollback
+### Session upgrades
 
 Keep the entire private OpenCode run directory when moving a conversation,
 including any SQLite WAL files. On first resume of a v1 conversation Cairn
@@ -135,23 +135,17 @@ takes a consistent copy of `data/opencode/opencode.db`, keeps the snapshot as
 on a separate database. A failed import stops resumption. Cairn does not
 silently start a replacement conversation.
 
-The v2 server keeps the full native session in `cairn-v2*.db`. Cairn registers
-each new session in the v1 database before announcing its ID, so a rollback
-can resume it even after an interrupted first turn. Each completed turn adds
-user and final assistant text under that ID for OpenCode 1.19.6.
-Before acknowledging a follow-up, Cairn also saves the delivered request
-and follow-up text for rollback. The follow-up carries a reminder that its
-instructions still apply if v1 automatically repeats the initial request.
-The rollback copy omits v2 tool activity, reasoning, images and unfinished
-answers. If a rolled-back installation adds sessions or messages, the next
-upgrade imports them into another v2 database and keeps the previous database.
-Budget space for these copies. Only the migration qualification test needs
-both CLI releases.
+The v2 server keeps the full native session in `cairn-v2*.db`. Cairn v0.99.0 and
+earlier also copied v2 turns to `opencode.db` so an older release could resume
+them. Current releases write no such copy: returning to a release that runs
+OpenCode v1 loses the v2 turns. Cairn still recognizes the earlier copies and
+does not import them. V1 turns added after an earlier rollback are imported into
+another v2 database, and the previous database is kept. Budget space for these
+copies.
 
-For the local-model upgrade, rollback and second upgrade check, set
-`OPENCODE_NATIVE_BIN` to an absolute path to the v2 executable and
-`OPENCODE_V1_BIN` to the 1.19.6 executable. Run
-`pnpm test:backend -p cairn-installation --test opencode native_cli_migrates_v1_and_rolls_back -- --ignored`.
+For the local-model import check, set `OPENCODE_NATIVE_BIN` to an absolute path
+to the v2 executable and `OPENCODE_V1_BIN` to the 1.19.6 executable. Run
+`pnpm test:backend -p cairn-installation --test opencode native_cli_imports_v1_sessions -- --ignored`.
 The [vendor migration guide](https://opencode.ai/docs/migrate-v1) describes the
 API and native configuration changes.
 

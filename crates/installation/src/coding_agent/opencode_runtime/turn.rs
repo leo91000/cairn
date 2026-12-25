@@ -1,4 +1,4 @@
-use super::{Server, history, model_id};
+use super::{Server, model_id};
 use crate::{
     accounts::broker,
     config::Config,
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const LIMIT: usize = 2_000_000;
-// Match the v1 reader as well. This is the encoded receipt including both
+// This is the encoded receipt including both
 // the plain answer and the timeline items needed for replay.
 const RECEIPT_LIMIT: usize = 8_000_000;
 // V1 could write its 16 MB transcript response twice (answer and items)
@@ -515,7 +515,6 @@ struct Turn<'a> {
     session: String,
     sessions: HashSet<String>,
     receipt: Receipt,
-    home: PathBuf,
     receipt_path: PathBuf,
     retries: HashMap<String, String>,
     submitted: HashSet<String>,
@@ -535,53 +534,12 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    // A v1 worker retries the initial prompt on recovery. Preserve the
-    // delivered follow-up and its precedence before Cairn removes it from
-    // the inbox, even if a quota refusal prevents a completed answer.
-    async fn project_steering(&self, id: &str) -> Result<()> {
-        let messages = self.messages(&self.parked).await?;
-        let mut users = Vec::new();
-        let mut confirmed = false;
-        for mut row in messages {
-            if row["type"] != "user" {
-                continue;
-            }
-            let Some((source, _)) = self
-                .receipt
-                .submissions
-                .iter()
-                .find(|(_, wire)| row["id"] == wire.as_str())
-            else {
-                continue;
-            };
-            if source == id {
-                confirmed = true;
-                row["text"] = format!(
-                    "Cairn follow-up. If automatic recovery repeats the earlier request, this instruction still applies.\n{}",
-                    text(&row, "text")
-                ).into();
-            } else if source != &self.receipt.message_id {
-                continue;
-            }
-            users.push(row);
-        }
-        if !confirmed {
-            return Err(Error::conflict(
-                "OpenCode could not confirm the follow-up in the saved history.",
-            ));
-        }
-        history::project(&self.home, &self.session, self.plan, users).await
-    }
-
     async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
         let first = self.receipt.delivered.insert(id.into());
         if first {
-            if id != self.receipt.message_id {
-                self.project_steering(id).await?;
-            }
             self.receipt.save(&self.receipt_path).await?;
         }
         if first || resumed {
@@ -1568,6 +1526,21 @@ impl Turn<'_> {
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
         for id in settled {
+            // An answer to a later follow-up does not prove that this one was
+            // read. It can still be parked in the native inbox.
+            if id != self.receipt.message_id
+                && !self.receipt.delivered.contains(&id)
+                && !self.receipt.operational_notices.contains(&id)
+                && !self
+                    .receipt
+                    .submissions
+                    .iter()
+                    .any(|(source, wire)| *source == id && position(wire).is_some())
+            {
+                return Err(Error::conflict(
+                    "OpenCode could not confirm the follow-up in the saved history.",
+                ));
+            }
             self.deliver(&id, false).await?;
             if !later.contains(&id) {
                 self.pending.remove(&id);
@@ -1601,16 +1574,6 @@ impl Turn<'_> {
                     "text": part["text"],
                 }));
             }
-        }
-        let mut history = messages;
-        if let Some(start) = history.iter().rposition(|row| {
-            self.receipt
-                .submissions
-                .iter()
-                .any(|(_, id)| row["id"] == id.as_str())
-        }) {
-            history.truncate(start + 1);
-            history::project(&self.home, &self.session, self.plan, history).await?;
         }
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
@@ -1803,11 +1766,6 @@ async fn execute(
     if !valid_id(&session, "ses_") {
         return Err(Error::bad_gateway("OpenCode returned an invalid session."));
     }
-    // Once thread.started is observed, a downgraded worker can be asked
-    // to resume this session even if no prompt has been delivered yet.
-    if resume.is_none() {
-        history::project(&home, &session, &plan, Vec::new()).await?;
-    }
     // A shell must not inherit the server's inline provider and MCP keys.
     server
         .response(
@@ -1847,7 +1805,6 @@ async fn execute(
         sessions: HashSet::from([session.clone()]),
         session,
         receipt,
-        home,
         receipt_path,
         retries: HashMap::new(),
         submitted: HashSet::new(),
