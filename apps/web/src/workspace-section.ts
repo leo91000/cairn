@@ -15,3 +15,8 @@ export function workspaceSection(path: string): WorkspaceSection | undefined {
     return 'settings'
   return settingsPage(path) ? 'space' : undefined
 }
+
+/** Whether a page takes the place of the list beside it. */
+export function fullWidthPage(path: string) {
+  return path.startsWith('/rules/')
+}

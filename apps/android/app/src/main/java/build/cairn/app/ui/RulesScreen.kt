@@ -60,6 +60,8 @@ fun RulesScreen(
     /** The rule the editor just saved, to open; blank when there is none. */
     savedRule: String = "",
     savedRuleShown: () -> Unit = {},
+    /** Opens a conversation with the main agent on these words; absent without access to it. */
+    ask: ((String) -> Unit)? = null,
     edit: (String) -> Unit,
 ) {
     var catalog by remember(vm.api.cacheScope) { mutableStateOf<HookRuleCatalog?>(null) }
@@ -220,6 +222,13 @@ fun RulesScreen(
                 creating = false
                 edit("")
             },
+            describe =
+                ask?.let {
+                    {
+                        creating = false
+                        it("Crée une règle : ")
+                    }
+                },
         )
     // A schedule starts an agent: it never belongs to the instance shown.
     val canSchedule = instanceFilter.isBlank() || scopeCleared
@@ -501,7 +510,12 @@ private fun NoRule(first: Boolean, create: (() -> Unit)?) {
 }
 
 @Composable
-private fun RuleCreationSheet(close: () -> Unit, schedule: () -> Unit, write: () -> Unit) {
+private fun RuleCreationSheet(
+    close: () -> Unit,
+    schedule: () -> Unit,
+    write: () -> Unit,
+    describe: (() -> Unit)?,
+) {
     ModalBottomSheet(onDismissRequest = close) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
             SignalRow(
@@ -517,6 +531,15 @@ private fun RuleCreationSheet(close: () -> Unit, schedule: () -> Unit, write: ()
                 leading = { RowMark(CairnIcons.Bolt) },
                 onClick = write,
             )
+            if (describe != null) {
+                RowDivider()
+                SignalRow(
+                    "La décrire à l’agent principal",
+                    "Il l’écrit avec vous, dans une conversation",
+                    leading = { RowMark(CairnIcons.Chat) },
+                    onClick = describe,
+                )
+            }
         }
     }
 }

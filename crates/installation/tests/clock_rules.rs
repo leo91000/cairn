@@ -178,6 +178,116 @@ async fn clock_preview_and_rule_creation_enforce_schedule_input_limits() {
 }
 
 #[tokio::test]
+async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
+    let app = App::new().await;
+    let create = async |name: &str, trigger: Value, enabled: bool| {
+        let definition = schedule_rule_definition(name, &trigger);
+        let input = json!({ "definition": definition, "enabled": enabled });
+        let (status, rule) = app
+            .request(&app.owner, "POST", "/api/hook-rules", input)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rule}");
+        rule
+    };
+    let hourly = json!({ "type": "clock", "cron": "0 * * * *", "timezone": "UTC" });
+    let often = json!({ "type": "clock", "cron": "* * * * *", "timezone": "UTC" });
+    let recurring = create("Every hour", hourly.clone(), true).await;
+    let once = create(
+        "Once",
+        json!({ "type": "clock", "at": now() + 5 * HOUR, "timezone": "UTC" }),
+        true,
+    )
+    .await;
+    create("Stopped", hourly, false).await;
+
+    let (status, run) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/hook-rules/{}/run", text(&recurring, "id")),
+            json!({ "ruleId": recurring["id"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+
+    let period = async |who: &RelayContext, from: i64, to: i64, more: &str| {
+        let path = format!("/api/hook-rules/runs?from={from}&to={to}{more}");
+        app.request(who, "GET", &path, Value::Null).await
+    };
+    let start = now() - DAY;
+    let next = recurring["nextRun"].as_i64().unwrap();
+    let (status, listed) = period(&app.owner, start, next + 3 * HOUR, "").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let runs = listed["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["id"], run["id"]);
+    assert_eq!(runs[0]["ruleId"], recurring["id"]);
+    assert_eq!(
+        listed["upcoming"],
+        json!([
+            { "ruleId": recurring["id"], "at": next },
+            { "ruleId": recurring["id"], "at": next + HOUR },
+            { "ruleId": recurring["id"], "at": next + 2 * HOUR },
+        ])
+    );
+    assert_eq!(listed["latest"], listed["runs"]);
+    assert_eq!(listed["runsTruncated"], json!([]));
+    assert_eq!(listed["upcomingTruncated"], json!([]));
+
+    // Members read the same states, and no detail reaches anyone here.
+    let (status, seen) = period(&app.member, start, next + 3 * HOUR, "").await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["upcoming"], listed["upcoming"]);
+    assert_eq!(seen["runs"].as_array().unwrap().len(), 1);
+
+    // A later week starts from its own first occurrence.
+    let monday = next + 7 * DAY;
+    let (_, later) = period(&app.owner, monday, monday + 2 * HOUR, "").await;
+    assert_eq!(later["runs"], json!([]));
+    assert_eq!(later["latest"], listed["runs"]);
+    assert_eq!(
+        later["upcoming"],
+        json!([
+            { "ruleId": recurring["id"], "at": monday },
+            { "ruleId": recurring["id"], "at": monday + HOUR },
+        ])
+    );
+
+    let only = format!("&ruleId={}", text(&once, "id"));
+    let (_, one) = period(&app.owner, start, now() + DAY, &only).await;
+    assert_eq!(one["runs"], json!([]));
+    assert_eq!(
+        one["upcoming"],
+        json!([{ "ruleId": once["id"], "at": once["nextRun"] }])
+    );
+
+    // A rule that never rests is cut short, and the answer says so.
+    let minutes = create("Every minute", often, true).await;
+    let only = format!("&ruleId={}", text(&minutes, "id"));
+    let (_, cut) = period(&app.owner, start, now() + 7 * DAY, &only).await;
+    assert_eq!(cut["upcoming"].as_array().unwrap().len(), 200);
+    assert_eq!(cut["upcomingTruncated"], json!([minutes["id"]]));
+    assert_eq!(cut["runsTruncated"], json!([]));
+
+    for (from, to) in [
+        (start, start),
+        (start, start - 1),
+        (start, start + 42 * DAY + 1),
+        (-1, DAY),
+        (i64::MIN, i64::MAX),
+    ] {
+        let (status, refused) = period(&app.owner, from, to, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let (status, _) = app
+        .request(&app.owner, "GET", "/api/hook-rules/runs", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn clock_rejects_dates_outside_the_rfc3339_year_range() {
     let app = App::new().await;
     let trigger = json!({
@@ -857,7 +967,31 @@ async fn check_clock_overlap(handler: Option<&str>) {
             assert_eq!(rule["repeatedOverlap"], expected);
         }
     }
-    if handler.is_some_and(|code| code.contains("unlessRuleWorking")) {
+    let continues = handler.is_some_and(|code| code.contains("unlessRuleWorking"));
+
+    // The calendar tells a launch that was skipped from one that ran, and a skip never hides
+    // how the last real run ended. A handler that went on to store a value did act.
+    let (_, period) = app
+        .request(
+            &app.owner,
+            "GET",
+            &format!(
+                "/api/hook-rules/runs?from={}&to={}",
+                now() - 3_600_000,
+                now() + 60_000
+            ),
+            Value::Null,
+        )
+        .await;
+    let runs = period["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 4);
+    let skipped = runs.iter().filter(|run| run["skipped"] == true).count();
+    assert_eq!(skipped, if continues { 0 } else { 3 }, "{period}");
+    if !continues {
+        let launched = runs.iter().find(|run| run["skipped"] == false).unwrap();
+        assert_eq!(period["latest"], json!([launched]));
+    }
+    if continues {
         let rule = rule_id.clone();
         let started: String = app
             .service

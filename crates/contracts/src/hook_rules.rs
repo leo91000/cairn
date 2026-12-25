@@ -1087,6 +1087,73 @@ pub struct ListHookRuleTriggeringsOutput {
     pub next_cursor: Option<String>,
 }
 
+/// The runs of one period, for a calendar. It spans at most 42 days.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListHookRuleRunsInput {
+    /// Start of the period, in epoch milliseconds.
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub from: i64,
+    /// End of the period, which is not part of it.
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub to: i64,
+    /// Only the runs of this rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub rule_id: Option<HookRuleId>,
+}
+
+/// The state of one triggering, without its event, actions or error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleRun {
+    pub id: Uuid,
+    pub rule_id: HookRuleId,
+    #[schemars(
+        with = "String",
+        pattern("^(running|waiting|retrying|completed|failed|stopped)$")
+    )]
+    pub status: HookRuleTriggeringStatus,
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(optional = nullable, type = "number")]
+    pub finished_at: Option<i64>,
+    /// It launched nothing: a conversation of the rule was still working.
+    pub skipped: bool,
+}
+
+/// A scheduled run still to come.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleOccurrence {
+    pub rule_id: HookRuleId,
+    #[schemars(range(min = 0, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListHookRuleRunsOutput {
+    /// Oldest first. An event that led to no action leaves no run, unless the rule skipped
+    /// a launch.
+    pub runs: Vec<HookRuleRun>,
+    /// What the active clock rules still have to run in the period, soonest first.
+    pub upcoming: Vec<HookRuleOccurrence>,
+    /// The newest run of each rule that was not skipped, whatever the period.
+    pub latest: Vec<HookRuleRun>,
+    /// Rules whose runs of the period may be missing: Cairn keeps the 200 newest
+    /// triggerings of each rule.
+    pub runs_truncated: Vec<HookRuleId>,
+    /// Rules with more occurrences in the period than the 200 returned.
+    pub upcoming_truncated: Vec<HookRuleId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRuleTriggeringInput {

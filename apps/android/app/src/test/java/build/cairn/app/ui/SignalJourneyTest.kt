@@ -175,7 +175,26 @@ class SignalJourneyTest {
 
     private fun openRule() =
         """{"id":"deps","creatorAccountId":"fixture-account","revision":"r","version":3,"nextRun":1796000000000,"blocks":[],"warnings":[],"repeatedOverlap":{"conversationId":"${chats.first().id}"},"allowed":{"disable":true,"edit":true,"runNow":true,"duplicate":true,"delete":true,"emergencyPause":true,"viewDetails":true},
-           "definition":{"name":"Veille des dépendances","description":"Ouvre une PR par mise à jour majeure.","executionAgentId":"${designer.id}","trigger":{"type":"clock","cron":"0 9 * * 1","timezone":"UTC"},"steps":[]}}"""
+           "definition":{"name":"Veille des dépendances","description":"Ouvre une PR par mise à jour majeure.","executionAgentId":"${designer.id}","trigger":{"type":"clock","cron":"0 9 * * 1","timezone":"UTC"},"steps":[{"type":"if","id":"free","condition":{"type":"not","condition":{"type":"ruleConversationWorking"}},"then":[{"type":"action","id":"start","action":{"type":"startAgent","agentId":"${designer.id}","prompt":{"type":"literal","value":"Mets les dépendances à jour."}}}],"otherwise":[]}]}}"""
+
+    /** Whether the installation is recent enough to list the runs of a period. */
+    private var knowsRuns = true
+
+    private fun ruleRunsList(): String {
+        val now = System.currentTimeMillis()
+        val day = 86_400_000L
+        val runs =
+            listOf(
+                    Triple(9 * day, "completed", false),
+                    Triple(2 * day, "failed", false),
+                    Triple(0L, "completed", false),
+                    Triple(0L, "completed", true),
+                )
+                .joinToString(",") { (ago, status, skipped) ->
+                    """{"id":"${java.util.UUID.randomUUID()}","ruleId":"${designer.id}","status":"$status","createdAt":${now - ago},"finishedAt":${now - ago + 660_000},"skipped":$skipped}"""
+                }
+        return """{"runs":[$runs],"latest":[],"upcoming":[],"runsTruncated":[],"upcomingTruncated":[]}"""
+    }
 
     @org.junit.Before
     fun prepare() {
@@ -368,11 +387,19 @@ class SignalJourneyTest {
                                     .setResponseCode(409)
                             path == "/api/installations/fixture/api/hook-rules/reviews" ->
                                 json("""{"error":"Règle introuvable."}""").setResponseCode(404)
+                            path == "/api/installations/fixture/api/hook-rules/runs" ->
+                                if (knowsRuns) json(ruleRunsList())
+                                else
+                                    json("""{"error":"UUID parsing failed"}""").setResponseCode(400)
                             path == "/api/installations/fixture/api/hook-rules/validate" -> {
-                                val code =
-                                    wireJson.parseToJsonElement(calls.last().third).text("code")
+                                val body = wireJson.parseToJsonElement(calls.last().third)
+                                val proposed = body.obj("definition")
+                                val code = (proposed ?: body).text("code")
                                 val definition =
-                                    wireJson.parseToJsonElement(openRule()).obj("definition")!!
+                                    proposed
+                                        ?: wireJson
+                                            .parseToJsonElement(openRule())
+                                            .obj("definition")!!
                                 json(
                                     ruleObject(
                                             "definition" to
@@ -2061,6 +2088,18 @@ class SignalJourneyTest {
             waitText("Terminé en 11 min")
             compose.onNodeWithText("Chaque lundi", substring = true).assertExists()
             capture("rule-detail")
+            waitText("3 exécutions · 1 en échec", substring = true)
+            compose
+                .onNodeWithText("Aucune conversation de la règle ne travaille encore")
+                .performScrollTo()
+                .assertIsDisplayed()
+            compose.onNodeWithText("Démarrer une conversation").assertExists()
+            capture("rule-steps")
+            compose
+                .onNodeWithText("1 lancement ignoré", substring = true)
+                .performScrollTo()
+                .assertIsDisplayed()
+            capture("rule-runs")
             compose.onNodeWithText("Voir le code").performScrollTo().performClick()
             waitText("Code")
             capture("rule-code")
@@ -2070,6 +2109,27 @@ class SignalJourneyTest {
             // Back on the same rules as before.
             waitText("Actives")
             waitDescription("Règles · Les miennes")
+        }
+    }
+
+    @Test
+    fun `an installation not updated yet shows a rule without its last days`() {
+        otherRules = ruleSections()
+        knowsRuns = false
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Veille des dépendances")
+            compose.onNodeWithText("Veille des dépendances").performClick()
+            waitText("Terminé en 11 min")
+            waitCall("GET", "/api/installations/fixture/api/hook-rules/runs")
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithText("30 derniers jours").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNodeWithText("Ce qui se passe").assertExists()
+            compose
+                .onNodeWithText("n’ont pas pu être chargées", substring = true)
+                .assertDoesNotExist()
         }
     }
 
@@ -2264,6 +2324,63 @@ class SignalJourneyTest {
             compose.onNodeWithText("Écrire une règle").performClick()
             waitTag("rule-code")
             capture("rule-editor")
+        }
+    }
+
+    @Test
+    fun `a rule is set with fields, and its words reach the main agent`() {
+        otherRules = ruleSections()
+        journey {
+            fun ready(value: Boolean) =
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(
+                            hasTestTag("rule-save") and if (value) isEnabled() else isNotEnabled()
+                        )
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Règles").performClick()
+            waitText("Créer")
+            compose.onNodeWithText("Créer").performClick()
+            waitText("Écrire une règle")
+            compose.onNodeWithText("Écrire une règle").performClick()
+            waitText("Choisir un agent")
+            waitText("Choisissez l’agent d’exécution", substring = true)
+            compose.onNodeWithText("Choisir un agent").performScrollTo().performClick()
+            compose.onNodeWithText("Designer").performClick()
+            ready(true)
+
+            compose.onNodeWithText("Chaque semaine").performScrollTo().performClick()
+            compose.onNodeWithText("Description").performScrollTo().performTextInput("Le lundi.")
+            val limit = compose.onNodeWithTag("rule-limit-triggeringsPerHour")
+            limit.performScrollTo().performTextClearance()
+            waitText("nombres entiers", substring = true)
+            ready(false)
+            capture("rule-settings")
+            limit.performTextInput("12")
+            ready(true)
+            val sent =
+                calls
+                    .last { it.second.endsWith("/hook-rules/validate") }
+                    .third
+                    .let {
+                        wireJson.parseToJsonElement(it).obj("definition")
+                    }
+            assertEquals("Le lundi.", sent.text("description"))
+            assertEquals(designer.id, sent.text("executionAgentId"))
+            assertEquals("12", sent.obj("limits").text("triggeringsPerHour"))
+            assertEquals("0 9 * * 1", sent.obj("trigger").text("cron"))
+
+            compose.onNodeWithTag("rule-ask").performScrollTo().performTextInput("trie les mails")
+            compose.onNodeWithContentDescription("Confier à l’agent principal").performClick()
+            waitField("Crée une règle : trie les mails")
+            capture("rule-asked")
+            compose.runOnUiThread { pressBack() }
+            // The rule being written waits below, as it was left.
+            waitTag("rule-code")
+            compose.onNodeWithText("Le lundi.").assertExists()
         }
     }
 
