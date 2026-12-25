@@ -679,3 +679,73 @@ it('routes workspace chords to each section and the visible Fil control', () => 
   expect(filter.focus).toHaveBeenCalledOnce()
   expect(hidden.focus).not.toHaveBeenCalled()
 })
+
+it('reveals the focused editor control when content grows around it until the person scrolls', async () => {
+  const observers: { callback: ResizeObserverCallback, targets: Element[] }[] = []
+  vi.stubGlobal('ResizeObserver', class {
+    targets: Element[] = []
+    constructor(callback: ResizeObserverCallback) {
+      observers.push({ callback, targets: this.targets })
+    }
+
+    observe = vi.fn((target: Element) => this.targets.push(target))
+    disconnect = vi.fn()
+  })
+
+  const document = Object.assign(new EventTarget(), {
+    activeElement: null as Element | null,
+    body: {},
+    documentElement: { clientWidth: 640, clientHeight: 700 },
+    defaultView: null,
+  })
+  const page = { parentElement: document.body } as unknown as HTMLElement
+  const control = focusTarget()
+  Object.assign(control.element, {
+    ownerDocument: { ...document, defaultView: { getComputedStyle: () => ({ overflowX: 'visible', overflowY: 'visible' }) } },
+    parentElement: null,
+    getBoundingClientRect: vi.fn(() => ({
+      left: 20,
+      right: 600,
+      top: 654,
+      bottom: 711,
+    })),
+  })
+  const editor = markRaw({ contains: (element: Element) => element === control.element, parentElement: page } as unknown as HTMLElement)
+  const scope = effectScope()
+  const { sectionList, editorRoot } = scope.run(() => useEditorSectionReturn(ref()))!
+  try {
+    sectionList.value = { ownerDocument: document, contains: () => false, querySelector: () => null } as unknown as HTMLElement
+    editorRoot.value = editor
+    await nextTick()
+    const content = observers.find(observer => observer.targets.includes(editor))!
+    expect(content.targets).toEqual([editor, page])
+    const grow = () => content.callback([], {} as ResizeObserver)
+
+    const focusin = () => {
+      const event = new Event('focusin')
+      Object.defineProperty(event, 'target', { value: control.element })
+      document.dispatchEvent(event)
+    }
+
+    document.activeElement = control.element
+    focusin()
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledOnce()
+
+    document.dispatchEvent(new Event('wheel'))
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledOnce()
+
+    focusin()
+    document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Tab' }))
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+
+    document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Home' }))
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+  }
+  finally {
+    scope.stop()
+  }
+})

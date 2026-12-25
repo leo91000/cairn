@@ -303,21 +303,24 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
 })
 
 // Holds the agent list so its avatars reach the Overview only after a compact resize has revealed Network.
-async function openNetworkWithHeldAgents(page: Page, workspace: Workspace) {
+async function holdAgents(page: Page) {
+  await useRelayForHttpMocks(page)
+  let release!: () => void
+  const held = new Promise<void>(resolve => release = resolve)
+  await page.route(/\/api\/agents$/, async (route) => {
+    await held
+    await route.continue()
+  })
+  return release
+}
+
+async function revealNetworkAfterResize(page: Page, workspace: Workspace) {
   await page.setViewportSize({ width: 1440, height: 844 })
   const connection = await workspace.api('/api/mcps', 'POST', {
     name: 'Network focus MCP',
     transport: 'http',
     url: 'https://example.com/mcp',
     auth: 'none',
-  })
-
-  await useRelayForHttpMocks(page)
-  let releaseAgents!: () => void
-  const agentsHeld = new Promise<void>(resolve => releaseAgents = resolve)
-  await page.route(/\/api\/agents$/, async (route) => {
-    await agentsHeld
-    await route.continue()
   })
   await page.goto(workspacePath(`/mcps/${connection.id}`))
   await authenticateWorkspace(page)
@@ -330,33 +333,43 @@ async function openNetworkWithHeldAgents(page: Page, workspace: Workspace) {
   await page.setViewportSize({ width: 641, height: 720 })
   await expect(control).toBeFocused()
   await expect(control).toBeInViewport({ ratio: 0.99 })
-  return { control, agentsWithAccess, releaseAgents }
+  return { control, agentsWithAccess }
 }
 
 test('MCP Overview reveals Network when its focused control moves below the viewport', async ({ page, workspace }) => {
-  const { control, agentsWithAccess, releaseAgents } = await openNetworkWithHeldAgents(page, workspace)
+  const releaseAgents = await holdAgents(page)
+  try {
+    const { control, agentsWithAccess } = await revealNetworkAfterResize(page, workspace)
 
-  // The avatars make the Overview taller above the list without resizing it.
-  releaseAgents()
-  await expect(agentsWithAccess).not.toContainText('No agent yet')
-  await expect(control).toBeFocused()
-  await expect(control).toBeInViewport({ ratio: 0.99 })
+    // The avatars make the Overview taller above the list without resizing it.
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect(control).toBeInViewport({ ratio: 0.99 })
+  }
+  finally {
+    releaseAgents()
+  }
 })
 
 test('MCP Overview leaves a focused section control where the person scrolled it', async ({ page, workspace }) => {
-  const { control, agentsWithAccess, releaseAgents } = await openNetworkWithHeldAgents(page, workspace)
-  const scroller = page.locator('.page')
-  const box = await scroller.boundingBox()
-  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
-  await page.mouse.wheel(0, -400)
-  await expect(control).not.toBeInViewport()
-  const scrolled = await scroller.evaluate(element => element.scrollTop)
+  const releaseAgents = await holdAgents(page)
+  try {
+    const { control, agentsWithAccess } = await revealNetworkAfterResize(page, workspace)
+    const scroller = page.locator('.page')
+    await page.keyboard.press('Home')
+    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0)
+    await expect(control).not.toBeInViewport()
 
-  releaseAgents()
-  await expect(agentsWithAccess).not.toContainText('No agent yet')
-  await expect(control).toBeFocused()
-  await expect(control).not.toBeInViewport()
-  expect(await scroller.evaluate(element => element.scrollTop)).toBe(scrolled)
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect(control).not.toBeInViewport()
+    expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
+  }
+  finally {
+    releaseAgents()
+  }
 })
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }

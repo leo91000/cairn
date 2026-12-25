@@ -241,12 +241,13 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
 const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '])
 
 function scrollsPage(event: Event) {
-  if (!(event instanceof KeyboardEvent))
+  if (event.type !== 'keydown')
     return true
 
-  const target = event.target
-  const editing = target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))
-  return scrollKeys.has(event.key) && !editing
+  const { key } = event as KeyboardEvent
+  const target = event.target as Partial<HTMLElement> | null
+  const editing = target?.isContentEditable || target?.matches?.('input, textarea, select')
+  return scrollKeys.has(key) && !editing
 }
 
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
@@ -286,8 +287,10 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
         scrolledAway = true
     }
 
-    // Content that arrives later, such as the agents listed in the Overview, can push the
-    // focused control out of view without resizing the list or the window.
+    // Content that arrives later, such as the agents listed in the Overview or an alert above
+    // the editor, can push the focused control out of view without resizing the list or the
+    // window. Input events rather than scroll positions tell a person's scroll apart: the
+    // scroll offset clamped by that same layout change arrives before the resize callback.
     const onContentResize = () => {
       const active = document.activeElement
       if (!scrolledAway && active && editor.contains(active))
@@ -329,8 +332,10 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
       observer.observe(overview)
     if (back)
       observer.observe(back)
+    // The editor and the page content around it, up to the scroll container's content.
     const contentObserver = new ResizeObserver(onContentResize)
-    contentObserver.observe(editor)
+    for (let content: HTMLElement | null | undefined = editor; content && content !== document.body; content = content.parentElement)
+      contentObserver.observe(content)
     const intents = ['wheel', 'touchmove', 'pointerdown', 'keydown'] as const
     for (const intent of intents)
       document.addEventListener(intent, noticeScrollIntent, { capture: true, passive: true })
