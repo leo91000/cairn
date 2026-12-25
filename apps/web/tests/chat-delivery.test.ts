@@ -300,6 +300,21 @@ describe('returned messages', () => {
     expect(restoredComposer([message('ok', { text: 'ok' })], 'Tokens look wrong').text).toBe('ok\n\nTokens look wrong')
   })
 
+  it('bring a goal back as a command, ahead of everything else', () => {
+    const goal = {
+      objective: 'follow-up',
+      status: 'paused',
+      note: null,
+      turns: 0,
+      maxTurns: 50,
+      createdAt: 1,
+      updatedAt: 1,
+    } as const
+    expect(restoredComposer(returned, 'my draft', goal).text).toBe('/goal follow-up\n\nplan\n\nmy draft')
+    expect(restoredComposer(returned.slice(1), '/goal follow-up', goal).text).toBe('/goal follow-up')
+    expect(restoredComposer(returned.slice(1), '', { ...goal, objective: 'Another goal' }).text).toBe('follow-up')
+  })
+
   it('let the next message resume only an empty queue paused by a Stop or failure', () => {
     for (const status of ['failed', 'interrupted', 'cancelled'] as const)
       expect(resumesOnSend(chat([], { status }, true), 0)).toBe(true)

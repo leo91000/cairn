@@ -194,6 +194,66 @@ pub struct ChatCompaction {
     pub reason: Option<String>,
 }
 
+wire_status! {
+    /// Where a conversation's goal stands.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ChatGoalStatus {
+        /// Cairn starts another turn whenever one succeeds without completing the goal.
+        Active => "active",
+        /// A person paused the goal, or stopped the conversation.
+        Paused => "paused",
+        /// The agent reported that it cannot progress without someone else.
+        Blocked => "blocked",
+        /// The goal used all its automatic turns.
+        Limited => "limited",
+        Completed => "completed",
+    }
+}
+
+/// An objective the conversation pursues over several turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatGoal {
+    pub objective: String,
+    #[schemars(
+        with = "String",
+        pattern("^(active|paused|blocked|limited|completed)$")
+    )]
+    pub status: ChatGoalStatus,
+    /// Why the agent completed the goal or cannot progress.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+    /// Automatic turns started since the goal was set or last resumed.
+    pub turns: u32,
+    pub max_turns: u32,
+    #[ts(type = "number")]
+    #[serde(deserialize_with = "nonnegative_wire")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    #[serde(deserialize_with = "nonnegative_wire")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    pub updated_at: i64,
+}
+
+wire_status! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ChatGoalAction {
+        Pause => "pause",
+        Resume => "resume",
+        Clear => "clear",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateChatGoalInput {
+    pub chat_id: ConversationId,
+    #[schemars(with = "String", pattern("^(pause|resume|clear)$"))]
+    pub action: ChatGoalAction,
+}
+
 /// Where a scheduled wait whose result or deadline arrived stands while the turn that
 /// scheduled it has not ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -449,6 +509,10 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wait_resume: Option<ChatWaitResume>,
+    /// The objective the conversation pursues, until it is cleared or replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub goal: Option<ChatGoal>,
     #[serde(default)]
     pub questions: Vec<ChatQuestion>,
     /// Explanations asked beside the running reply, oldest first.
@@ -594,10 +658,19 @@ pub struct ChatMessageInput {
     /// without plan to implement it. Unavailable with OpenCode.
     #[serde(default)]
     pub plan: bool,
+    /// Makes the text the conversation's goal, replacing any previous one: Cairn starts
+    /// further turns until the agent reports it complete or blocked. At most 4000 characters.
+    /// The message waits for its own turn. Incompatible with plan. Ignored when editing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub goal: bool,
     #[serde(default)]
     #[schemars(pattern("^(?:[a-z][a-z0-9_-]*)?$"), length(max = 40))]
     pub speed: String,
 }
+
+/// The longest goal, repeated to the agent at every turn.
+pub const GOAL_CHARS: usize = 4000;
 
 impl ChatMessageInput {
     pub fn validate(&mut self) -> Result<(), String> {
@@ -621,6 +694,19 @@ impl ChatMessageInput {
         }
         if self.text.is_empty() && self.attachment_ids.is_empty() {
             return Err("Write a message or attach a file".into());
+        }
+        if self.goal {
+            if self.plan || self.plan_approval.is_some() {
+                return Err("A goal cannot start with a plan turn.".into());
+            }
+            if self.text.is_empty() {
+                return Err("Describe the goal.".into());
+            }
+            if self.text.chars().count() > GOAL_CHARS {
+                return Err(format!(
+                    "Describe the goal in at most {GOAL_CHARS} characters."
+                ));
+            }
         }
         if !matches!(
             self.provider.as_str(),

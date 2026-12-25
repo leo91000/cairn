@@ -161,3 +161,4 @@ export const Smartphone = 'i-lucide-smartphone' as const
 export const SunMoon = 'i-lucide-sun-moon' as const
 export const UserPlus = 'i-lucide-user-plus' as const
 export const UserRound = 'i-lucide-user-round' as const
+export const Target = 'i-lucide-target' as const

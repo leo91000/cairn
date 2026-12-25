@@ -63,6 +63,8 @@ crate::capabilities::operations! {
         "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. This also stops all working delegated descendants. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.";
     CompactChat = "compact_chat", "run", ChatInput => Chat,
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Supports Codex, Claude Code and Antigravity with ACP. Check get_chat for chat.compaction availability and chat.contextUsage.";
+    UpdateChatGoal = "update_chat_goal", "run", UpdateChatGoalInput => Chat,
+        "Pause, resume or clear the conversation's goal (chat.goal). Set one by sending a message with message.goal true. An active goal starts another turn after each successful one until the agent reports it complete or blocked, or its automatic turns run out. pause and clear let the current turn finish; use stop_chat to interrupt it, which also pauses the goal. resume continues the work, including after a stopped or failed turn, and renews the automatic turns if the goal had stopped or the queue was paused between turns.";
     DeleteChat = "delete_chat", "manage", ConfirmChatInput => Chat,
         "Delete a conversation immediately and irreversibly: it disappears from lists, its public links are revoked and cleanup permanently removes its history, files and workspace. Busy chats require confirm: true to stop execution and cancel pending messages/questions.";
     ResumeChat = "resume_chat", "run", ResumeChatInput => ConversationExecution,
@@ -262,6 +264,10 @@ impl ChatOperation {
                 let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
+            ChatOperationId::UpdateChatGoal => {
+                let input: UpdateChatGoalInput = decode(input)?;
+                serde_json::to_value(input)?
+            }
             ChatOperationId::DeleteChat => {
                 let input: ConfirmChatInput = decode(input)?;
                 serde_json::to_value(input)?
@@ -377,6 +383,7 @@ impl ChatOperation {
                 | ChatOperationId::SetChatPaused
                 | ChatOperationId::StopChat
                 | ChatOperationId::CompactChat
+                | ChatOperationId::UpdateChatGoal
                 | ChatOperationId::DeleteChat
         ) {
             return s

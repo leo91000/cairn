@@ -294,6 +294,7 @@ impl Db<'_> {
         self.ordered_conversations(
             "WHERE id IN (SELECT value FROM json_each(?1))
                 OR id IN (SELECT chat_id FROM durable_wakeups)
+                OR id IN (SELECT chat_id FROM conversation_goals WHERE status='active')
                 OR EXISTS (SELECT 1 FROM conversation_executions
                            WHERE chat_id=conversations.id AND status!='succeeded')
                 OR EXISTS (SELECT 1 FROM chat_messages

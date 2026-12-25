@@ -1480,6 +1480,48 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
   await expect(cards.filter({ hasText: /GitHub|unreachable/ })).toHaveCount(0)
 })
 
+test('a goal continues turn after turn until the agent completes it', async ({ page, workspace }) => {
+  await page.goto(workspacePath('/chats'))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  // Touch keyboards keep Enter for new lines.
+  const send = page.locator('.chat-composer button[type=submit]')
+
+  // Without an objective or a goal to change, nothing is sent and the draft stays.
+  await composer.fill('/goal')
+  await expect(page.getByTestId('goal-hint')).toBeVisible()
+  await send.click()
+  await expect(page.getByText('Describe what to achieve after /goal.')).toBeVisible()
+  await expect(composer).toHaveValue('/goal')
+
+  await composer.fill('/goal fixture:goal finish every step')
+  await send.click()
+  const bar = page.getByTestId('goal-bar')
+  await expect(bar).toContainText('fixture:goal finish every step')
+  await expect(bar).toContainText('Goal complete', { timeout: 25000 })
+  await expect(page.getByTestId('goal-continuation')).toHaveCount(2)
+  await expect(page.locator('.chat-wait')).toHaveCount(0)
+  // Automatic turns add no message in the person's name.
+  await expect(page.locator('.user-bubble')).toHaveCount(1)
+
+  await bar.getByRole('button', { name: /finish every step/ }).click()
+  await expect(bar).toContainText('Every fixture step is done.')
+  await expect(bar).toContainText('2 of 50 automatic turns')
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(bar).toBeVisible()
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+    await page.screenshot({ path: test.info().outputPath(`goal-${width}.png`), animations: 'disabled' })
+  }
+
+  const id = (await workspace.api('/api/chats')).find((chat: { goal?: unknown }) => chat.goal).id
+  await expect.poll(async () => (await workspace.api(`/api/chats/${id}`)).wakeup ?? null).toBeNull()
+  await composer.fill('/goal clear')
+  await send.click()
+  await expect(bar).toHaveCount(0)
+  await expect(composer).toHaveValue('')
+})
+
 test('context usage shows the latest request and an explicit compaction keeps the visible history', async ({ page, workspace }, testInfo) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Measure the context' })

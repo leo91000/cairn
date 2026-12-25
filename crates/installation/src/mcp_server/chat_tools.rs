@@ -44,6 +44,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "requester",
         "contextUsage",
         "compaction",
+        "goal",
         "environmentExpired",
         "environmentExpiredAt",
         "environmentExpirationCause",
@@ -413,6 +414,55 @@ fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
     )?)?)
 }
 
+/// Pauses or resumes the conversation, replaying a stopped or failed turn when needed.
+async fn set_paused(
+    s: &Arc<Service>,
+    chat_id: String,
+    paused: bool,
+    authorize: crate::authorization::Authorization,
+    commit_authority: crate::authorization::Authorization,
+) -> Result<Value> {
+    let check = authorize.clone();
+    let record = s
+        .store
+        .read({
+            let chat_id = chat_id.clone();
+            move |db| {
+                check.authorize(db)?;
+                let chat = required(db.conversation(&chat_id)?, "Chat not found")?;
+                if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                    return Err(Error::conflict("This conversation has been deleted."));
+                }
+                let waiting = match db.run(&chat_id)? {
+                    Some(run) => chats::skips_replay(db, &chat_id, &run)?,
+                    None => false,
+                };
+                Ok((chat, db.run_state(&chat_id)?, waiting))
+            }
+        })
+        .await?;
+    // A message written since the turn stopped starts the next turn instead of a replay.
+    if !paused
+        && !record.0.cancelled_by_deletion
+        && !record.2
+        && let Some(run) = record.1.filter(|run| run.status.is_resumable())
+    {
+        s.worker
+            .resume_live(s, &run.chat_id, commit_authority.clone())
+            .await?;
+    }
+    let result = s
+        .store
+        .transaction(move |db| {
+            commit_authority.authorize(db)?;
+            db.delete(&format!("chat-error:{chat_id}"))?;
+            chats::pause_in(db, &chat_id, paused)
+        })
+        .await?;
+    s.worker.notify();
+    Ok(result)
+}
+
 pub(crate) async fn invoke(
     s: &Arc<Service>,
     operation: ChatOperationId,
@@ -428,7 +478,8 @@ pub(crate) async fn invoke(
         ChatOperationId::ResumeChat
             | ChatOperationId::ResumeChatWait
             | ChatOperationId::SwitchChatCodingAgent
-    ) || (operation == ChatOperationId::SetChatPaused && args["paused"] != true);
+    ) || (operation == ChatOperationId::SetChatPaused && args["paused"] != true)
+        || (operation == ChatOperationId::UpdateChatGoal && args["action"] == "resume");
     if origin.known() {
         match operation {
             ChatOperationId::CreateChat => {
@@ -444,6 +495,7 @@ pub(crate) async fn invoke(
             | ChatOperationId::ResumeChatWait
             | ChatOperationId::SwitchChatCodingAgent
             | ChatOperationId::SetChatPaused
+            | ChatOperationId::UpdateChatGoal
                 if control =>
             {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
@@ -494,6 +546,12 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_chat_in(db, &account, &chat_id)
                 })
             }
+            ChatOperationId::UpdateChatGoal if args["action"] == "resume" => {
+                let chat_id = text(&args, "chatId").to_owned();
+                authorize.with_guard(move |db: &Db<'_>| {
+                    crate::agent_access::authorize_member_chat_in(db, &account, &chat_id)
+                })
+            }
             ChatOperationId::SetChatPaused if args["paused"] != true => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
@@ -501,6 +559,7 @@ pub(crate) async fn invoke(
                 })
             }
             ChatOperationId::SetChatPaused
+            | ChatOperationId::UpdateChatGoal
             | ChatOperationId::StopChat
             | ChatOperationId::RenameChat
             | ChatOperationId::DeleteChatMessage
@@ -581,46 +640,37 @@ pub(crate) async fn invoke(
         }
         ChatOperationId::SetChatPaused => {
             let chat_id = text(&args, "chatId").to_owned();
-            let paused = args["paused"] == true;
-            let check = authorize.clone();
-            let record = s
+            set_paused(
+                s,
+                chat_id,
+                args["paused"] == true,
+                authorize,
+                commit_authority,
+            )
+            .await
+        }
+        ChatOperationId::UpdateChatGoal => {
+            let input: cairn_contracts::UpdateChatGoalInput =
+                serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
+            let chat_id = input.chat_id.to_string();
+            let authority = commit_authority.clone();
+            let updated = s
                 .store
-                .read({
+                .transaction({
                     let chat_id = chat_id.clone();
                     move |db| {
-                        check.authorize(db)?;
-                        let chat = required(db.conversation(&chat_id)?, "Chat not found")?;
-                        if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-                            return Err(Error::conflict("This conversation has been deleted."));
-                        }
-                        let waiting = match db.run(&chat_id)? {
-                            Some(run) => chats::skips_replay(db, &chat_id, &run)?,
-                            None => false,
-                        };
-                        Ok((chat, db.run_state(&chat_id)?, waiting))
+                        authority.authorize(db)?;
+                        chats::goals::update(db, &chat_id, input.action, &origin)
                     }
                 })
                 .await?;
-            // A message written since the turn stopped starts the next turn instead of a replay.
-            if !paused
-                && !record.0.cancelled_by_deletion
-                && !record.2
-                && let Some(run) = record.1.filter(|run| run.status.is_resumable())
-            {
-                s.worker
-                    .resume_live(s, &run.chat_id, commit_authority.clone())
-                    .await?;
-            }
-            let result = s
-                .store
-                .transaction(move |db| {
-                    commit_authority.authorize(db)?;
-                    db.delete(&format!("chat-error:{chat_id}"))?;
-                    chats::pause_in(db, &chat_id, paused)
-                })
-                .await?;
             s.worker.notify();
-            Ok(result)
+
+            // A goal resumed in a paused conversation also resumes the conversation.
+            if updated.resume_chat {
+                return set_paused(s, chat_id, false, authorize, commit_authority).await;
+            }
+            Ok(serde_json::to_value(updated.chat)?)
         }
         ChatOperationId::ResumeChat => {
             let input: cairn_contracts::ResumeChatInput =

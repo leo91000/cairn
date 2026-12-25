@@ -7,6 +7,7 @@ import type {
 } from '../../../packages/contracts/chats'
 import type { ChatWaitResume } from '../../../packages/contracts/generated/typescript/ChatWaitResume'
 import type { ActivityWait } from './activity'
+import { continuesGoal } from './goal'
 import { timeLeft } from './time'
 
 /** What a conversation waits for: a timer, a plugin's condition, another Cairn run, or several of them. */
@@ -266,11 +267,11 @@ export function waitCountdown(wakeup: Pick<ChatWakeup, 'condition' | 'wakeAt'>, 
 /**
  * The wakeup a conversation still honours: a failed or interrupted turn never resumes it, even
  * when the record lingers, unless it was stopped to resume that wait. A paused conversation
- * keeps it.
+ * keeps it. A goal's next turn starts at once: it is not a wait.
  */
 export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { execution?: { status: string } | null, waitResume?: ChatWaitResume | null }) | null | undefined) {
   const status = chat?.execution?.status ?? chat?.status
-  if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active'))
+  if (!chat?.wakeup || continuesGoal(chat.wakeup) || (chat.lifecycle && chat.lifecycle !== 'active'))
     return null
   // A turn stopped to resume its wait keeps that wait.
   if (chat.waitResume?.wakeupId === chat.wakeup.id)

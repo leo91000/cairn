@@ -480,6 +480,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
         }
+        ("POST", ["chats", id, "goal"]) => {
+            chat_command(
+                s,
+                input,
+                "update_chat_goal",
+                json!({ "chatId": id, "action": input.body["action"] }),
+            )
+            .await?
+        }
         ("POST", ["chats", id, "pause"]) => {
             chat_command(
                 s,

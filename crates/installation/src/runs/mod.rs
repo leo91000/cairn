@@ -692,6 +692,10 @@ impl Db<'_> {
                             .run(chat_id)?
                             .is_some_and(|run| crate::chats::is_compaction(&run)))
                 {
+                    // Before the notification: a goal that continues is not a finished reply.
+                    if state.status == RunStatus::Succeeded {
+                        crate::chats::goals::advance(db, chat_id)?;
+                    }
                     crate::notifications::turn_ended(db, chat_id)?;
                 }
                 Ok(state)

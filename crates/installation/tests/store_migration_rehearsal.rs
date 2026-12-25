@@ -14,8 +14,8 @@ fn rehearsal_reports_a_current_copy() {
     assert_eq!(
         store_migration::upgrade_copy(copy.path()).unwrap(),
         json!({
-            "versionBefore": 50,
-            "versionAfter": 50,
+            "versionBefore": 51,
+            "versionAfter": 51,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -32,7 +32,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [49, 50, 51] {
+    for version in [49, 50, 51, 52] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -42,4 +42,45 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
             version
         );
     }
+}
+
+/// Every schema object, by name.
+fn schema(db: &Connection) -> Vec<(String, String, Option<String>)> {
+    db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_schema_50_copy_gains_goals_and_keeps_its_data() {
+    let copy = tempfile::tempdir().unwrap();
+    let store = Store::open(copy.path()).unwrap();
+    store.set("kept", json!(1), None).await.unwrap();
+    drop(store);
+
+    // Schema 50 is the current one without goals.
+    let file = copy.path().join("manager.db");
+    let db = Connection::open(&file).unwrap();
+    let fresh = schema(&db);
+    db.execute_batch("DROP TABLE conversation_goals; PRAGMA user_version=50;")
+        .unwrap();
+    assert_ne!(schema(&db), fresh);
+    drop(db);
+
+    assert_eq!(
+        store_migration::upgrade_copy(copy.path()).unwrap(),
+        json!({
+            "versionBefore": 50,
+            "versionAfter": 51,
+            "quickCheck": "ok",
+            "foreignKeyCheck": "ok",
+        })
+    );
+    assert_eq!(schema(&Connection::open(&file).unwrap()), fresh);
+
+    let store = Store::open(copy.path()).unwrap();
+    assert_eq!(store.kv("kept").await.unwrap(), Some(json!(1)));
 }

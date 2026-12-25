@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ChatMessageInput(
     val attachmentIds: List<String> = listOf(),
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val goal: Boolean? = null,
     val id: String,
     val mode: String = "queue",
     val model: String = "",

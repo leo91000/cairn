@@ -12,6 +12,7 @@ use cairn_installation::{
     config::{Config, MAIN_AGENT_ID, id},
     execution, outcome, project_git, project_workspaces, run_output,
     run_status::RunStatus,
+    runs::RunChanges,
     service::{Service, covers},
     validation::text,
 };
@@ -584,7 +585,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
             if method == "tools/list" {
                 // Plugin tools such as 1Password's appear only for agents granted an instance.
                 let tools = value["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 15);
+                assert_eq!(tools.len(), 16);
                 assert!(tools.iter().any(|tool| tool["name"] == "start_job"));
                 assert!(
                     !tools
@@ -696,6 +697,10 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
             "report_outcome",
             json!({ "status": "completed", "reason": "Done" }),
         ),
+        (
+            "update_goal",
+            json!({ "status": "complete", "reason": "Done", "evidence": ["Tests pass"] }),
+        ),
         ("acquire_exclusive", json!({})),
         ("onepassword", json!({})),
         (
@@ -798,7 +803,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
-    assert_eq!(tool_names(&listing).len(), 15);
+    assert_eq!(tool_names(&listing).len(), 16);
     assert!(tool_names(&listing).contains(&"start_job".to_owned()));
 }
 
@@ -2162,5 +2167,166 @@ async fn two_shallow_tasks_integrate_non_default_branch_without_force_and_fetch_
     assert_eq!(
         git(&source, &["rev-parse", "--is-shallow-repository"]),
         "false"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_closes_only_the_goal_its_turn_pursues() {
+    let (_root, s, _) = fixture().await;
+    let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let token = running_run_token(&s, &run).await;
+    let chat_id = text(&chat, "id").to_owned();
+    let report = async |status: &str| {
+        workspace_rpc(
+            &s,
+            &token,
+            "tools/call",
+            json!({ "name": "update_goal", "arguments": {
+                "status": status, "reason": "Because", "evidence": ["Checked"],
+            } }),
+        )
+        .await
+    };
+    let goal = async || {
+        let chat_id = chat_id.clone();
+        s.store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT status FROM conversation_goals WHERE chat_id=?",
+                    [chat_id],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    let none = report("complete").await;
+    assert_eq!(none["result"]["isError"], true, "{none}");
+
+    // Set while this turn runs: only its own turn may close it.
+    let message = id();
+    s.store
+        .transaction({
+            let (chat_id, message) = (chat_id.clone(), message.clone());
+            move |db| {
+                db.put_message(&json!({
+                    "id": message, "chatId": chat_id, "text": "Ship it",
+                    "status": "queued", "createdAt": 1,
+                }))?;
+                db.0.execute(
+                    "INSERT INTO conversation_goals VALUES(?,?,'Ship it','active',NULL,0,1,1,1,NULL)",
+                    [&chat_id, &message],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let early = report("complete").await;
+    assert_eq!(early["result"]["isError"], true, "{early}");
+    s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE chat_messages SET status='delivered' WHERE id=?",
+                [&message],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Paused while the turn runs: that turn may still close it.
+    s.store
+        .transaction(|db| {
+            db.0.execute("UPDATE conversation_goals SET status='paused'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let paused = report("blocked").await;
+    assert_ne!(paused["result"]["isError"], true, "{paused}");
+    assert_eq!(goal().await, "paused");
+
+    // A blocked goal stays active until its turn ends, so an answer can still continue it.
+    s.store
+        .transaction(|db| {
+            db.0.execute("UPDATE conversation_goals SET status='active'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let blocked = report("blocked").await;
+    assert_ne!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(goal().await, "active");
+    let outcome = s.store.run(&chat_id).await.unwrap()["outcome"].clone();
+    assert_eq!(outcome["status"], "blocked");
+
+    s.store
+        .transaction(|db| {
+            db.0.execute("UPDATE conversation_goals SET status='paused'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let complete = report("complete").await;
+        assert_ne!(complete["result"]["isError"], true, "{complete}");
+        assert_eq!(goal().await, "completed");
+    }
+    let outcome = s.store.run(&chat_id).await.unwrap()["outcome"].clone();
+    assert_eq!(outcome["status"], "completed");
+    assert_eq!(outcome["evidence"], json!(["Checked"]));
+}
+
+#[tokio::test]
+async fn a_goal_launches_its_next_turn_once_its_question_is_closed() {
+    let (_root, s, _) = fixture().await;
+    let (chat, _) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let chat_id = text(&chat, "id").to_owned();
+    let question = |status: &str| -> cairn_contracts::ChatQuestion {
+        serde_json::from_value(json!({
+            "id": "question", "chatId": chat_id, "runId": chat_id, "blocking": false,
+            "status": status, "fields": [{ "id": "field", "title": "Which key?" }],
+        }))
+        .unwrap()
+    };
+    let tick = async || s.chat_tick(&HashSet::new()).await.unwrap();
+    s.store
+        .save_checkpoint_boundary(&chat_id, json!({ "completed": true, "launched": true }))
+        .await
+        .unwrap();
+    let (goal, open) = (chat_id.clone(), question("pending"));
+    s.store
+        .transaction(move |db| {
+            db.0.execute("UPDATE chat_messages SET status='delivered'", [])?;
+            db.0.execute(
+                "INSERT INTO conversation_goals VALUES(?,'','Ship it','active',NULL,0,1,1,1,NULL)",
+                [&goal],
+            )?;
+            db.save_question(&open)?;
+            db.change_run(&goal, RunChanges::status(RunStatus::Running))?;
+            db.change_run(&goal, RunChanges::status(RunStatus::Succeeded))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tick().await;
+    tick().await;
+    assert_eq!(s.store.run(&chat_id).await.unwrap()["status"], "succeeded");
+
+    let closed = question("cancelled");
+    s.store
+        .transaction(move |db| db.save_question(&closed))
+        .await
+        .unwrap();
+    // The first tick schedules the next turn, the second launches it.
+    tick().await;
+    tick().await;
+    let run = s.store.run(&chat_id).await.unwrap();
+    assert_eq!(run["status"], "queued");
+    let prompt = text(&run["chatExecution"], "text");
+    assert!(
+        prompt.contains("<goal>\nShip it\n</goal>") && prompt.contains("turn 1 of 50"),
+        "{prompt}"
     );
 }

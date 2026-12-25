@@ -389,7 +389,8 @@ internal fun Subagent.followed(chat: Chat?): Subagent {
             state == SubagentState.RUNNING && chat.pendingQuestions == 1L -> "Pose une question"
             state == SubagentState.RUNNING ->
                 if (chat.status in listOf("queued", "idle")) "En attente d’un runner"
-                else if (chat.wakeup != null) "En attente" else "En cours"
+                else if (chat.wakeup != null && !continuesGoal(chat.wakeup)) "En attente"
+                else "En cours"
             state == SubagentState.FAILED -> "Échec"
             state == SubagentState.STOPPED -> "Arrêtée"
             else -> chat.preview ?: "A rendu compte"

@@ -135,6 +135,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     let mut delegated_turns = Vec::new();
     let mut delegated_busy = false;
     let mut delegated_chats = Vec::new();
+    let mut delegated_ids = Vec::new();
     for child_id in crate::delegation::tree::descendants(db, id)? {
         let Some(mut child) = db
             .conversation(&child_id)?
@@ -142,6 +143,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
         else {
             continue;
         };
+        delegated_ids.push(child.id.clone());
         let run = db.run(&child.id)?;
         let has_turn = run_is_active(run.as_ref())
             || child.wakeup.is_some()
@@ -196,6 +198,11 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     cancel_pending_input(db, messages, questions)?;
     for child in delegated_chats {
         db.save_conversation(&child)?;
+    }
+    // Even idle, an active goal could start turns again later. Pausing it can save the
+    // conversation, so it follows the saves above.
+    for child in delegated_ids {
+        crate::chats::goals::pause(db, &child)?;
     }
     // Revoke child executions atomically with deletion, before dropping the
     // requester ceiling. Engine cancellation follows the committed transaction.

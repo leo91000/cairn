@@ -5,6 +5,7 @@ import type {
   ChatDetail,
   ChatMessage,
 } from '../../../../packages/contracts/chats'
+import type { ChatGoalAction } from '../../../../packages/contracts/generated/typescript/ChatGoalAction'
 import type { ResumeExecutionSelection } from '../../../../packages/contracts/generated/typescript/ResumeExecutionSelection'
 import type { LiveWait } from '../chat-wait'
 import type { ConversationAction } from '../components/ConversationPanel.vue'
@@ -34,6 +35,7 @@ import { resumeChatWait } from '../../../../packages/contracts/generated/resumeC
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
 import { setChatPaused } from '../../../../packages/contracts/generated/setChatPaused'
 import { stopChat } from '../../../../packages/contracts/generated/stopChat'
+import { updateChatGoal } from '../../../../packages/contracts/generated/updateChatGoal'
 import { sameReason } from '../activity'
 import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
@@ -94,6 +96,7 @@ import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
 import ConversationTitle from '../components/ConversationTitle.vue'
 import FilHome from '../components/FilHome.vue'
+import GoalBar from '../components/GoalBar.vue'
 import Icon from '../components/Icon.vue'
 import LiveSessions from '../components/LiveSessions.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
@@ -116,6 +119,7 @@ import { useConversationSide } from '../conversation-side'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
+import { commandText, goalCommand, goalProblem } from '../goal'
 import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
@@ -594,6 +598,13 @@ const {
     questionCard.value?.setAside()
     void nextTick(() => textarea.value?.focus())
   },
+})
+const goalHint = computed(() => {
+  if (editing.value || !/^\/g(?:o(?:a(?:l(?:\s[\s\S]*)?)?)?)?$/i.test(draft.value))
+    return ''
+  return detail.value?.goal
+    ? '/goal replaces the current goal. You can also type /goal pause, /goal resume or /goal clear.'
+    : '/goal followed by what to achieve: Cairn starts turn after turn until the agent has verified it is done.'
 })
 const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
@@ -1166,9 +1177,27 @@ defineExpose({
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
   const originalPlan = planRequested.value
-  const text = planApproval ? 'Implement the plan you proposed.' : originalDraft.trim()
+  // Editing a queued message keeps what it is: only a new message sets or changes the goal.
+  const command = planApproval || editing.value ? null : goalCommand(originalDraft)
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
+  const problem = command && goalProblem(command, !!detail.value?.goal, originalPlan)
+  if (problem) {
+    error.value = problem
+    return
+  }
+
+  if (command?.kind === 'update') {
+    if (await updateGoal(command.action) && draft.value === originalDraft)
+      draft.value = ''
+    return
+  }
+
+  const goal = !!command
+  // A goal starts with its own turn.
+  if (goal)
+    mode = 'queue'
+  const text = planApproval ? 'Implement the plan you proposed.' : command ? command.objective : originalDraft.trim()
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
@@ -1225,6 +1254,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       speed: selectedSpeed,
       attachmentIds,
       ...(planApproval ? { planApproval } : {}),
+      ...(goal ? { goal } : {}),
     }
     const submissionKey = JSON.stringify({ chatId: chat.id, editing: editingMessage, ...content })
     // Retain the id after a network failure only for the same target and content.
@@ -1263,6 +1293,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
         attachment_count: selectedAttachments.length,
         plan_approval: Boolean(planApproval),
       })
+      if (goal)
+        analytics.track('conversation_goal_set')
       analytics.turnSent(chat.id, message.id)
       // The stream can beat the POST acknowledgement.
       observeTurn()
@@ -1614,6 +1646,23 @@ async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: bool
   finally { busy.value = false }
 }
 
+async function updateGoal(update: ChatGoalAction) {
+  if (!detail.value || busy.value)
+    return false
+  busy.value = true
+  error.value = ''
+  try {
+    await updateChatGoal(api, { chatId: detail.value.id, action: update })
+    analytics.track('conversation_goal_updated', { action: update })
+    return true
+  }
+  catch (e) {
+    error.value = (e as Error).message
+    return false
+  }
+  finally { busy.value = false }
+}
+
 /** Stops the turn that blocks a ready wait; Cairn then continues with the wait's result. */
 async function resumeWait(wakeupId: string) {
   if (!detail.value || busy.value || readOnly.value)
@@ -1792,6 +1841,8 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
   if (edited) {
     restored.add(edited.id)
     editing.value = null
+    if (commandText(edited.text, chat.goal) !== edited.text.trim() && !goalCommand(draft.value))
+      draft.value = `/goal ${draft.value.trim()}`
     void deleteChatMessage(api, { chatId: chat.id, messageId: edited.id }).catch((e: unknown) => {
       if (!(e instanceof ApiError && e.status === 404))
         error.value = (e as Error).message
@@ -1811,7 +1862,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
   // The message comes back as written: its plan request and agent choices included.
   // A draft already written keeps its own agent choices; a plan request stays one either way.
   const empty = !hasDraft.value
-  const composer = restoredComposer(returned, draft.value)
+  const composer = restoredComposer(returned, draft.value, chat.goal)
   draft.value = composer.text
   restoreAttachments(composer.attachments)
   if (empty) {
@@ -2493,6 +2544,14 @@ function key(event: KeyboardEvent) {
               </div>
             </details>
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
+            <GoalBar
+              v-if="detail?.goal"
+              :key="`goal:${streamPath}`"
+              :chat="detail"
+              :busy="busy"
+              :can-resume="!readOnly"
+              @update="updateGoal"
+            />
             <PlanBar v-if="currentPlan" :key="streamPath" :plan="currentPlan" />
             <form
               v-show="!questionPlaced"
@@ -2553,6 +2612,9 @@ function key(event: KeyboardEvent) {
                   data-testid="plan-unavailable"
                 >
                   {{ planUnavailableMessage }}
+                </p>
+                <p v-if="goalHint" class="mb-1.5! px-2 text-xs text-muted" data-testid="goal-hint">
+                  {{ goalHint }}
                 </p>
                 <div class="composer-entry">
                   <SkillTextarea
