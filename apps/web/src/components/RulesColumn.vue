@@ -16,7 +16,7 @@ import {
   Search,
   TriangleAlert,
 } from '../icons'
-import { focusAndReveal } from '../navigation-focus'
+import { focusAndReveal, plainLinkActivation } from '../navigation-focus'
 import { scheduleSentence } from '../rule-agenda'
 import { typingTarget } from '../shortcuts'
 import AgentAvatar from './AgentAvatar.vue'
@@ -29,6 +29,8 @@ const props = defineProps<{
   selected?: string
   /** Runs of this week, once known. */
   weekRuns?: string
+  /** The calendar shows another week. */
+  elsewhere: boolean
   /** Rules whose latest run failed. */
   failed: Set<string>
   loading: boolean
@@ -36,6 +38,7 @@ const props = defineProps<{
   unavailable: boolean
   agentName: (id: string) => string
 }>()
+const emit = defineEmits<{ week: [] }>()
 const query = defineModel<string>('query', { required: true })
 const mine = defineModel<boolean>('mine', { required: true })
 const route = useRoute()
@@ -130,8 +133,9 @@ const row = 'flex scroll-mt-13 items-center gap-3 rounded-[14px] px-2.5 transiti
     <RouterLink
       :to="calendar"
       class="min-h-13 text-sm"
-      :class="[row, selected ? 'hover:bg-table-hover' : 'bg-surface shadow-card']"
-      :aria-current="selected ? undefined : 'page'"
+      :class="[row, selected || elsewhere ? 'hover:bg-table-hover' : 'bg-surface shadow-card']"
+      :aria-current="selected || elsewhere ? undefined : 'page'"
+      @click.capture="plainLinkActivation($event) && emit('week')"
     >
       <span class="grid size-9 shrink-0 place-items-center rounded-[11px] bg-variant text-ink"><Icon :name="CalendarRange" :size="18" /></span>
       <span class="min-w-0 flex-1 truncate font-semibold text-ink">This week</span>

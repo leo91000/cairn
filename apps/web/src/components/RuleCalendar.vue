@@ -6,6 +6,7 @@ import type { CalendarEntry } from '../rule-calendar'
 import {
   computed,
   nextTick,
+  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -90,11 +91,17 @@ function reveal() {
   pane.scrollLeft = index > 0 && column ? column.offsetLeft - pane.clientWidth / 3 : 0
 }
 
-async function show(next: Date) {
-  monday.value = next
-  await nextTick()
-  reveal()
-}
+watch(() => monday.value.getTime(), reveal, { flush: 'post' })
+
+// The notes of a week make its header taller: what the keyboard reaches stays below it.
+const header = ref<HTMLElement>()
+const headerHeight = ref(112)
+let observer: ResizeObserver | undefined
+onMounted(() => {
+  observer = new ResizeObserver(() => headerHeight.value = header.value?.offsetHeight ?? headerHeight.value)
+  observer.observe(header.value!)
+})
+onBeforeUnmount(() => observer?.disconnect())
 
 // The button that asked again leaves with the error.
 watch(() => props.error, async (error) => {
@@ -122,7 +129,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
           type="button"
           class="grid size-8 shrink-0 place-items-center rounded-full hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
           aria-label="Previous week"
-          @click="show(startOfWeek(monday, -1))"
+          @click="monday = startOfWeek(monday, -1)"
         >
           <Icon :name="ChevronLeft" :size="18" />
         </button>
@@ -138,7 +145,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
           type="button"
           class="grid size-8 shrink-0 place-items-center rounded-full hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
           aria-label="Next week"
-          @click="show(startOfWeek(monday, 1))"
+          @click="monday = startOfWeek(monday, 1)"
         >
           <Icon :name="ChevronRight" :size="18" />
         </button>
@@ -147,15 +154,20 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
         type="button"
         class="px-4 text-[13px] hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent @min-[640px]/page:absolute @min-[640px]/page:right-0"
         :class="pill"
-        @click="show(startOfWeek(new Date(now)))"
+        @click="monday = startOfWeek(new Date(now))"
       >
         Today
       </button>
     </div>
 
-    <div ref="scroller" class="min-h-0 flex-1 overflow-auto overscroll-contain px-4 pb-28 [scrollbar-width:thin] [scroll-padding:7.5rem_1rem_6rem_4rem]" data-rule-calendar>
+    <div
+      ref="scroller"
+      class="min-h-0 flex-1 overflow-auto overscroll-contain px-4 pb-28 [scrollbar-width:thin] [scroll-padding:var(--week-header)_1rem_6rem_4rem]"
+      :style="{ '--week-header': `${headerHeight + 8}px` }"
+      data-rule-calendar
+    >
       <div class="calendar relative min-w-180">
-        <div class="sticky top-0 z-10 bg-canvas pt-17 pb-2.5">
+        <div ref="header" class="sticky top-0 z-10 bg-canvas pt-17 pb-2.5">
           <div class="columns text-[13px] text-muted" aria-hidden="true">
             <span class="hour-column text-2xs" :title="zone">{{ offset }}</span>
             <span

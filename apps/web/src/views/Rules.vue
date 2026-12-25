@@ -539,10 +539,12 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
         :catalog="catalog"
         :selected="chosenId"
         :week-runs="weekCount"
+        :elsewhere="!currentWeek"
         :failed="failed"
         :loading="loading"
         :unavailable="!!error"
         :agent-name="agentName"
+        @week="monday = new Date(thisWeek)"
       >
         <RulesNotices v-bind="notices" @retry="loadCatalog" @clear="clearScope" />
       </RulesColumn>

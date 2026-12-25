@@ -183,8 +183,6 @@ async function discard() {
   code.value = source
   unreadLimits.value = {}
   error.value = ''
-  if (conflict.value?.version === rule.value?.version)
-    conflict.value = null
   await nextTick()
   focusAndReveal(editor.value?.querySelector<HTMLElement>('textarea[aria-label="Rule code"]'))
 }
@@ -440,8 +438,9 @@ onBeforeUnmount(() => {
       </h1>
       <span class="mr-auto shrink-0 rounded-lg bg-variant px-2 py-0.5 text-xs font-semibold text-muted">{{ rule ? dirty ? `Draft of version ${rule.version + 1}` : `Version ${rule.version}` : dirty ? 'Unsaved draft' : 'Draft' }}</span>
       <div class="flex flex-wrap items-center gap-2">
+        <!-- A version saved meanwhile brings its own choices. -->
         <button
-          v-if="dirty"
+          v-if="dirty && !conflict"
           type="button"
           class="min-h-9 rounded-xl px-3 text-[13px] font-semibold text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50 phone:min-h-11"
           :disabled="saving"

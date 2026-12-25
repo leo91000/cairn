@@ -560,6 +560,16 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
   await expect(week.getByRole('status')).toContainText('No run to show and nothing planned this week.')
   await week.getByRole('button', { name: 'Today', exact: true }).click()
   await expect(entry).toHaveCount(1)
+
+  // The list names this week: it leads there from any other one.
+  const here = page.getByRole('region', { name: 'Rule list', exact: true }).getByRole('link', { name: /^This week/ })
+  await expect(here).toHaveAttribute('aria-current', 'page')
+  const title = await week.getByRole('heading', { level: 2 }).textContent()
+  await week.getByRole('button', { name: 'Previous week', exact: true }).click()
+  await expect(here).not.toHaveAttribute('aria-current')
+  await here.click()
+  await expect(week.getByRole('heading', { level: 2 })).toHaveText(title!.trim())
+  await expect(here).toHaveAttribute('aria-current', 'page')
 })
 
 test('slash finds a rule, then the arrows and Enter open it', async ({ page, workspace }) => {
@@ -674,6 +684,8 @@ test('Discard returns to the version the draft was last put over, not to an olde
   await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', { ruleId: rule.id, revision: rule.revision, definition: { ...fixture.definition, name: 'Their version' } })
   await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
   await expect(page.getByText('Your draft is preserved.', { exact: false })).toBeVisible()
+  // Leaving the draft is one of the choices of the conflict, which ends with it.
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toHaveCount(0)
 
   refused = true
   await page.getByRole('button', { name: 'Save my draft as the next version', exact: true }).click()

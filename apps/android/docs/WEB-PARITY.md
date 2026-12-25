@@ -654,7 +654,7 @@ changes and returns focus to the visible control. Canceling a new conversation
 started from the palette returns focus to the field being edited.
 
 Web has an icon rail with, beside it, the column of the current place: the Fil, the
-agents, the Space or the settings. It has no permanent top bar (one still appears as
+agents, the rules, the Space or the settings. It has no permanent top bar (one still appears as
 a fallback when an installation update is required or on a protocol error). In recovery mode, web
 restricts this navigation to settings sections and Android shows its recovery
 screen. Android keeps its dock on phones and its rail on large screens. Its main
@@ -672,8 +672,9 @@ The form picks the agent, project, brief, and either a five-field cron or a
 single date with an IANA time zone. Android uses native date and time pickers and
 writes the cron of daily and weekly schedules itself.
 Both editors preview the next occurrences of a cron in its time zone; Android does
-so without a button. The list
-and detail view show the next run saved by the server. The form creates a Clock
+so without a button. The
+detail and the agenda show the next run saved by the server; wide web windows show it
+in the week calendar, and what the rule waits for in the list. The form creates a Clock
 rule with an overlap condition that the full editor can modify. **Lancer
 maintenant** (“Run now”) appears when allowed by the server and opens the
 rule’s history. On both platforms, this history opens conversations started by
