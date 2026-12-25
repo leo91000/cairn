@@ -509,25 +509,11 @@ impl Mcps {
         id: &str,
         change: impl FnOnce(&mut McpSecrets),
     ) -> Result<()> {
-        self.update_secrets_authorized(s, id, change, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn update_secrets_authorized<F>(
-        &self,
-        s: &Service,
-        id: &str,
-        change: impl FnOnce(&mut McpSecrets),
-        authorize: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
         self.update_secrets_live(
             s,
             id,
             change,
-            crate::authorization::Authorization::once(authorize),
+            crate::authorization::Authorization::default(),
         )
         .await
     }
@@ -626,27 +612,12 @@ impl Mcps {
         existing: Option<&str>,
         expected: Option<u64>,
     ) -> Result<McpView> {
-        self.save_authorized(s, input, existing, expected, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn save_authorized<F>(
-        &self,
-        s: &Service,
-        input: McpInput,
-        existing: Option<&str>,
-        expected: Option<u64>,
-        authorize: F,
-    ) -> Result<McpView>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
         self.save_live(
             s,
             input,
             existing,
             expected,
-            crate::authorization::Authorization::once(authorize),
+            crate::authorization::Authorization::default(),
         )
         .await
     }
@@ -792,24 +763,11 @@ impl Mcps {
     }
 
     pub async fn disconnect(&self, s: &Service, id: &str, remove: bool) -> Result<()> {
-        self.disconnect_authorized(s, id, remove, |_| Ok(())).await
-    }
-
-    pub(crate) async fn disconnect_authorized<F>(
-        &self,
-        s: &Service,
-        id: &str,
-        remove: bool,
-        authorize: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
         self.disconnect_live(
             s,
             id,
             remove,
-            crate::authorization::Authorization::once(authorize),
+            crate::authorization::Authorization::default(),
         )
         .await
         .map(|_| ())
@@ -865,20 +823,6 @@ impl Mcps {
         server: McpServer,
         result: &Result<Vec<Value>>,
     ) -> Result<()> {
-        self.record_discovery_authorized(s, server, result, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn record_discovery_authorized<F>(
-        &self,
-        s: &Service,
-        server: McpServer,
-        result: &Result<Vec<Value>>,
-        authorize: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
         let result = result
             .clone()
             .map(|tools| crate::mcp_client::DiscoveredCatalogue {
@@ -889,7 +833,7 @@ impl Mcps {
             s,
             server,
             result,
-            crate::authorization::Authorization::once(authorize),
+            crate::authorization::Authorization::default(),
         )
         .await
     }
@@ -985,25 +929,8 @@ impl Mcps {
     }
 
     pub async fn test(&self, s: &Service, id: &str) -> Result<McpView> {
-        self.test_authorized(s, id, |_| Ok(())).await
-    }
-
-    pub(crate) async fn test_authorized<F>(
-        &self,
-        s: &Service,
-        id: &str,
-        authorize: F,
-    ) -> Result<McpView>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
-    {
-        self.test_live(
-            s,
-            id,
-            None,
-            crate::authorization::Authorization::local(authorize),
-        )
-        .await
+        self.test_live(s, id, None, crate::authorization::Authorization::default())
+            .await
     }
 
     pub(crate) async fn test_live(
@@ -1035,12 +962,8 @@ impl Mcps {
     }
 
     pub async fn probe(&self, s: &Service, input: ProbeMcpInput) -> Result<ProbeMcpOutput> {
-        self.probe_live(
-            s,
-            input,
-            crate::authorization::Authorization::local(|_| Ok(())),
-        )
-        .await
+        self.probe_live(s, input, crate::authorization::Authorization::default())
+            .await
     }
 
     /// Inspects an unsaved HTTP endpoint without credentials: whether it answers,

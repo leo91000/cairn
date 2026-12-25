@@ -13,24 +13,8 @@ impl Service {
         &self,
         input: cairn_contracts::MergeAgentsInput,
     ) -> Result<cairn_contracts::MergeAgentsOutput> {
-        self.merge_agents_authorized(input, |_| Ok(()), None).await
-    }
-
-    pub(crate) async fn merge_agents_authorized<F>(
-        &self,
-        input: cairn_contracts::MergeAgentsInput,
-        authorize: F,
-        resource_authority: Option<crate::capabilities::plugin_packages::Authority>,
-    ) -> Result<cairn_contracts::MergeAgentsOutput>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.merge_agents_live(
-            input,
-            crate::authorization::Authorization::once(authorize),
-            resource_authority,
-        )
-        .await
+        self.merge_agents_live(input, crate::authorization::Authorization::default(), None)
+            .await
     }
 
     pub(crate) async fn merge_agents_live(

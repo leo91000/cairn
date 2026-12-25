@@ -786,7 +786,6 @@ pub(crate) async fn invoke(
                 "delete_chat_message" => {
                     chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
                 }
-                "set_chat_paused" => chats::pause_in(db, id, args["paused"] == true),
                 "rename_chat" => {
                     let title = text(&args, "title").trim();
                     if title.is_empty() || title.chars().any(char::is_control) {

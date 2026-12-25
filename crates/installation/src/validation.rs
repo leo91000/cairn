@@ -95,11 +95,6 @@ pub fn parse(kind: &str, mut value: Value) -> Result<Value> {
     Ok(value)
 }
 
-/// Parses a validated input into its typed shape (see [`parse`]).
-pub fn parse_as<T: serde::de::DeserializeOwned>(kind: &str, value: Value) -> Result<T> {
-    Ok(serde_json::from_value(parse(kind, value)?)?)
-}
-
 pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }

@@ -479,13 +479,6 @@ pub(crate) async fn invoke(
                     Output::Form { form: value }
                 }
                 Command::Save { data, .. } => {
-                    // Public manage can grant full access on new instances;
-                    // installation agents can never grant it.
-                    if data.agent_ids.is_some() && bearer.is_some() {
-                        return Err(Error::forbidden(
-                            "Grant plugin instances from the owner's agent editor.",
-                        ));
-                    }
                     let value = Box::pin(connections::save_authorized(
                         s,
                         &plugin,
