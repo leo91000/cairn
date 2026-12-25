@@ -409,111 +409,36 @@ impl Executor {
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
         {
-            use crate::background_jobs::protocol::{Request, resume_paused_by_storage};
+            use crate::background_jobs::protocol::{
+                RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_STAGING_FAILED, Request,
+                resume_paused_by_storage,
+            };
             let request: Request = serde_json::from_slice(body)?;
             if let Request::ResumeTurn {
                 plan: continuation, ..
             } = request
             {
+                // Every failure here precedes the local controller request.
                 let staging_error = |error: Error| {
                     if self.native
                         && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
                     {
-                        // This refusal precedes the local controller request.
-                        resume_paused_by_storage()
-                    } else {
-                        error
+                        return resume_paused_by_storage();
                     }
-                };
-                let plan: Value = serde_json::from_slice(
-                    &tokio::fs::read(plan_path(&self.data, attempt)).await?,
-                )?;
-                let _guard = self.preparation.lock(text(&plan, "runId")).await;
-                let home = self
-                    .data
-                    .join("runs")
-                    .join(text(&plan, "runId"))
-                    .join("home");
-                seed(
-                    client,
-                    master,
-                    token,
-                    attempt,
-                    json!({"kind":"runtime"}),
-                    &home,
-                )
-                .await
-                .map_err(staging_error)?;
-                // The first input travels in ResumeTurn, outside messages.json.
-                // The regular steer poll may never observe a change for this turn.
-                if self.native
-                    && let Some(files) = continuation["chat"]["execution"]["attachments"].as_array()
-                    && !files.is_empty()
-                {
-                    let inbox = self
-                        .data
-                        .join("runs")
-                        .join(text(&plan, "runId"))
-                        .join("chat-input");
-                    seed(
-                        client,
-                        master,
-                        token,
-                        attempt,
-                        json!({"kind":"inbox", "turnAttachments": files}),
-                        &inbox,
+                    if !self.native || error.code.as_deref() == Some(RESUME_ATTACHMENTS_UNAVAILABLE)
+                    {
+                        return error;
+                    }
+                    tracing::warn!(attempt, %error, "Turn staging refused before dispatch");
+                    Error::coded(
+                        502,
+                        RESUME_STAGING_FAILED,
+                        "The environment could not be prepared before starting the turn.",
                     )
+                };
+                self.stage_continuation(client, master, token, attempt, &continuation)
                     .await
-                    .map_err(|error| {
-                        if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
-                            return resume_paused_by_storage();
-                        }
-                        tracing::warn!(attempt, %error, "Attachment staging refused before dispatch");
-                        Error::coded(
-                            502,
-                            crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE,
-                            "Attachments could not be prepared before starting the turn.",
-                        )
-                    })?;
-                    tracing::debug!(
-                        attempt,
-                        files = files.len(),
-                        "Retained turn attachments ready"
-                    );
-                }
-                let descriptor = fetch(
-                    client,
-                    master,
-                    token,
-                    attempt,
-                    "plan",
-                    &json!({"credentialsOnly":true}),
-                )
-                .await
-                .map_err(staging_error)?
-                .json::<Value>()
-                .await
-                .map_err(Error::internal)?;
-                let credentials = descriptor["credentialFiles"].clone();
-                if self.native {
-                    let data = self.data.clone();
-                    let attempt = (*attempt).to_owned();
-                    let stop = CancellationToken::new();
-                    let _cancel = stop.clone().drop_guard();
-                    tokio::spawn(async move {
-                        let _staging = await_preparation(
-                            &stop,
-                            super::workspace::lock_live_staging(&data, &home, &attempt, &stop),
-                        )
-                        .await?;
-                        check_preparing(&stop)?;
-                        refresh_credential_manifest(&home, &credentials).await
-                    })
-                    .await
-                    .map_err(Error::internal)??;
-                } else {
-                    refresh_credential_manifest(&home, &credentials).await?;
-                }
+                    .map_err(staging_error)?;
             }
         }
         if method == "DELETE"
@@ -522,6 +447,105 @@ impl Executor {
             return Ok(self.stop(attempt).await);
         }
         Ok(None)
+    }
+
+    /// Bring what the next turn of a held environment needs. The controller
+    /// has not received the turn yet, so a failure proves it was not sent.
+    async fn stage_continuation(
+        &self,
+        client: &reqwest::Client,
+        master: &url::Url,
+        token: &str,
+        attempt: &str,
+        continuation: &Value,
+    ) -> Result<()> {
+        let plan: Value =
+            serde_json::from_slice(&tokio::fs::read(plan_path(&self.data, attempt)).await?)?;
+        let _guard = self.preparation.lock(text(&plan, "runId")).await;
+        let home = self
+            .data
+            .join("runs")
+            .join(text(&plan, "runId"))
+            .join("home");
+        seed(
+            client,
+            master,
+            token,
+            attempt,
+            json!({"kind":"runtime"}),
+            &home,
+        )
+        .await?;
+        // The first input travels in ResumeTurn, outside messages.json.
+        // The regular steer poll may never observe a change for this turn.
+        if self.native
+            && let Some(files) = continuation["chat"]["execution"]["attachments"].as_array()
+            && !files.is_empty()
+        {
+            let inbox = self
+                .data
+                .join("runs")
+                .join(text(&plan, "runId"))
+                .join("chat-input");
+            seed(
+                client,
+                master,
+                token,
+                attempt,
+                json!({"kind":"inbox", "turnAttachments": files}),
+                &inbox,
+            )
+            .await
+            .map_err(|error| {
+                if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                    return error;
+                }
+                tracing::warn!(attempt, %error, "Attachment staging refused before dispatch");
+                Error::coded(
+                    502,
+                    crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE,
+                    "Attachments could not be prepared before starting the turn.",
+                )
+            })?;
+            tracing::debug!(
+                attempt,
+                files = files.len(),
+                "Retained turn attachments ready"
+            );
+        }
+        let descriptor = fetch(
+            client,
+            master,
+            token,
+            attempt,
+            "plan",
+            &json!({"credentialsOnly":true}),
+        )
+        .await?
+        .json::<Value>()
+        .await
+        .map_err(Error::internal)?;
+        let credentials = descriptor["credentialFiles"].clone();
+        if self.native {
+            let data = self.data.clone();
+            let attempt = attempt.to_owned();
+            let stop = CancellationToken::new();
+            let _cancel = stop.clone().drop_guard();
+            tokio::spawn(async move {
+                let _staging = await_preparation(
+                    &stop,
+                    super::workspace::lock_live_staging(&data, &home, &attempt, &stop),
+                )
+                .await?;
+                check_preparing(&stop)?;
+                refresh_credential_manifest(&home, &credentials).await
+            })
+            .await
+            .map_err(Error::internal)??;
+        } else {
+            refresh_credential_manifest(&home, &credentials).await?;
+        }
+        Ok(())
     }
 
     pub async fn result(
@@ -1810,6 +1834,56 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         stop.cancel();
         refresh.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_native_turn_that_cannot_be_staged_is_reported_as_not_sent() {
+        use crate::background_jobs::protocol::{RESUME_STAGING_FAILED, Request};
+
+        let manager = Router::new().fallback(|| async { axum::http::StatusCode::BAD_GATEWAY });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let master: url::Url = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, manager).await.unwrap() });
+        // The plan is missing, then the manager refuses the turn's files.
+        for (native, planned) in [(true, false), (true, true), (false, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let attempt = crate::config::id();
+            if planned {
+                let path = plan_path(root.path(), &attempt);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, json!({ "runId": crate::config::id() }).to_string()).unwrap();
+            }
+            let executor = Executor {
+                native,
+                data: root.path().to_owned(),
+                ..Executor::default()
+            };
+            let request = Request::ResumeTurn {
+                request_id: crate::config::id(),
+                turn_id: crate::config::id(),
+                plan: json!({ "chat": {} }),
+            };
+            let error = executor
+                .before(
+                    &reqwest::Client::new(),
+                    &master,
+                    "fixture",
+                    "POST",
+                    &format!("/runs/{attempt}/environment"),
+                    &serde_json::to_vec(&request).unwrap(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.code.as_deref() == Some(RESUME_STAGING_FAILED),
+                native,
+                "native {native}, planned {planned}: {error}"
+            );
+        }
         server.abort();
     }
 }

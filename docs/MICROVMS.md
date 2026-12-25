@@ -44,7 +44,9 @@ and retires all spares on shutdown or runtime replacement. `/health` reports `re
 `preparing` within occupied slots. See [the measured comparison](adr/0019-booted-vms-with-ready-codex.md).
 
 Reservations release their slot after teardown, including abandoned HTTP requests.
-If all slots are occupied or memory/disk headroom is low, new work waits.
+If all slots are occupied or memory/disk headroom is low, new work waits. The manager
+starts people's turns first and, from four slots, keeps some of a node's free for them
+([ADR-0104](adr/0104-people-before-background-work.md)); `/health` counts those as free.
 `/health` exposes capacity, occupied slots, applied budgets, usage and pressure.
 
 Successful Codex conversations may retain their own CPU-paused VM for
@@ -69,6 +71,7 @@ thread/MCP configuration. CPU pause and retention share the attempt's safety-con
 no guest process runs while retained. Background guest processes pause with the
 VM and can resume on its next turn. The retained ext4 image holds the durable
 workspace after eviction or a controller crash. RAM retention is an optimization. See [the retention decision](adr/0020-paused-conversation-retention.md).
+Native environments follow [a separate policy](NATIVE-NODES.md#between-two-messages).
 
 Archive imports use length-prefixed binary chunks of at most 64 KiB and an
 explicit zero-length end marker. Control messages remain bounded JSON. Imports

@@ -362,6 +362,20 @@ existing bounded diagnostic recording path. Logs never include prompts, tool
 commands, arguments, outputs, paths, URLs, credentials, arbitrary item types or
 error text.
 
+`environment_idle` measures how long a native environment waited for its next
+message. Compare `reused` with the other outcomes before changing the window.
+
+| Outcome | Reason |
+| --- | --- |
+| `reused` | The next message started in the environment. |
+| `expired` | No message came in time. |
+| `pressure` | A refused start or an operation asked for the place. |
+| `yielded` | The conversation or node stopped allowing the hold. |
+| `incompatible` | The message needs another environment. |
+| `working` | A job or container started there after the turn. |
+| `unavailable` | The environment, account or preparation failed. |
+| `closed` | The owner stopped, or the environment reached its deadline. |
+
 ## Engine startup
 
 `engine_startup` splits the time between the adapter's start inside the environment
@@ -402,6 +416,19 @@ name the slow connection and method.
 Durations use monotonic clocks within each process. Do not subtract wall-clock
 timestamps from different nodes to infer network delay. Logging remains
 observational; it does not send test messages or resume production conversations.
+
+## Admission wait
+
+`admission_wait` records how long a turn stayed queued once it holds a slot, in
+`wait_ms`, with its `class`: `person` or `background`
+([ADR-0104](adr/0104-people-before-background-work.md)). The wait starts when the turn
+enters the queue, or gives up its slot to change accounts. It includes the delay before
+an automatic retry and the time spent waiting for an account and preparing the
+workspace. An agent whose backend is chosen automatically can reserve its slot before
+that preparation, which is still counted. It excludes starting the environment. Each
+admission is one event, so a turn prepared again has several. Turns that continue in an environment
+already running take no new slot and are not recorded, nor are host processes in
+development.
 
 ## Node inventory reads
 

@@ -22,6 +22,12 @@ An agent's own order of preference for placing its new working environments. An
 unavailable priority node yields to the next one, then to other authorized nodes.
 A preference grants no access rights.
 
+**Background work**:
+A turn that no person waits for: a delegated task, a hook rule, a schedule, an
+agent's message or a continuation after a wait. It starts after the turns that
+answer a person and leaves some slots free for them on each node that has at least four.
+_Avoid_: background job (which refers to a command that outlives its turn)
+
 **Beacon**:
 The service hosted by Cairn that provides the web and mobile interface, Cairn
 accounts, and access to all of an account's installations. It does not store

@@ -9,6 +9,7 @@ pub(crate) use disk_wait::{disk_wait, disk_wait_detail};
 
 mod execution;
 pub(crate) mod held;
+pub(crate) mod idle;
 pub(crate) mod jobs;
 mod launch;
 mod output;
@@ -47,14 +48,21 @@ pub(crate) struct ResumeSelectionContext {
 pub struct Worker {
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     codex_receipts: Mutex<HashMap<String, crate::chat_process::Receipts>>,
-    held: Mutex<std::collections::HashSet<String>>,
+    held: Mutex<HashMap<String, Arc<idle::Hold>>>,
+    /// Signals that the current owner of a run left `active`.
+    leaving: Mutex<HashMap<String, CancellationToken>>,
+    idle_window: std::sync::OnceLock<Duration>,
     // A held owner can reserve a new provider slot before it hands off the checkpoint.
     resuming: Mutex<std::collections::HashSet<String>>,
     native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
     deferred_cleanup_observers: Mutex<schedule::DeferredCleanupObservers>,
     pub(crate) job_contexts: Mutex<HashMap<String, jobs::JobContext>>,
     tick_lock: Mutex<()>,
+    /// One background run and one person's turn choose a slot at a time.
     preparation: Arc<Mutex<()>>,
+    person_preparation: Arc<Mutex<()>>,
+    /// The last run to take each of these locks, the background one first.
+    preparing: std::sync::Mutex<[String; 2]>,
     run_preparation_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     job_receipt_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     wake: Notify,
@@ -298,6 +306,8 @@ impl Worker {
     }
 }
 
+const RECOVERING: &str = "Recovering after worker restart";
+
 /// Recovers executions and unfinished cleanup from the previous worker process.
 fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     db.restore_chat_summaries(None)?;
@@ -309,6 +319,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, state) in held {
         let mut saved: checkpoint::RunCheckpoint = serde_json::from_str(&state)?;
+        idle::undo_hand_over(db, &id, &saved)?;
         if let Some(held) = saved.held_environment.take() {
             let closing =
                 saved.closing_held_generation.take().as_deref() == Some(held.generation.as_str());
@@ -326,7 +337,20 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let current = db
                 .run_state(&id)?
                 .ok_or_else(|| Error::not_found("Run not found"))?;
-            if closing && current.status == RunStatus::Queued && saved.turn_pending == Some(true) {
+            let resting = idle::resting(db, &id, &saved)?;
+            let queued_turn =
+                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
+            // The marker goes before dispatch, so no engine received this message.
+            let returned = resting
+                && saved.turn_pending == Some(true)
+                && matches!(current.status, RunStatus::Queued | RunStatus::Running);
+            let running = current.status == RunStatus::Running;
+            // The unfinished turn took an idle environment. Nothing else ran there.
+            let turn = db.run(&id)?.unwrap_or_default();
+            let took_idle =
+                (running || current.status == RunStatus::Queued) && idle::took(db, &id, &turn)?;
+            let received_after_idle = took_idle && idle::left_no_hold(db, &id, &turn, &saved)?;
+            if (closing && queued_turn) || returned || received_after_idle {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
             }
@@ -349,8 +373,6 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 .filter(|_| current.cancel_requested_at.is_none() && saved.settled().is_none());
             let received_completion = received.is_some();
             let expired = !closing && now() >= held.expires_at;
-            let queued_turn =
-                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
             let held_between_turns =
                 matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded) || queued_turn;
             if let (Some(receipt), Some(run)) = (received, chat_run.as_ref()) {
@@ -379,7 +401,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                     saved.settled = Some(Some(checkpoint::Settled::from_state(&completed)));
                 }
             }
-            if can_harvest_at_fence && !closing && !expired {
+            if can_harvest_at_fence && !closing && !expired && !returned {
                 saved.remember_native_wake(db, &id, &held.attempt, held.expires_at)?;
             }
             if can_harvest_at_fence
@@ -388,13 +410,16 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 && current.cancel_requested_at.is_none()
                 && current.session_id.is_some()
                 && saved.native_resume.is_none()
+                && !returned
                 && (awaiting_launch || queued_turn)
             {
                 saved.native_resume = Some(checkpoint::NativeResume::Preparing {
                     deadline: held.expires_at,
                 });
             }
-            if expired
+            if returned {
+                idle::return_to_queue(db, &id, &mut saved)?;
+            } else if expired
                 && saved.settled().is_none()
                 && (held_between_turns || awaiting_launch || received_completion)
             {
@@ -409,6 +434,9 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 saved.store_in(db, &id)?;
                 continue;
             }
+            if resting && current.status == RunStatus::Succeeded && saved.settled().is_none() {
+                saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
+            }
             saved.store_in(db, &id)?;
             let status = if saved
                 .settled()
@@ -420,13 +448,20 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             } else {
                 RunStatus::Waiting
             };
-            db.event(&id, &EventKind::Status,
-                "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
+            let recovering = running && (took_idle || returned);
+            if recovering {
+                db.event(&id, &EventKind::Status, RECOVERING, None)?;
+            } else if !took_idle && !resting {
+                db.event(&id, &EventKind::Status,
+                    "Background work was interrupted by a manager restart; the old environment will be stopped before resuming.", None)?;
+            }
             db.change_run(
                 &id,
                 crate::runs::RunChanges {
                     status: Some(status),
                     recovery_pending: Some(true),
+                    account_wait_reason: (recovering && status == RunStatus::Queued)
+                        .then(|| Some(format!("{RECOVERING}."))),
                     ..Default::default()
                 },
             )?;
@@ -482,16 +517,11 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             capacity_wait_until: Some(None),
             // The controller clears a pending disk wait only after startup.
             account_wait_reason: (!disk_wait::pending_admission(&run))
-                .then(|| Some("Recovering after worker restart.".into())),
+                .then(|| Some(format!("{RECOVERING}."))),
             ..Default::default()
         };
         db.change_run(id, patch)?;
-        db.event(
-            id,
-            &EventKind::Status,
-            "Recovering after worker restart",
-            None,
-        )?;
+        db.event(id, &EventKind::Status, RECOVERING, None)?;
     }
     Ok(())
 }

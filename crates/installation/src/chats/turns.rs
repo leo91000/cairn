@@ -837,8 +837,11 @@ pub(super) fn continue_run(
             "The previous environment will be stopped before continuing; background completion is unknown.",
         )?;
     }
-    if checkpoint.held_environment.is_none()
-        && (checkpoint.native_resume.is_none() || fresh_wake_budget)
+    // An idle environment has no time limit to share. A message with one starts
+    // elsewhere, and keeps its limit if the manager stops before that.
+    if (checkpoint.held_environment.is_none()
+        && (checkpoint.native_resume.is_none() || fresh_wake_budget))
+        || crate::worker::idle::resting(db, run_id, &checkpoint)?
     {
         checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));
     }

@@ -173,6 +173,111 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
 }
 
 #[tokio::test]
+async fn refused_disk_growth_closes_idle_environments_on_that_node() {
+    let root = tempfile::tempdir().unwrap();
+    let service = crate::service::Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    let (node, attempt, resting) = (id(), id(), id());
+    let token = "t".repeat(43);
+    let (node_id, attempt_id, idle, key) = (
+        node.clone(),
+        attempt.clone(),
+        resting.clone(),
+        format!("node-token:{}", digest(&token)),
+    );
+    service
+        .store
+        .transaction(move |db| {
+            let (account, run) = (id(), id());
+            db.set(&key, &json!(node_id), None)?;
+            db.set(
+                "native-authority",
+                &json!({
+                    "observedAt": now(), "accounts": { (account.as_str()): { "accessId": "one" } },
+                }),
+                None,
+            )?;
+            db.put_node_fixture(&json!({
+                "id": node_id, "accepting": true, "nativeEnabled": true,
+                "nativeAccounts": [account], "slots": 4,
+                "limits": { "cpu": 4, "memoryMiB": 8192, "diskMiB": 48 * 1024 },
+                "capabilities": { "backend": "native", "kvm": false },
+            }))?;
+            let agent = agent_fixture::profile(json!({
+                "id": id(), "access": { "backend": "native", "nodes": [node_id] },
+            }))?;
+            db.save_agent(&agent)?;
+            db.add_run_fixture(&json!({
+                "id": run, "taskId": id(), "status": "running", "snapshot": { "agent": agent },
+                "nativePrincipals": [account], "nativeAuthorityNodes": [node_id],
+            }))?;
+            db.save_checkpoint_boundary(
+                &run,
+                &json!({ "runnerId": attempt_id, "nodeId": node_id }),
+            )?;
+            for (attempt, run, disk) in [(&attempt_id, &run, 16), (&id(), &idle, 32)] {
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": run, "nodeId": node_id,
+                    "leaseExpiresAt": now() + 60_000,
+                    "resources": { "cpu": 1, "memoryMiB": 1024, "diskMiB": disk * 1024 },
+                }))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (closed, mut closing) = tokio::sync::watch::channel(false);
+    service
+        .worker
+        .hold_idle_fixture(&resting, &node, async move {
+            closed.send(true).unwrap();
+        })
+        .await;
+    let gib = 1024 * disk_capacity::MIB;
+    let mut boot_ms = 0;
+    let mut report = async |requests: Value| {
+        boot_ms += 1;
+        let input = Input {
+            method: "POST".into(),
+            path: String::new(),
+            query: std::collections::HashMap::default(),
+            identity: None,
+            headers: HeaderMap::from_iter([(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            )]),
+            body: json!({
+                "runtimeId": component_runtime(), "backend": "native", "executionReady": true,
+                "dataRoot": "/data", "nativeMode": { "mode": "protected", "status": "applied" },
+                "budget": {
+                    "slots": 4, "limits": { "cpu": 4, "memoryMiB": 8192, "diskMiB": 48 * 1024 },
+                },
+                "diskGrowth": {
+                    "capturedAt": now(), "usedBytes": gib, "freeBytes": 100 * gib,
+                    "ownedBytes": {}, "requests": requests,
+                    "stamp": { "bootId": "node", "bootMs": boot_ms },
+                    "independentStorageGeneration": "",
+                },
+            }),
+        };
+        heartbeat(&service, &input, &node).await.unwrap()["diskGrowth"]["grants"].clone()
+    };
+    assert_eq!(report(json!([])).await, json!([]));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!*closing.borrow());
+    let grants = report(json!([{ "attemptId": attempt, "currentMiB": 16 * 1024 }])).await;
+    assert_eq!(grants[0]["reason"], "shared-capacity");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        closing.wait_for(|closed| *closed),
+    )
+    .await
+    .expect("the idle environment was not asked to close")
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_native_node_learns_the_free_space_target_with_each_heartbeat() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

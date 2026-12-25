@@ -560,6 +560,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 json!({ "id": message_id, "text": content, "attachmentIds": attachment_ids }),
                 &origin,
             )?;
+            crate::admission_priority::record_plugin_person(db, &message_id)?;
             counters.increment(db)?;
             let receipt = json!({ "chatId": chat_id, "messageId": queued["id"] });
             db.set(&dedupe, &receipt, Some(now() + 30 * 86_400_000))?;
@@ -673,10 +674,14 @@ pub async fn answer(s: &Service, context: &Context, args: &Value) -> Result<Valu
         }
         answers.insert(field.clone(), json!({ "selected": [], "comment": value }));
     }
+    let message_id = id();
+    let input = json!({ "id": message_id, "answers": answers });
     let answered = crate::native::policy::DELEGATION
         .scope(
             origin(context),
-            s.question_answer(&chat, question, json!({ "id": id(), "answers": answers })),
+            s.question_answer_authorized(&chat, question, input, move |db| {
+                crate::admission_priority::record_plugin_person(db, &message_id)
+            }),
         )
         .await?;
     Ok(json!({ "status": answered["status"] }))

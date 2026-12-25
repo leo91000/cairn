@@ -37,7 +37,7 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let run_id = text(&run, "chatId").to_owned();
     let admission_revision = run["environmentAdmissionRevision"].clone();
-    let saved = RunCheckpoint::load(&s.store, &run_id).await?;
+    let saved = load_to_start(&s.store, &run_id).await?;
     let existing = saved.is_some();
     let state = saved
         .unwrap_or_else(|| RunCheckpoint::fresh(run_limits::budget_ms(&run["snapshot"]["agent"])));
@@ -109,6 +109,25 @@ pub(super) async fn execute(
     release(s, &checkpoint, admission.account.as_ref(), fenced).await
 }
 
+/// The checkpoint of a new execution, whose previous environment is fenced.
+pub(super) async fn load_to_start(
+    store: &crate::store::Store,
+    run_id: &str,
+) -> Result<Option<RunCheckpoint>> {
+    let id = run_id.to_owned();
+    store
+        .read(move |db| {
+            let mut saved = RunCheckpoint::load_in(db, &id)?;
+            if let (Some(saved), Some(run)) = (&mut saved, db.run(&id)?)
+                && super::idle::left_no_hold(db, &id, &run, saved)?
+            {
+                saved.held_environment = None;
+            }
+            Ok(saved)
+        })
+        .await
+}
+
 /// The disposable worker fixture can retain the actual final checkpoint write.
 /// Default production builds contain neither the socket probe nor this barrier.
 #[cfg(feature = "worker-fixture-hooks")]
@@ -175,7 +194,7 @@ async fn heartbeat(s: Arc<Service>, checkpoint: Arc<Checkpoint>, stop: Cancellat
             _ = timer.tick() => {
                 let _ = checkpoint.refresh_pause(&s).await;
                 if checkpoint.read(|state| state.held_environment.is_some() && state.completed()).await
-                    || s.worker.held.lock().await.contains(&checkpoint.id) {
+                    || s.worker.held.lock().await.contains_key(&checkpoint.id) {
                     // A queued continuation updates this same durable row. The
                     // live owner adopts it before its next provider turn.
                     continue;
@@ -554,6 +573,13 @@ async fn record_failure_for_revision(
     let paused_before_dispatch = error.code.as_deref() == Some(super::held::PAUSE_DURING_ADMISSION);
     let capacity_detail = error.message.clone();
     let capacity_nodes = error.capacity_nodes.clone();
+    if capacity {
+        let refused = match capacity_nodes.as_deref() {
+            Some(nodes) => nodes.to_vec(),
+            None => saved.node_id.clone().flatten().into_iter().collect(),
+        };
+        s.worker.release_idle_nodes(&refused).await;
+    }
     // A recovered attempt can fail during staging while the checkpoint
     // still records a previous launch. Its selected node is already known.
     let staging_refused = error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL);
@@ -581,6 +607,10 @@ async fn record_failure_for_revision(
                         recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
+                        // It never started: it has waited since the same time.
+                        boundary: Some(serde_json::json!({
+                            "requeuedAt": run.boundary["requeuedAt"],
+                        })),
                         ..Default::default()
                     },
                 )?;
@@ -788,7 +818,7 @@ fn failure_changes(status: RunStatus, needs_fence: bool, summary: &str) -> crate
 
 /// Returns whether the execution is confirmed stopped. Otherwise recovery
 /// still owes the fence, with the outcome saved in the checkpoint.
-async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
+pub(super) async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     let run_id = checkpoint.id.as_str();
     let has_runner = checkpoint
         .read(|c| c.isolated() && c.runner_id().is_some())
@@ -825,7 +855,7 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     Ok(false)
 }
 
-async fn release(
+pub(super) async fn release(
     s: &Service,
     checkpoint: &Checkpoint,
     account: Option<&Lease>,
@@ -865,6 +895,21 @@ async fn release(
                 }
                 // Cancellation accepted during fencing wins in this same commit.
                 super::schedule::finish_recovery(db, &id, current.as_ref()).map(|_| ())
+            })
+            .await?;
+    } else if fenced && !restart_cleanup {
+        // An idle environment is confirmed closed. Its next message can start.
+        let (id, mut expected) = (run_id.to_owned(), saved.clone());
+        expected.process = None;
+        s.store
+            .transaction(move |db| {
+                if let Some(current) = RunCheckpoint::load_in(db, &id)?
+                    && recovery::same_execution(Some(&current), Some(&expected))
+                    && super::idle::precedes_queued_message(db, &id, &current)?
+                {
+                    super::schedule::finish_recovery(db, &id, Some(&current))?;
+                }
+                Ok(())
             })
             .await?;
     }

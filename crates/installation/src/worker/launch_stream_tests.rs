@@ -161,6 +161,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
         attempt_id: "execution".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: "controller-turn".into(),
         output_probe: None,
     };
@@ -239,6 +240,7 @@ async fn rpc_flood_on_service(
         attempt_id: "fixture-attempt".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: Some(probe.clone()),
     };
@@ -360,6 +362,7 @@ async fn canonical_refresh_preserves_account_rotations_on_retained_output_path()
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -601,6 +604,7 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
         attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: None,
     };
@@ -633,7 +637,13 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
     };
     // The real switch releases the old lease, refreshes its codex-monitor home,
     // acquires another eligible account and runs the actual adapter transition.
+    let switched_at = now();
     execution.switch_account(&workspace).await.unwrap();
+    // It waits for a slot since the switch, not since it was first queued.
+    let id = execution.id.clone();
+    let record = s.store.read(move |db| db.run_record(&id)).await;
+    let boundary = record.unwrap().unwrap().boundary;
+    assert!(boundary["requeuedAt"].as_i64().unwrap() >= switched_at);
     assert!(!active.materialize.overlapped.load(Ordering::Relaxed));
     assert!(active.materialize.entries.load(Ordering::Relaxed) >= 2);
     assert!(
@@ -881,6 +891,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         attempt_id: "execution".into(),
         reservation: None,
         retained,
+        construction: None,
         turn: turn.clone(),
         output_probe: None,
     };
@@ -1165,6 +1176,7 @@ async fn relay_snapshots(
         attempt_id: "execution".into(),
         reservation: None,
         retained: false,
+        construction: None,
         turn: String::new(),
         output_probe: probe,
     };
