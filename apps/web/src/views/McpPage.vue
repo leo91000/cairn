@@ -933,7 +933,7 @@ const accountState = computed(() => {
 
         <nav
           ref="sectionList"
-          class="sticky top-0 grid min-w-0 gap-0.5 @min-[660px]:col-start-1 @min-[660px]:row-start-1 @max-[660px]:static"
+          class="sticky top-0 grid min-w-0 gap-0.5 @min-[660px]:col-start-1 @min-[660px]:row-start-1 @max-[660px]:static @max-[660px]:pb-2"
           :class="section ? '@max-[660px]:hidden' : ''"
           aria-label="MCP sections"
         >
