@@ -127,10 +127,12 @@ per-attempt swap ceiling would equal the slice's and is not set.
 Consequences:
 
 - Peaks above `memory.high` move to swap and slow down instead of freezing
-  every attempt. Once the slice has used its whole swap allowance, or the host
-  has no free swap left, reclaim is again limited to file cache and the stall
-  described above can return. One runaway attempt can use the whole allowance;
-  sustained pressure at that point needs a larger budget or fewer slots.
+  every attempt. Host-wide memory pressure can also move workload memory to
+  swap while the slice is below `memory.high`. Once the slice has used its
+  whole swap allowance, or the host has no free swap left, reclaim is again
+  limited to file cache and the stall described above can return. One runaway
+  attempt can use the whole allowance; sustained pressure at that point needs a
+  larger budget or fewer slots.
 - The allowance is relative to the RAM budget, not reserved. The host's swap is
   shared with the owner's other processes, and workloads can exhaust it on a
   host whose swap is smaller than the allowance.
@@ -138,16 +140,21 @@ Consequences:
   cause to be used: compressed swap (zram) stores swapped pages in host RAM that
   is not charged to the slice, as it already is not for VMs.
 - Confidentiality: native attempts' memory, including credentials of the
-  trusted people who run them, can now be written to the host's swap. With a
-  plain swap file or partition it can persist on disk after the attempt ends.
-  This follows the trust model of [ADR-0050](0050-trusted-native-execution.md):
-  native nodes are hosts their owner trusts with that work, and the owner's
-  choice of swap applies to it as it does to the owner's own processes. Owners
-  who need memory to stay off persistent storage should use compressed swap
-  without writeback or encrypted swap, as already required for VM pageout in
+  trusted people who run them, can now be written to the host's swap, both by
+  the slice's own reclaim above `memory.high` and by host-wide reclaim when the
+  owner's other processes need memory. With a plain swap file or partition it
+  can persist on disk after the attempt ends. The same applies to peers frozen
+  by a native exclusive reservation: Cairn still does not reclaim their memory
+  itself, but the kernel can move it to unqualified host swap. This follows the
+  trust model of [ADR-0050](0050-trusted-native-execution.md): native nodes are
+  hosts their owner trusts with that work, and the owner's choice of swap
+  applies to it as it does to the owner's own processes. Owners who need memory
+  to stay off persistent storage should use compressed swap without writeback
+  or encrypted swap, as already required for VM pageout in
   [ADR-0040](0040-exclusive-node-reservations.md), or no swap, which restores
-  the previous behavior. The same applies to peers frozen by a native exclusive
-  reservation: Cairn still does not reclaim their memory itself, but when the
-  owner grows past `memory.high` the kernel can move it to unqualified host
-  swap, which this decision accepts for native execution. Compressed swap is described in
-  [DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap).
+  the previous behavior. The native node installer does not configure swap;
+  [DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap) describes compressed
+  swap.
+- Hosts running systemd-oomd with swap-based killing (the default on some
+  desktop distributions) may now pick a native attempt that uses much swap
+  once host swap is nearly full. Such a kill is an ordinary attempt failure.

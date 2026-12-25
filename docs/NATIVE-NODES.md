@@ -114,7 +114,8 @@ All slots share the configured CPU/RAM ceiling through a systemd workload slice,
 and the existing disk budget. Per-conversation limits are ceilings, not reservations.
 Workloads may also use host swap, up to 1.5 times the RAM ceiling in total.
 Without host swap, anonymous memory above 90% of the RAM ceiling stalls every
-workload instead of being swapped out; see
+workload instead of being swapped out. The native installer does not configure
+swap; enable it as described in
 [compressed host swap](DEPLOYMENT.md#compressed-host-swap). Swapped memory,
 including credentials, reaches the host's swap devices: prefer compressed or
 encrypted swap ([ADR-0030](adr/0030-reclaim-before-the-shared-memory-limit.md)).

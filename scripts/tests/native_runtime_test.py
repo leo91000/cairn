@@ -1928,9 +1928,15 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 # Attempts inherit swap from the shared workload slice, which
                 # allows 1.5 times its RAM ceiling (ADR-0030). A zero here would
                 # turn the slice's memory.high reclaim into a stall.
-                if (group / 'memory.swap.max').is_file():
-                    assert (group / 'memory.swap.max').read_text().strip() == 'max'
+                swap_accounting = (group / 'memory.swap.max').is_file()
+                metrics['dockerCgroup']['swapAccounting'] = swap_accounting
+                print('Native qualification: swap accounting ' + ('checked' if swap_accounting else 'unavailable, swap limits not checked'), flush=True)
+                if swap_accounting:
                     workloads = next(parent for parent in group.parents if parent.name.endswith('-workloads.slice'))
+                    # Every cgroup between the attempt and the shared slice must
+                    # leave swap unrestricted, or it cancels the shared allowance.
+                    for level in [group, *group.parents[:group.parents.index(workloads)]]:
+                        assert (level / 'memory.swap.max').read_text().strip() == 'max', level
                     shared_memory = (workloads / 'memory.max').read_text().strip()
                     shared_swap = (workloads / 'memory.swap.max').read_text().strip()
                     metrics['dockerCgroup']['sharedMemoryMax'] = shared_memory
