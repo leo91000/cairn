@@ -40,12 +40,14 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 - **Connections** gathers the accounts and the tools in use on one page, as
   **Connexions** does. What waits for the owner comes first in each part, with the
   reason: a coding agent a conversation waits for without an account, an account to sign
-  in or resume, a plugin to review, a server to fix. The web keeps two more tabs beside
-  it, **Plugins** with the whole catalogue and **MCP servers** with search, where
-  Android narrows its page with chips. « Connect something » on the web and « + » on
-  Android add any of the three.
-- An account's row shows what is left of each quota with its next reset and how many of
-  its slots are in use. Android keeps the bars and resets on the account's page.
+  in or resume, a plugin to review, a server to fix. Accounts that runs try in an order,
+  as for OpenCode, keep that order on the web, where Android lists the one to repair
+  above the others. The web keeps two more tabs beside it, **Plugins** with the whole
+  catalogue and **MCP servers** with search, where Android narrows its page with chips.
+  « Connect something » on the web and « + » on Android add any of the three.
+- An account's row shows what is left of its two shortest general quotas with their next
+  reset, and how many of its slots are in use. The other quotas are in its details.
+  Android keeps the bars and resets on the account's page.
 
 ## Web redesign, third step: rules (2026-12-25)
 

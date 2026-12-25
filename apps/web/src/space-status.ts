@@ -209,6 +209,7 @@ export function machinesNote(nodes: ExecutionNode[], runner: RunnerObservation |
 export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   const runner = shallowRef<RunnerObservation | null>(null)
   const unready = shallowRef<UnreadyObservations>({})
+  let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
   // Another account or installation never shows what the previous one had.
@@ -247,7 +248,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     clearTimeout(timer)
     // The page that opens with the list says first what it reads itself.
     await nextTick()
-    if (!active.value)
+    if (disposed || !active.value)
       return
     if (state.installationRole === 'owner' && !document.hidden) {
       // A server can break or be fixed elsewhere: from the Android app, by an agent or in another tab.
@@ -260,7 +261,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     }
 
     clearTimeout(timer)
-    if (active.value)
+    if (!disposed && active.value)
       timer = setTimeout(poll, refreshEvery)
   }
 
@@ -276,6 +277,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   }, { immediate: true, flush: 'post' })
   document.addEventListener('visibilitychange', visible)
   onScopeDispose(() => {
+    disposed = true
     clearTimeout(timer)
     document.removeEventListener('visibilitychange', visible)
   })

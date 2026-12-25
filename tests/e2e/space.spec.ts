@@ -142,7 +142,9 @@ test('a paused account says which runs wait for it, on a phone too', async ({ pa
   await page.goto(workspacePath('/connections'))
   await signIn(page)
   await expect(page.getByRole('region', { name: 'Codex accounts' })).toContainText('Codex runs wait until you resume an account.')
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await expect.poll(() => page.getByRole('main').evaluate(main => Math.max(...[main, ...main.querySelectorAll('*')]
+    .filter(element => /auto|scroll/.test(getComputedStyle(element).overflowY))
+    .map(element => element.scrollWidth - element.clientWidth)))).toBeLessThanOrEqual(1)
 
   await page.goto(workspacePath('/settings'))
   await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription(/needs? you$/)

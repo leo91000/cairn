@@ -237,6 +237,27 @@ describe('the notes beside a page', () => {
     effect.stop()
   })
 
+  it('stops for good when the workspace closes while it reads', async () => {
+    vi.useFakeTimers()
+    let answer: () => void = () => {}
+    vi.mocked(api).mockImplementation((path: string) => new Promise((resolve) => {
+      if (path.includes('nodes'))
+        answer = () => resolve([node()])
+      else
+        resolve(path.includes('plugin') ? catalog() : accounts([account()]))
+    }))
+    const effect = effectScope()
+    effect.run(() => useSpaceNotes(shallowRef(true), shallowRef(empty)))
+    await vi.waitFor(() => expect(paths().some(path => path.includes('nodes'))).toBe(true))
+    effect.stop()
+    answer()
+    vi.mocked(api).mockClear()
+
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(api).not.toHaveBeenCalled()
+    vi.useRealTimers()
+  })
+
   it('forgets the previous installation at once and asks a member\'s nothing', async () => {
     const effect = effectScope()
     const notes = effect.run(() => useSpaceNotes(shallowRef(true), shallowRef(empty)))!
