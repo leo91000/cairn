@@ -853,26 +853,6 @@ export function useWorkspaceRefresh() {
   })
 }
 
-export function date(value: number | null | undefined) {
-  return value
-    ? new Intl.DateTimeFormat(undefined, {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      }).format(value)
-    : '—'
-}
-
-export function relative(value: number) {
-  const mins = Math.round((Date.now() - value) / 60000)
-  if (mins < 1)
-    return 'Just now'
-  if (mins < 60)
-    return `${mins}m ago`
-  if (mins < 1440)
-    return `${Math.floor(mins / 60)}h ago`
-  return date(value)
-}
-
 export function finishAccountSignOut(accountId = state.accountId) {
   rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetAccountDrafts(accountId)

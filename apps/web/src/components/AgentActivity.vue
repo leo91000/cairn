@@ -32,7 +32,8 @@ import {
 } from '../icons'
 import { rulePreview } from '../page-previews'
 import { recurrence } from '../rule-agenda'
-import { agentActivity, shortAge } from '../signal'
+import { agentActivity } from '../signal'
+import { shortAge, upcomingTime } from '../time'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -59,16 +60,7 @@ const activity = computed(() => agentActivity(shell.fil.value, props.agentId))
 const SHOWN = 6
 const recent = computed(() => activity.value.recent.slice(0, SHOWN))
 
-const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-const day = new Intl.DateTimeFormat('en', { weekday: 'short' })
-const date = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short' })
-
-function moment(at: number) {
-  const target = new Date(at)
-  if (target.toDateString() === new Date(shell.now.value).toDateString())
-    return time.format(target)
-  return `${at - shell.now.value < 6 * 86_400_000 ? day.format(target) : date.format(target)} ${time.format(target)}`
-}
+const moment = (at: number) => upcomingTime(at, shell.now.value)
 
 const tones: Partial<Record<FilItem['kind'], string>> = {
   question: 'text-answer',
