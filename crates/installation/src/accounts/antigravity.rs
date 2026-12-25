@@ -2,7 +2,7 @@
 //! with their project and region, or a Google account signed in through `agy`. Secrets
 //! are encrypted on the manager and reach a run only through its broker. A Google
 //! account's refresh token stays on the manager: runs receive access tokens only.
-use super::{Account, AccountState, Driver, Lease, Login, broker, remove_file};
+use super::{Account, AccountState, Driver, Lease, Login, PastedCodeCli, broker, remove_file};
 use crate::{
     antigravity::{ADC_FILE, GEMINI, GOOGLE, GOOGLE_CLOUD, TOKEN_FILE, kind_name},
     auth::hex_digest,
@@ -20,7 +20,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) struct Antigravity;
 
@@ -746,69 +745,22 @@ impl Driver for Antigravity {
     async fn authorize(&self, s: &Service, home: &Path, login: &Login) -> Result<()> {
         crate::antigravity::prepare_native_home(&s.config, home, None).await?;
         let env = crate::antigravity::environment(&s.config, home, None);
-        let mut command = crate::process::command(
+        let command = crate::process::command(
             &s.config.antigravity_bin,
             &["acp".into(), "--login".into()],
             &env,
             Some(home),
         );
-        command.stdin(std::process::Stdio::piped());
-        let mut child = command.spawn().map_err(|_| {
-            Error::unavailable("The Antigravity CLI is not installed. Install it on the server.")
-        })?;
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut output = String::new();
-        let (mut a, mut b) = ([0u8; 4096], [0u8; 4096]);
-        let (mut stdout_open, mut stderr_open) = (true, true);
-        let deadline = tokio::time::sleep(Duration::from_secs(900));
-        tokio::pin!(deadline);
-        let result = loop {
-            tokio::select! {
-                () = login.stop.cancelled() => break Err(Error::conflict("Sign-in cancelled.")),
-                () = s.shutdown.cancelled() => break Err(Error::conflict("Sign-in cancelled.")),
-                () = &mut deadline => {
-                    break Err(Error::timeout("Sign-in expired. Start again to get a new link."));
-                }
-                code = login.code() => {
-                    if let Some(code) = code {
-                        stdin.write_all(code.trim().as_bytes()).await?;
-                        stdin.write_all(b"\n").await?;
-                    }
-                }
-                status = child.wait() => break Ok(status?.success()),
-                n = stdout.read(&mut a), if stdout_open => {
-                    let n = n?;
-                    stdout_open = n > 0;
-                    output.push_str(&String::from_utf8_lossy(&a[..n]));
-                }
-                n = stderr.read(&mut b), if stderr_open => {
-                    let n = n?;
-                    stderr_open = n > 0;
-                    output.push_str(&String::from_utf8_lossy(&b[..n]));
-                }
-            }
-            if output.len() > 64_000 {
-                break Err(Error::bad_gateway(
-                    "Antigravity sign-in returned too much output.",
-                ));
-            }
-            if let Some(url) = login_url(&output) {
-                login.update(|v| {
-                    v.phase = super::Phase::Authorizing;
-                    v.url = Some(url);
-                    v.accepts_code = true;
-                });
-            }
+        let cli = PastedCodeCli {
+            missing: "The Antigravity CLI is not installed. Install it on the server.",
+            too_much_output: "Antigravity sign-in returned too much output.",
+            login_url,
         };
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        match result {
+        if login.follow(s, command, &cli).await? {
+            signed_in_token(home).await.map(|_| ())
+        } else {
             // CLI errors can contain private state. Never forward them.
-            Ok(true) => signed_in_token(home).await.map(|_| ()),
-            Ok(false) => Err(Error::bad(SIGN_IN_FAILED)),
-            Err(error) => Err(error),
+            Err(Error::bad(SIGN_IN_FAILED))
         }
     }
 

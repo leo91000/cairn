@@ -30,7 +30,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sign_in::SignIn;
+use sign_in::{PastedCodeCli, SignIn};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},

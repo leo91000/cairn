@@ -2,7 +2,8 @@
 //! account, usage from the CLI's `get_usage` control request, and OAuth rotation by the
 //! manager only. Runs receive access-only credential snapshots.
 use super::{
-    Account, Driver, Lease, Login, Phase, broker, lenient, remove_directory, remove_file, save,
+    Account, Driver, Lease, Login, PastedCodeCli, broker, lenient, remove_directory, remove_file,
+    save,
     usage::{self, Usage},
 };
 use crate::{
@@ -21,7 +22,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Token rotation uses the endpoint and official client the installed Claude Code
 /// ships; CI checks both in every resolved release. A per-login clientId takes
@@ -530,62 +530,6 @@ async fn copy_private(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Drives `claude auth login` until it exits, publishing its link and passing pasted codes.
-/// Answers whether the CLI reported success.
-async fn follow_login(
-    s: &Service,
-    login: &Login,
-    child: &mut tokio::process::Child,
-) -> Result<bool> {
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let mut output = String::new();
-    let mut a = [0u8; 4096];
-    let mut b = [0u8; 4096];
-    let (mut stdout_open, mut stderr_open) = (true, true);
-    let deadline = tokio::time::sleep(Duration::from_secs(900));
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            () = login.stop.cancelled() => return Err(Error::conflict("Sign-in cancelled.")),
-            () = s.shutdown.cancelled() => return Err(Error::conflict("Sign-in cancelled.")),
-            () = &mut deadline => {
-                return Err(Error::timeout("Sign-in expired. Start again to get a new link."));
-            }
-            code = login.code() => {
-                if let Some(code) = code {
-                    stdin.write_all(code.as_bytes()).await?;
-                    stdin.write_all(b"\n").await?;
-                }
-            }
-            status = child.wait() => return Ok(status?.success()),
-            n = stdout.read(&mut a), if stdout_open => {
-                let n = n?;
-                stdout_open = n > 0;
-                output.push_str(&String::from_utf8_lossy(&a[..n]));
-            }
-            n = stderr.read(&mut b), if stderr_open => {
-                let n = n?;
-                stderr_open = n > 0;
-                output.push_str(&String::from_utf8_lossy(&b[..n]));
-            }
-        }
-        if output.len() > 64_000 {
-            return Err(Error::bad_gateway(
-                "Claude Code sign-in returned too much output.",
-            ));
-        }
-        if let Some(url) = login_url(&output) {
-            login.update(|v| {
-                v.phase = Phase::Authorizing;
-                v.url = Some(url);
-                v.accepts_code = true;
-            });
-        }
-    }
-}
-
 pub struct Claude;
 
 #[async_trait::async_trait]
@@ -599,27 +543,22 @@ impl Driver for Claude {
     }
 
     async fn authorize(&self, s: &Service, home: &Path, login: &Login) -> Result<()> {
-        let mut cmd = command(
+        let command = command(
             &s.config.claude_bin,
             &["auth".into(), "login".into(), "--claudeai".into()],
             &environment(&s.config, home),
             Some(home),
         );
-        cmd.stdin(std::process::Stdio::piped());
-        let mut child = cmd.spawn().map_err(|_| {
-            Error::unavailable(
-                "Claude Code is not installed. Install the supported CLI on the server.",
-            )
-        })?;
-        let result = follow_login(s, login, &mut child).await;
-        // The CLI may already have exited.
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        match result {
-            Ok(true) => Ok(()),
+        let cli = PastedCodeCli {
+            missing: "Claude Code is not installed. Install the supported CLI on the server.",
+            too_much_output: "Claude Code sign-in returned too much output.",
+            login_url,
+        };
+        if login.follow(s, command, &cli).await? {
+            Ok(())
+        } else {
             // CLI errors can contain private state. Never forward them.
-            Ok(false) => Err(Error::bad(SIGN_IN_FAILED)),
-            Err(error) => Err(error),
+            Err(Error::bad(SIGN_IN_FAILED))
         }
     }
 
@@ -826,7 +765,10 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::net::UnixListener;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
 
     fn window(models: &[&str]) -> usage::Window {
         serde_json::from_value(json!({ "models": models })).unwrap()
