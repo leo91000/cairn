@@ -6,6 +6,7 @@ import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { listKnown, relative, state } from '../api'
 import { chatListKnown } from '../chat-list'
 import {
+  CircleAlert,
   Clock,
   FolderGit2,
   GitBranch,
@@ -30,9 +31,11 @@ const shell = inject(workspaceFilKey, undefined)
 const owner = computed(() => state.installationRole === 'owner')
 
 const latest = (items: readonly FilItem[]) => items.filter(item => item.projectId === props.project.id).toSorted((a, b) => b.at - a.at)[0]
+// As on Android, what waits for the person comes before what runs.
+const urgent = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind !== 'unread')))
 const working = computed(() => shell && latest(shell.fil.value.live.filter(item => item.kind === 'running')))
 // Queued or suspended: nothing runs yet, and its state says why.
-const held = computed(() => shell && latest(shell.fil.value.live))
+const held = computed(() => urgent.value ?? (shell && latest(shell.fil.value.live)))
 const last = computed(() => {
   const fil = shell?.fil.value
   return fil && latest([...fil.forYou, ...fil.waiting, ...fil.recent])
@@ -108,7 +111,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
     </div>
 
     <p class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
-      <template v-if="working">
+      <template v-if="working && !urgent">
         <AgentAvatar
           :name="working.agent"
           :identity="working.agentKey"
@@ -120,12 +123,17 @@ const repository = computed(() => repositoryLabel(props.project.origin))
         </RouterLink>
       </template>
       <template v-else-if="held">
-        <Icon :name="Clock" :size="16" class="shrink-0 text-subtle" />
+        <Icon
+          :name="urgent ? CircleAlert : Clock"
+          :size="16"
+          class="shrink-0"
+          :class="urgent ? 'text-danger' : 'text-subtle'"
+        />
         <span class="min-w-0 leading-snug">
           <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent" :title="held.title">
             {{ held.title }}
           </RouterLink>
-          <span class="block truncate text-xs text-muted">{{ held.subtitle }}</span>
+          <span class="block truncate text-xs" :class="urgent ? 'font-semibold text-danger' : 'text-muted'" :title="held.subtitle">{{ held.subtitle }}</span>
         </span>
       </template>
       <template v-else-if="last">

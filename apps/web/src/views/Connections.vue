@@ -121,6 +121,19 @@ function move(items: Account[], index: number, offset: number) {
   void accounts.reorder(items[0].provider, ids)
 }
 
+// The card of a coding agent without account leaves the page once its sign-in starts.
+const heading = ref<HTMLElement>()
+let card: HTMLElement | undefined
+
+function connect(provider: Provider, event: MouseEvent) {
+  card = event.currentTarget as HTMLElement
+  adding.value = provider
+}
+
+function focusAfterSignIn() {
+  return card && !card.isConnected ? heading.value : undefined
+}
+
 function closeSignIn() {
   adding.value = undefined
   replacing.value = undefined
@@ -252,7 +265,12 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
 
   <section aria-labelledby="accounts-title">
     <div class="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <h2 id="accounts-title" class="text-base! font-bold!">
+      <h2
+        id="accounts-title"
+        ref="heading"
+        tabindex="-1"
+        class="text-base! font-bold! outline-none"
+      >
         Accounts
       </h2>
       <span class="flex items-center gap-2 text-[13px] text-muted">
@@ -290,7 +308,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           size="small"
           variant="primary"
           :disabled="accounts.busy.value"
-          @click="adding = provider"
+          @click="connect(provider, $event)"
         >
           <Icon :name="Plus" :size="14" />Add {{ providers[provider].label }} account
         </UiButton>
@@ -419,6 +437,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     :accounts="accounts"
     :provider="adding === 'any' ? undefined : adding"
     :account="replacing"
+    :return-focus="focusAfterSignIn"
     @close="closeSignIn"
   />
   <McpAddDialog v-if="addingMcp" @close="addingMcp = false" />

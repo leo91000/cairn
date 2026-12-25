@@ -22,24 +22,27 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
 - **The list of the Space** says under each name how that place is doing: the projects
   being worked in, the connections that need the owner, the slots taken on the machines,
-  the skills to fix. Android's **Espace** names the projects, and counts the accounts and
-  tools, the free places on the machines and the skills to fix; what needs the owner is in
-  its **À voir** section, above the remaining quotas. The web also counts a server never
-  tested and a machine that is offline or still to set up, which **À voir** leaves out. On
-  phones the web shows its list in Settings. A place whose data cannot be read says nothing
-  in the list; its own page reports the failure.
-- **Projects** are cards with the work in progress or the last conversation, the agents
-  that may work there, the branch and repository, and a button that starts a task there.
-  Editing and deleting are in the card's menu. Android's list counts the conversations in
-  progress of each project and opens a page for it, which the web does not have: its card
-  and editor hold the rest.
+  the skills to fix. Android's **Espace** names the projects, and counts the accounts
+  and tools, the free places on the machines and the skills to fix; what needs the owner
+  is in its **À voir** section, above the remaining quotas. The web also counts a server
+  never tested, a machine that is offline or still to set up, every account to sign in
+  again and a coding agent only a waiting conversation needs; **À voir** leaves these
+  out, and names an account only when its coding agent has no other one to use. On
+  phones the web shows its list in Settings. A place whose data cannot be read says
+  nothing in the list; its own page reports the failure.
+- **Projects** are cards with what waits for the person, the work in progress or the
+  last conversation, the agents that may work there, the branch and repository, and a
+  button that starts a task there. Editing and deleting are in the card's menu.
+  Android's list counts, in the same order, the questions, the conversations to handle,
+  in progress and to read of each project, and opens a page for it, which the web does
+  not have: its card and editor hold the rest.
 - **Connections** gathers the accounts and the tools in use on one page, as
-  **Connexions** does. What waits for the owner comes first in each part, with the reason:
-  a coding agent a conversation waits for without an account, an account to sign in or
-  resume, a plugin to review, a server to fix. The web keeps two more tabs beside it,
-  **Plugins** with the whole catalogue and **MCP servers** with search, where Android
-  narrows its page with chips. « Connect something » on the web and « + » on Android add
-  any of the three.
+  **Connexions** does. What waits for the owner comes first in each part, with the
+  reason: a coding agent a conversation waits for without an account, an account to sign
+  in or resume, a plugin to review, a server to fix. The web keeps two more tabs beside
+  it, **Plugins** with the whole catalogue and **MCP servers** with search, where
+  Android narrows its page with chips. « Connect something » on the web and « + » on
+  Android add any of the three.
 - An account's row shows what is left of each quota with its next reset and how many of
   its slots are in use. Android keeps the bars and resets on the account's page.
 

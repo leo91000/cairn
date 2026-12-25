@@ -180,6 +180,7 @@ describe('what each place of the space says', () => {
     expect(connectionsNote(undefined, catalog(), [], [])).toBeUndefined()
     expect(connectionsNote(accounts([]), undefined, [], [])).toBeUndefined()
     expect(connectionsNote(accounts([]), catalog(), undefined, [])).toBeUndefined()
+    expect(connectionsNote(accounts([], ['codex']), catalog(), [], undefined)).toBeUndefined()
     // What is known to wait is still said.
     expect(connectionsNote(accounts([account({ status: 'reconnect' })]), undefined, undefined, [])?.tone).toBe('danger')
   })

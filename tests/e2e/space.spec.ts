@@ -60,6 +60,38 @@ test('a project card says what happens in it and starts a task there', async ({ 
   await expectTarget(page, 'Project', 'Design system')
 })
 
+test('a project card puts what waits for the person first', async ({ page, workspace }) => {
+  const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  // This agent asks for an environment the test installation does not have.
+  const writer = workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
+  const failed = await workspace.api('/api/chats', 'POST', { projectId: system.id, agentId: writer!.id })
+  await workspace.api(`/api/chats/${failed.id}/messages`, 'POST', { id: randomUUID(), text: 'Rename the tokens' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${failed.id}`)).execution?.status, { timeout: 20000 }).toBe('failed')
+  const working = await workspace.api('/api/chats', 'POST', { projectId: system.id })
+  await workspace.api(`/api/chats/${working.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${working.id}`)).execution?.status, { timeout: 20000 }).toBe('running')
+
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
+  await expect(card.getByRole('link', { name: 'Rename the tokens', exact: true })).toBeVisible()
+  await expect(card).toContainText('Failed')
+})
+
+test('adding an account for a coding agent that has none leaves the keyboard on the page', async ({ page, workspace }) => {
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  workspace.service.agent({ name: 'Reviewer', provider: 'claude' })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add Claude Code account', exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue to sign-in' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
+  await dialog.getByLabel('Claude authorization code').fill('fixture-code')
+  await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
+})
+
 test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
@@ -149,7 +181,7 @@ test('accounts that could not be read are not said to be missing', async ({ page
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath('/connections'))
   await signIn(page)
-  const none = page.getByText('No Codex account yet.')
+  const none = page.getByText('No account yet.')
   await expect(page.getByRole('alert').filter({ hasText: 'The accounts are out of reach.' })).toBeVisible()
   await expect(none).toHaveCount(0)
 

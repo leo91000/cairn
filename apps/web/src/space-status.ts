@@ -170,12 +170,12 @@ export function connectionsNote(
   accounts: Accounts | undefined,
   plugins: Catalog | undefined,
   mcps: readonly McpView[] | undefined,
-  agents: readonly Pick<Agent, 'provider'>[],
+  agents: readonly Pick<Agent, 'provider'>[] | undefined,
   chats: readonly WaitingChat[] = [],
 ): SpaceNote | undefined {
   const signIns = accounts?.accounts.filter(accountNeedsOwner) ?? []
   // A coding agent without any account waits for one; one that must sign in again is already counted.
-  const missing = accounts ? awaitedProviders(accounts, agents, chats).filter(provider => !signIns.some(account => account.provider === provider)) : []
+  const missing = accounts ? awaitedProviders(accounts, agents ?? [], chats).filter(provider => !signIns.some(account => account.provider === provider)) : []
   const tools = (plugins?.packages.filter(entry => pluginNeedsOwner(entry, plugins.connections)).length ?? 0)
     + (mcps?.filter(needsAttention).length ?? 0)
   const waiting = signIns.length + missing.length + tools
@@ -185,7 +185,7 @@ export function connectionsNote(
   if (waiting)
     return { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} you`, tone: 'danger' }
   // A part that could not be read is not a part without problems.
-  if (!accounts || !plugins || !mcps)
+  if (!accounts || !plugins || !mcps || !agents)
     return undefined
   const used = plugins.packages.filter(entry => plugins.connections.some(connection => connection.pluginId === entry.id)).length + mcps.length
   return { text: `${plural(accounts.accounts.length, 'account')}, ${plural(used, 'tool')}` }
@@ -283,7 +283,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   return computed<Record<string, SpaceNote | undefined>>(() => {
     return {
       '/projects': listKnown('projects') ? projectsNote(state.projects, fil.value) : undefined,
-      '/connections': connectionsNote(reads.accounts, reads.plugins, listKnown('mcps') ? state.mcps : undefined, state.agents, chatList.value),
+      '/connections': connectionsNote(reads.accounts, reads.plugins, listKnown('mcps') ? state.mcps : undefined, listKnown('agents') ? state.agents : undefined, chatList.value),
       '/nodes': reads.nodes ? machinesNote(reads.nodes, runner.value, unready.value) : undefined,
       '/skills': listKnown('skills') ? skillsNote(state.skills) : undefined,
     }
