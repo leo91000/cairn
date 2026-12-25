@@ -587,6 +587,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
                 let tools = value["result"]["tools"].as_array().unwrap();
                 assert_eq!(tools.len(), 16);
                 assert!(tools.iter().any(|tool| tool["name"] == "start_job"));
+                assert!(tools.iter().any(|tool| tool["name"] == "keep_environment"));
                 assert!(
                     !tools
                         .iter()
@@ -665,6 +666,90 @@ fn tool_names(listing: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn an_agent_keeps_its_environment_within_the_deadline_once_per_call() {
+    let (_root, s, _) = fixture().await;
+    let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    patch_run(&s, &run, json!({ "status": RunStatus::Running })).await;
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
+    let chat_id = text(&chat, "id").to_owned();
+    let token = run_token(&s, &run).await;
+    let call = |arguments: Value| {
+        let (s, token) = (s.clone(), token.clone());
+        async move {
+            workspace_rpc(
+                &s,
+                &token,
+                "tools/call",
+                json!({ "name": "keep_environment", "arguments": arguments }),
+            )
+            .await
+        }
+    };
+
+    // No environment runs yet: nothing can be kept.
+    let early = call(json!({ "durationSeconds": 60, "reason": "Postgres" })).await;
+    assert_eq!(early["result"]["isError"], true, "{early}");
+
+    let deadline = cairn_installation::config::now() + 600_000;
+    common::set_checkpoint(
+        &s.store,
+        &chat_id,
+        json!({
+            "runnerId": "environment",
+            "heldEnvironment": { "attempt": "environment", "generation": "g", "expiresAt": deadline },
+        }),
+    )
+    .await;
+    for invalid in [
+        json!({ "durationSeconds": 60 }),
+        json!({ "durationSeconds": -1, "reason": "Postgres" }),
+        json!({ "durationSeconds": 46_801, "reason": "Postgres" }),
+        json!({ "durationSeconds": 60, "reason": "" }),
+        json!({ "durationSeconds": 60, "reason": "Postgres", "until": 1 }),
+    ] {
+        let refused = call(invalid.clone()).await;
+        assert_eq!(refused["result"]["isError"], true, "{invalid}: {refused}");
+    }
+    assert!(
+        s.store
+            .kv(&format!("environment-keep:{chat_id}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A request past the fixed deadline is cut to it, never extending it.
+    let kept =
+        call(json!({ "durationSeconds": 46_800, "reason": "Postgres for the review" })).await;
+    assert_ne!(kept["result"]["isError"], true, "{kept}");
+    let answer = &kept["result"]["structuredContent"];
+    assert_eq!(answer["kept"], true, "{kept}");
+    assert_eq!(answer["limitedByDeadline"], true);
+    let view = s
+        .store
+        .kv(&format!("environment-keep:{chat_id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["until"], deadline);
+    assert_eq!(view["reason"], "Postgres for the review");
+
+    // The same call identity with other arguments is refused; the keep is unchanged.
+    let changed = call(json!({ "durationSeconds": 30, "reason": "Postgres for the review" })).await;
+    assert_eq!(changed["result"]["isError"], true, "{changed}");
+    let retried =
+        call(json!({ "durationSeconds": 46_800, "reason": "Postgres for the review" })).await;
+    assert_eq!(retried["result"]["structuredContent"], *answer);
+    let unchanged = s
+        .store
+        .kv(&format!("environment-keep:{chat_id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged["until"], deadline);
+}
+
+#[tokio::test]
 async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let (_root, s, _) = fixture().await;
     let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
@@ -702,6 +787,10 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
             json!({ "status": "complete", "reason": "Done", "evidence": ["Tests pass"] }),
         ),
         ("acquire_exclusive", json!({})),
+        (
+            "keep_environment",
+            json!({ "durationSeconds": 60, "reason": "Postgres" }),
+        ),
         ("onepassword", json!({})),
         (
             "live_session",

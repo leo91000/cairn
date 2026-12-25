@@ -335,7 +335,7 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             ToolResult::from_result(crate::worker::keep::keep(s, bearer, args).await, |result| {
                 if result["kept"] == true {
                     format!(
-                        "Environment kept until {} (deadline {}). It closes when the keep ends unless a job or wait holds it.",
+                        "Environment kept until {} (deadline {}). When the keep ends, the environment closes as after any turn unless a job or wait holds it.",
                         text(result, "until"),
                         text(result, "deadline")
                     )

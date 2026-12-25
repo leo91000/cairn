@@ -371,8 +371,9 @@ the workspace tool `keep_environment`. `get_chat` and `list_chats` then report
 `environmentKeep` (`until`, `reason`, `keptAt`). `end_chat_environment_keep` ends
 that keep with the same authority as `stop_chat`: the environment then closes at
 once, stopping its running containers and processes, unless a job or pending wait
-still holds it. Workspace files, the managed home and Docker images, volumes and
-stopped containers remain. The conversation is not paused, and a repeated call
+still holds it. Workspace files, the managed home and Docker images, named volumes
+and stopped containers remain; containers started with `--rm` and their anonymous
+volumes are deleted. The conversation is not paused, and a repeated call
 changes nothing ([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
 When a new message replaces a retired wait, the conversation history records a
 `Saved receipts for a retired wait` event. Use its event ID with

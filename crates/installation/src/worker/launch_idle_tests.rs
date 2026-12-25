@@ -2337,18 +2337,39 @@ async fn ending_a_keep_closes_the_environment_without_an_idle_period() {
     let resumed = fixture
         .hold(async {
             fixture.observed(2).await;
-            let id = fixture.id();
-            let ended = fixture
-                .service
-                .store
-                .transaction(move |db| keep::end_in(db, &id, now()))
-                .await
-                .unwrap();
-            assert!(ended);
-            fixture.service.worker.keep_ended(&fixture.id()).await;
+            let chat = keep::end_live(
+                &fixture.service,
+                &fixture.id(),
+                crate::authorization::Authorization::default(),
+            )
+            .await
+            .unwrap();
+            assert!(chat["environmentKeep"].is_null(), "{chat}");
         })
         .await;
     assert!(!resumed);
+    assert!(started.elapsed() < WINDOW);
+    assert!(!fixture.marked().await);
+    fixture.assert_closed_quietly().await;
+    assert_eq!(fixture.keep_ends().await, ["person"]);
+}
+
+#[tokio::test]
+async fn a_keep_ended_while_the_turn_runs_closes_without_an_idle_period() {
+    // The person ends the keep before the owner holds the environment: nothing can
+    // be woken yet, so the owner reads the end from the stored keep.
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    fixture.keep(Duration::from_secs(600)).await;
+    keep::end_live(
+        &fixture.service,
+        &fixture.id(),
+        crate::authorization::Authorization::default(),
+    )
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    assert!(!fixture.hold(async {}).await);
     assert!(started.elapsed() < WINDOW);
     assert!(!fixture.marked().await);
     fixture.assert_closed_quietly().await;

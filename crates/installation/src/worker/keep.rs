@@ -75,16 +75,29 @@ fn current(db: &Db<'_>, chat: &str) -> Result<Option<Record>> {
     Ok(Some(record))
 }
 
-/// Whether the environment `attempt` of `chat` is kept at `at`.
-pub(crate) fn kept(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<bool> {
-    Ok(current(db, chat)?.is_some_and(|record| record.attempt == attempt && record.active(at)))
+/// What the keep of `chat` means for its environment `attempt` at `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// No keep holds or ends this environment.
+    None,
+    /// The keep holds the environment.
+    Kept,
+    /// The keep ran out without anyone recording its end yet.
+    Lapsed,
+    /// A person ended the keep: the environment closes without an idle period.
+    EndedByPerson,
 }
 
-/// Whether the keep of `attempt` ran out without anyone recording its end yet.
-pub(crate) fn lapsed(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<bool> {
-    Ok(current(db, chat)?.is_some_and(|record| {
-        record.attempt == attempt && record.ended.is_none() && !record.active(at)
-    }))
+pub(crate) fn hold(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<Hold> {
+    let Some(record) = current(db, chat)?.filter(|record| record.attempt == attempt) else {
+        return Ok(Hold::None);
+    };
+    Ok(match record.ended {
+        Some(EnvironmentKeepEnd::Person) => Hold::EndedByPerson,
+        Some(_) => Hold::None,
+        None if record.active(at) => Hold::Kept,
+        None => Hold::Lapsed,
+    })
 }
 
 /// What a conversation shows of its keep while it lasts.
@@ -163,7 +176,7 @@ pub(crate) async fn end_live(s: &Service, chat: &str, authorize: Authorization) 
         })
         .await?;
     if ended {
-        s.worker.keep_ended(chat).await;
+        s.worker.wake_held(chat).await;
     }
     Ok(chat_value)
 }
@@ -381,16 +394,18 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
 pub(crate) fn tool() -> Value {
     json!({
         "name": "keep_environment",
-        "description": format!("Keep this conversation's live environment after this turn ends, for durationSeconds (1 to {MAX_SECONDS}), \
+        "description": format!("Keep this conversation's live environment for durationSeconds (1 to {MAX_SECONDS}), \
             with a short reason shown to the person, such as \"Postgres and the dev server for the next step\". \
             Without a keep, Cairn stops running containers and processes shortly after the turn ends (about two minutes, or at once \
             when the environment cannot wait for the next message), unless a managed job (start_job) or a pending wait_for still holds it. \
-            While kept, the environment, its containers and processes stay up even with nothing running, until the keep ends. \
+            While kept, the environment, its containers and processes stay up even with nothing running, \
+            across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
             a longer request is shortened to it. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
             durationSeconds 0 ends it. A person can end it at any time. Retrying the same call returns its original result. \
-            Closing the environment keeps workspace files, the managed home and Docker images, volumes and stopped containers, \
+            Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
             but running containers and processes stop and are not restarted: start them again in a later turn. \
+            Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
             Use start_job, not this tool, for work that must run to completion in the background."),
         "inputSchema": { "type": "object", "properties": {
             "durationSeconds": { "type": "integer", "minimum": 0, "maximum": MAX_SECONDS },
@@ -551,15 +566,16 @@ mod tests {
             let released = apply(db, call("release", 0, "Done", deadline), at)?;
             assert_eq!(released["kept"], false);
             assert!(view(db, CHAT, at)?.is_none());
-            assert!(!kept(db, CHAT, ATTEMPT, at)?);
+            assert_ne!(hold(db, CHAT, ATTEMPT, at)?, Hold::Kept);
 
             apply(db, call("again", 600, "Postgres", deadline), at)?;
-            assert!(kept(db, CHAT, ATTEMPT, at)?);
+            assert_eq!(hold(db, CHAT, ATTEMPT, at)?, Hold::Kept);
             assert!(end_in(db, CHAT, at)?);
             assert!(!end_in(db, CHAT, at)?, "nothing is left to end");
-            assert!(!kept(db, CHAT, ATTEMPT, at)?);
-            assert!(
-                !lapsed(db, CHAT, ATTEMPT, at + 600_000)?,
+            assert_ne!(hold(db, CHAT, ATTEMPT, at)?, Hold::Kept);
+            assert_eq!(
+                hold(db, CHAT, ATTEMPT, at + 600_000)?,
+                Hold::EndedByPerson,
                 "an ended keep cannot expire"
             );
 
@@ -578,11 +594,11 @@ mod tests {
         with_store(|db| {
             let at = now();
             apply(db, call("keep", 10, "Postgres", at + 3_600_000), at)?;
-            assert!(!lapsed(db, CHAT, ATTEMPT, at + 9_000)?);
-            assert!(lapsed(db, CHAT, ATTEMPT, at + 10_000)?);
+            assert_eq!(hold(db, CHAT, ATTEMPT, at + 9_000)?, Hold::Kept);
+            assert_eq!(hold(db, CHAT, ATTEMPT, at + 10_000)?, Hold::Lapsed);
             expire(db, CHAT, ATTEMPT, at + 10_000)?;
             expire(db, CHAT, ATTEMPT, at + 11_000)?;
-            assert!(!lapsed(db, CHAT, ATTEMPT, at + 11_000)?);
+            assert_eq!(hold(db, CHAT, ATTEMPT, at + 11_000)?, Hold::None);
             let events = keep_events(db)?;
             assert_eq!(events.len(), 2);
             assert_eq!(events[1]["ended"], "expired");
@@ -596,7 +612,7 @@ mod tests {
         with_store(|db| {
             let at = now();
             apply(db, call("keep", 600, "Postgres", at + 3_600_000), at)?;
-            assert!(!kept(db, CHAT, "other", at)?);
+            assert_eq!(hold(db, CHAT, "other", at)?, Hold::None);
 
             db.put_attempt_fixture(&json!({ "id": ATTEMPT, "runId": CHAT, "released": true }))?;
             assert!(

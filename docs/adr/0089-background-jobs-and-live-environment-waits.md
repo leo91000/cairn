@@ -131,7 +131,8 @@ with the `cairn_workspace` tool `keep_environment`:
   in it, and the environment is not idle in the ADR-0105 sense: node pressure on
   idle environments does not close it.
 
-The keep belongs to one environment attempt. It is stored under the key
+The keep belongs to one environment attempt and lasts across the later turns
+that environment serves, until it ends; the agent releases it with zero. It is stored under the key
 `environment-keep:<conversation>` in the key-value table, beside the
 checkpoint, which does not change. It stops counting as soon as the
 checkpoint names another attempt or the attempt is released, and it is deleted
@@ -144,7 +145,9 @@ When the keep ends and no job or wait holds the environment, it closes as in
 the first rule. A keep that ran out is recorded once in the timeline. A person
 who ends it (`end_chat_environment_keep`, the **End keep** action on web and
 Android) closes the environment at once, without the idle window, unless a job
-or pending wait still holds it. Stop still stops those.
+or pending wait still holds it. Ended while a turn runs, it closes the
+environment when that turn ends, also without the idle window: the owner reads
+the end from the stored keep. Stop still stops those.
 
 The timeline shows each keep and its end through the shared reducer
 (ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
@@ -164,6 +167,8 @@ Closing an environment never deletes its durable storage:
   sockets and network namespaces do not survive. A native closure asks Docker
   to stop containers before the outer fence. Cairn does not restart them in
   the next environment: they stay stopped until something starts them.
+  Containers started with `--rm` are deleted when they stop, with their
+  anonymous volumes.
 
 A successful Codex VM conversation can still be CPU-paused and retained for a
 short time (ADR-0020), so its frozen processes may resume when the next message

@@ -1956,21 +1956,20 @@ impl Execution<'_> {
                 }
                 let id = self.id.clone();
                 let attempt = held.attempt.clone();
-                let (pending, recovering, kept, lapsed, waiting) = s
+                let (pending, recovering, keep, waiting) = s
                     .store
                     .read(move |db| {
-                        let at = now();
                         Ok((
                             super::jobs::has_pending_job(db, &id, None)?,
                             super::jobs::has_recovering_job(db, &id)?,
-                            super::keep::kept(db, &id, &attempt, at)?,
-                            super::keep::lapsed(db, &id, &attempt, at)?,
+                            super::keep::hold(db, &id, &attempt, now())?,
                             db.conversation(&id)?
                                 .is_some_and(|chat| chat.wakeup.is_some()),
                         ))
                     })
                     .await?;
-                if lapsed {
+                let kept = keep == super::keep::Hold::Kept;
+                if keep == super::keep::Hold::Lapsed {
                     let (id, attempt) = (self.id.clone(), held.attempt.clone());
                     s.store
                         .transaction(move |db| super::keep::expire(db, &id, &attempt, now()))
@@ -2025,7 +2024,10 @@ impl Execution<'_> {
                             // Something in the environment started work after the turn.
                             self.end_rest(&mut resting, &hold, "working").await?;
                         } else if resting.is_none() {
-                            resting = self.rest_environment(&held, &hold).await?;
+                            // A person who ended the keep asked for its work to stop now.
+                            if keep != super::keep::Hold::EndedByPerson {
+                                resting = self.rest_environment(&held, &hold).await?;
+                            }
                             if resting.is_some() {
                                 continue;
                             }
@@ -2221,7 +2223,7 @@ impl Execution<'_> {
         let Some(identity) = self.construction.clone() else {
             return Ok(None);
         };
-        if window.is_zero() || hold.release.is_cancelled() || hold.keep_ended() {
+        if window.is_zero() || hold.release.is_cancelled() {
             return Ok(None);
         }
         let (id, held, built) = (self.id.clone(), held.clone(), identity.clone());

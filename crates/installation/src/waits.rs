@@ -29,9 +29,11 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     its original duration budget, and so do running containers while a wait is pending. \
     Otherwise Cairn closes the environment shortly after the turn ends (about two minutes, or \
     at once when it cannot wait for the next message) and stops its containers and processes; \
-    workspace files, the managed home and Docker images, volumes and stopped containers remain. \
+    workspace files, the managed home and Docker images, named volumes and stopped containers \
+    remain, while containers started with --rm and their anonymous volumes are deleted. \
     When the next message needs a service such as a database or dev server still running, call \
-    cairn_workspace.keep_environment({durationSeconds, reason}) before ending the turn; start \
+    cairn_workspace.keep_environment({durationSeconds, reason}) before ending the turn; it lasts \
+    across later turns until it ends, so release it with durationSeconds 0 when done. Start \
     services again in a later turn otherwise. Expiration, \
     cancellation or lost supervision stops the environment and is reported; jobs are never \
     restarted implicitly. This wait continues the original task, not a request for more \

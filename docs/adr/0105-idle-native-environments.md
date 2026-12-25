@@ -2,7 +2,11 @@
 
 Date: 2026-12-24. Extends the lifecycle of [ADR-0089](0089-background-jobs-and-live-environment-waits.md)
 to finished turns without background work. Paused VMs keep the policy of
-[ADR-0020](0020-paused-conversation-retention.md).
+[ADR-0020](0020-paused-conversation-retention.md). The
+[ADR-0089 addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)
+replaces "a job or container found later" below: containers found later hold the
+environment only while a wait is pending, so containers left behind stop when the
+window ends. A kept environment is held from its turn and never becomes idle.
 
 ## Context
 
@@ -48,11 +52,8 @@ An idle environment gives way to everything else:
 - Its Git and plugin credential files stay readable until it closes, so a
   removed or changed connection that supplied them closes it.
 - A message that cannot lease an account immediately returns to the queue.
-- A job found later, a pending wait with running containers, or an agent's
-  `keep_environment` makes it an ordinary ADR-0089 hold again, so reuse and
-  pressure never stop observed work. Since the
-  [ADR-0089 addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment),
-  running containers alone no longer do: they stop when the window ends.
+- A job or container found later makes it an ordinary ADR-0089 hold again, so
+  reuse and pressure never stop observed work.
 
 The turn queued next must match the one that built the environment. Compare its
 saved snapshot and execution rights, excluding the task and the agent fields
@@ -99,7 +100,7 @@ version can still read it.
 
 ## Consequences
 
-A process or container the engine left behind without a job can live until the window ends.
+A process the engine left behind without a job can live until the window ends.
 It stays in the same cgroup, privileges and conversation, and closing the
 environment stops it as before.
 
@@ -109,6 +110,8 @@ it saves less than 100 ms and would retain account credentials between turns.
 
 ## Addendum (2026-12-25): the end of a keep
 
-When a person ends an agent's environment keep, the environment closes at once,
-without this window: the person asked for its running work to stop. A keep that
-runs out leaves the environment to this decision like any finished turn.
+When a person ends an agent's environment keep, the environment closes without
+this window as soon as no job or wait holds it, including after a turn that was
+still running when the keep ended: the person asked for its running work to stop.
+A keep that runs out leaves the environment to this decision like any finished
+turn.
