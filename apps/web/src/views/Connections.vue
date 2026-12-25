@@ -5,6 +5,7 @@ import type { McpView } from '../../../../packages/contracts/mcp'
 import type { PluginEntry } from '../plugins'
 import {
   computed,
+  nextTick,
   onMounted,
   ref,
   watch,
@@ -49,7 +50,7 @@ import {
   fixLabel,
   needsAttention,
 } from '../mcp-tools'
-import { useRecoveredFocus } from '../navigation-focus'
+import { focusAfterAsyncAction, useRecoveredFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
 import {
   accountNeedsOwner,
@@ -122,11 +123,16 @@ async function reconnect(account: Account) {
 }
 
 // Auto tries ordered connections top to bottom.
-function move(items: Account[], index: number, offset: number) {
+async function move(items: Account[], index: number, offset: number, event: MouseEvent) {
+  const arrow = event.currentTarget as HTMLButtonElement
   const ids = items.map(a => a.id)
   const [id] = ids.splice(index, 1)
   ids.splice(index + offset, 0, id)
-  void accounts.reorder(items[0].provider, ids)
+  await accounts.reorder(items[0].provider, ids)
+  await nextTick()
+  // At either end of the list the arrow just used stays disabled: the other one goes on.
+  if (arrow.disabled)
+    focusAfterAsyncAction(document, arrow, arrow.parentElement?.querySelector<HTMLElement>('button:enabled') ?? undefined)
 }
 
 function addAccount() {
@@ -141,6 +147,11 @@ function connect(provider: Provider, event: MouseEvent) {
 
 function focusAfterSignIn() {
   return card && !card.isConnected ? heading.value : undefined
+}
+
+// A removed account takes its row along.
+function focusAfterDetail() {
+  return opened.value && !detail.value ? heading.value : undefined
 }
 
 function closeSignIn() {
@@ -169,11 +180,19 @@ function pluginTool(entry: PluginEntry): Tool {
   const failed = connections.map(connectionState).find(status => status.tone === 'coral')
   const agents = new Set(connections.flatMap(connection => connection.agentIds ?? [])).size
   const review = entry.status === 'needs_approval' || entry.status === 'invalid'
-  const problem = entry.status === 'invalid'
-    ? 'Invalid package'
-    : entry.status === 'needs_approval'
-      ? 'Needs approval'
-      : failed?.label ?? (requests ? `${requests} access ${requests === 1 ? 'request' : 'requests'}` : entry.status === 'update' ? 'Update to review' : undefined)
+  let issue: Pick<Tool, 'problem' | 'action' | 'tone'> = {}
+  // Files that changed stop the connections too: approving them comes first.
+  if (entry.status === 'invalid')
+    issue = { problem: 'Invalid package', action: 'Open', tone: 'danger' }
+  else if (entry.status === 'needs_approval')
+    issue = { problem: 'Needs approval', action: 'Review', tone: 'warning' }
+  else if (failed)
+    issue = { problem: failed.label, action: 'Open', tone: 'danger' }
+  else if (requests)
+    issue = { problem: `${requests} access ${requests === 1 ? 'request' : 'requests'}`, action: 'Review', tone: 'warning' }
+  else if (entry.status === 'update')
+    issue = { problem: 'Update to review', action: 'Review', tone: 'warning' }
+
   const paused = connections.length > 0 && connections.every(connection => !connection.enabled)
   return {
     key: `plugin:${entry.id}`,
@@ -181,9 +200,7 @@ function pluginTool(entry: PluginEntry): Tool {
     to: review ? '/plugins' : `/plugins/${entry.id}`,
     name: entry.manifest?.name ?? entry.id,
     detail: paused ? 'Plugin · Paused' : entry.manifest?.agentAccess ? `Plugin · ${agentCount(agents)}` : 'Plugin',
-    problem,
-    action: problem ? failed || entry.status === 'invalid' ? 'Open' : 'Review' : undefined,
-    tone: failed || entry.status === 'invalid' ? 'danger' : 'warning',
+    ...issue,
     muted: paused,
     plugin: entry,
   }
@@ -350,19 +367,19 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
             <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 pr-3">
               <button
                 type="button"
-                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30 phone:size-11"
                 :aria-label="`Move ${account.name} up`"
                 :disabled="accounts.busy.value || index === 0"
-                @click="move(group.items, index, -1)"
+                @click="move(group.items, index, -1, $event)"
               >
                 <Icon :name="ArrowUp" :size="14" />
               </button>
               <button
                 type="button"
-                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30 phone:size-11"
                 :aria-label="`Move ${account.name} down`"
                 :disabled="accounts.busy.value || index === group.items.length - 1"
-                @click="move(group.items, index, 1)"
+                @click="move(group.items, index, 1, $event)"
               >
                 <Icon :name="ArrowDown" :size="14" />
               </button>
@@ -443,6 +460,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     v-if="detail"
     :account="detail"
     :accounts="accounts"
+    :return-focus="focusAfterDetail"
     @close="opened = undefined"
     @reconnect="reconnect(detail)"
   />

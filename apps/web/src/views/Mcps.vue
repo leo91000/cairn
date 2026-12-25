@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import type { McpView } from '../../../../packages/contracts/mcp'
 import type { ConnectionHealth } from '../mcp-tools'
-import { computed, onMounted, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  ref,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   listKnown,
@@ -48,6 +53,7 @@ import {
   fixSection,
   needsAttention,
 } from '../mcp-tools'
+import { keepFocusOn } from '../navigation-focus'
 
 type Filter = 'all' | 'attention' | 'connected' | 'off'
 
@@ -58,6 +64,7 @@ const query = ref('')
 const filter = ref<Filter>('all')
 const error = ref('')
 const adding = ref(false)
+const heading = ref<HTMLElement>()
 const busy = ref<Record<string, 'test' | 'connect'>>({})
 
 const healthLabels: Record<ConnectionHealth, string> = {
@@ -113,7 +120,8 @@ onMounted(() => {
     void router.replace({ query: {} })
 })
 
-async function run(item: McpView, kind: 'test' | 'connect') {
+async function run(item: McpView, kind: 'test' | 'connect', event: MouseEvent) {
+  const button = event.currentTarget as HTMLElement
   busy.value[item.id] = kind
   error.value = ''
   try {
@@ -127,6 +135,10 @@ async function run(item: McpView, kind: 'test' | 'connect') {
   }
   finally {
     delete busy.value[item.id]
+    await nextTick()
+    // The button was disabled meanwhile, and a server that answers leaves this group with it.
+    const row = document.querySelector<HTMLElement>(`[data-mcp="${CSS.escape(item.id)}"] a`)
+    keepFocusOn(button, row ?? heading.value)
   }
 }
 
@@ -155,7 +167,9 @@ function openFixSettings(item: McpView) {
 <template>
   <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
-      <h1>MCP servers</h1>
+      <h1 ref="heading" tabindex="-1" class="outline-none">
+        MCP servers
+      </h1>
       <p class="mt-2 text-sm! text-muted phone:hidden">
         Tools your agents can call. Each agent sees only the servers and tools you grant it.
       </p>
@@ -208,6 +222,7 @@ function openFixSettings(item: McpView) {
               connectionHealth(item) === 'error' ? 'bg-[linear-gradient(90deg,color-mix(in_srgb,var(--color-coral)_7%,transparent),transparent_60%)]' : '',
             ]"
             :data-health="connectionHealth(item)"
+            :data-mcp="item.id"
           >
             <div class="flex min-w-0 items-center gap-3.5 @max-[820px]:items-start">
               <McpMark
@@ -252,7 +267,7 @@ function openFixSettings(item: McpView) {
                     size="small"
                     variant="primary"
                     :disabled="!!busy[item.id]"
-                    @click="run(item, 'connect')"
+                    @click="run(item, 'connect', $event)"
                   >
                     <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in
                   </UiButton>
@@ -264,7 +279,7 @@ function openFixSettings(item: McpView) {
                   >
                     <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
                   </UiButton>
-                  <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+                  <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test', $event)">
                     <Icon
                       v-if="busy[item.id] === 'test'"
                       :name="LoaderCircle"
@@ -277,7 +292,7 @@ function openFixSettings(item: McpView) {
             </div>
 
             <div v-if="section.key === 'attention'" class="relative z-1 flex gap-2 @max-[820px]:hidden">
-              <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+              <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test', $event)">
                 <Icon
                   v-if="busy[item.id] === 'test'"
                   :name="LoaderCircle"
@@ -290,7 +305,7 @@ function openFixSettings(item: McpView) {
                 size="small"
                 variant="primary"
                 :disabled="!!busy[item.id]"
-                @click="run(item, 'connect')"
+                @click="run(item, 'connect', $event)"
               >
                 <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in to {{ item.name }}
               </UiButton>

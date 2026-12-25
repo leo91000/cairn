@@ -119,6 +119,8 @@ const saveAlert = ref<InstanceType<typeof UiAlert>>()
 const open = ref(false)
 const revision = ref('')
 const deleting = ref<Agent | Project | null>(null)
+const heading = ref<HTMLElement>()
+let removed = false
 const busy = ref(false)
 const error = ref('')
 const form = ref<ProjectSettings>({
@@ -298,9 +300,26 @@ async function save() {
   }
 }
 
+function askRemoval(item: Agent | Project) {
+  removed = false
+  error.value = ''
+  deleting.value = item
+}
+
+function cancelRemoval() {
+  deleting.value = null
+  error.value = ''
+}
+
+// A removed card takes along the menu the dialog was opened from.
+function focusAfterRemoval() {
+  return removed ? heading.value : undefined
+}
+
 async function remove() {
   if (!deleting.value)
     return
+  error.value = ''
 
   try {
     if (isAgent.value) {
@@ -312,6 +331,7 @@ async function remove() {
       analytics.track('project_deleted')
     }
 
+    removed = true
     await refresh()
     deleting.value = null
     notify('Removed')
@@ -325,7 +345,9 @@ async function remove() {
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>{{ isAgent ? "Agents" : "Projects" }}</h1>
+      <h1 ref="heading" tabindex="-1" class="outline-none">
+        {{ isAgent ? "Agents" : "Projects" }}
+      </h1>
       <p v-if="!isAgent" class="mt-2 text-sm! text-muted phone:hidden">
         What your agents work on.
       </p>
@@ -339,7 +361,7 @@ async function remove() {
       </UiButton>
     </template>
   </div>
-  <UiAlert v-if="error && !open">
+  <UiAlert v-if="error && !open && !deleting">
     {{ error }}
   </UiAlert>
   <ResourceListStatus :kind="props.kind" />
@@ -400,7 +422,7 @@ async function remove() {
                 role="menuitem"
                 tabindex="-1"
                 class="menu-item text-danger"
-                @click="select(() => deleting = agent)"
+                @click="select(() => askRemoval(agent))"
               >
                 <Icon :name="Trash2" :size="16" />Delete {{ agent.name }}
               </button>
@@ -426,7 +448,7 @@ async function remove() {
   <div v-else-if="items.length" class="@container">
     <ul class="grid grid-cols-2 gap-3.5 @max-[720px]:grid-cols-1" aria-label="Projects">
       <li v-for="project in state.projects" :key="project.id" class="grid min-w-0 grid-cols-1">
-        <ProjectCard :project="project" @edit="edit(project)" @remove="deleting = project" />
+        <ProjectCard :project="project" @edit="edit(project)" @remove="askRemoval(project)" />
       </li>
     </ul>
   </div>
@@ -518,7 +540,12 @@ async function remove() {
         </UiButton>
       </footer>
     </form>
-  </Modal><Modal v-if="deleting" title="Remove this item?" @close="deleting = null">
+  </Modal><Modal
+    v-if="deleting"
+    title="Remove this item?"
+    :return-focus="focusAfterRemoval"
+    @close="cancelRemoval"
+  >
     <div class="modal-body px-6.5 py-6 phone:p-5">
       <p>
         Remove “{{ deleting.name }}” from your workspace? Referenced items must
@@ -529,7 +556,7 @@ async function remove() {
       </UiAlert>
     </div>
     <footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-      <UiButton @click="deleting = null">
+      <UiButton @click="cancelRemoval">
         Cancel
       </UiButton><UiButton variant="danger" @click="remove">
         Remove

@@ -2,6 +2,7 @@
 import type { Account } from '../../../../packages/contracts/accounts'
 import type { Chat } from '../../../../packages/contracts/chats'
 import type { AccountsState } from '../accounts'
+import type { DialogReturnFocus } from '../navigation-focus'
 import { computed, ref, watch } from 'vue'
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
 import { reconnectLabel, resetLabel } from '../accounts'
@@ -24,7 +25,7 @@ import UsageBar from './UsageBar.vue'
 import UsageRing from './UsageRing.vue'
 
 // Everything about one account: its usage windows, what runs on it and its settings.
-const props = defineProps<{ account: Account, accounts: AccountsState }>()
+const props = defineProps<{ account: Account, accounts: AccountsState, returnFocus?: DialogReturnFocus }>()
 const emit = defineEmits<{ close: [], reconnect: [] }>()
 const name = ref(props.account.name)
 const removing = ref(false)
@@ -93,7 +94,12 @@ const note = computed(() => {
 </script>
 
 <template>
-  <Modal :title="account.name" drawer @close="emit('close')">
+  <Modal
+    :title="account.name"
+    drawer
+    :return-focus="returnFocus"
+    @close="emit('close')"
+  >
     <template #heading>
       <span class="flex min-w-0 items-center gap-3.5">
         <AgentAvatar
@@ -266,7 +272,12 @@ const note = computed(() => {
       </footer>
     </div>
   </Modal>
-  <Modal v-if="removing" :title="`Remove ${account.name}?`" @close="removing = false">
+  <Modal
+    v-if="removing"
+    :title="`Remove ${account.name}?`"
+    :return-focus="returnFocus"
+    @close="removing = false"
+  >
     <div class="grid gap-4 p-6">
       <p>Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.</p>
       <UiAlert v-if="accounts.error.value">

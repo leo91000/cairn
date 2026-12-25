@@ -150,7 +150,8 @@ async function install() {
     })
     installing.value = false
     files.value = []
-    await load()
+    // A list that cannot be read now has its own message: the package is installed all the same.
+    await load().catch(() => {})
     notify(`${installed.manifest!.name} installed · review it to activate`)
     reviewing.value = catalog.value.packages.find(entry => entry.id === installed.manifest!.id)
   }

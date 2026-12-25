@@ -8,7 +8,12 @@ import type {
 } from '../../../packages/contracts/accounts'
 import type { AccountMutationOutput } from '../../../packages/contracts/generated/typescript/AccountMutationOutput'
 import type { IconName } from './icons'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from 'vue'
 import { providers } from '../../../packages/contracts/accounts'
 import { cancelCodingAgentAccountSignIn } from '../../../packages/contracts/generated/cancelCodingAgentAccountSignIn'
 import { connectCodingAgentAccount } from '../../../packages/contracts/generated/connectCodingAgentAccount'
@@ -28,6 +33,7 @@ import {
   BrandOpenAI,
   BrandOpenCode,
 } from './icons'
+import { keepFocusOn } from './navigation-focus'
 
 /** Each coding agent's brand mark and colors. */
 export const brands: Record<Provider, {
@@ -227,6 +233,8 @@ export function useAccounts() {
   }
 
   async function action<T>(operation: () => Promise<T>): Promise<T | undefined> {
+    // Every control is disabled meanwhile, which takes the focus from the one just used.
+    const held = document.activeElement
     busy.value = true
     error.value = ''
     try {
@@ -240,6 +248,7 @@ export function useAccounts() {
     }
     finally {
       busy.value = false
+      void nextTick(() => keepFocusOn(held, null))
     }
   }
 

@@ -1,8 +1,10 @@
 import type { Page } from '@playwright/test'
+import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { mcpProvider } from '../fixtures/mcp-provider'
 import { limits, seedCodexAccount } from './accounts'
 import {
   expect,
@@ -359,4 +361,196 @@ test('lists that fail together are reported once', async ({ page }) => {
   await openSettings(page, 'Connections')
   await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
   await expect(failures).toHaveCount(1)
+})
+
+test('controls disabled while the accounts are read give the keyboard back', async ({ page, workspace }) => {
+  for (const [name, modelProvider] of [['Zen', 'opencode'], ['Go', 'opencode-go']]) {
+    await workspace.api('/api/accounts', 'POST', {
+      provider: 'opencode',
+      name,
+      modelProvider,
+      apiKey: `synthetic-${name}-key`,
+    })
+  }
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const check = page.getByRole('button', { name: 'Check usage now', exact: true })
+  await check.press('Enter')
+  await expect(check).toBeDisabled()
+  await expect(check).toBeEnabled()
+  await expect(check).toBeFocused()
+
+  // Now last, the account can only go back up.
+  const down = page.getByRole('button', { name: 'Move Zen down', exact: true })
+  const up = page.getByRole('button', { name: 'Move Zen up', exact: true })
+  for (const arrow of [down, up])
+    expect(await arrow.boundingBox()).toMatchObject({ width: 44, height: 44 })
+  await down.press('Enter')
+  await expect(up).toBeEnabled()
+  await expect(up).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(down).toBeEnabled()
+  await expect(down).toBeFocused()
+})
+
+test('removing an account leaves the keyboard on the page', async ({ page, workspace }) => {
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const studio = page.getByRole('button', { name: /^Studio,/ })
+  await studio.press('Enter')
+  const removal = page.getByRole('dialog', { name: 'Remove Studio?' })
+  const remove = page.getByRole('dialog', { name: /^Studio/ }).getByRole('button', { name: 'Remove', exact: true })
+  await remove.press('Enter')
+  await removal.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(remove).toBeFocused()
+  await page.keyboard.press('Enter')
+  await removal.getByRole('button', { name: 'Remove account', exact: true }).press('Enter')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(studio).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
+})
+
+test('a refused removal is said once, and a removed project leaves the keyboard on the page', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const notes = join(workspace.projectPath, 'field-notes')
+  await mkdir(notes, { recursive: true })
+  initializeRepository(notes)
+  workspace.service.project({ name: 'Field notes', path: notes, baseBranch: 'main' })
+  let refusing = true
+  await page.route(/\/api\/projects\/[^/]+$/, route => refusing && route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 409, json: { error: 'A task still uses this project.' } })
+    : route.continue())
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const askRemoval = async (name: string) => {
+    await page.getByRole('button', { name: `More for ${name}`, exact: true }).press('Enter')
+    await page.getByRole('menuitem', { name: `Delete ${name}`, exact: true }).press('Enter')
+  }
+
+  const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
+  const refusal = page.getByText('A task still uses this project.', { exact: true })
+  await askRemoval('Design system')
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter')
+  await expect(refusal).toHaveCount(1)
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(refusal).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'More for Design system', exact: true })).toBeFocused()
+
+  refusing = false
+  await askRemoval('Field notes')
+  await expect(dialog).toBeVisible()
+  await expect(refusal).toHaveCount(0)
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter')
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeFocused()
+})
+
+test('a server that answers its test keeps the keyboard, in its new place', async ({ page, workspace }) => {
+  const provider = await mcpProvider()
+  try {
+    for (const [name, token] of [['Tickets', 'fixture-access-token'], ['Wiki', 'wrong-token']]) {
+      await workspace.api('/api/mcps', 'POST', {
+        name,
+        transport: 'http',
+        url: `${provider.origin}/mcp`,
+        auth: 'bearer',
+        token,
+        allowPrivateNetwork: true,
+      })
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(workspacePath('/mcps'))
+    await signIn(page)
+    const row = (name: string) => page.locator('.mcp-row').filter({ hasText: name })
+    await row('Tickets').getByRole('button', { name: 'Test', exact: true }).press('Enter')
+    await expect(row('Tickets')).toContainText('Connected')
+    await expect(page.getByRole('link', { name: 'Tickets', exact: true })).toBeFocused()
+
+    await row('Wiki').getByRole('button', { name: 'Test', exact: true }).press('Enter')
+    const retry = row('Wiki').getByRole('button', { name: 'Retry', exact: true })
+    await expect(retry).toBeEnabled()
+    await expect(retry).toBeFocused()
+  }
+  finally {
+    await provider.close()
+  }
+})
+
+test('files of a plugin that changed ask for a review, not for a repair', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/api\/plugins$/, async (route) => {
+    const response = await route.fetch()
+    const catalog = await response.json()
+    const changed = {
+      ...catalog.packages[0],
+      id: 'notes',
+      status: 'needs_approval',
+      manifest: { ...catalog.packages[0].manifest, id: 'notes', name: 'Team notes' },
+    }
+    const connection = {
+      id: randomUUID(),
+      pluginId: 'notes',
+      name: 'Notes',
+      enabled: true,
+      settings: {},
+      agentIds: [],
+      userIds: [],
+      people: [],
+      accessMode: 'allowlist',
+      agentId: '',
+      projectId: null,
+      maxMessagesPerHour: 0,
+      status: { state: 'needs_review' },
+      usage: { hour: 0 },
+      requests: [],
+      activity: [],
+    }
+    return route.fulfill({ response, json: { ...catalog, packages: [...catalog.packages, changed], connections: [connection] } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const notes = page.getByTestId('tool-card').filter({ hasText: 'Team notes' })
+  await expect(notes).toContainText('Needs approval')
+  await expect(notes).toContainText('Review')
+  await expect(notes).not.toContainText('Open')
+})
+
+test('an installed package says so even when the list cannot be read right after', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let failing = false
+  await page.route(/\/api\/plugins$/, route => failing
+    ? route.fulfill({ status: 503, json: { error: 'The plugins are out of reach.' } })
+    : route.continue())
+  await page.route(/\/api\/plugins\/packages$/, (route) => {
+    failing = true
+    return route.fulfill({
+      json: {
+        id: 'notes',
+        manifest: { id: 'notes', name: 'Team notes' },
+        versions: [],
+        status: 'needs_approval',
+      },
+    })
+  })
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Install package', exact: true }).click()
+  const install = page.getByRole('dialog', { name: 'Install a plugin package' })
+  await install.locator('input[type=file]').first().setInputFiles([
+    { name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from('{}') },
+    { name: 'main.luau', mimeType: 'text/plain', buffer: Buffer.from('return {}') },
+  ])
+  await install.getByRole('button', { name: 'Install', exact: true }).click()
+  await expect(install).toHaveCount(0)
+  await expect(page.getByText('Team notes installed · review it to activate')).toBeVisible()
+  const failure = page.getByText('The plugins are out of reach.')
+  await expect(failure).toHaveCount(1)
+
+  failing = false
+  await page.getByRole('button', { name: 'Try again', exact: true }).click()
+  await expect(failure).toHaveCount(0)
 })
