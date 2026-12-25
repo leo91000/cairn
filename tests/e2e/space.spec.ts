@@ -262,6 +262,39 @@ test('a sign-in tried again, then being verified, keeps the keyboard in its wind
   await expect(content).toBeFocused()
 })
 
+test('a sign-in that ends well leaves no refusal on the page', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let finished = false
+  const signingIn = (): SignIn => ({
+    accountId: 'fixture',
+    provider: 'claude',
+    state: finished ? 'complete' : 'pending',
+    phase: 'authorizing',
+    url: 'https://claude.example.test/authorize',
+    code: null,
+    acceptsCode: true,
+    expiresAt: null,
+    error: '',
+  })
+  await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
+    if (route.request().url().endsWith('/code')) {
+      // The installation has the code: only its answer is lost.
+      finished = true
+      return route.fulfill({ status: 503, json: { error: 'The code could not be sent.' } })
+    }
+
+    const response = await route.fetch()
+    return route.fulfill({ response, json: { ...await response.json(), signIn: signingIn() } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByLabel('Claude authorization code').fill('fixture-code')
+  await page.getByRole('button', { name: 'Finish sign-in', exact: true }).press('Enter')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
+  await expect(page.getByText('The code could not be sent.', { exact: true })).toHaveCount(0)
+})
+
 test('an account that changes place while the page is read again keeps the keyboard', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const model = await seedCodexAccount(workspace, 'Studio', limits(34, 39))
@@ -494,6 +527,13 @@ test('servers do not say that no agent uses them when the agents could not be re
   await page.goto(workspacePath(`/mcps/${tickets.id}`))
   await expect(page.getByRole('button', { name: /agents not known yet/ })).toBeVisible()
   await expect(page.getByRole('button', { name: /^0\s*agents/ })).toHaveCount(0)
+  await expect(page.getByRole('alert')).toContainText('The agents could not be read.')
+  failing = false
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByRole('button', { name: /agents not known yet/ })).toHaveCount(0)
+  await expect(page.getByText(/The agents could not be read\./)).toHaveCount(0)
+
+  failing = true
   await page.goto(workspacePath('/mcps'))
   await expect(row).toContainText('Not known yet')
 
@@ -676,6 +716,13 @@ test('a refused switch goes back, and one parallel run leaves the keyboard on th
   await expect(enabled).toBeFocused()
 
   refusing = false
+  // The words beside it switch it too.
+  await detail.getByText(/^Use for new runs/).click()
+  await expect(enabled).not.toBeChecked()
+  await expect(enabled).toBeEnabled()
+  await enabled.press('Space')
+  await expect(enabled).toBeChecked()
+  await expect(enabled).toBeEnabled()
   await detail.getByRole('button', { name: 'Fewer parallel runs', exact: true }).press('Enter')
   await expect(detail.getByRole('button', { name: 'More parallel runs', exact: true })).toBeFocused()
   expect((await workspace.api('/api/accounts')).accounts.find((item: { id: string }) => item.id === account.id)).toMatchObject({ enabled: true, maxConcurrentRuns: 1 })

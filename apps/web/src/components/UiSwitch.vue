@@ -7,6 +7,8 @@ import { focusIsUnclaimed } from '../navigation-focus'
 // The slot shows a word beside the switch, which toggles it too.
 const props = defineProps<{
   label: string
+  /** Lets a `<label for>` elsewhere in the row toggle it too. */
+  inputId?: string
   disabled?: boolean
   // Elevated rights such as exclusive reservations show in the power colour.
   power?: boolean
@@ -34,6 +36,7 @@ watch(() => props.disabled, (disabled) => {
   <label class="inline-flex shrink-0 cursor-pointer flex-row items-center gap-1" :class="disabled ? 'cursor-not-allowed' : ''">
     <span class="inline-grid min-h-8 min-w-11 shrink-0 place-items-center phone:min-h-11">
       <input
+        :id="inputId"
         ref="input"
         v-model="model"
         type="checkbox"
