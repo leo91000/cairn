@@ -629,10 +629,16 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
             assert!(fixture.checkpoint(run_id).await["settled"].is_null());
             fence_blocked.store(false, Ordering::SeqCst);
         }
+
+        // Queuing precedes fencing. Finish recovery before restarting so the next
+        // rejection wait measures admission without the previous attempt's cleanup.
+        let capacity_wait_ready = |run: &Value| {
+            run["status"] == RunStatus::Queued
+                && run["recoveryPending"] == false
+                && text(run, "accountWaitReason").starts_with("Waiting for capacity.")
+        };
         let waiting = fixture
-            .until(run_id, |run| {
-                finished(run) || text(run, "accountWaitReason").starts_with("Waiting for capacity.")
-            })
+            .until(run_id, |run| finished(run) || capacity_wait_ready(run))
             .await;
         assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
         assert!(text(&waiting, "accountWaitReason").contains(reason));
@@ -667,9 +673,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
                 async || (rejections.load(Ordering::SeqCst) > previous).then_some(()),
             )
             .await;
-            fixture
-                .until(run_id, |run| run["status"] == RunStatus::Queued)
-                .await;
+            fixture.until(run_id, capacity_wait_ready).await;
         }
         assert!(controller.plans.lock().await.is_empty());
         fixture.stop(false).await;
