@@ -866,6 +866,48 @@ test('a project whose removal ends after leaving the page is gone when coming ba
   await expect(page.getByRole('button', { name: 'Design system', exact: true })).toHaveCount(0)
 })
 
+test('a list asked for before a deletion does not bring the project back', async ({ page, workspace }) => {
+  await workspace.service.project({ name: 'Field notes', path: workspace.projectPath })
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toBeVisible()
+  await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 200, json: { deleted: true } })
+    : route.continue())
+  const early = Promise.withResolvers<void>()
+  const late = Promise.withResolvers<void>()
+  let reads = 0
+  await page.route(/\/api\/projects$/, async (route) => {
+    // The list read after the second deletion answers too late to hide what the first one brings.
+    if (++reads > 1) {
+      await late.promise
+      return route.abort()
+    }
+
+    const response = await route.fetch()
+    await early.promise
+    await route.fulfill({ response })
+  })
+
+  const remove = async (name: string) => {
+    await page.getByRole('button', { name: `More for ${name}`, exact: true }).click()
+    await page.getByRole('menuitem', { name: /^(?:Remove|Delete)/ }).click()
+    await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove', exact: true }).click()
+    await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+  }
+
+  await remove('Field notes')
+  await remove('Design system')
+  await expect.poll(() => reads).toBe(2)
+  const answered = page.waitForResponse(/\/api\/projects$/)
+  early.resolve()
+  await answered
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toHaveCount(0)
+  late.resolve()
+})
+
 test('a refused project keeps its form and the keyboard on Save', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'PUT'

@@ -18,6 +18,7 @@ import { analytics } from '../analytics'
 import {
   api,
   canStartChatAs,
+  forgetDeleted,
   listKnown,
   notify,
   refresh,
@@ -113,7 +114,7 @@ const primaryLink = [buttonBase, buttonVariants.primary, buttonSizes.default].jo
 async function remove(agentId: string) {
   await deleteAgent(api, { agentId })
   analytics.track('agent_deleted')
-  state.agents = state.agents.filter(agent => agent.id !== agentId)
+  forgetDeleted('agents', agentId)
   notify('Removed')
   // A list that cannot be read now has its own message.
   void refresh().catch(() => {})

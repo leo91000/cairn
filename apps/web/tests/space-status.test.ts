@@ -237,6 +237,43 @@ describe('the notes beside a page', () => {
     effect.stop()
   })
 
+  it('opens again on what it has just read, then reads everything soon after', async () => {
+    vi.useFakeTimers()
+    const effect = effectScope()
+    const active = shallowRef(true)
+    const notes = effect.run(() => useSpaceNotes(active, shallowRef(empty)))!
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(paths()).toHaveLength(3)
+
+    for (let visit = 0; visit < 3; visit++) {
+      active.value = false
+      await vi.advanceTimersByTimeAsync(500)
+      active.value = true
+      await vi.advanceTimersByTimeAsync(500)
+    }
+
+    expect(paths()).toHaveLength(3)
+    expect(checkResourceList).toHaveBeenCalledTimes(1)
+    expect(notes.value['/nodes']?.text).toContain('slots taken')
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(paths()).toHaveLength(6)
+    expect(checkResourceList).toHaveBeenCalledTimes(2)
+
+    active.value = false
+    await vi.advanceTimersByTimeAsync(6_000)
+    active.value = true
+    await vi.advanceTimersByTimeAsync(500)
+    expect(paths()).toHaveLength(9)
+
+    // Another installation never opens on the previous one's readings.
+    Object.assign(state, { installationId: 'second' })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(paths()).toHaveLength(12)
+    effect.stop()
+    vi.useRealTimers()
+  })
+
   it('stops for good when the workspace closes while it reads', async () => {
     vi.useFakeTimers()
     let answer: () => void = () => {}
