@@ -4,7 +4,7 @@ import type { Chat } from '../../../../packages/contracts/chats'
 import type { AccountsState } from '../accounts'
 import { computed, ref, watch } from 'vue'
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
-import { reconnectLabel, resetsIn } from '../accounts'
+import { reconnectLabel, resetLabel } from '../accounts'
 import { api } from '../api'
 import {
   Minus,
@@ -129,7 +129,7 @@ const note = computed(() => {
               </div>
               <UsageBar :remaining="window.remainingPercent" :muted="paused || quota.stale" :label="`${account.name} ${window.label} remaining`" />
               <p v-if="window.resetsAt" class="text-xs text-muted">
-                {{ window.resetsAt * 1000 <= Date.now() ? 'Reset time passed' : `Resets ${resetsIn(window.resetsAt)}` }}
+                {{ resetLabel(window.resetsAt) }}
               </p>
             </div>
           </div>
@@ -146,7 +146,7 @@ const note = computed(() => {
                 {{ window.label }} · <span class="tabular-nums">{{ Math.round(remainingPercent(window)) }}%</span>
               </dt>
               <dd v-if="window.resetsAt" class="col-start-2 text-muted">
-                Resets {{ resetsIn(window.resetsAt) }}
+                {{ resetLabel(window.resetsAt) }}
               </dd>
             </div>
             <div v-if="account.usage?.resets?.available" class="grid grid-cols-[10px_minmax(0,1fr)] gap-x-2">

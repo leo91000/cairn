@@ -173,6 +173,13 @@ export function resetsIn(seconds: number | null | undefined, now = Date.now()) {
   return new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(seconds * 1000)
 }
 
+/** When a quota starts again. One read before that moment stays as it was until it is read again. */
+export function resetLabel(seconds: number | null | undefined, now = Date.now()) {
+  if (!seconds)
+    return ''
+  return seconds * 1000 <= now ? 'Reset time passed' : `Resets ${resetsIn(seconds, now)}`
+}
+
 /** Accounts of every coding agent and the sign-in in progress, kept current while mounted. */
 function requireCompleted(result: AccountMutationOutput) {
   if (result.kind === 'humanRequired')

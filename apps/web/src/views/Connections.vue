@@ -93,6 +93,10 @@ const missing = computed(() => awaited.value.filter(provider => !groups.value.so
 // A sign-in that is still pending or failed reopens its window, including after a reload.
 const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
 
+// The card of a coding agent without account leaves the page once its sign-in starts.
+const heading = ref<HTMLElement>()
+let card: HTMLElement | undefined
+
 /** What lets the runs of a coding agent start again. */
 function remedy(items: Account[]) {
   const failing = items.filter(accountNeedsOwner)
@@ -102,6 +106,7 @@ function remedy(items: Account[]) {
 }
 
 async function reconnect(account: Account) {
+  card = undefined
   opened.value = undefined
   // A key or credentials are replaced; a sign-in account signs in again.
   if (connectsWithKey(account.provider, account.modelProvider)) {
@@ -121,13 +126,14 @@ function move(items: Account[], index: number, offset: number) {
   void accounts.reorder(items[0].provider, ids)
 }
 
-// The card of a coding agent without account leaves the page once its sign-in starts.
-const heading = ref<HTMLElement>()
-let card: HTMLElement | undefined
+function addAccount() {
+  card = undefined
+  adding.value = 'any'
+}
 
 function connect(provider: Provider, event: MouseEvent) {
-  card = event.currentTarget as HTMLElement
   adding.value = provider
+  card = event.currentTarget as HTMLElement
 }
 
 function focusAfterSignIn() {
@@ -234,7 +240,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           tabindex="-1"
           class="menu-item"
           :disabled="accounts.busy.value"
-          @click="select(() => adding = 'any')"
+          @click="select(addAccount)"
         >
           <Icon :name="Plug" :size="16" />An account for your agents
         </button>
@@ -285,7 +291,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         >
           <Icon :name="RefreshCw" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': accounts.busy.value }" />
         </button>
-        <UiButton size="small" :disabled="accounts.busy.value" @click="adding = 'any'">
+        <UiButton size="small" :disabled="accounts.busy.value" @click="addAccount">
           <Icon :name="Plus" :size="14" />Add account
         </UiButton>
       </span>

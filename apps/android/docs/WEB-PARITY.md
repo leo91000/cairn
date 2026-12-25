@@ -34,8 +34,9 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   last conversation, the agents that may work there, the branch and repository, and a
   button that starts a task there. Editing and deleting are in the card's menu.
   Android's list counts, in the same order, the questions, the conversations to handle,
-  in progress and to read of each project, and opens a page for it, which the web does
-  not have: its card and editor hold the rest.
+  in progress and to read of each project, and opens a page for it with all of its
+  conversations and its skills. The web has no such page: its card shows one
+  conversation, and the Fil and Skills list the others.
 - **Connections** gathers the accounts and the tools in use on one page, as
   **Connexions** does. What waits for the owner comes first in each part, with the
   reason: a coding agent a conversation waits for without an account, an account to sign

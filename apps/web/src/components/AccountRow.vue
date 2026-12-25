@@ -7,7 +7,7 @@ import {
   providers,
   remainingPercent,
 } from '../../../../packages/contracts/accounts'
-import { resetsIn, windowName } from '../accounts'
+import { resetLabel, windowName } from '../accounts'
 import { ChevronRight } from '../icons'
 import AccountBadge from './AccountBadge.vue'
 import Icon from './Icon.vue'
@@ -109,7 +109,7 @@ const note = computed(() => {
           <span class="shrink-0 font-semibold tabular-nums" :class="muted ? 'text-muted' : window.remaining <= 0 ? 'text-danger' : window.remaining < lowPercent ? 'text-warning' : 'text-ink'">{{ Math.round(window.remaining) }}% left</span>
         </span>
         <UsageBar :remaining="window.remaining" :muted="muted" :label="`${account.name} ${window.label} remaining`" />
-        <span v-if="resetsIn(window.resetsAt)" class="truncate text-muted">Resets {{ resetsIn(window.resetsAt) }}</span>
+        <span v-if="window.resetsAt" class="truncate text-muted">{{ resetLabel(window.resetsAt) }}</span>
       </span>
     </span>
     <span v-else class="truncate text-[13px] text-muted @max-[740px]:order-last @max-[740px]:col-span-2">{{ note }}</span>

@@ -90,6 +90,13 @@ test('adding an account for a coding agent that has none leaves the keyboard on 
   await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
   await expect(dialog).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
+
+  // Opened from a control that stays, the next one gives the focus back to it.
+  const add = page.getByRole('button', { name: 'Add account', exact: true })
+  await add.click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(add).toBeFocused()
 })
 
 test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
