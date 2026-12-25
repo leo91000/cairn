@@ -51,10 +51,6 @@ export interface FilItem {
   chatId: string
   /** A waiting or snoozed conversation's deadline. */
   wakeAt?: number
-  /** A resting conversation whose turn waits for its schedule, rather than being stopped. */
-  parked?: boolean
-  /** A conversation listed for its snooze, whose agent works meanwhile. */
-  runs?: boolean
   /** It waits for quota or for someone else, rather than for its own schedule. */
   held?: boolean
   /** It waits for a condition, so it may resume before `wakeAt`. */
@@ -153,14 +149,12 @@ export function filOf(
       requester,
       originRule: chat.originRule ?? undefined,
     }
-    const runs = chat.status === 'running' && !chat.paused && !chat.pendingQuestions && !chat.accountRequired && !isExclusivelySuspended(chat) && !isQuotaWait(chat)
     if (isSnoozed) {
       waiting.push({
         ...base,
         kind: 'snoozed',
         subtitle: 'Snoozed',
         wakeAt: snoozedUntil,
-        runs,
       })
     }
     // A question only those with access to its agent may answer waits for them.
@@ -204,7 +198,6 @@ export function filOf(
         kind: 'unread',
         at: readTimestamp,
         subtitle: 'Snooze ended',
-        runs,
       })
     }
     else if (chat.paused) {
@@ -254,7 +247,6 @@ export function filOf(
         kind: 'recent',
         finished: chat.status === 'succeeded',
         ...(chat.status === 'idle' ? { untouched: true } : {}),
-        ...(chat.status === 'waiting' ? { parked: true } : {}),
         subtitle: chat.status === 'succeeded' ? 'Finished' : [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
       })
     }

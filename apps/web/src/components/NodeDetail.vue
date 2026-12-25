@@ -2,7 +2,6 @@
 import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../../../../packages/contracts/nodes'
 import {
   computed,
-  inject,
   nextTick,
   ref,
   watch,
@@ -21,10 +20,10 @@ import {
 } from '../../../../packages/contracts/nodes'
 import { nodeBackend } from '../agent-access'
 import { state } from '../api'
+import { chatList } from '../chat-list'
 import { Server, Settings2 } from '../icons'
-import { isWorking, machineWork, slotState } from '../machine-work'
+import { machineWork } from '../machine-work'
 import { keepFocusOn } from '../navigation-focus'
-import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -91,8 +90,7 @@ const sections: { value: Section, label: string }[] = [
 const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? null, props.runner ?? null, props.unready ?? null))
 // Offline or silent machines show their last report.
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
-const shell = inject(workspaceFilKey, undefined)
-const conversations = computed(() => machineWork(props.node, shell?.fil.value).conversations)
+const conversations = computed(() => machineWork(props.node, chatList.value).conversations)
 
 // A control that did its job disappears (old disks freed, reservation released): keep focus in the panel.
 watch([() => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
@@ -247,11 +245,11 @@ const reserve = computed(() => {
                     :name="item.agent"
                     :identity="item.agentKey"
                     :size="28"
-                    :working="isWorking(item)"
+                    :working="!item.state"
                   />
                   <span class="min-w-0 leading-snug">
                     <span class="block font-semibold wrap-anywhere">{{ item.title }}</span>
-                    <span class="block text-xs wrap-anywhere text-muted">{{ [item.agent, item.project, slotState(item)].filter(Boolean).join(' · ') }}</span>
+                    <span class="block text-xs wrap-anywhere text-muted">{{ [item.agent, item.project, item.state].filter(Boolean).join(' · ') }}</span>
                   </span>
                 </RouterLink>
               </li>

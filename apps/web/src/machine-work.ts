@@ -1,37 +1,62 @@
+import type { ChatView } from '../../../packages/contracts/chats'
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
-import type { Fil, FilItem } from './signal'
+import { providers } from '../../../packages/contracts/accounts'
 import { freeSlots } from '../../../packages/contracts/nodes'
+import { isQuotaWait } from './chat-quota'
+import { waitTarget } from './chat-wait'
+
+import { exclusiveSuspensionLabel, isExclusivelySuspended } from './run-status'
+import { chatPath } from './workspace-links'
+
+export interface MachineConversation {
+  chatId: string
+  title: string
+  to: string
+  agent: string
+  agentKey: string
+  project: string | null
+  /** Why it is not working; empty while it works. */
+  state: string
+}
 
 export interface MachineWork {
   /** The conversations holding a slot that this person can open, latest first. */
-  conversations: FilItem[]
+  conversations: MachineConversation[]
   /** Slots held by something this list cannot name: a conversation that is gone, or an installation not updated yet. */
   others: number
   free: number
 }
 
-/** Whether a conversation that holds a slot works there, a snooze only hiding it from the Fil. */
-export function isWorking(item: Pick<FilItem, 'kind' | 'runs'>) {
-  return item.kind === 'running' || !!item.runs
+const restingStates: Record<string, string> = {
+  idle: 'Not started',
+  queued: 'Queued',
+  waiting: 'Waiting',
+  succeeded: 'Finished',
+  failed: 'Failed',
+  interrupted: 'Interrupted',
+  cancelled: 'Stopped',
 }
 
-/** Why a conversation that holds a slot is not working; empty while it works. */
-export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'condition' | 'finished' | 'outcome' | 'untouched' | 'parked'>) {
-  if (isWorking(item))
+/** Why a conversation that holds a slot is not working, whatever the Fil shows it for; empty while it works. */
+export function slotState(chat: ChatView) {
+  if (chat.pendingQuestions)
+    return chat.pendingQuestions === 1 ? 'A question to answer' : `${chat.pendingQuestions} questions to answer`
+  if (['running', 'queued'].includes(chat.status) && chat.accountRequired)
+    return `${providers[chat.accountRequired].label} account needed`
+  if (chat.paused)
+    return 'Paused'
+  if (isExclusivelySuspended(chat))
+    return exclusiveSuspensionLabel
+  if (isQuotaWait(chat))
+    return 'Waiting for quota'
+  if (chat.status === 'running')
     return ''
+  if (chat.status === 'succeeded' && chat.outcome?.status === 'blocked' && (chat.unread || !chat.wakeup))
+    return `Blocked · ${chat.outcome.reason}`
+  if (chat.status === 'succeeded' && chat.wakeup)
+    return chat.wakeup.condition ? `Waiting · ${waitTarget(chat.wakeup).short}` : waitTarget(chat.wakeup).short
 
-  // It already has its slot: only its next turn is waiting.
-  if (item.kind === 'queued')
-    return 'Queued'
-  // Its line only names what it waits for, under the Fil's “Waiting” heading.
-  if (item.kind === 'waiting' && item.condition)
-    return `Waiting · ${item.subtitle}`
-
-  // A resting conversation's line names its agent and project instead of its state.
-  if (item.kind === 'recent' && !item.finished && !item.outcome)
-    return item.untouched ? 'Not started' : item.parked ? 'Waiting' : 'Stopped'
-
-  return item.subtitle
+  return restingStates[chat.status] ?? chat.status
 }
 
 /**
@@ -49,16 +74,20 @@ export function machineAlarm(node: ExecutionNode, state: string, reasons: readon
 }
 
 /** What takes the slots of a machine: its conversations by name, then the rest as a count. */
-export function machineWork(node: ExecutionNode, fil?: Fil): MachineWork {
+export function machineWork(node: ExecutionNode, chats: readonly ChatView[]): MachineWork {
   const holding = new Set(node.occupiedBy ?? [])
-  const seen = new Set<string>()
-  const conversations = (fil ? [...fil.forYou, ...fil.live, ...fil.waiting, ...fil.recent] : []).filter((item) => {
-    if (!holding.has(item.chatId) || seen.has(item.chatId))
-      return false
-
-    seen.add(item.chatId)
-    return true
-  }).sort((a, b) => b.at - a.at)
+  const conversations = chats
+    .filter(chat => holding.has(chat.id))
+    .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
+    .map(chat => ({
+      chatId: chat.id,
+      title: chat.title || 'New conversation',
+      to: chatPath(chat),
+      agent: chat.agentName,
+      agentKey: chat.agentId,
+      project: chat.projectName ?? null,
+      state: slotState(chat),
+    }))
 
   return {
     conversations,

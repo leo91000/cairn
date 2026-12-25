@@ -2,7 +2,6 @@
 import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../../../../packages/contracts/nodes'
 import {
   computed,
-  inject,
   onBeforeUpdate,
   onUpdated,
   useTemplateRef,
@@ -16,6 +15,7 @@ import {
   slotCapacity,
   usedPercent,
 } from '../../../../packages/contracts/nodes'
+import { chatList } from '../chat-list'
 import {
   ChevronRight,
   CircleAlert,
@@ -24,14 +24,8 @@ import {
   MemoryStick,
   Server,
 } from '../icons'
-import {
-  isWorking,
-  machineAlarm,
-  machineWork,
-  slotState,
-} from '../machine-work'
+import { machineAlarm, machineWork } from '../machine-work'
 import { keepFocusOn } from '../navigation-focus'
-import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import NodeHealthBadge from './NodeHealthBadge.vue'
@@ -49,7 +43,6 @@ const props = defineProps<{
 }>()
 defineEmits<{ open: [], clean: [] }>()
 
-const shell = inject(workspaceFilKey, undefined)
 const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? null, props.runner ?? null, props.unready ?? null))
 const alarm = computed(() => ['offline', 'attention'].includes(health.value.state))
 // What it last said is not what happens on it now.
@@ -77,7 +70,7 @@ const resources = computed(() => {
 })
 
 const slots = computed(() => slotCapacity(props.node))
-const work = computed(() => machineWork(props.node, shell?.fil.value))
+const work = computed(() => machineWork(props.node, chatList.value))
 const maxNamed = 6
 const maxFree = 4
 const named = computed(() => work.value.conversations.slice(0, maxNamed))
@@ -155,17 +148,17 @@ const label = computed(() => {
         :key="item.chatId"
         :to="item.to"
         class="relative z-1 inline-flex h-9.5 max-w-full min-w-0 items-center gap-2 rounded-[13px] bg-inset pr-3.5 pl-2 font-semibold text-ink hover:text-accent focus-visible:outline-2 focus-visible:outline-accent phone:h-11"
-        :title="slotState(item) ? `${item.title} · ${slotState(item)}` : item.title"
+        :title="item.state ? `${item.title} · ${item.state}` : item.title"
       >
         <AgentAvatar
           :name="item.agent"
           :identity="item.agentKey"
           :size="24"
-          :working="isWorking(item)"
+          :working="!item.state"
         />
-        <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="slotState(item)" class="sr-only">, {{ slotState(item) }}</span></span>
+        <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="item.state" class="sr-only">, {{ item.state }}</span></span>
         <Icon
-          v-if="slotState(item)"
+          v-if="item.state"
           :name="Clock"
           :size="14"
           class="shrink-0 text-muted"

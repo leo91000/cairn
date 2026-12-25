@@ -34,9 +34,9 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 - **What runs on a machine** comes from `occupiedBy`, new in `list_nodes` for HTTP, public MCP
   and `cairn_installation`: the conversations holding `occupiedSlots`, including one that waits
   with its environment open. Web lists them under **On its slots** in the machine's panel,
-  Android under **Sur ses slots** on its page, with the state of one that is not working. A
-  snoozed one reads as snoozed on web and by its actual state on Android, and as working on
-  both while its agent works. The web names what a waiting one waits for. A slot held by a
+  Android under **Sur ses slots** on its page, with the state of one that is not working:
+  the state of its turn, even while the Fil hides it for a snooze. The web names what a
+  waiting one waits for, Android says « Reprise prévue ». A slot held by a
   conversation missing from the person's list is only counted. An installation not updated
   yet does not send the field: the web card says how many slots are in use, and Android
   keeps that number in the state line.

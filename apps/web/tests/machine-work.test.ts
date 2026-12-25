@@ -1,5 +1,5 @@
+import type { ChatView } from '../../../packages/contracts/chats'
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
-import type { Fil, FilItem } from '../src/signal'
 import { describe, expect, it } from 'vitest'
 import { nodeDiagnostics, nodeHealth } from '../../../packages/contracts/nodes'
 import { machineAlarm, machineWork, slotState } from '../src/machine-work'
@@ -14,75 +14,81 @@ function node(overrides: Partial<ExecutionNode> = {}) {
   } as ExecutionNode
 }
 
-function item(chatId: string, at: number, kind = 'running') {
-  return ({
-    key: `chat:${chatId}`,
-    chatId,
-    at,
-    kind,
-  }) as FilItem
+function chat(id: string, overrides: Partial<ChatView> = {}) {
+  return {
+    id,
+    slug: '',
+    title: id,
+    agentId: 'builder',
+    agentName: 'Builder',
+    projectName: null,
+    status: 'running',
+    paused: false,
+    pendingQuestions: 0,
+    unread: false,
+    lastActivityAt: 1,
+    ...overrides,
+  } as ChatView
 }
 
-function fil(overrides: Partial<Fil> = {}): Fil {
-  return {
-    forYou: [],
-    live: [],
-    waiting: [],
-    recent: [],
-    ...overrides,
-  }
+function wait(overrides: Partial<NonNullable<ChatView['wakeup']>> = {}) {
+  return { condition: null, wakeAt: 60_000, ...overrides } as NonNullable<ChatView['wakeup']>
 }
 
 describe('what takes the slots of a machine', () => {
   it('names the conversations that hold a slot, latest first, whatever their state', () => {
     const work = machineWork(
       node({ occupiedSlots: 3, availableSlots: 1, occupiedBy: ['asks', 'runs', 'waits'] }),
-      fil({ forYou: [item('asks', 20, 'question')], live: [item('runs', 30), item('elsewhere', 40)], waiting: [item('waits', 10, 'waiting')] }),
+      [
+        chat('waits', { status: 'succeeded', lastActivityAt: 10 }),
+        chat('asks', { pendingQuestions: 1, lastActivityAt: 20 }),
+        chat('elsewhere', { lastActivityAt: 40 }),
+        chat('runs', { lastActivityAt: 30 }),
+      ],
     )
 
-    expect(work.conversations.map(item => item.chatId)).toEqual(['runs', 'asks', 'waits'])
+    expect(work.conversations.map(item => item.title)).toEqual(['runs', 'asks', 'waits'])
+    expect(work.conversations.map(item => item.state)).toEqual(['', 'A question to answer', 'Finished'])
     expect(work).toMatchObject({ others: 0, free: 1 })
   })
 
-  it('names a conversation once when it asks something while it runs', () => {
-    const work = machineWork(
-      node({ occupiedSlots: 1, availableSlots: 3, occupiedBy: ['runs'] }),
-      fil({ forYou: [item('runs', 10, 'question')], live: [item('runs', 10)] }),
-    )
-
-    expect(work.conversations).toHaveLength(1)
-    expect(work.others).toBe(0)
+  it('says what stops a conversation, and nothing while it works', () => {
+    expect(slotState(chat('runs'))).toBe('')
+    // The Fil hides it for a while: it still works here.
+    expect(slotState(chat('snoozed', { snoozedUntil: Date.now() + 60_000 }))).toBe('')
+    expect(slotState(chat('asks', { pendingQuestions: 2 }))).toBe('2 questions to answer')
+    expect(slotState(chat('signs in', { accountRequired: 'claude' }))).toBe('Claude Code account needed')
+    expect(slotState(chat('paused', { paused: true, snoozedUntil: 1, unread: true }))).toBe('Paused')
+    expect(slotState(chat('suspended', { suspendedByExclusive: {} as NonNullable<ChatView['suspendedByExclusive']> }))).toBe('Suspended for exclusive work')
+    expect(slotState(chat('quota', { accountWaitReason: 'Usage exhausted.' }))).toBe('Waiting for quota')
+    // The Fil says it needs a runner, which it has here.
+    expect(slotState(chat('queued', { status: 'queued' }))).toBe('Queued')
+    expect(slotState(chat('stopped', { status: 'cancelled' }))).toBe('Stopped')
   })
 
-  it('says what stops a conversation, and nothing while it works', () => {
-    expect(slotState({ kind: 'question', subtitle: 'Needs your answer' })).toBe('Needs your answer')
-    expect(slotState({ kind: 'running', subtitle: 'Working' })).toBe('')
-    expect(slotState({ kind: 'snoozed', subtitle: 'Snoozed' })).toBe('Snoozed')
-    expect(slotState({
-      kind: 'snoozed',
-      runs: true,
-      subtitle: 'Snoozed',
-    })).toBe('')
-    // The Fil says it needs a runner, which it has here.
-    expect(slotState({ kind: 'queued', subtitle: 'Needs a free runner' })).toBe('Queued')
-    // The Fil lists what a conversation waits for under “Waiting”; here nothing else says it.
-    expect(slotState({ kind: 'waiting', condition: true, subtitle: 'Background job' })).toBe('Waiting · Background job')
-    expect(slotState({ kind: 'waiting', subtitle: 'Waiting for quota' })).toBe('Waiting for quota')
-    // A resting line names its agent and project: its state is said instead.
-    expect(slotState({ kind: 'recent', subtitle: 'Builder · Atlas' })).toBe('Stopped')
-    expect(slotState({ kind: 'recent', parked: true, subtitle: 'Builder · Atlas' })).toBe('Waiting')
-    expect(slotState({ kind: 'recent', untouched: true, subtitle: 'Builder · Atlas' })).toBe('Not started')
-    expect(slotState({ kind: 'recent', finished: true, subtitle: 'Finished' })).toBe('Finished')
-    expect(slotState({ kind: 'recent', outcome: 'blocked', subtitle: 'Blocked · CI' })).toBe('Blocked · CI')
+  it('says what a conversation waits for, and why one is blocked until it is read', () => {
+    const job = wait({ condition: { type: 'job_finished', jobId: 'fb5b7a52-0000-4000-8000-000000000000' } })
+    const outcome = { status: 'blocked', reason: 'Waiting for CI' } as ChatView['outcome']
+
+    expect(slotState(chat('waits', { status: 'succeeded', wakeup: job }))).toBe('Waiting · Background job')
+    expect(slotState(chat('sleeps', { status: 'succeeded', wakeup: wait() }))).toMatch(/^Resumes at /)
+    expect(slotState(chat('blocked', { status: 'succeeded', outcome }))).toBe('Blocked · Waiting for CI')
+    expect(slotState(chat('unread', {
+      status: 'succeeded',
+      outcome,
+      wakeup: job,
+      unread: true,
+    }))).toBe('Blocked · Waiting for CI')
+    expect(slotState(chat('read', { status: 'succeeded', outcome, wakeup: job }))).toBe('Waiting · Background job')
   })
 
   it('counts the slots it cannot name', () => {
     const taken = { occupiedSlots: 2, availableSlots: 2 }
 
     // A conversation this list no longer has, an installation that does not say, and a list not read yet.
-    expect(machineWork(node({ ...taken, occupiedBy: ['runs', 'gone'] }), fil({ live: [item('runs', 1)] }))).toMatchObject({ others: 1, free: 2 })
-    expect(machineWork(node(taken), fil({ live: [item('runs', 1)] }))).toEqual({ conversations: [], others: 2, free: 2 })
-    expect(machineWork(node({ ...taken, occupiedBy: ['runs', 'gone'] }))).toEqual({ conversations: [], others: 2, free: 2 })
+    expect(machineWork(node({ ...taken, occupiedBy: ['runs', 'gone'] }), [chat('runs')])).toMatchObject({ others: 1, free: 2 })
+    expect(machineWork(node(taken), [chat('runs')])).toEqual({ conversations: [], others: 2, free: 2 })
+    expect(machineWork(node({ ...taken, occupiedBy: ['runs', 'gone'] }), [])).toEqual({ conversations: [], others: 2, free: 2 })
   })
 })
 
