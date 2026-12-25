@@ -20,6 +20,7 @@ import {
   Upload,
   Users,
 } from '../icons'
+import { useRecoveredFocus } from '../navigation-focus'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -39,6 +40,8 @@ const {
   retry,
 } = usePluginCatalog()
 const error = ref('')
+const failure = ref<HTMLElement>()
+useRecoveredFocus(failure, () => !!loadError.value)
 const reviewing = ref<PluginEntry>()
 const installing = ref(false)
 const files = ref<File[]>([])
@@ -187,7 +190,7 @@ async function install() {
       {{ error }}
     </UiAlert>
     <UiAlert v-if="loadError" class="mb-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
+      <div ref="failure" class="flex flex-wrap items-center justify-between gap-2">
         <span>The plugins could not be loaded. {{ loadError }}</span>
         <UiButton size="small" @click="retry()">
           Try again

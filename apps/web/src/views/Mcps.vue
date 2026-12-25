@@ -328,7 +328,7 @@ function openFixSettings(item: McpView) {
                   </span>
                   <span class="ml-2 truncate">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
                 </template>
-                <span v-else>{{ item.enabled ? 'No agent yet' : 'Hidden from agents' }}</span>
+                <span v-else>{{ !item.enabled ? 'Hidden from agents' : listKnown('agents') ? 'No agent yet' : 'Not known yet' }}</span>
               </div>
               <div class="text-xs @max-[820px]:hidden">
                 <span class="flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>

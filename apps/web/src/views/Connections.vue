@@ -49,6 +49,7 @@ import {
   fixLabel,
   needsAttention,
 } from '../mcp-tools'
+import { useRecoveredFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
 import {
   accountNeedsOwner,
@@ -69,6 +70,8 @@ watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, a
     : undefined)
 })
 const plugins = usePluginCatalog()
+const pluginsFailure = ref<HTMLElement>()
+useRecoveredFocus(pluginsFailure, () => !!plugins.error.value)
 onMounted(() => {
   // Who uses each server, and how it is doing, can have changed elsewhere.
   checkResourceList('mcps')
@@ -378,7 +381,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
       Tools
     </h2>
     <UiAlert v-if="plugins.error.value" class="mb-3">
-      <div class="flex flex-wrap items-center justify-between gap-2">
+      <div ref="pluginsFailure" class="flex flex-wrap items-center justify-between gap-2">
         <span>The plugins could not be loaded. {{ plugins.error.value }}</span>
         <UiButton size="small" @click="plugins.retry()">
           Try again

@@ -127,6 +127,21 @@ export function focusPageHeading(container: HTMLElement | undefined) {
   return focusHeading(container, 'h1')
 }
 
+/** A failure message that goes away with the focused control inside it leaves the keyboard on the heading above it. */
+export function useRecoveredFocus(message: Readonly<Ref<HTMLElement | null | undefined>>, failed: () => boolean) {
+  watch(failed, async (failing) => {
+    const shown = message.value
+    const document = shown?.ownerDocument
+    if (failing || !document || !shown.contains(document.activeElement))
+      return
+
+    const area = shown.closest<HTMLElement>('section, main')
+    await nextTick()
+    if (area && focusIsUnclaimed(document))
+      focusHeading(area, 'h1, h2')
+  })
+}
+
 function focusHeading(container: HTMLElement | undefined, selector: string) {
   const headings = container?.querySelectorAll<HTMLElement>(selector) ?? []
   for (const heading of headings) {

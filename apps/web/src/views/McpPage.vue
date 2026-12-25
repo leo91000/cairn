@@ -24,6 +24,7 @@ import {
   ApiError,
   fenceMcpRefresh,
   forgetDeletedMcp,
+  listKnown,
   notify,
   refresh,
   refreshAgentList,
@@ -923,7 +924,7 @@ const accountState = computed(() => {
                     /></span>
                     <span class="truncate">{{ access.map(entry => entry.agent.name).join(', ') }}</span>
                   </template>
-                  <span v-else class="text-muted">No agent yet</span>
+                  <span v-else class="text-muted">{{ listKnown('agents') ? 'No agent yet' : 'Not known yet' }}</span>
                 </span>
               </span>
               <Icon :name="ChevronRight" :size="16" class="text-subtle" />
@@ -1343,7 +1344,7 @@ const accountState = computed(() => {
                   </RouterLink>
                 </div>
                 <p v-if="!access.length" class="px-5 py-4 text-sm text-muted">
-                  No agent can use this MCP yet.
+                  {{ listKnown('agents') ? 'No agent can use this MCP yet.' : 'The agents are not known yet.' }}
                 </p>
               </div>
               <p class="flex items-start gap-2 text-xs leading-relaxed text-muted">

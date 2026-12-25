@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, watch } from 'vue'
+import {
+  computed,
+  onScopeDispose,
+  ref,
+  watch,
+} from 'vue'
 import {
   checkResourceList,
   listKnown,
@@ -8,6 +13,7 @@ import {
   state,
   usableAgentStatus,
 } from '../api'
+import { useRecoveredFocus } from '../navigation-focus'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -18,6 +24,8 @@ const status = computed(() => {
     return usableAgentStatus.value
   return list
 })
+const failure = ref<HTMLElement>()
+useRecoveredFocus(failure, () => status.value.phase === 'error')
 const label = computed(() => props.kind === 'mcps' ? 'connections' : props.kind)
 
 if (!props.errorsOnly) {
@@ -42,7 +50,7 @@ function retry() {
 
 <template>
   <UiAlert v-if="status.phase === 'error'">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+    <div ref="failure" class="flex flex-wrap items-center justify-between gap-2">
       <span>{{ status.message || `Could not load ${label}.` }}</span>
       <UiButton size="small" @click="retry">
         Try again

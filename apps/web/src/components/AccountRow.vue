@@ -45,9 +45,10 @@ const windows = computed(() => {
     resetsAt: window.resetsAt,
   }))
 })
-const geminiLabel = computed(() => {
+// What the bars measure when it is not the account as a whole, and whether the reading is old.
+const reading = computed(() => {
   if (!geminiWindows.value.length)
-    return ''
+    return props.account.stale ? 'Out of date' : ''
   if (props.account.antigravityQuota?.error)
     return 'Gemini · Check failed'
   if (props.account.antigravityQuota?.stale)
@@ -74,8 +75,8 @@ const description = computed(() => {
   ])
   if (!windows.value.length)
     usage.push(`${id}-note`)
-  else if (geminiLabel.value)
-    usage.unshift(`${id}-gemini`)
+  else if (reading.value)
+    usage.unshift(`${id}-reading`)
   return [`${id}-state`, `${id}-provider`, ...usage].join(' ')
 })
 // The badge already says when the account needs signing in.
@@ -116,7 +117,7 @@ const note = computed(() => {
       </span>
     </span>
     <span v-if="windows.length" class="grid min-w-0 gap-x-6 gap-y-1.5 @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:gap-x-4" :class="windows.length > 1 ? 'grid-cols-2' : 'grid-cols-1'">
-      <span v-if="geminiLabel" :id="`${id}-gemini`" class="col-span-full text-xs text-muted">{{ geminiLabel }}</span>
+      <span v-if="reading" :id="`${id}-reading`" class="col-span-full text-xs text-muted">{{ reading }}</span>
       <span v-for="(window, index) in windows" :key="window.id" class="grid min-w-0 content-start gap-1 text-xs">
         <span :id="`${id}-left-${index}`" class="flex min-w-0 items-baseline justify-between gap-2">
           <span class="truncate text-muted">{{ window.name }}</span>
