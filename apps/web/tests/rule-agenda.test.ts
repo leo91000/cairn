@@ -1,6 +1,11 @@
 import type { HookRuleSummary } from '../../../packages/contracts/generated/typescript/HookRuleSummary'
 import { describe, expect, it } from 'vitest'
-import { agendaWeek, recurrence, ruleAgenda } from '../src/rule-agenda'
+import {
+  agendaWeek,
+  recurrence,
+  ruleAgenda,
+  scheduleSentence,
+} from '../src/rule-agenda'
 
 describe('rule agenda', () => {
   it('uses the server next run and never puts a stopped clock on the calendar', () => {
@@ -30,5 +35,22 @@ describe('rule agenda', () => {
     expect(recurrence('0 9 * * THU')).toBe('Every Thursday')
     expect(recurrence('0 9 * * 1-5')).toBe('Weekdays')
     expect(recurrence('0 9 1 * 1')).toBe('Recurring')
+  })
+
+  it('says when a schedule runs, and names its time zone when it is not the reader\'s', () => {
+    const say = (cron: string, zone = 'Europe/Paris') => scheduleSentence({ type: 'clock', cron, timezone: 'Europe/Paris' }, zone)
+    expect(say('0 9 * * *')).toBe('Every day at 9:00')
+    expect(say('30 8 * * 1-5')).toBe('Weekdays at 8:30')
+    expect(say('0 17 * * FRI')).toBe('Every Friday at 17:00')
+    expect(say('*/15 * * * *')).toBe('Every 15 minutes')
+    expect(say('* * * * *')).toBe('Every minute')
+    expect(say('5 * * * *')).toBe('Every hour at :05')
+    expect(say('5 * * * *', 'Asia/Kolkata')).toBe('Every hour at :05 (Europe/Paris)')
+    // These start again with the hour, so their gaps are not equal.
+    expect(say('*/45 * * * *')).toBe('On a schedule: */45 * * * *')
+    expect(say('*/7 * * * *')).toBe('On a schedule: */7 * * * *')
+    expect(say('0 9 1 * *')).toBe('On a schedule: 0 9 1 * *')
+    expect(say('0 9 * * *', 'UTC')).toBe('Every day at 9:00 (Europe/Paris)')
+    expect(scheduleSentence({ type: 'clock', at: new Date(2026, 11, 24, 9, 5).getTime(), timezone: 'UTC' })).toBe('Once, 24 Dec at 9:05')
   })
 })

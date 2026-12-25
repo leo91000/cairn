@@ -33,6 +33,10 @@ internal data class RuleHandlerDraft(
         }
     }
 
+    /** With some of its [settings] replaced, laid out to be read under « Avancé ». */
+    fun with(settings: JsonObject, vararg fields: Pair<String, JsonElement?>) =
+        copy(options = pretty.encodeToString(JsonObject.serializer(), settings.patch(*fields)))
+
     companion object {
         fun decode(source: String): RuleHandlerDraft? {
             if (!source.startsWith(prefix)) return null

@@ -200,6 +200,8 @@ internal fun RuleDetailPanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            RuleFlow(JsonObject(definition), catalog) { ruleAgentName(state, it) }
+            RuleLately(vm, id)
             SignalSection("Historique")
             key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
             SignalSection("Contenu")

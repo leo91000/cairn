@@ -507,6 +507,13 @@ fn main() {
     export!(Serialize, HookRuleTriggering);
     export!(Deserialize, ListHookRuleTriggeringsInput);
     export!(Serialize, ListHookRuleTriggeringsOutput);
+    export!(Deserialize, ListHookRuleRunsInput);
+    export!(
+        Serialize,
+        HookRuleRun,
+        HookRuleOccurrence,
+        ListHookRuleRunsOutput
+    );
     export!(
         Deserialize,
         HookRuleTriggeringInput,
@@ -523,6 +530,7 @@ fn main() {
         POST "/hook-rules/validate" => validateHookRule(ValidateHookRuleInput) -> ValidateHookRuleOutput;
         POST "/hook-rules/schedule/preview" => previewSchedule(SchedulePreviewInput) -> SchedulePreviewOutput;
         GET "/hook-rules/templates" => listHookRuleTemplates(ListHookRuleTemplatesInput) -> ListHookRuleTemplatesOutput, {"optionalQuery": ["instanceId"], "query": ["instanceId"]};
+        GET "/hook-rules/runs" => listHookRuleRuns(ListHookRuleRunsInput) -> ListHookRuleRunsOutput, {"optionalQuery": ["ruleId"], "query": ["from", "to", "ruleId"]};
         POST "/hook-rules/templates/install" => installHookRuleTemplate(InstallHookRuleTemplateInput) -> InstallHookRuleTemplateOutput;
         GET "/hook-rules/{ruleId}" => getHookRule(HookRuleInput) -> HookRule;
         GET "/hook-rules/{ruleId}/versions" => listHookRuleVersions(ListHookRuleVersionsInput) -> ListHookRuleVersionsOutput, {"optionalQuery": ["cursor"], "query": ["cursor"]};

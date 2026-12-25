@@ -209,6 +209,8 @@ fun RuleEditorScreen(
     ruleId: String,
     agentFilter: String = "",
     instanceFilter: String = "",
+    /** Opens a conversation with the main agent on these words; absent without access to it. */
+    ask: ((String) -> Unit)? = null,
     saved: (String) -> Unit,
     back: () -> Unit,
 ) {
@@ -311,6 +313,10 @@ fun RuleEditorScreen(
         warnings = emptyList()
         validationError = ""
         if (loading || !canEdit || draft.isBlank()) return@LaunchedEffect
+        handler?.let(::incompleteSettings)?.let {
+            validationError = it
+            return@LaunchedEffect
+        }
         val source = draft
         checking = true
         delay(450)
@@ -565,35 +571,32 @@ fun RuleEditorScreen(
                         readOnly = !canEdit,
                         singleLine = true,
                     )
-                    OutlinedTextField(
-                        handler.agent,
-                        { update(handler.copy(agent = it)) },
-                        Modifier.fillMaxWidth(),
-                        label = { Text("Identifiant de l’agent") },
-                        readOnly = !canEdit,
-                        singleLine = true,
-                    )
-                    OutlinedTextField(
-                        handler.trigger,
-                        { update(handler.copy(trigger = it)) },
-                        Modifier.fillMaxWidth(),
-                        label = { Text("Déclencheur (JSON)") },
-                        readOnly = !canEdit,
-                        maxLines = 4,
-                    )
-                    var advanced by remember { mutableStateOf(false) }
+                    val settings = catalog.takeIf { canEdit }
+                    if (settings != null) RuleSettings(handler, settings, ::update)
+                    var advanced by rememberSaveable { mutableStateOf(false) }
                     TextButton(onClick = { advanced = !advanced }) {
-                        Text("Description, limites et cibles autorisées")
+                        Text(if (advanced) "Masquer les réglages avancés" else "Réglages avancés")
                     }
-                    if (advanced)
+                    if (advanced) {
+                        OutlinedTextField(
+                            handler.trigger,
+                            { update(handler.copy(trigger = it)) },
+                            Modifier.fillMaxWidth(),
+                            label = { Text("Déclencheur (JSON)") },
+                            readOnly = !canEdit,
+                            keyboardOptions = InputKeyboards.Literal,
+                            maxLines = 4,
+                        )
                         OutlinedTextField(
                             handler.options,
                             { update(handler.copy(options = it)) },
                             Modifier.fillMaxWidth(),
                             label = { Text("Paramètres (JSON)") },
                             readOnly = !canEdit,
+                            keyboardOptions = InputKeyboards.Literal,
                             maxLines = 10,
                         )
+                    }
                     if (targetRuleId.isBlank() && original == draft && catalog != null && canEdit) {
                         TextButton(
                             onClick = {
@@ -654,6 +657,18 @@ fun RuleEditorScreen(
                     // Some keyboards still rewrite camelCase as words in prose fields.
                     keyboardOptions = InputKeyboards.Uri,
                 )
+                if (ask != null && canEdit) {
+                    val name = handler?.name ?: definition.text("name")
+                    RuleAskField(
+                        if (targetRuleId.isBlank()) "Ou décrivez la règle à l’agent principal"
+                        else "Demander un changement à l’agent principal"
+                    ) {
+                        ask(
+                            if (targetRuleId.isBlank()) "Crée une règle : $it"
+                            else "Modifie la règle « $name » : $it"
+                        )
+                    }
+                }
                 SignalRow(
                     "Aide",
                     "Les fonctions, agents et outils disponibles",

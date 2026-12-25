@@ -980,6 +980,23 @@ pub fn run_projects(run: &Value) -> Vec<Value> {
 }
 
 pub fn next_occurrences(pattern: &str, zone: &str, time: i64, count: usize) -> Result<Vec<i64>> {
+    let mut result = Vec::new();
+    if count > 0 {
+        walk_occurrences(pattern, zone, time, |at| {
+            result.push(at);
+            result.len() < count
+        })?;
+    }
+    Ok(result)
+}
+
+/// Visits the occurrences that follow `time` for as long as `visit` asks for another.
+pub(crate) fn walk_occurrences(
+    pattern: &str,
+    zone: &str,
+    time: i64,
+    mut visit: impl FnMut(i64) -> bool,
+) -> Result<()> {
     use chrono::{Offset, TimeZone};
     use std::str::FromStr;
 
@@ -1001,8 +1018,7 @@ pub fn next_occurrences(pattern: &str, zone: &str, time: i64, count: usize) -> R
         .timestamp_millis_opt(time)
         .single()
         .ok_or_else(|| Error::bad("Invalid schedule time"))?;
-    let mut result = Vec::new();
-    for _ in 0..count {
+    loop {
         let mut next = cron
             .find_next_occurrence(&current, false)
             .map_err(|_| Error::bad("No future schedule occurrence."))?;
@@ -1021,9 +1037,10 @@ pub fn next_occurrences(pattern: &str, zone: &str, time: i64, count: usize) -> R
             }
         }
         current = next;
-        result.push(current.timestamp_millis());
+        if !visit(current.timestamp_millis()) {
+            return Ok(());
+        }
     }
-    Ok(result)
 }
 
 pub(crate) fn normalize_origin(remote: &str) -> String {

@@ -1461,6 +1461,79 @@ pub(crate) async fn triggerings(
         .await
 }
 
+/// What the rules ran and still have to run in a period. Like the state of a
+/// triggering, every member sees it.
+pub(crate) async fn runs(
+    s: &Service,
+    input: ListHookRuleRunsInput,
+    actor: Actor,
+) -> Result<ListHookRuleRunsOutput> {
+    const LONGEST_PERIOD: i64 = 42 * 86_400_000;
+
+    actor.require_scope("read")?;
+    actor.recheck().await?;
+    let length = input.to.checked_sub(input.from);
+    if input.from < 0 || !length.is_some_and(|length| (1..=LONGEST_PERIOD).contains(&length)) {
+        return Err(Error::bad("Choose a period of at most 42 days."));
+    }
+    s.store
+        .read(move |db| {
+            let snapshot = db.0.unchecked_transaction()?;
+            actor.authorize(db)?;
+            let rows = match input.rule_id {
+                Some(id) => vec![required(db.hook_rule(&id.to_string())?, "Rule not found")?],
+                None => db.hook_rules()?,
+            };
+            let mut runs = Vec::new();
+            let mut upcoming = Vec::new();
+            let mut latest = Vec::new();
+            let mut runs_truncated = Vec::new();
+            let mut upcoming_truncated = Vec::new();
+
+            for row in rows {
+                let rule_id = HookRuleId(uuid(&row.id)?);
+                let history = engine::runs(db, &row, input.from, input.to)?;
+                runs.extend(history.runs);
+                latest.extend(history.latest);
+                if history.truncated {
+                    runs_truncated.push(rule_id);
+                }
+
+                let version = required(
+                    db.hook_rule_version(&row.id, row.version)?,
+                    "Rule version not found",
+                )?;
+                let definition = &version.definition;
+                let blocks = blocks(db, &row, definition)?;
+                let Some(next) = next_run(db, &row, &blocks)? else {
+                    continue;
+                };
+                let (times, more) =
+                    engine::clock::upcoming(&definition.trigger, next, input.from, input.to)?;
+                if more {
+                    upcoming_truncated.push(rule_id);
+                }
+                upcoming.extend(
+                    times
+                        .into_iter()
+                        .map(|at| HookRuleOccurrence { rule_id, at }),
+                );
+            }
+            snapshot.commit()?;
+
+            runs.sort_by_key(|run: &HookRuleRun| (run.created_at, run.id));
+            upcoming.sort_by_key(|run| (run.at, run.rule_id.0));
+            Ok(ListHookRuleRunsOutput {
+                runs,
+                upcoming,
+                latest,
+                runs_truncated,
+                upcoming_truncated,
+            })
+        })
+        .await
+}
+
 pub(crate) async fn triggering(
     s: &Service,
     input: HookRuleTriggeringInput,
