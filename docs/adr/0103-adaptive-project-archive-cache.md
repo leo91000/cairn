@@ -40,8 +40,8 @@ Eviction follows use. Superseded archives go first, then the least recently used
 projects. One ninth of the budget is reserved for archives of at most 128 MiB.
 
 Of all builds and downloads, only those of a start may evict a current archive.
-Background ones replace superseded archives and otherwise leaves the least recently used projects out. This is what prevents
-rebuild and download loops, whatever the budget.
+Background ones only replace superseded archives, and otherwise leave the least recently
+used projects out. This is what prevents rebuild and download loops, whatever the budget.
 
 A start may always use 2.25 GiB, so a full disk makes it no worse than before. The
 cache in turn yields to work that lacks space. While the manager keeps a start waiting

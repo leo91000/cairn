@@ -1038,6 +1038,10 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
         controller.check_preparation_space(&plan, false).await
     };
 
+    // The budget decides here, not the default reserve on the disk of the host.
+    let policy = controller.state.join("storage-policy.json");
+    let small_reserve = r#"{"reserveMiB":64,"reservePercent":1}"#;
+    std::fs::write(&policy, small_reserve).unwrap();
     // Without the archive, the seed and its copy still exceed this limit.
     assert_eq!(start(8).await.unwrap_err().status, 507);
     // The archive, the seed and the reserve already exceed it by 98 MiB.
@@ -1054,13 +1058,12 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
         assert_eq!(sample.lacks(0), 0);
     }
     // So does what the disk itself lacks, here to keep a reserve of 16 TiB.
-    let policy = controller.state.join("storage-policy.json");
     std::fs::write(&policy, r#"{"reserveMiB":16777216}"#).unwrap();
     controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
     let sample = controller.staging_sample(0).await.unwrap();
     assert_eq!(sample.available_bytes, 0);
     assert!(sample.lacks(disk::MIB) > 1024 * 1024 * disk::MIB);
-    std::fs::remove_file(policy).unwrap();
+    std::fs::write(&policy, small_reserve).unwrap();
     assert!(cached.exists());
     start(50).await.unwrap();
     assert!(!cached.exists());
