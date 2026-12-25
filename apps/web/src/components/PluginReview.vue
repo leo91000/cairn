@@ -94,7 +94,7 @@ async function uninstall() {
 </script>
 
 <template>
-  <Modal :title="`Review ${entry.manifest?.name ?? entry.id}`" wide @close="emit('close')">
+  <Modal :title="`Review ${entry.manifest?.name ?? entry.id}`" wide @close="!busy && emit('close')">
     <div class="grid gap-5 px-6.5 py-6 phone:p-5">
       <UiAlert v-if="error">
         {{ error }}

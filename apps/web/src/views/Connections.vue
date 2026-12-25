@@ -50,7 +50,7 @@ import {
   fixLabel,
   needsAttention,
 } from '../mcp-tools'
-import { focusAfterAsyncAction, useRecoveredFocus } from '../navigation-focus'
+import { focusAfterAsyncAction, useListFocus, useRecoveredFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
 import {
   accountNeedsOwner,
@@ -239,6 +239,11 @@ const tools = computed<Tool[]>(() => {
   ].sort((a, b) => Number(!!b.problem) - Number(!!a.problem) || Number(!!a.muted) - Number(!!b.muted))
 })
 const toolsRead = computed(() => plugins.loaded.value && listKnown('mcps'))
+const accountList = ref<HTMLElement>()
+const toolList = ref<HTMLElement>()
+const toolsHeading = ref<HTMLElement>()
+useListFocus(accountList, () => groups.value.flatMap(group => group.items.map(account => account.id)).join(), heading)
+useListFocus(toolList, () => tools.value.map(tool => tool.key).join(), toolsHeading)
 const addingMcp = ref(false)
 const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>
@@ -341,7 +346,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           <Icon :name="Plus" :size="14" />Add {{ providers[provider].label }} account
         </UiButton>
       </section>
-      <div v-if="groups.length" class="accounts divide-y divide-line overflow-hidden rounded-[20px] border border-line bg-surface">
+      <div v-if="groups.length" ref="accountList" class="accounts divide-y divide-line overflow-hidden rounded-[20px] border border-line bg-surface">
         <section
           v-for="group in groups"
           :key="group.provider"
@@ -396,7 +401,12 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
   </section>
 
   <section class="mt-9" aria-labelledby="tools-title">
-    <h2 id="tools-title" class="mb-3 text-base! font-bold!">
+    <h2
+      id="tools-title"
+      ref="toolsHeading"
+      tabindex="-1"
+      class="mb-3 text-base! font-bold! outline-none"
+    >
       Tools
     </h2>
     <UiAlert v-if="plugins.error.value" class="mb-3">
@@ -421,7 +431,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
       No tool yet. A plugin such as GitHub, or an MCP server, gives your agents new abilities.
     </p>
     <div class="@container">
-      <ul class="grid grid-cols-3 gap-3 @max-[900px]:grid-cols-2 @max-[560px]:grid-cols-1">
+      <ul ref="toolList" class="grid grid-cols-3 gap-3 @max-[900px]:grid-cols-2 @max-[560px]:grid-cols-1">
         <li v-for="tool in tools" :key="tool.key" class="grid min-w-0 grid-cols-1">
           <ToolCard
             :to="tool.to"

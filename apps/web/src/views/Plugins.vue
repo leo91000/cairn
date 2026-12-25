@@ -20,7 +20,7 @@ import {
   Upload,
   Users,
 } from '../icons'
-import { restoreUnclaimedFocus, useRecoveredFocus } from '../navigation-focus'
+import { keepFocusOn, restoreUnclaimedFocus, useRecoveredFocus } from '../navigation-focus'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -133,6 +133,7 @@ function packagePath(file: File) {
 
 /** Reads a package (JSON/TOML manifest, main.luau and its modules) and installs it inactive. */
 async function install() {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -168,6 +169,8 @@ async function install() {
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 </script>
@@ -308,7 +311,7 @@ async function install() {
       @changed="reviewed(reviewing.id)"
     />
 
-    <Modal v-if="installing" title="Install a plugin package" @close="installing = false">
+    <Modal v-if="installing" title="Install a plugin package" @close="!busy && (installing = false)">
       <form class="grid gap-5 px-6.5 py-6 phone:p-5" @submit.prevent="install">
         <UiAlert v-if="error">
           {{ error }}

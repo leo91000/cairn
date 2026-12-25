@@ -117,6 +117,22 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
     focusAndReveal(fallback)
 }
 
+/**
+ * A read can put a list in another order, or take a row out: the browser drops the focus of what moves.
+ * A control disabled by its own action is left to that action.
+ */
+export function useListFocus(list: Readonly<Ref<HTMLElement | null | undefined>>, order: () => string, fallback: Readonly<Ref<HTMLElement | null | undefined>>) {
+  // Runs before the rows move.
+  watch(order, async () => {
+    const held = document.activeElement
+    if (!held || !list.value?.contains(held))
+      return
+
+    await nextTick()
+    keepFocusOn(held, held.isConnected ? null : fallback.value)
+  })
+}
+
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
   if (document.activeElement === opener || focusIsUnclaimed(document))
     return focusAndReveal(destination) || restoreUnclaimedFocus(document, opener)

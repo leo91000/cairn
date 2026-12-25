@@ -591,6 +591,8 @@ async function copyCode() {
 }
 
 function closeEditor() {
+  if (busy.value)
+    return
   clearTimeout(typing)
   void signIn.cancel()
   asked++

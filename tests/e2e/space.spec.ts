@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { PluginConnection } from '../../apps/web/src/plugins'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -197,12 +198,73 @@ test('a finished sign-in gives the focus back to Add account', async ({ page }) 
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const add = page.getByRole('dialog', { name: 'Add an account' })
   await add.getByRole('radio', { name: /Claude Code/ }).click()
-  await add.getByRole('button', { name: 'Continue to sign-in' }).click()
+  await add.getByRole('button', { name: 'Continue to sign-in' }).press('Enter')
   const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
+  // The step that begins replaces the button: the window holds the keyboard.
+  await expect(dialog.getByRole('region', { name: 'Connect your Claude account' })).toBeFocused()
   await dialog.getByLabel('Claude authorization code').fill('fixture-code')
   await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Add account', exact: true })).toBeFocused()
+})
+
+test('a sign-in tried again, then being verified, keeps the keyboard in its window', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let step: 'failed' | 'code' | 'verifying' = 'failed'
+  const signingIn = () => ({
+    accountId: 'fixture',
+    provider: 'claude',
+    state: step === 'failed' ? 'failed' : 'pending',
+    phase: step === 'verifying' ? 'verifying' : 'waiting',
+    url: 'https://claude.example.test/authorize',
+    code: null,
+    acceptsCode: step === 'code',
+    error: step === 'failed' ? 'The code has expired.' : '',
+  })
+  await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (route.request().method() === 'POST')
+      step = path.endsWith('/code') ? 'verifying' : 'code'
+    const response = await route.fetch({ url: route.request().url().replace(/\/api\/accounts.*$/, '/api/accounts'), method: 'GET', postData: undefined })
+    return route.fulfill({ response, json: { ...await response.json(), signIn: signingIn() } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('dialog', { name: 'Let’s try that again' }).getByRole('button', { name: 'Try again', exact: true }).press('Enter')
+  const content = page.getByRole('dialog').getByRole('region', { name: 'Connect your Claude account' })
+  await expect(content).toBeFocused()
+  await page.getByLabel('Claude authorization code').fill('fixture-code')
+  await page.getByLabel('Claude authorization code').press('Enter')
+  await expect(page.getByText('Verifying your account…', { exact: true })).toBeVisible()
+  await expect(content).toBeFocused()
+})
+
+test('an account that changes place while the page is read again keeps the keyboard', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const model = await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  let expired = false
+  await page.route(/\/api\/accounts$/, async (route) => {
+    const response = await route.fetch()
+    const overview = await response.json()
+    const [seeded] = overview.accounts
+    expect(seeded.id).toBe(model.id)
+    const accounts = ['First', 'Second', 'Third'].map((name, index) => ({
+      ...seeded,
+      id: `claude-${index}`,
+      name,
+      provider: 'claude',
+      status: expired && index === 2 ? 'reconnect' : seeded.status,
+    }))
+    return route.fulfill({ response, json: { ...overview, accounts } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const rows = page.getByRole('region', { name: 'Claude Code accounts' }).getByRole('button', { name: /^(?:First|Second|Third)\b/ })
+  await expect(rows.last()).toHaveAccessibleName(/^Third/)
+  await rows.last().focus()
+  expired = true
+  await expect(rows.first()).toHaveAccessibleName(/^Third/, { timeout: 15000 })
+  await expect(rows.first()).toBeFocused()
 })
 
 test('a sign-in that could not be cancelled keeps its window and says why', async ({ page }) => {
@@ -696,20 +758,23 @@ test('files of a plugin that changed ask for a review, not for a repair', async 
       status: 'needs_approval',
       manifest: { ...catalog.packages[0].manifest, id: 'notes', name: 'Team notes' },
     }
-    const connection = {
+    const connection: PluginConnection = {
       id: randomUUID(),
       pluginId: 'notes',
       name: 'Notes',
       enabled: true,
+      revision: '1',
       settings: {},
+      secretKeys: [],
       agentIds: [],
-      userIds: [],
-      people: [],
-      accessMode: 'allowlist',
       agentId: '',
       projectId: null,
+      accessMode: 'allowlist',
+      userIds: [],
+      people: [],
       maxMessagesPerHour: 0,
-      status: { state: 'needs_review' },
+      maxPerPersonPerHour: 0,
+      status: { state: 'needs_review', message: null },
       usage: { hour: 0 },
       requests: [],
       activity: [],
@@ -761,9 +826,27 @@ test('an installed package says so even when the list cannot be read right after
   await expect(failure).toHaveCount(0)
 })
 
+test('a package the installation refuses leaves the keyboard on Install', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/api\/plugins\/packages$/, route => route.fulfill({ status: 400, json: { error: 'This package asks for an unknown capability.' } }))
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Install package', exact: true }).click()
+  const install = page.getByRole('dialog', { name: 'Install a plugin package' })
+  await install.locator('input[type=file]').first().setInputFiles([
+    { name: 'manifest.json', mimeType: 'application/json', buffer: Buffer.from('{}') },
+    { name: 'main.luau', mimeType: 'text/plain', buffer: Buffer.from('return {}') },
+  ])
+  const submit = install.getByRole('button', { name: 'Install', exact: true })
+  await submit.press('Enter')
+  await expect(install.getByText('This package asks for an unknown capability.', { exact: true })).toBeVisible()
+  await expect(submit).toBeEnabled()
+  await expect(submit).toBeFocused()
+})
+
 test('an approved package keeps the keyboard on its card, and an uninstalled one leaves it on the list', async ({ page }) => {
   await useRelayForHttpMocks(page)
-  let status: 'needs_approval' | 'ready' | 'gone' = 'needs_approval'
+  let status: 'needs_approval' | 'active' | 'gone' = 'needs_approval'
   await page.route(/\/api\/plugins$/, async (route) => {
     const response = await route.fetch()
     const catalog = await response.json()
@@ -772,7 +855,7 @@ test('an approved package keeps the keyboard on its card, and an uninstalled one
       ...model.versions[0],
       version: '1.0.0',
       digest: 'a'.repeat(64),
-      approved: status === 'ready',
+      approved: status === 'active',
     }
     const manifest = {
       ...model.manifest,
@@ -785,15 +868,16 @@ test('an approved package keeps the keyboard on its card, and an uninstalled one
       id: 'notes',
       builtin: false,
       status,
-      active: status === 'ready' ? '1.0.0' : null,
+      active: status === 'active' ? '1.0.0' : null,
       manifest,
       versions: [{ ...version, manifest }],
     }
     return route.fulfill({ response, json: { ...catalog, packages: status === 'gone' ? catalog.packages : [...catalog.packages, notes] } })
   })
   await page.route(/\/api\/plugins\/packages\/notes(?:\/|$)/, (route) => {
-    status = route.request().method() === 'DELETE' ? 'gone' : 'ready'
-    return route.fulfill({ json: {} })
+    const removed = route.request().method() === 'DELETE'
+    status = removed ? 'gone' : 'active'
+    return route.fulfill({ json: removed ? { deleted: true } : { version: '1.0.0', approved: true } })
   })
   await page.goto(workspacePath('/plugins'))
   await signIn(page)
@@ -823,6 +907,35 @@ async function mockNotes(page: Page) {
     refusal: '',
     down: false,
   }
+  const connection = (): PluginConnection => ({
+    id: '6f3b8f0e-6f0f-4a35-9f3c-0b8d6c1f7a10',
+    pluginId: 'notes',
+    name: 'Notes',
+    enabled: notes.enabled,
+    revision: '1',
+    settings: {},
+    secretKeys: [],
+    agentIds: [],
+    agentId: '',
+    projectId: null,
+    accessMode: 'requests',
+    userIds: notes.asking ? [] : ['42'],
+    people: notes.asking ? [] : [{ id: '42', name: 'Alex' }],
+    maxMessagesPerHour: 20,
+    maxPerPersonPerHour: 5,
+    status: { state: notes.enabled ? 'connected' : 'disconnected', message: null },
+    usage: { hour: 0 },
+    requests: notes.asking
+      ? [{
+          id: 'request',
+          userId: '42',
+          name: 'Alex',
+          mentions: 1,
+          updatedAt: Date.now(),
+        }]
+      : [],
+    activity: [],
+  })
   await page.route(/\/api\/plugins$/, async (route) => {
     if (notes.down)
       return route.fulfill({ status: 503, json: { error: 'The plugins are out of reach.' } })
@@ -842,37 +955,12 @@ async function mockNotes(page: Page) {
       manifest,
       versions: model.versions.map((version: object) => ({ ...version, manifest })),
     }
-    const connection = {
-      id: '6f3b8f0e-6f0f-4a35-9f3c-0b8d6c1f7a10',
-      pluginId: 'notes',
-      name: 'Notes',
-      enabled: notes.enabled,
-      settings: {},
-      agentIds: [],
-      userIds: [],
-      people: [],
-      accessMode: 'requests',
-      agentId: '',
-      projectId: null,
-      maxMessagesPerHour: 20,
-      status: { state: notes.enabled ? 'connected' : 'disabled' },
-      usage: { hour: 0 },
-      requests: notes.asking
-        ? [{
-            id: randomUUID(),
-            userId: '42',
-            name: 'Alex',
-            createdAt: new Date().toISOString(),
-          }]
-        : [],
-      activity: [],
-    }
     return route.fulfill({
       response,
       json: {
         ...catalog,
         packages: notes.status === 'gone' ? catalog.packages : [...catalog.packages, entry],
-        connections: notes.connected ? [connection] : [],
+        connections: notes.connected ? [connection()] : [],
       },
     })
   })
@@ -882,12 +970,12 @@ async function mockNotes(page: Page) {
       return route.fulfill({ status: 409, json: { error: notes.refusal } })
     if (command.kind === 'people') {
       notes.asking = false
-      return route.fulfill({ json: { kind: 'people', instance: {} } })
+      return route.fulfill({ json: { kind: 'people', instance: connection() } })
     }
 
     if (command.kind === 'enabled') {
       notes.enabled = command.data.enabled
-      return route.fulfill({ json: { kind: 'enabled', instance: {} } })
+      return route.fulfill({ json: { kind: 'enabled', instance: connection() } })
     }
 
     if (command.kind === 'view')
@@ -895,13 +983,13 @@ async function mockNotes(page: Page) {
 
     expect(command.kind).toBe('delete')
     notes.connected = false
-    return route.fulfill({ json: { kind: 'deleted' } })
+    return route.fulfill({ json: { kind: 'deleted', deleted: true } })
   })
   await page.route(/\/api\/plugins\/packages\/notes(?:\/|$)/, (route) => {
     if (notes.refusal)
       return route.fulfill({ status: 409, json: { error: notes.refusal } })
     notes.status = 'gone'
-    return route.fulfill({ json: {} })
+    return route.fulfill({ json: { deleted: true } })
   })
   return notes
 }
@@ -954,7 +1042,17 @@ test('a refused uninstall keeps its question, and a done one leaves the keyboard
   const review = page.getByRole('dialog', { name: /Team notes/ })
   await review.getByRole('button', { name: 'Uninstall', exact: true }).press('Enter')
   const confirm = review.getByRole('button', { name: 'Confirm uninstall', exact: true })
+  const answer = Promise.withResolvers<void>()
+  await page.route(/\/api\/plugins\/packages\/notes$/, async (route) => {
+    await answer.promise
+    return route.fallback()
+  }, { times: 1 })
   await confirm.press('Enter')
+  await expect(confirm).toBeDisabled()
+  // The answer has nowhere else to be said: the window waits for it.
+  await page.keyboard.press('Escape')
+  await expect(review).toBeVisible()
+  answer.resolve()
   await expect(review.getByText(notes.refusal, { exact: true })).toBeVisible()
   await expect(confirm).toBeFocused()
 

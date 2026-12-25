@@ -19,6 +19,7 @@ import {
   Copy,
   LoaderCircle,
 } from '../icons'
+import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -191,6 +192,20 @@ async function submit() {
   submitted.value = !!succeeded
 }
 
+// Each step takes the controls of the previous one along: the window, which bears its title, holds the keyboard.
+const content = ref<HTMLElement>()
+const step = computed(() => {
+  if (!flow.value)
+    return 'choose'
+  if (flow.value.state === 'failed')
+    return 'failed'
+  return submitted.value || flow.value.phase === 'verifying' ? 'verify' : 'follow'
+})
+watch(step, () => {
+  if (focusIsUnclaimed(document) || document.activeElement?.matches(':disabled'))
+    focusAndReveal(content.value)
+}, { flush: 'post' })
+
 async function close() {
   // Leaving before the account is verified cancels the sign-in; an account that never
   // connected is removed.
@@ -207,7 +222,12 @@ async function close() {
 
 <template>
   <Modal :title="title" sheet @close="close">
-    <section class="grid gap-5 p-6 phone:px-5" :aria-label="title">
+    <section
+      ref="content"
+      tabindex="-1"
+      class="grid gap-5 p-6 outline-none phone:px-5"
+      :aria-label="title"
+    >
       <UiAlert v-if="accounts.error.value">
         {{ accounts.error.value }}
       </UiAlert>
