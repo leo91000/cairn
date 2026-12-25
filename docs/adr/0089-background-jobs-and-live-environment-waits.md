@@ -107,7 +107,8 @@ for 43 minutes, with no job, wait or person needing it.
 ### Decision
 
 Running containers alone no longer keep an environment. After a turn with no
-running managed job (`start_job`) and no pending wait, the environment follows
+running managed job (`start_job`), and no running containers while a wait is
+pending, the environment follows
 the ordinary end of a turn: the idle window of
 [ADR-0105](0105-idle-native-environments.md) when it applies, then closure,
 which stops its containers and processes. Jobs keep their meaning. Running
@@ -146,11 +147,12 @@ continuation, Stop, cancellation and restart are unchanged: a restarted manager
 fences the old environment as before, and a new environment starts without a
 keep.
 
-When the keep ends and no job or wait holds the environment, it closes as in
+When the keep ends and no job (or containers with a pending wait) holds the
+environment, it closes as in
 the first rule. A keep that ran out is recorded once in the timeline. A person
 who ends it (`end_chat_environment_keep`, the **End keep** action on web and
 Android) closes the environment at once, without the idle window, unless a job
-or pending wait still holds it. Ended while a turn runs, it closes the
+or running containers with a pending wait still hold it. Ended while a turn runs, it closes the
 environment when that turn ends, also without the idle window: the owner reads
 the end from the stored keep. A later turn in that environment ends with the
 usual idle window. The agent may keep the environment again afterwards; the

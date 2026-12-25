@@ -1,6 +1,6 @@
 //! An agent can ask Cairn to keep its live environment after its turns
-//! (ADR-0089). Running containers alone no longer hold an environment once no
-//! managed job or pending wait does; a keep holds it, containers or not, until
+//! (ADR-0089). Running containers alone no longer hold an environment: only a
+//! managed job, or running containers while a wait is pending, still do; a keep holds it, containers or not, until
 //! the keep ends. A keep belongs to one environment and never outlives it, and
 //! it never moves that environment's fixed deadline.
 use super::checkpoint::RunCheckpoint;
@@ -179,7 +179,7 @@ pub(crate) fn end_in(db: &Db<'_>, chat: &str, at: i64) -> Result<bool> {
 }
 
 /// A person ends the keep. The conversation stays as it is; its environment then
-/// closes unless a managed job or a pending wait still holds it.
+/// closes unless a managed job, or running containers with a pending wait, hold it.
 pub(crate) async fn end_live(s: &Service, chat: &str, authorize: Authorization) -> Result<Value> {
     authorize.recheck().await?;
     let id = chat.to_owned();
@@ -417,7 +417,7 @@ pub(crate) fn tool() -> Value {
         "description": format!("Keep this conversation's live environment for durationSeconds (0 to {MAX_SECONDS}; 0 ends the keep), \
             with a short reason shown to the person, such as \"Postgres and the dev server for the next step\". \
             Without a keep, Cairn stops running containers and processes shortly after the turn ends (about two minutes, or at once \
-            when the environment cannot wait for the next message), unless a managed job (start_job) or a pending wait_for still holds it. \
+            when the environment cannot wait for the next message), unless a managed job (start_job) runs, or containers run while a wait_for is pending. \
             While kept, the environment, its containers and processes stay up even with nothing running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \

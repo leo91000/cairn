@@ -372,7 +372,7 @@ message. Compare `reused` with the other outcomes before changing the window.
 | `pressure` | A refused start or an operation asked for the place. |
 | `yielded` | The conversation or node stopped allowing the hold. |
 | `incompatible` | The message needs another environment. |
-| `working` | A job, an agent's keep, or containers with a pending wait held it after the turn. |
+| `working` | A job, or containers with a pending wait, held it after the turn. |
 | `unavailable` | The environment, account or preparation failed. |
 | `closed` | The owner stopped, or the environment reached its deadline. |
 

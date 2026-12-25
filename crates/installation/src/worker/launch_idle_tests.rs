@@ -2281,8 +2281,39 @@ async fn running_containers_still_hold_the_environment_for_a_pending_wait() {
 }
 
 #[tokio::test]
+async fn running_containers_do_not_stop_a_resting_environment_from_taking_the_message() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.idle().await;
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn an_expired_keep_rests_like_any_turn_before_closing() {
+    let fixture = fixture(Provider::Codex, Duration::from_millis(500)).await;
+    fixture.keep(Duration::from_secs(1)).await;
+    let started = std::time::Instant::now();
+    let resumed = fixture
+        .hold(async {
+            assert!(!fixture.marked().await, "a kept environment is not idle");
+            fixture.idle().await;
+            assert!(started.elapsed() >= Duration::from_millis(900));
+            assert_eq!(fixture.keep_ends().await, ["expired"]);
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
 async fn a_kept_environment_holds_until_its_keep_expires() {
-    // The keep holds even when nothing runs, and without an idle period after it.
+    // The keep holds even when nothing runs; this environment cannot rest after it.
     let fixture = fixture(Provider::Codex, Duration::ZERO).await;
     fixture.keep(Duration::from_secs(2)).await;
     let started = std::time::Instant::now();

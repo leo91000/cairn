@@ -36,7 +36,7 @@ const keepEndTitles = {
 function environmentKeep(notice: TimelineNotice): Pick<ActivityArtifact, 'title' | 'subtitle'> {
   const keep = notice.environmentKeep
   if (keep?.ended)
-    return { title: keepEndTitles[keep.ended], subtitle: 'Running containers and processes stop unless a job or wait still needs them' }
+    return { title: keepEndTitles[keep.ended], subtitle: 'Running containers and processes stop unless a job runs or a pending wait needs them' }
   return {
     title: keep?.until ? `Environment kept until ${upcomingTime(keep.until)}` : 'Environment kept',
     subtitle: keep?.reason ?? '',

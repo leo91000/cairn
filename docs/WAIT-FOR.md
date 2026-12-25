@@ -61,7 +61,7 @@ ends. Verify any files produced before restarting the work.
 ## Keeping services for the next message
 
 Running containers do not keep the environment after a turn on their own. Without
-a running job or a pending wait, Cairn closes the environment shortly after the
+a running job, or running containers while a wait is pending, Cairn closes the environment shortly after the
 turn ends (after the idle window of
 [ADR-0105](adr/0105-idle-native-environments.md) when it applies, otherwise at
 once). Closing stops running containers and processes; workspace files, the
@@ -80,7 +80,7 @@ When the next message needs a database or development server still running, call
 The keep lasts at most until the environment's fixed deadline (13 hours from its
 start) and never extends it. A later call replaces it; `durationSeconds: 0` ends
 it. The person sees it in the conversation and can end it, which closes the
-environment unless a job or wait still holds it
+environment unless a job, or running containers with a pending wait, still hold it
 ([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
 
 ## Waiting for a duration or date

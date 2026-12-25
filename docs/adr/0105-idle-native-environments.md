@@ -111,7 +111,7 @@ it saves less than 100 ms and would retain account credentials between turns.
 ## Addendum (2026-12-25): the end of a keep
 
 When a person ends an agent's environment keep, the environment closes without
-this window as soon as no job or wait holds it, including after a turn that was
+this window as soon as no job (or containers with a pending wait) holds it, including after a turn that was
 still running when the keep ended: the person asked for its running work to stop.
 A keep that runs out leaves the environment to this decision like any finished
 turn.

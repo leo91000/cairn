@@ -49,7 +49,7 @@ private fun environmentKeepTitles(notice: TimelineNotice): Pair<String, String> 
     val ended = keep?.ended?.let { KEEP_END_TITLES[it] ?: "Maintien de l’environnement terminé" }
     if (ended != null)
         return ended to
-            "Les conteneurs et processus en cours s’arrêtent, sauf si un job ou une attente en a besoin"
+            "Les conteneurs et processus en cours s’arrêtent, sauf si un job tourne ou si une attente en cours en a besoin"
     val until = keep?.until?.let(::upcomingStamp)
     return (if (until == null) "Environnement maintenu"
     else "Environnement maintenu jusqu’à $until") to keep?.reason.orEmpty()
