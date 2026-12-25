@@ -40,8 +40,13 @@ impl View {
         }
     }
 
-    pub(super) fn docker_data(&self) -> PathBuf {
-        self.data.join("docker")
+    /// Each privilege mode keeps its own Docker store.
+    pub(super) fn docker_data(&self, administrator: bool) -> PathBuf {
+        self.data.join(if administrator {
+            "docker-administrator"
+        } else {
+            "docker"
+        })
     }
 }
 
