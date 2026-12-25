@@ -31,9 +31,6 @@ enum class AgentSection(val title: String) {
     People("Qui peut l’utiliser"),
 }
 
-/** Sections the server fixes for the main agent: always everything, including future ones. */
-val MAIN_LOCKED_SECTIONS = setOf(AgentSection.Projects, AgentSection.Skills, AgentSection.Mcp)
-
 /**
  * The page's single draft. [timeout] keeps the field text so it can be validated. External accounts
  * such as GitHub are plugin instances granted in [Agent.plugins], like any other plugin.

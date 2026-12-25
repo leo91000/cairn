@@ -12,8 +12,6 @@ import kotlinx.serialization.json.jsonObject
  * transfer helpers shared by the workbench, the import sheet and the archive export.
  */
 
-const val MIB = 1024L * 1024
-
 typealias SkillSource = build.cairn.contracts.SkillSource
 
 typealias SkillFile = build.cairn.contracts.SkillFile
@@ -169,8 +167,6 @@ fun stagedWrites(
     }
     return staged
 }
-
-fun skillRoute(scope: String, name: String) = "/skills/${segment(scope)}/${segment(name)}"
 
 suspend fun CairnApi.skillBundle(scope: String, name: String): SkillBundle =
     readSkillBundle(SkillInput(scope = scope, name = name))

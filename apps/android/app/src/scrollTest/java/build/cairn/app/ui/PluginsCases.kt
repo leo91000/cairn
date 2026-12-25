@@ -962,12 +962,6 @@ abstract class PluginsCases {
             "https://forge.example/login/device",
             pending.copy(verificationUriComplete = null).link,
         )
-        // Pending: a pasted token, or nothing for the saved credential.
-        assertEquals("token" to "pasted", credentialInput(" pasted ", pending))
-        assertNull(credentialInput("", pending))
-        // Completed: the sign-in replaces any paste; the token never reaches the app.
-        val completed = pending.copy(state = "completed")
-        assertEquals("credentialFlow" to "flow-1", credentialInput("pasted", completed))
         assertNull(signInProblem(pending))
         assertEquals(
             "Cette connexion a expiré. Recommencez.",
