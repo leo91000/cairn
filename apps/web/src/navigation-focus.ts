@@ -239,6 +239,13 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
 }
 
 const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '])
+const editable = 'input, textarea, select'
+// Space activates these instead of scrolling.
+const spaceActivated = 'button, summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"]'
+
+function isEditable(target: Partial<HTMLElement> | null) {
+  return !!(target?.isContentEditable || target?.matches?.(editable))
+}
 
 function scrollsPage(event: Event) {
   if (event.type !== 'keydown')
@@ -246,8 +253,9 @@ function scrollsPage(event: Event) {
 
   const { key } = event as KeyboardEvent
   const target = event.target as Partial<HTMLElement> | null
-  const editing = target?.isContentEditable || target?.matches?.('input, textarea, select')
-  return scrollKeys.has(key) && !editing
+  if (!scrollKeys.has(key) || isEditable(target))
+    return false
+  return key !== ' ' || !target?.matches?.(spaceActivated)
 }
 
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
@@ -278,7 +286,12 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     // A person who scrolls, or presses elsewhere, leaves the focused control where they put it
     // until focus moves again.
     let scrolledAway = false
-    const noticeFocus = () => {
+    let focusedElement = document.activeElement
+    // Returning to the window refocuses the same element: that keeps the person's scroll.
+    const noticeFocus = (event: Event) => {
+      if (event.target === focusedElement)
+        return
+      focusedElement = event.target as Element
       scrolledAway = false
     }
 
@@ -291,9 +304,10 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     // the editor, can push the focused control out of view without resizing the list or the
     // window. Input events rather than scroll positions tell a person's scroll apart: the
     // scroll offset clamped by that same layout change arrives before the resize callback.
+    // Fields keep their caret in view themselves.
     const onContentResize = () => {
       const active = document.activeElement
-      if (!scrolledAway && active && editor.contains(active))
+      if (!scrolledAway && active && editor.contains(active) && !isEditable(active as HTMLElement))
         revealClippedFocus(active)
     }
 

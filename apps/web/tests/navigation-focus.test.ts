@@ -721,29 +721,46 @@ it('reveals the focused editor control when content grows around it until the pe
     expect(content.targets).toEqual([editor, page])
     const grow = () => content.callback([], {} as ResizeObserver)
 
-    const focusin = () => {
-      const event = new Event('focusin')
-      Object.defineProperty(event, 'target', { value: control.element })
+    const dispatch = (type: string, target: unknown, init: object = {}) => {
+      const event = Object.assign(new Event(type), init)
+      Object.defineProperty(event, 'target', { value: target })
       document.dispatchEvent(event)
     }
 
+    const button = { matches: (selector: string) => selector.startsWith('button'), closest: () => null }
+
     document.activeElement = control.element
-    focusin()
+    dispatch('focusin', control.element)
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledOnce()
 
-    document.dispatchEvent(new Event('wheel'))
+    dispatch('wheel', document)
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledOnce()
 
-    focusin()
-    document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Tab' }))
+    // Coming back to the window refocuses the same control.
+    dispatch('focusin', control.element)
+    grow()
+    expect(control.scrollIntoView).toHaveBeenCalledOnce()
+
+    dispatch('focusin', button)
+    dispatch('focusin', control.element)
+    dispatch('keydown', control.element, { key: 'Tab' })
+    dispatch('keydown', button, { key: ' ' })
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
 
-    document.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Home' }))
+    dispatch('keydown', control.element, { key: 'Home' })
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
+
+    const field = focusTarget()
+    Object.assign(field.element, { matches: (selector: string) => selector === 'input, textarea, select' })
+    editor.contains = () => true
+    document.activeElement = field.element
+    dispatch('focusin', field.element)
+    grow()
+    expect(field.scrollIntoView).not.toHaveBeenCalled()
   }
   finally {
     scope.stop()

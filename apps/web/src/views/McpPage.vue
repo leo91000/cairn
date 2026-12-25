@@ -175,7 +175,9 @@ const {
   sectionPanel,
   compactReturn,
 } = useEditorSectionReturn(section)
-const saveBar = useStickySaveBar()
+const pageContent = ref<HTMLElement>()
+// Content growing above the focused control, while changes are unsaved, can push it under the bar.
+const saveBar = useStickySaveBar(() => pageContent.value)
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
   { group: 'Connection', items: draft.value.transport === 'http' ? ['server', 'sign-in'] : ['server'] },
   { group: 'Access', items: ['tools', 'agents'] },
@@ -716,7 +718,7 @@ const accountState = computed(() => {
 </script>
 
 <template>
-  <div class="@container mx-auto flex w-full max-w-310 min-w-0 flex-col">
+  <div ref="pageContent" class="@container mx-auto flex w-full max-w-310 min-w-0 flex-col">
     <header class="mb-6 flex min-w-0 items-center gap-4 @max-[660px]:mb-4 @max-[660px]:flex-wrap @max-[660px]:gap-3">
       <RouterLink
         to="/mcps"
