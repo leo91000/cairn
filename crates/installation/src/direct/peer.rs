@@ -10,7 +10,7 @@ use axum::Router;
 use cairn_protocol::direct::{DirectAuthorization, DirectSignal};
 use public_alias::{AliasRuntime, PublicAliases};
 use rtc::{
-    ice::{mdns::MulticastDnsMode, network_type::NetworkType},
+    ice::mdns::MulticastDnsMode,
     peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder},
 };
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
@@ -271,32 +271,6 @@ struct Negotiation {
     dependencies: Option<PeerDependencies>,
 }
 
-pub(crate) fn udp_bindings(
-    addresses: impl IntoIterator<Item = IpAddr>,
-) -> Vec<(&'static str, NetworkType)> {
-    let (mut ipv4, mut ipv6) = (false, false);
-    for address in addresses {
-        if !cairn_protocol::direct::usable_candidate_address(address) {
-            continue;
-        }
-        if address.is_ipv4() {
-            ipv4 = true;
-        } else {
-            ipv6 = true;
-        }
-    }
-    // A wildcard IPv6 socket can bind without any usable IPv6 interface.
-    // The WebRTC driver then attempts STUN and remote checks on that socket,
-    // even on an IPv4-only container. Keep sockets and ICE families in sync.
-    [
-        (ipv4, "0.0.0.0:0", NetworkType::Udp4),
-        (ipv6, "[::]:0", NetworkType::Udp6),
-    ]
-    .into_iter()
-    .filter_map(|(available, bind, family)| available.then_some((bind, family)))
-    .collect()
-}
-
 async fn serve_peer(
     router: Router,
     direct: DirectConnections,
@@ -346,14 +320,8 @@ async fn serve_peer(
     } else {
         builder
     };
-    let interfaces = rtc::shared::ifaces::ifaces().map_err(Error::internal)?;
-    let (udp_addrs, network_types): (Vec<_>, Vec<_>) = udp_bindings(
-        interfaces
-            .into_iter()
-            .filter_map(|interface| interface.addr.map(|address| address.ip())),
-    )
-    .into_iter()
-    .unzip();
+    let (udp_addrs, network_types) =
+        cairn_node_transport::udp_bindings().map_err(Error::internal)?;
     if udp_addrs.is_empty() {
         return Err(Error::unavailable(
             "No usable network interface for a direct connection.",
@@ -654,47 +622,5 @@ impl Drop for ClosePeer {
             }
             let _ = peer.close().await;
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_udp_uses_only_families_with_usable_local_interfaces() {
-        let bindings = |addresses: &[&str]| {
-            udp_bindings(
-                addresses
-                    .iter()
-                    .map(|address| address.parse::<IpAddr>().unwrap()),
-            )
-        };
-        assert_eq!(
-            bindings(&["127.0.0.1", "::1", "172.18.0.2"]),
-            vec![("0.0.0.0:0", NetworkType::Udp4)]
-        );
-        assert_eq!(
-            bindings(&["::", "fe80::1", "fd00::2"]),
-            vec![("[::]:0", NetworkType::Udp6)]
-        );
-        assert_eq!(
-            bindings(&["192.168.1.2", "2001:db8::2", "192.168.1.2"]),
-            vec![
-                ("0.0.0.0:0", NetworkType::Udp4),
-                ("[::]:0", NetworkType::Udp6)
-            ]
-        );
-        assert!(
-            bindings(&[
-                "127.0.0.1",
-                "::1",
-                "169.254.1.1",
-                "fe80::1",
-                "0.0.0.0",
-                "ff02::1"
-            ])
-            .is_empty()
-        );
     }
 }
