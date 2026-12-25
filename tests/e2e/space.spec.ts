@@ -782,6 +782,38 @@ test('a refused switch goes back, and one parallel run leaves the keyboard on th
   expect((await workspace.api('/api/accounts')).accounts.find((item: { id: string }) => item.id === account.id)).toMatchObject({ enabled: true, maxConcurrentRuns: 1 })
 })
 
+test('a project whose removal ends after leaving the page is gone when coming back', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const answer = Promise.withResolvers<void>()
+  await page.route(/\/api\/projects\/[^/]+$/, async (route) => {
+    if (route.request().method() !== 'DELETE')
+      return route.continue()
+    await answer.promise
+    return route.fulfill({ status: 200, json: { deleted: true } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await sectionLink(page, 'Projects').click()
+  await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
+  await page.getByRole('menuitem', { name: /^(?:Remove|Delete)/ }).click()
+  const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/connections$/)
+  // The list read after the removal does not have it any more.
+  await page.route(/\/api\/projects$/, async (route) => {
+    const response = await route.fetch()
+    const output = await response.json() as { projects: { name: string }[] }
+    return route.fulfill({ response, json: { ...output, projects: output.projects.filter(project => project.name !== 'Design system') } })
+  })
+  answer.resolve()
+  await expect(page.locator('.toast')).toContainText('Removed')
+  await sectionLink(page, 'Projects').click()
+  await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toHaveCount(0)
+})
+
 test('a refused project keeps its form and the keyboard on Save', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'PUT'

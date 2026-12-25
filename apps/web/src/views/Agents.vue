@@ -110,14 +110,13 @@ onMounted(async () => {
 
 const primaryLink = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 
-async function removed() {
-  const id = deleting.value?.id
+async function remove(agentId: string) {
+  await deleteAgent(api, { agentId })
   analytics.track('agent_deleted')
-  state.agents = state.agents.filter(agent => agent.id !== id)
-  deleting.value = null
+  state.agents = state.agents.filter(agent => agent.id !== agentId)
   notify('Removed')
   // A list that cannot be read now has its own message.
-  await refresh().catch(() => {})
+  void refresh().catch(() => {})
 }
 </script>
 
@@ -219,10 +218,9 @@ async function removed() {
   <RemovalDialog
     v-if="deleting"
     :name="deleting.name"
-    :remove="() => deleteAgent(api, { agentId: deleting!.id })"
+    :remove="() => remove(deleting!.id)"
     :return-focus="heading"
     @close="deleting = null"
-    @removed="removed"
   />
 </template>
 
