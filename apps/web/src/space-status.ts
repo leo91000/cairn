@@ -56,6 +56,11 @@ const owned = reactive<Record<SpaceRead, number>>({ accounts: 0, plugins: 0, nod
 const readKinds: SpaceRead[] = ['accounts', 'plugins', 'nodes']
 let scope = 0
 const refreshEvery = 60_000
+// Listing the machines is what refreshes the built-in runner's contact: read as often as the machines page, or
+// one missed answer reads as a runner lost for a minute.
+const machinesEvery = 10_000
+// Past this silence, nobody watched the machines: two readings no longer prove what happened between them.
+const machinesGap = 3 * machinesEvery
 
 /** Lends the reads of a page to the list beside it, for as long as the page is open. */
 export function shareSpaceRead<K extends SpaceRead>(kind: K) {
@@ -209,6 +214,8 @@ export function machinesNote(nodes: ExecutionNode[], runner: RunnerObservation |
 export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   const runner = shallowRef<RunnerObservation | null>(null)
   const unready = shallowRef<UnreadyObservations>({})
+  let machinesReadAt = 0
+  let allReadAt = 0
   let disposed = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -224,8 +231,12 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
   watch(() => reads.nodes, (nodes) => {
     if (!nodes)
       return
-    runner.value = observeRunner(nodes, runner.value)
-    unready.value = observeUnready(nodes, unready.value, Date.now(), fleetClock(nodes, runner.value), runner.value)
+
+    const now = Date.now()
+    const watched = now - machinesReadAt <= machinesGap
+    machinesReadAt = now
+    runner.value = observeRunner(nodes, watched ? runner.value : null, now)
+    unready.value = observeUnready(nodes, watched ? unready.value : {}, now, fleetClock(nodes, runner.value), runner.value)
   })
 
   async function read<K extends SpaceRead>(kind: K, load: () => Promise<SpaceReads[K]>) {
@@ -244,25 +255,30 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     }
   }
 
-  async function poll() {
+  async function poll(all = true) {
     clearTimeout(timer)
     // The page that opens with the list says first what it reads itself.
     await nextTick()
     if (disposed || !active.value)
       return
     if (state.installationRole === 'owner' && !document.hidden) {
-      // A server can break or be fixed elsewhere: from the Android app, by an agent or in another tab.
-      checkResourceList('mcps')
-      await Promise.all([
-        read('accounts', () => listCodingAgentAccounts(api, {})),
-        read('plugins', () => listPluginPackages(api, {})),
-        read('nodes', () => api<ExecutionNode[]>('/nodes')),
-      ])
+      const due = [read('nodes', () => api<ExecutionNode[]>('/nodes'))]
+      if (all) {
+        allReadAt = Date.now()
+        // A server can break or be fixed elsewhere: from the Android app, by an agent or in another tab.
+        checkResourceList('mcps')
+        due.push(
+          read('accounts', () => listCodingAgentAccounts(api, {})),
+          read('plugins', () => listPluginPackages(api, {})),
+        )
+      }
+
+      await Promise.all(due)
     }
 
     clearTimeout(timer)
     if (!disposed && active.value)
-      timer = setTimeout(poll, refreshEvery)
+      timer = setTimeout(() => void poll(Date.now() - allReadAt >= refreshEvery), machinesEvery)
   }
 
   function visible() {

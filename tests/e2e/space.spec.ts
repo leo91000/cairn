@@ -115,7 +115,9 @@ test('Connections shows the accounts and the tools in use, and what waits for th
   await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription('1 needs you')
 
   await openSettings(page, 'Connections')
-  await expect(page.getByRole('region', { name: 'Codex accounts' }).getByRole('button', { name: /^Studio,/ })).toBeVisible()
+  const studio = page.getByRole('region', { name: 'Codex accounts' }).getByRole('button', { name: /^Studio,/ })
+  await expect(studio).toBeVisible()
+  await expect(studio).toHaveAccessibleDescription(/Codex.*66% left.*61% left/)
   const tickets = page.getByTestId('tool-card').filter({ hasText: 'Tickets' })
   await expect(tickets).toContainText('Not tested yet')
 

@@ -258,6 +258,47 @@ describe('the notes beside a page', () => {
     vi.useRealTimers()
   })
 
+  it('judges the machines on readings as close as those of their page', async () => {
+    vi.useFakeTimers()
+    // The built-in runner answers every listing but those of a given moment.
+    let lastSeen = Date.now()
+    let silent = false
+    vi.mocked(api).mockImplementation(async (path: string) => {
+      if (!path.includes('nodes'))
+        return path.includes('plugin') ? catalog() : accounts([account()])
+      if (!silent)
+        lastSeen = Date.now()
+      return [node({ local: true, lastSeen })]
+    })
+    const effect = effectScope()
+    const active = shallowRef(true)
+    const notes = effect.run(() => useSpaceNotes(active, shallowRef(empty)))!
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(notes.value['/nodes']?.text).toBe('1, 1 of 4 slots taken')
+
+    // One missed answer is not a lost runner, and the rest is still read once a minute.
+    silent = true
+    await vi.advanceTimersByTimeAsync(10_000)
+    silent = false
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(notes.value['/nodes']?.text).toBe('1, 1 of 4 slots taken')
+    expect(paths().filter(path => path.includes('plugin'))).toHaveLength(1)
+
+    // Two silences with nobody watching in between are not one long silence.
+    silent = true
+    await vi.advanceTimersByTimeAsync(20_000)
+    active.value = false
+    await vi.advanceTimersByTimeAsync(600_000)
+    active.value = true
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(notes.value['/nodes']?.text).toBe('1, 1 of 4 slots taken')
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(notes.value['/nodes']?.text).toBe('1, 1 needs you')
+    effect.stop()
+    vi.useRealTimers()
+  })
+
   it('forgets the previous installation at once and asks a member\'s nothing', async () => {
     const effect = effectScope()
     const notes = effect.run(() => useSpaceNotes(shallowRef(true), shallowRef(empty)))!

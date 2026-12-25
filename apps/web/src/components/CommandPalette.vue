@@ -164,9 +164,9 @@ const actions = computed<Command[]>(() => {
       id: 'connections',
       group: 'Go to',
       label: 'Connections',
-      hint: 'Accounts your agents use',
+      hint: 'Accounts, plugins and MCP servers',
       icon: Plug,
-      keywords: 'codex claude opencode antigravity gemini google accounts',
+      keywords: 'codex claude opencode antigravity gemini google accounts plugins mcp servers',
       to: '/connections',
     },
     {
