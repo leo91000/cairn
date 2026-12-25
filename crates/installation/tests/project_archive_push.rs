@@ -328,7 +328,7 @@ impl Fixture {
         let first = self
             .ready(&self.head(), Duration::from_secs(180))
             .await
-            .expect("the first pass prepares the project");
+            .expect("the first pass prepares the project, with a tenth of the disk free");
         Duration::from_secs(40) + first * 5
     }
 }

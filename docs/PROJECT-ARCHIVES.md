@@ -205,7 +205,8 @@ of `room / 4`, and keeps the smaller result.
   and projects idle for 24 hours first. Archives of projects used since then may keep
   2.25 GiB. The manager checks before each full pass. A node checks each measurement of
   its disk, every three seconds, and measures again after a trim before it reports to
-  the manager. Preloads then keep to 2.25 GiB for ten minutes, so archives do not come
+  the manager. It counts the growth that active work requests in that measurement as
+  already reserved, because the manager can grant it at once. Preloads then keep to 2.25 GiB for ten minutes, so archives do not come
   and go with the space that active work reserves. While other work holds its storage
   lock, it reports the measurement without the proof that expiring an environment
   requires. On a node, a start waiting for space takes archives back to that floor at

@@ -30,8 +30,10 @@ default. A larger cache must not be what brings a node below that. There, archiv
 2.25 GiB may take a quarter of what is left beyond the target, or beyond 64 GiB if that
 is more, and the smaller of both results applies. The manager sends the target with each
 heartbeat reply, and a node's controller checks the cache before it publishes each
-measurement of its disk. If the archives no longer fit, it removes them and measures
-again. While other work prevents that, the measurement does not authorize any expiration.
+measurement of its disk. It counts the growth that this measurement requests as granted,
+because the manager reserves it at once. If the archives no longer fit, the node removes
+them and measures again. While other work prevents that, the measurement does not
+authorize any expiration.
 
 The target does not concern a disk without the native pool, which includes the manager's.
 No environment expires because such a disk is full.
@@ -77,6 +79,9 @@ an archive or pausing the node also causes it.
   not know their size, and the node only gives them up once the start waits. The fixed
   2 GiB had the same effect. Closing this gap would make every expiration wait for
   another measurement, which belongs to admission.
+- A raised target applies to environments at once, and to a node's archives from the next
+  heartbeat reply. An environment can expire in between although removing archives would
+  have been enough. This only follows a change of the setting, and lasts a few seconds.
 - The archives within the floor count as used space for admission, as the fixed 2 GiB
   did.
 - The limit of 2 GiB per archive, and per set of projects in a run, is unchanged. A

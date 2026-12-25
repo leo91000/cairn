@@ -601,6 +601,21 @@ async fn archives_go_before_the_manager_sees_less_than_the_free_space_target() {
     // The target of 64 GiB is still free. The sample is then taken again.
     assert!(settle(sample(66 * gib, 100 * gib, false)).await.is_none());
     assert_eq!(cached(), 1);
+    // The manager can grant all the growth that a sample asks for before it receives the
+    // next one. The target must still be free then.
+    cache("grown");
+    let growing = |attempts: &[&str]| {
+        let mut sample = sample(80 * gib, 100 * gib, false);
+        let requests = attempts
+            .iter()
+            .map(|id| json!({ "attemptId": id, "currentMiB": 4096 }));
+        sample["diskGrowth"]["requests"] = requests.collect();
+        sample
+    };
+    assert!(settle(growing(&["one"])).await.is_some());
+    assert_eq!(cached(), 2);
+    assert!(settle(growing(&["one", "two"])).await.is_none());
+    assert_eq!(cached(), 1);
     // The floor stays.
     let settled = settle(sample(0, 0, true)).await.unwrap();
     assert!(expirable(&settled));

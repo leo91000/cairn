@@ -385,7 +385,12 @@ impl Controller {
             .owned_bytes
             .values()
             .fold(0, |total: u64, bytes| total.saturating_add(*bytes));
+        // The manager reserves the growth that it grants on this sample at once. The next
+        // sample would be too late to remove archives instead of an idle environment.
+        let requested = (observation.requests.len() as u64)
+            .saturating_mul(crate::nodes::disk_capacity::STEP_MIB * disk::MIB);
         let promised = self.capacity.lock().await.promised_bytes();
+        let promised = promised.saturating_add(requested);
         // Files that active work shares with a base or another copy count as owned, yet
         // rewriting them needs new blocks. The manager only credits its own blocks.
         let kept = crate::project_archives::kept_free(&self.data);
