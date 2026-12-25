@@ -194,7 +194,7 @@ run in their own CI workflow. Native MCP OAuth uses the accompanying server brid
 
 ### Import a project from a plugin
 
-In Projects → Add project, choose a plugin's project source, such as **GitHub
+In Projects → Add a project, choose a plugin's project source, such as **GitHub
 repository** for a connected GitHub account, to browse what it offers. Items show
 their description, badges (for GitHub: visibility, fork, archived, language),
 default branch and last update. Search filters and fetches further pages until

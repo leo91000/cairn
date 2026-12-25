@@ -272,10 +272,10 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         </UiButton>
       </span>
     </div>
-    <p v-if="!accounts.loaded.value" class="py-6 text-muted" role="status">
+    <p v-if="!accounts.loaded.value && !accounts.error.value" class="py-6 text-muted" role="status">
       Loading accounts…
     </p>
-    <template v-else>
+    <template v-else-if="accounts.loaded.value">
       <section
         v-for="provider in missing"
         :key="provider"

@@ -183,6 +183,7 @@ export function useAccounts() {
   const accounts = ref<Account[]>([])
   const signIn = ref<SignIn | null>(null)
   const required = ref<Provider[]>([])
+  // Until one read succeeds, an empty list is not the absence of accounts.
   const loaded = ref(false)
   const busy = ref(false)
   const error = ref('')
@@ -194,6 +195,7 @@ export function useAccounts() {
     accounts.value = value.accounts
     signIn.value = value.signIn
     required.value = value.required ?? []
+    loaded.value = true
     if (previous?.state === 'pending' && value.signIn?.state === 'complete') {
       const account = value.accounts.find(a => a.id === value.signIn!.accountId)
       notify(`${account?.name ?? 'Account'} connected`)
@@ -207,9 +209,6 @@ export function useAccounts() {
     }
     catch (e) {
       error.value = (e as Error).message
-    }
-    finally {
-      loaded.value = true
     }
   }
 

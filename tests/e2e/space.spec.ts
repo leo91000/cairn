@@ -139,3 +139,21 @@ test('an empty list of servers keeps the keyboard in place while it is read agai
   answer.resolve()
   await expect(add).toBeFocused()
 })
+
+test('accounts that could not be read are not said to be missing', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let failing = true
+  await page.route(/\/api\/accounts(?:\/refresh)?$/, route => failing
+    ? route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } })
+    : route.continue())
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const none = page.getByText('No Codex account yet.')
+  await expect(page.getByRole('alert').filter({ hasText: 'The accounts are out of reach.' })).toBeVisible()
+  await expect(none).toHaveCount(0)
+
+  failing = false
+  await page.getByRole('button', { name: 'Check usage now', exact: true }).click()
+  await expect(none).toBeVisible()
+})

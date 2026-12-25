@@ -24,9 +24,10 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   being worked in, the connections that need the owner, the slots taken on the machines,
   the skills to fix. Android's **Espace** names the projects, and counts the accounts and
   tools, the free places on the machines and the skills to fix; what needs the owner is in
-  its **À voir** section, above the remaining quotas. On phones the web shows its list in
-  Settings. A place whose data cannot be read says nothing in the list; its own page
-  reports the failure.
+  its **À voir** section, above the remaining quotas. The web also counts a server never
+  tested and a machine that is offline or still to set up, which **À voir** leaves out. On
+  phones the web shows its list in Settings. A place whose data cannot be read says nothing
+  in the list; its own page reports the failure.
 - **Projects** are cards with the work in progress or the last conversation, the agents
   that may work there, the branch and repository, and a button that starts a task there.
   Editing and deleting are in the card's menu. Android's list counts the conversations in
