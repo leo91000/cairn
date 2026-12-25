@@ -5,13 +5,17 @@ use crate::{
     service::Service,
     validation::text,
 };
-use cairn_contracts::ResumeExecutionSelection;
+use cairn_contracts::{ResumeExecutionSelection, RunStatus};
 use serde_json::Value;
+
+fn resumable(run: &Value) -> bool {
+    RunStatus::parse(text(run, "status")).is_some_and(RunStatus::is_resumable)
+}
 
 /// Only a saved OpenCode Auto parent can become unroutable when every provider route
 /// is deprecated. A missing row is not enough evidence to reject the ordinary retry.
 pub(crate) fn has_saved_opencode_auto(run: &Value) -> bool {
-    matches!(text(run, "status"), "failed" | "interrupted" | "cancelled")
+    resumable(run)
         && run["resumeAvailable"] == true
         && text(&run["snapshot"]["agent"], "provider") == "opencode"
         && text(&run["snapshot"]["agent"], "model").starts_with(crate::opencode::AUTO)
@@ -58,7 +62,7 @@ pub(crate) async fn validate(
     selection: &mut ResumeExecutionSelection,
     expected_turn_id: &str,
 ) -> Result<Provider> {
-    if !matches!(text(run, "status"), "failed" | "interrupted" | "cancelled")
+    if !resumable(run)
         || run["resumeAvailable"] != true
         || run["chatExecution"]["messageId"].as_str() != Some(expected_turn_id)
     {

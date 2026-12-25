@@ -695,6 +695,9 @@ watch([id, () => section.value === 'agents'], () => {
   })
 }, { immediate: true })
 
+// Read again by the workspace too, once the installation answers.
+watch(() => state.agents, () => agentsError.value = '')
+
 async function loadConnection() {
   loadError.value = ''
   try {

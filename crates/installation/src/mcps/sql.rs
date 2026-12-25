@@ -1,13 +1,18 @@
 //! Current connection state. No records/kv adapter or historical reader.
-use super::record::{GrantScope, McpServer, PendingAuthorization, RunGrant};
+use super::{
+    grant_key,
+    record::{GrantScope, McpServer, PendingAuthorization, RunGrant},
+};
 use crate::store::columns;
 use crate::{
     config::now,
     error::Result,
+    run_status::RunStatus,
     store::{Db, Store},
     vault::Vault,
 };
 use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub(crate) const SCHEMA: &str = "
@@ -223,6 +228,21 @@ impl Db<'_> {
         self.0
             .execute("DELETE FROM mcp_credentials WHERE server_id=?", [id])?;
         Ok(())
+    }
+
+    /// The grant of a run token with its run, while the exact turn it was issued to is
+    /// running and nobody asked to cancel it. Each surface adds its own permissions.
+    pub(crate) fn live_run_grant(&self, bearer: &str) -> Result<Option<(RunGrant, Value)>> {
+        let Some(grant) = self.mcp_run_grant(&grant_key(bearer))? else {
+            return Ok(None);
+        };
+        let Some(run) = self.run(&grant.run_id)? else {
+            return Ok(None);
+        };
+        let live = grant.message_id.as_deref() == crate::waits::execution_id(&run).as_str()
+            && run["status"] == RunStatus::Running
+            && run["cancelRequestedAt"].is_null();
+        Ok(live.then_some((grant, run)))
     }
 
     pub fn mcp_run_grant(&self, digest: &str) -> Result<Option<RunGrant>> {

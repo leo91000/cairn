@@ -2,6 +2,7 @@
 use crate::{
     config::{id, now},
     error::{Error, Result},
+    provider::Provider,
     store::Db,
 };
 use rusqlite::{OptionalExtension, params};
@@ -89,11 +90,7 @@ impl Db<'_> {
     pub fn save_engine_switch(&self, value: &EngineSwitch) -> Result<()> {
         // Called in the conversation writer transaction. Retain earlier idempotency
         // receipts while making exactly one request current for this conversation.
-        if value.provider.is_empty()
-            || !matches!(
-                value.provider.as_str(),
-                "codex" | "claude" | "opencode" | "antigravity"
-            )
+        if Provider::parse(&value.provider).is_err()
             || value.turn_id.is_empty()
             || value.turn_id.chars().count() > 200
         {

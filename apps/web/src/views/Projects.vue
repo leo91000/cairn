@@ -214,14 +214,13 @@ async function save() {
   }
 }
 
-async function removed() {
-  const id = deleting.value?.id
+async function remove(projectId: string) {
+  await deleteProject(api, { projectId })
   analytics.track('project_deleted')
-  state.projects = state.projects.filter(project => project.id !== id)
-  deleting.value = null
+  state.projects = state.projects.filter(project => project.id !== projectId)
   notify('Removed')
   // A list that cannot be read now has its own message.
-  await refresh().catch(() => {})
+  void refresh().catch(() => {})
 }
 </script>
 
@@ -338,9 +337,8 @@ async function removed() {
   <RemovalDialog
     v-if="deleting"
     :name="deleting.name"
-    :remove="() => deleteProject(api, { projectId: deleting!.id })"
+    :remove="() => remove(deleting!.id)"
     :return-focus="heading"
     @close="deleting = null"
-    @removed="removed"
   />
 </template>

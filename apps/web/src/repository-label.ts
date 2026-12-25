@@ -3,7 +3,8 @@ export function repositoryLabel(origin?: string) {
   if (!origin)
     return 'Local project'
   try {
-    const url = new URL(origin.replace(/^git@([^:]+):/, 'ssh://git@$1/'))
+    // Without a scheme it is the short SSH form, which the server keeps without its user: `gitlab.com:team/app.git`.
+    const url = new URL(origin.replace(/^(?:[^/:@]+@)?([^/:@]+):(?!\/\/)\/?/, 'ssh://$1/'))
     return (url.hostname + url.pathname).replace(/^github\.com\//, '').replace(/\.git$/, '')
   }
   catch {

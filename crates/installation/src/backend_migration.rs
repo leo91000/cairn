@@ -10,9 +10,9 @@ use crate::{
     nodes,
     service::{Service, policy as access},
     store::Db,
-    validation::{parse, text},
+    validation::text,
 };
-use cairn_contracts::{EnvironmentExpirationCause, EventKind};
+use cairn_contracts::{EnvironmentExpirationCause, EventKind, MigrateChatBackendInput};
 use serde_json::{Value, json};
 
 // Only the explicit migration operation uses the verified public MCP owner.
@@ -377,7 +377,10 @@ impl Service {
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let input = parse("mcp:migrate_chat_backend", input)?;
+        let input: MigrateChatBackendInput =
+            serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))?;
+        input.validate().map_err(Error::bad)?;
+        let input = serde_json::to_value(input)?;
         let chat_id = text(&input, "chatId").to_owned();
         // Check management authority before contacting Beacon or a controller.
         let check = authorize.clone();

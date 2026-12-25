@@ -148,7 +148,7 @@ subagent's messages may name the call that resumed it (such as `SendMessage`) in
 `parent_tool_use_id`; once a task frame ties that call to the subagent, they stay its
 steps. The minimum supported CLI stays **2.1.280**: older frames without these fields
 keep the earlier correlation, and the fixtures cover both shapes. The events reach the
-public MCP and `cairn_installation` through `get_run`.
+public MCP and `cairn_installation` through `read_chat_history`.
 
 Cairn asks Claude Code for its context usage with the stream-json control request
 `get_context_usage` (`detail: "summary"`, answered locally without a model call), then

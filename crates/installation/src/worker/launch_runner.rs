@@ -2580,7 +2580,7 @@ impl Execution<'_> {
                         if current.cancel_requested_at.is_some() {
                             outcome.status = RunStatus::Cancelled;
                         } else if expired && report_expiration && status != RunStatus::Cancelled {
-                            let message = "Run exceeded its time limit.";
+                            let message = crate::run_limits::EXCEEDED_MESSAGE;
                             outcome.summary = Some(message.into());
                             outcome.error = Some(message.into());
                         }
@@ -2619,7 +2619,7 @@ impl Execution<'_> {
                 let status = if !current["cancelRequestedAt"].is_null() {
                     RunStatus::Cancelled
                 } else if expired {
-                    let message = "Run exceeded its time limit.";
+                    let message = crate::run_limits::EXCEEDED_MESSAGE;
                     patch.error = Some(Some(message.into()));
                     patch.summary = Some(message.into());
                     RunStatus::Failed
@@ -2659,7 +2659,7 @@ impl Execution<'_> {
                 let details = if status == RunStatus::Cancelled {
                     crate::chats::continuation::stop_event_payload(db, &current)?
                 } else if status == RunStatus::Failed && expired {
-                    Some(json!({ "error": { "message": "Run exceeded its time limit." } }))
+                    Some(json!({ "error": { "message": crate::run_limits::EXCEEDED_MESSAGE } }))
                 } else {
                     details.filter(|_| status == RunStatus::Failed)
                 };
@@ -2688,7 +2688,7 @@ impl Execution<'_> {
             return "Run stopped. You can resume this conversation.".into();
         }
         if exit.timed_out || (report_expiration && self.checkpoint.expired()) {
-            return "Run exceeded its time limit.".into();
+            return crate::run_limits::EXCEEDED_MESSAGE.into();
         }
         if let Some(error) = saved.output_error() {
             return error.to_owned();

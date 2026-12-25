@@ -3,7 +3,6 @@ use crate::{
     error::{Error, Result},
     http::Input,
     service::Service,
-    store::Db,
 };
 use cairn_contracts::*;
 use serde_json::Value;
@@ -32,6 +31,40 @@ impl ResumeContext {
         }
         Self::Human(identity.account_id.clone())
     }
+
+    /// A public grant reaches only the operations of its scopes. The apps and an
+    /// installation grant have their own admission checks.
+    pub(crate) fn require_scope(&self, scope: &str) -> Result<()> {
+        match self {
+            Self::Public(scopes, _) => require_scope(scopes, scope),
+            Self::Human(_) | Self::Installation(_) => Ok(()),
+        }
+    }
+
+    /// Admission of a management operation: the scope of a public grant, or the live
+    /// grant of the returned execution token. The apps enforce their own role before
+    /// dispatch.
+    pub(crate) async fn management(
+        self,
+        s: &Service,
+        scope: &str,
+    ) -> Result<(Option<String>, crate::authorization::Authorization)> {
+        self.require_scope(scope)?;
+        let bearer = match self {
+            Self::Human(_) | Self::Public(..) => None,
+            Self::Installation(bearer) => Some(bearer),
+        };
+        let authorize =
+            crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
+        Ok((bearer, authorize))
+    }
+}
+
+pub(crate) fn require_scope(granted: &[String], scope: &str) -> Result<()> {
+    if granted.iter().any(|held| held == scope) {
+        return Ok(());
+    }
+    Err(Error::forbidden(format!("The {scope} scope is required.")))
 }
 
 pub(crate) fn member_account(
@@ -45,14 +78,28 @@ pub(crate) fn member_account(
 }
 
 // Management operations keep their schemas with the route and scope. Each family
-// supplies its own annotations and handler, including all authorization checks.
+// supplies its own annotations and handler, including all authorization checks, and
+// dispatches exhaustively on the generated identifier.
+//
+// `[outside]` declares that an operation returns no content of another conversation,
+// run or task. An unmarked operation reaches the caller's conversation (ADR-0075).
 macro_rules! operations {
     (
-        $kind:ident, $list:ident, $lookup:ident;
-        $($name:literal, $scope:literal, $input:ty => $output:ty, $description:expr;)+
+        $kind:ident, $id:ident, $list:ident, $lookup:ident;
+        $(
+            $variant:ident = $name:literal, $scope:literal $([$reach:ident])?,
+            $input:ty => $output:ty, $description:expr;
+        )+
     ) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $id {
+            $($variant),+
+        }
+
         pub(crate) struct $kind {
+            id: $id,
             pub name: &'static str,
+            pub outside_conversations: bool,
             scope: &'static str,
             description: &'static str,
             input: fn(cairn_contracts::Contract) -> serde_json::Value,
@@ -61,7 +108,9 @@ macro_rules! operations {
 
         pub(crate) const $list: &[$kind] = &[$(
             $kind {
+                id: $id::$variant,
                 name: $name,
+                outside_conversations: $crate::capabilities::outside_conversations!($($reach)?),
                 scope: $scope,
                 description: $description,
                 input: cairn_contracts::schema_for::<$input>,
@@ -90,7 +139,17 @@ macro_rules! operations {
     };
 }
 
+macro_rules! outside_conversations {
+    () => {
+        false
+    };
+    (outside) => {
+        true
+    };
+}
+
 pub(crate) use operations;
+pub(crate) use outside_conversations;
 
 pub(crate) fn standard_annotations(read_only: bool) -> Value {
     serde_json::json!({
@@ -101,16 +160,16 @@ pub(crate) fn standard_annotations(read_only: bool) -> Value {
 }
 
 crate::capabilities::operations! {
-    ProjectOperation, PROJECT_OPERATIONS, project_operation;
-    "list_projects", "read", ListProjectsInput => ListProjectsOutput,
+    ProjectOperation, ProjectOperationId, PROJECT_OPERATIONS, project_operation;
+    ListProjects = "list_projects", "read" [outside], ListProjectsInput => ListProjectsOutput,
         "List registered projects.";
-    "get_project", "read", ProjectInput => Project,
+    GetProject = "get_project", "read" [outside], ProjectInput => Project,
         "Read a registered project.";
-    "save_project", "manage", CreateProjectInput => Project,
+    SaveProject = "save_project", "manage" [outside], CreateProjectInput => Project,
         "Create a project; creationId makes retries return the same project.";
-    "replace_project", "manage", ReplaceProjectInput => Project,
+    ReplaceProject = "replace_project", "manage" [outside], ReplaceProjectInput => Project,
         "Replace all project settings using the current revision.";
-    "delete_project", "manage", ProjectInput => DeleteProjectOutput,
+    DeleteProject = "delete_project", "manage" [outside], ProjectInput => DeleteProjectOutput,
         "Delete an unused project; assigned projects, tasks and active work prevent deletion.";
 }
 
@@ -130,70 +189,41 @@ impl ProjectOperation {
         context: ResumeContext,
     ) -> Result<Value> {
         use cairn_contracts::*;
-        let bearer = match context {
-            ResumeContext::Human(_) => None, // HTTP enforces owner writes before dispatch.
-            ResumeContext::Public(scopes, _) => {
-                if !scopes.iter().any(|scope| scope == self.scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {} scope is required.",
-                        self.scope
-                    )));
-                }
-                None
-            }
-            ResumeContext::Installation(bearer) => {
-                crate::installation_mcp::authorize(s, &bearer).await?;
-                Some(bearer)
-            }
-        };
-        let authorize =
-            crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
-        match self.name {
-            "save_project" => Ok(serde_json::to_value(
+        let (_, authorize) = context.management(s, self.scope).await?;
+        match self.id {
+            ProjectOperationId::SaveProject => Ok(serde_json::to_value(
                 s.create_project_live(decode(input)?, None, authorize)
                     .await?,
             )?),
-            "replace_project" => Ok(serde_json::to_value(
+            ProjectOperationId::ReplaceProject => Ok(serde_json::to_value(
                 s.replace_project_live(decode(input)?, authorize).await?,
             )?),
-            "delete_project" => {
+            ProjectOperationId::DeleteProject => {
                 let input: ProjectInput = decode(input)?;
                 s.delete_project_live(input.project_id, authorize).await?;
                 Ok(serde_json::to_value(DeleteProjectOutput { deleted: true })?)
             }
-            "list_projects" => {
+            ProjectOperationId::ListProjects => {
                 let _: ListProjectsInput = decode(input)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let output = ListProjectsOutput {
                             projects: db.projects()?,
                         };
-                        tx.commit()?;
                         Ok(serde_json::to_value(output)?)
                     })
                     .await
             }
-            _ => {
+            ProjectOperationId::GetProject => {
                 let input: ProjectInput = decode(input)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let project = crate::error::required(
                             db.project(&input.project_id.to_string())?,
                             "Project not found",
                         )?;
-                        tx.commit()?;
                         Ok(serde_json::to_value(project)?)
                     })
                     .await
@@ -203,45 +233,45 @@ impl ProjectOperation {
 }
 
 crate::capabilities::operations! {
-    AgentOperation, AGENT_OPERATIONS, agent_operation;
-    "get_agent_plugin_grants", "read", AgentInput => AgentPluginGrants,
+    AgentOperation, AgentOperationId, AGENT_OPERATIONS, agent_operation;
+    GetAgentPluginGrants = "get_agent_plugin_grants", "read" [outside], AgentInput => AgentPluginGrants,
         "Read full and selected per-instance plugin contributions, resource restrictions and explicit run credential suppliers.";
-    "replace_agent_plugin_grants", "manage", ReplaceAgentPluginGrantsInput => AgentPluginGrants,
+    ReplaceAgentPluginGrants = "replace_agent_plugin_grants", "manage" [outside], ReplaceAgentPluginGrantsInput => AgentPluginGrants,
         "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can reduce grants subject to rule protections. In an eligible owner conversation, agent administrators may also grant their own contributions, resource scopes and selected run credential suppliers to private agents within their access.";
-    "set_agent_avatar", "manage", SetAgentAvatarInput => Agent,
+    SetAgentAvatar = "set_agent_avatar", "manage" [outside], SetAgentAvatarInput => Agent,
         "Upload a PNG, JPEG or WebP portrait as base64 (at most 5 MiB); normalization and status match the apps.";
-    "list_agents", "read", ListAgentsInput => ListAgentsOutput,
+    ListAgents = "list_agents", "read" [outside], ListAgentsInput => ListAgentsOutput,
         "List typed agent profiles.";
-    "get_agent", "read", AgentInput => Agent,
+    GetAgent = "get_agent", "read" [outside], AgentInput => Agent,
         "Read an agent profile and its portrait status.";
-    "save_agent", "manage", CreateAgentInput => Agent,
+    SaveAgent = "save_agent", "manage" [outside], CreateAgentInput => Agent,
         "Create an agent with a stable optional creationId. access.backend=auto chooses an available authorized VM or native node; nodePriorities lists preferred authorized nodes in order. Existing conversations keep their environment. Only the owner in the apps can set access.agentAdministration. In a direct owner conversation, an authorized administrator can grant its own rights, including explicitly reviewed nativeNodeReviews. Choose run credentials with replace_agent_plugin_grants.";
-    "replace_agent", "manage", ReplaceAgentInput => Agent,
+    ReplaceAgent = "replace_agent", "manage" [outside], ReplaceAgentInput => Agent,
         "Replace all settings at the expected revision, including access.backend (auto, firecracker or native) and ordered nodePriorities. Owner-granted exclusiveNodes may target matching VM or native nodes whose runtime supports reservations. Priorities confer no access. Agent administrators can expand access within their own rights on unshared agents, including review.nativeNodeReviews. Only the owner can change agent administration or reapprove bot delegations.";
-    "delete_agent", "manage", AgentInput => DeleteAgentOutput,
+    DeleteAgent = "delete_agent", "manage" [outside], AgentInput => DeleteAgentOutput,
         "Delete an unused agent.";
-    "preview_agent", "manage", ReplaceAgentInput => AgentPreview,
+    PreviewAgent = "preview_agent", "manage" [outside], ReplaceAgentInput => AgentPreview,
         "Preview work and delegations affected by a replacement, without writing.";
-    "merge_agents", "manage", MergeAgentsInput => MergeAgentsOutput,
+    MergeAgents = "merge_agents", "manage" [outside], MergeAgentsInput => MergeAgentsOutput,
         "Merge an idle agent into a destination already covering all its grants, preserving resumable work.";
-    "get_agent_avatar_configuration", "read", ListAgentsInput => AvatarConfiguration,
+    GetAgentAvatarConfiguration = "get_agent_avatar_configuration", "read" [outside], ListAgentsInput => AvatarConfiguration,
         "Whether avatar generation is configured; no account details are returned.";
-    "list_agent_accounts", "read", AgentInput => ListAgentAccountsOutput,
+    ListAgentAccounts = "list_agent_accounts", "read" [outside], AgentInput => ListAgentAccountsOutput,
         "List the member accounts the owner allowed to use an agent; the owner uses every agent. Only the owner gives or removes this access, from the apps.";
-    "get_agent_browser_profile", "read", AgentInput => AgentBrowserProfile,
+    GetAgentBrowserProfile = "get_agent_browser_profile", "read" [outside], AgentInput => AgentBrowserProfile,
         "Read non-sensitive status metadata for an agent's encrypted persistent Patchright browser profile (enabled, saved state, active use, size, timestamps). Never returns cookies or storage.";
-    "delete_agent_browser_profile", "manage", AgentInput => DeleteAgentBrowserProfileOutput,
+    DeleteAgentBrowserProfile = "delete_agent_browser_profile", "manage" [outside], AgentInput => DeleteAgentBrowserProfileOutput,
         "Delete an agent's encrypted persistent browser profile when not in use by an active conversation.";
-    "generate_agent_avatar", "manage", AgentInput => Agent,
+    GenerateAgentAvatar = "generate_agent_avatar", "manage" [outside], AgentInput => Agent,
         "Schedule an agent portrait. Read get_agent for generation status.";
 }
 
 impl AgentOperation {
     fn annotations(&self) -> Value {
         serde_json::json!({
-            "readOnlyHint": self.scope == "read" || self.name == "preview_agent",
-            "destructiveHint": self.scope != "read" && self.name != "preview_agent",
-            "openWorldHint": self.name == "generate_agent_avatar",
+            "readOnlyHint": self.scope == "read" || self.id == AgentOperationId::PreviewAgent,
+            "destructiveHint": self.scope != "read" && self.id != AgentOperationId::PreviewAgent,
+            "openWorldHint": self.id == AgentOperationId::GenerateAgentAvatar,
         })
     }
 
@@ -262,15 +292,15 @@ impl AgentOperation {
     ) -> Result<Value> {
         use cairn_contracts::*;
         if matches!(
-            self.name,
-            "get_agent_plugin_grants" | "replace_agent_plugin_grants"
+            self.id,
+            AgentOperationId::GetAgentPluginGrants | AgentOperationId::ReplaceAgentPluginGrants
         ) {
             let installation = matches!(&context, ResumeContext::Installation(_));
             let writer = crate::conversation_writers::EntryWriter::of_context(&context);
             let authority =
                 crate::capabilities::plugin_packages::Authority::for_grants(s, context, self.scope)
                     .await?;
-            if self.name == "replace_agent_plugin_grants" {
+            if self.id == AgentOperationId::ReplaceAgentPluginGrants {
                 return Ok(serde_json::to_value(
                     crate::plugins::grants::replace(
                         s,
@@ -294,7 +324,7 @@ impl AgentOperation {
                 })
                 .await;
         }
-        let merge_authority = if self.name == "merge_agents" {
+        let merge_authority = if self.id == AgentOperationId::MergeAgents {
             Some(
                 crate::capabilities::plugin_packages::Authority::for_grants(
                     s,
@@ -307,26 +337,15 @@ impl AgentOperation {
             None
         };
         let writer = crate::conversation_writers::EntryWriter::of_context(&context);
-        let (editor, bearer) = match context {
-            ResumeContext::Human(_) => (crate::service::AgentEditor::Owner, None),
-            ResumeContext::Public(scopes, _) => {
-                if !scopes.iter().any(|scope| scope == self.scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {} scope is required.",
-                        self.scope
-                    )));
-                }
-                (crate::service::AgentEditor::Installation, None)
-            }
-            ResumeContext::Installation(bearer) => {
-                crate::installation_mcp::authorize(s, &bearer).await?;
-                (crate::service::AgentEditor::Installation, Some(bearer))
+        let editor = match &context {
+            ResumeContext::Human(_) => crate::service::AgentEditor::Owner,
+            ResumeContext::Public(..) | ResumeContext::Installation(_) => {
+                crate::service::AgentEditor::Installation
             }
         };
-        let authorization =
-            crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
-        match self.name {
-            "set_agent_avatar" => {
+        let (bearer, authorization) = context.management(s, self.scope).await?;
+        match self.id {
+            AgentOperationId::SetAgentAvatar => {
                 let input: SetAgentAvatarInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.avatars
@@ -334,7 +353,7 @@ impl AgentOperation {
                         .await?,
                 )?)
             }
-            "save_agent" => Ok(serde_json::to_value(
+            AgentOperationId::SaveAgent => Ok(serde_json::to_value(
                 s.save_profile_live(
                     crate::agents::SaveProfile::Create(decode(input)?),
                     editor,
@@ -343,7 +362,7 @@ impl AgentOperation {
                 )
                 .await?,
             )?),
-            "replace_agent" => Ok(serde_json::to_value(
+            AgentOperationId::ReplaceAgent => Ok(serde_json::to_value(
                 s.save_profile_live(
                     crate::agents::SaveProfile::Replace(decode(input)?),
                     editor,
@@ -352,10 +371,10 @@ impl AgentOperation {
                 )
                 .await?,
             )?),
-            "preview_agent" => Ok(serde_json::to_value(
+            AgentOperationId::PreviewAgent => Ok(serde_json::to_value(
                 s.agent_preview_live(decode(input)?, authorization).await?,
             )?),
-            "merge_agents" => {
+            AgentOperationId::MergeAgents => {
                 let input: MergeAgentsInput = decode(input)?;
                 let authorization = if editor == crate::service::AgentEditor::Installation {
                     crate::agent_administration::guard_edit(
@@ -373,7 +392,7 @@ impl AgentOperation {
                         .await?,
                 )?)
             }
-            "generate_agent_avatar" => {
+            AgentOperationId::GenerateAgentAvatar => {
                 let input: AgentInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.avatars
@@ -381,7 +400,7 @@ impl AgentOperation {
                         .await?,
                 )?)
             }
-            "delete_agent" => {
+            AgentOperationId::DeleteAgent => {
                 let input: AgentInput = decode(input)?;
                 let id = input.agent_id.to_string();
                 let authorization = if editor == crate::service::AgentEditor::Installation {
@@ -416,7 +435,7 @@ impl AgentOperation {
                 .await?;
                 Ok(serde_json::to_value(DeleteAgentOutput { deleted: true })?)
             }
-            "get_agent_browser_profile" => {
+            AgentOperationId::GetAgentBrowserProfile => {
                 let input: AgentInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.browser_profiles
@@ -424,7 +443,7 @@ impl AgentOperation {
                         .await?,
                 )?)
             }
-            "delete_agent_browser_profile" => {
+            AgentOperationId::DeleteAgentBrowserProfile => {
                 let input: AgentInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.browser_profiles
@@ -432,61 +451,51 @@ impl AgentOperation {
                         .await?,
                 )?)
             }
-            "list_agent_accounts" => {
+            AgentOperationId::ListAgentAccounts => {
                 let input: AgentInput = decode(input)?;
                 // The owner sees who may use the agent now, not an ended membership's entry.
                 crate::agent_access::confirm_memberships(s).await;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorization.authorize(&db)?;
-                        let output = crate::agent_access::list(&db, input.agent_id)?;
-                        tx.commit()?;
+                    .read_snapshot(move |db| {
+                        authorization.authorize(db)?;
+                        let output = crate::agent_access::list(db, input.agent_id)?;
                         Ok(serde_json::to_value(output)?)
                     })
                     .await
             }
-            name => {
-                let agent_id = if name == "get_agent" {
-                    Some(decode::<AgentInput>(input)?.agent_id)
-                } else {
-                    let _: ListAgentsInput = decode(input)?;
-                    None
-                };
-                let configured = if name == "get_agent_avatar_configuration" {
-                    s.avatars.configured(s).await?
-                } else {
-                    false
-                };
-                let list = name == "list_agents";
+            AgentOperationId::ListAgents => {
+                let _: ListAgentsInput = decode(input)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorization.authorize(&db)?;
-                        let result = if let Some(id) = agent_id {
-                            serde_json::to_value(crate::error::required(
-                                db.agent(&id.to_string())?,
-                                "Agent not found",
-                            )?)?
-                        } else if list {
-                            serde_json::to_value(ListAgentsOutput {
-                                agents: db.agents()?,
-                            })?
-                        } else {
-                            serde_json::to_value(AvatarConfiguration { configured })?
-                        };
-                        tx.commit()?;
-                        Ok(result)
+                    .read_snapshot(move |db| {
+                        authorization.authorize(db)?;
+                        let agents = db.agents()?;
+                        Ok(serde_json::to_value(ListAgentsOutput { agents })?)
                     })
                     .await
+            }
+            AgentOperationId::GetAgent => {
+                let input: AgentInput = decode(input)?;
+                s.store
+                    .read_snapshot(move |db| {
+                        authorization.authorize(db)?;
+                        let agent = db.agent(&input.agent_id.to_string())?;
+                        let agent = crate::error::required(agent, "Agent not found")?;
+                        Ok(serde_json::to_value(agent)?)
+                    })
+                    .await
+            }
+            AgentOperationId::GetAgentAvatarConfiguration => {
+                let _: ListAgentsInput = decode(input)?;
+                let configured = s.avatars.configured(s).await?;
+                s.store
+                    .read(move |db| {
+                        authorization.authorize(db)?;
+                        Ok(serde_json::to_value(AvatarConfiguration { configured })?)
+                    })
+                    .await
+            }
+            AgentOperationId::GetAgentPluginGrants | AgentOperationId::ReplaceAgentPluginGrants => {
+                unreachable!("plugin grants are served above")
             }
         }
     }
@@ -520,14 +529,9 @@ impl ManagePlugin {
         input: Value,
         context: ResumeContext,
     ) -> Result<Value> {
+        context.require_scope("manage")?;
         let bearer = match context {
-            ResumeContext::Human(_) => None,
-            ResumeContext::Public(scopes, _) => {
-                if !scopes.iter().any(|scope| scope == "manage") {
-                    return Err(Error::forbidden("The manage scope is required."));
-                }
-                None
-            }
+            ResumeContext::Human(_) | ResumeContext::Public(..) => None,
             ResumeContext::Installation(bearer) => Some(bearer),
         };
         let input = crate::plugins::management::decode(input)?;
@@ -577,3 +581,9 @@ pub(crate) use resources::{
 pub(crate) mod artifacts;
 
 pub(crate) use artifacts::{ARTIFACT_OPERATIONS, artifact_operation};
+
+mod chat_resources;
+
+pub(crate) use chat_resources::{
+    CHAT_RESOURCE_OPERATIONS, ChatResourceOperation, chat_resource_operation,
+};

@@ -13,30 +13,30 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 crate::capabilities::operations! {
-    PluginPackageOperation, PLUGIN_PACKAGE_OPERATIONS, plugin_package_operation;
-    "list_plugins", "read", ListPluginPackagesInput => PluginCatalog,
+    PluginPackageOperation, PluginPackageOperationId, PLUGIN_PACKAGE_OPERATIONS, plugin_package_operation;
+    ListPlugins = "list_plugins", "read" [outside], ListPluginPackagesInput => PluginCatalog,
         "List plugin packages, exact versions, approvals, contributions and redacted instances.";
-    "list_plugin_resources", "read", ListPluginResourcesInput => PluginOperationStarted,
+    ListPluginResources = "list_plugin_resources", "read" [outside], ListPluginResourcesInput => PluginOperationStarted,
         "List a plugin instance's resources by declared type, page and query. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent's grant on the instance. Installation agents read only through their own grant.";
-    "resolve_plugin_resource", "read", ResolvePluginResourceInput => PluginOperationStarted,
+    ResolvePluginResource = "resolve_plugin_resource", "read" [outside], ResolvePluginResourceInput => PluginOperationStarted,
         "Resolve an instance resource and each ancestor through its plugin. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent's grant on the instance. Installation agents read only through their own grant.";
-    "get_plugin_resource_operation", "read", PluginOperationInput => PluginOperation,
+    GetPluginResourceOperation = "get_plugin_resource_operation", "read" [outside], PluginOperationInput => PluginOperation,
         "Poll a resource read started by list_plugin_resources or resolve_plugin_resource. Current instance grants and initiating authority are rechecked; management preparations are not readable here.";
-    "install_plugin_package", "manage", InstallPluginPackageInput => PackageVersion,
+    InstallPluginPackage = "install_plugin_package", "manage" [outside], InstallPluginPackageInput => PackageVersion,
         "Upload an inert Luau package. Only the owner can approve its exact manifest and code.";
-    "approve_plugin_package", "manage", ApprovePluginPackageInput => PluginOperationStarted,
+    ApprovePluginPackage = "approve_plugin_package", "manage" [outside], ApprovePluginPackageInput => PluginOperationStarted,
         "Approve and activate exact reviewed code. Requires the authenticated installation owner; an agent must ask the owner in the apps.";
-    "activate_plugin_package", "manage", ActivatePluginPackageInput => PluginOperationStarted,
+    ActivatePluginPackage = "activate_plugin_package", "manage" [outside], ActivatePluginPackageInput => PluginOperationStarted,
         "Activate a previously owner-approved package version. Program preparation may return an operation to poll.";
-    "delete_plugin_package", "manage", PluginPackageInput => DeletePluginPackageOutput,
+    DeletePluginPackage = "delete_plugin_package", "manage" [outside], PluginPackageInput => DeletePluginPackageOutput,
         "Remove an installed package after its instances have been removed.";
-    "list_plugin_programs", "read", ListPluginProgramsInput => ListPluginProgramsOutput,
+    ListPluginPrograms = "list_plugin_programs", "read" [outside], ListPluginProgramsInput => ListPluginProgramsOutput,
         "Read installed, previous and candidate program releases of an active package.";
-    "prepare_plugin_program", "manage", PluginProgramInput => PluginOperationStarted,
+    PreparePluginProgram = "prepare_plugin_program", "manage" [outside], PluginProgramInput => PluginOperationStarted,
         "Check, install the reviewed candidate digest, or restore a program. Explicit program changes require the authenticated owner; installation access confers no system authority.";
-    "get_plugin_operation", "manage", PluginOperationInput => PluginOperation,
+    GetPluginOperation = "get_plugin_operation", "manage" [outside], PluginOperationInput => PluginOperation,
         "Read a plugin preparation result. Resource results also require read access. Agent callers cannot read owner instance preparations.";
-    "cancel_plugin_operation", "manage", PluginOperationInput => PluginOperation,
+    CancelPluginOperation = "cancel_plugin_operation", "manage" [outside], PluginOperationInput => PluginOperation,
         "Cancel a pending plugin preparation. Does not undo an already published result.";
 }
 
@@ -258,6 +258,7 @@ impl Authority {
         context: ResumeContext,
         scope: &'static str,
     ) -> Result<Self> {
+        context.require_scope(scope)?;
         let authority = match context {
             ResumeContext::Installation(bearer) => {
                 crate::installation_mcp::authorize_with_authority(s, &bearer)
@@ -265,10 +266,7 @@ impl Authority {
                     .1
             }
             ResumeContext::Human(account) => Self::human(s, &account).await?,
-            ResumeContext::Public(scopes, credential) => {
-                if !scopes.iter().any(|held| held == scope) {
-                    return Err(Error::forbidden(format!("The {scope} scope is required.")));
-                }
+            ResumeContext::Public(_, credential) => {
                 let credential = credential.ok_or_else(|| {
                     Error::unauthorized("A current public MCP authorization is required.")
                 })?;
@@ -419,8 +417,8 @@ impl Authority {
 impl PluginPackageOperation {
     fn annotations(&self) -> Value {
         serde_json::json!({
-            "readOnlyHint": self.scope == "read" || self.name == "get_plugin_operation",
-            "destructiveHint": self.name == "delete_plugin_package",
+            "readOnlyHint": self.scope == "read" || self.id == PluginPackageOperationId::GetPluginOperation,
+            "destructiveHint": self.id == PluginPackageOperationId::DeletePluginPackage,
             "openWorldHint": true,
         })
     }
@@ -445,11 +443,11 @@ impl PluginPackageOperation {
         account: String,
     ) -> Result<Value> {
         if !matches!(
-            self.name,
-            "list_plugin_resources"
-                | "resolve_plugin_resource"
-                | "get_plugin_operation"
-                | "get_plugin_resource_operation"
+            self.id,
+            PluginPackageOperationId::ListPluginResources
+                | PluginPackageOperationId::ResolvePluginResource
+                | PluginPackageOperationId::GetPluginOperation
+                | PluginPackageOperationId::GetPluginResourceOperation
         ) {
             return Err(Error::forbidden(
                 "Only the installation owner can manage this resource.",
@@ -474,17 +472,21 @@ impl PluginPackageOperation {
         // Resource handlers use instance capabilities after this request ends;
         // read scope must retain the human's revocable account/access identity.
         let reads_resources = matches!(
-            self.name,
-            "list_plugin_resources" | "resolve_plugin_resource" | "get_plugin_resource_operation"
+            self.id,
+            PluginPackageOperationId::ListPluginResources
+                | PluginPackageOperationId::ResolvePluginResource
+                | PluginPackageOperationId::GetPluginResourceOperation
         );
         let public_resource_read = match &context {
             ResumeContext::Public(scopes, _) => Some(scopes.iter().any(|scope| scope == "read")),
             _ => None,
         };
         // The execution agent a read goes through, chosen by the caller.
-        let through = match self.name {
-            "list_plugin_resources" => decode::<ListPluginResourcesInput>(input.clone())?.agent_id,
-            "resolve_plugin_resource" => {
+        let through = match self.id {
+            PluginPackageOperationId::ListPluginResources => {
+                decode::<ListPluginResourcesInput>(input.clone())?.agent_id
+            }
+            PluginPackageOperationId::ResolvePluginResource => {
                 decode::<ResolvePluginResourceInput>(input.clone())?.agent_id
             }
             _ => None,
@@ -494,26 +496,23 @@ impl PluginPackageOperation {
             .clone()
             .filter(|_| member)
             .map(operations::Audience::Member);
+        context.require_scope(self.scope)?;
         let mut authority = match context {
             ResumeContext::Installation(bearer) => {
                 let (_, live) =
                     crate::installation_mcp::authorize_with_authority(s, &bearer).await?;
-                if self.name == "activate_plugin_package" {
+                if self.id == PluginPackageOperationId::ActivatePluginPackage {
                     Authority::accepted_management(s, &bearer).await?
                 } else {
                     live
                 }
             }
-            ResumeContext::Public(scopes, credential) => {
-                if !scopes.iter().any(|scope| scope == self.scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {} scope is required.",
-                        self.scope
-                    )));
-                }
+            ResumeContext::Public(_, credential) => {
                 let writes_packages = matches!(
-                    self.name,
-                    "install_plugin_package" | "activate_plugin_package" | "delete_plugin_package"
+                    self.id,
+                    PluginPackageOperationId::InstallPluginPackage
+                        | PluginPackageOperationId::ActivatePluginPackage
+                        | PluginPackageOperationId::DeletePluginPackage
                 );
                 if (writes_packages || reads_resources) && credential.is_none() {
                     return Err(Error::unauthorized(
@@ -530,8 +529,9 @@ impl PluginPackageOperation {
             ResumeContext::Human(account) if member => match &through {
                 Some(agent) => Authority::member(s, &account, agent).await?,
                 None if matches!(
-                    self.name,
-                    "list_plugin_resources" | "resolve_plugin_resource"
+                    self.id,
+                    PluginPackageOperationId::ListPluginResources
+                        | PluginPackageOperationId::ResolvePluginResource
                 ) =>
                 {
                     return Err(Error::forbidden(
@@ -544,8 +544,9 @@ impl PluginPackageOperation {
                 if reads_resources
                     || (self.scope == "manage"
                         && !matches!(
-                            self.name,
-                            "get_plugin_operation" | "cancel_plugin_operation"
+                            self.id,
+                            PluginPackageOperationId::GetPluginOperation
+                                | PluginPackageOperationId::CancelPluginOperation
                         ))
                 {
                     Authority::human(s, &account).await?
@@ -558,12 +559,13 @@ impl PluginPackageOperation {
         s.store.read(move |db| check.authorize(db)).await?;
         let mut resource_result = None;
         let mut result_authority = None;
-        let result = match self.name {
-            "list_plugins" => {
+        let result = match self.id {
+            PluginPackageOperationId::ListPlugins => {
                 let _: ListPluginPackagesInput = decode(input)?;
                 serde_json::to_value(management::catalog(s).await?)?
             }
-            "list_plugin_resources" | "resolve_plugin_resource" => {
+            PluginPackageOperationId::ListPluginResources
+            | PluginPackageOperationId::ResolvePluginResource => {
                 authority.recheck(s).await?;
                 let caller = match &authority.bearer {
                     Some(bearer) => Some(crate::installation_mcp::authorize(s, bearer).await?),
@@ -586,7 +588,7 @@ impl PluginPackageOperation {
                     operations::Audience::from_bearer(authority.bearer.as_deref(), owner)
                 });
                 let service = s.clone();
-                if self.name == "list_plugin_resources" {
+                if self.id == PluginPackageOperationId::ListPluginResources {
                     let input: ListPluginResourcesInput = decode(input)?;
                     let read = Arc::new(
                         resources::prepare_list(s, &input, agent, Some(authority.clone())).await?,
@@ -621,13 +623,13 @@ impl PluginPackageOperation {
                     )?
                 }
             }
-            "install_plugin_package" => {
+            PluginPackageOperationId::InstallPluginPackage => {
                 let input: InstallPluginPackageInput = decode(input)?;
                 serde_json::to_value(
                     registry::install_authorized(s, &input, authority.clone()).await?,
                 )?
             }
-            "approve_plugin_package" => {
+            PluginPackageOperationId::ApprovePluginPackage => {
                 let input: ApprovePluginPackageInput = decode(input)?;
                 if !owner {
                     return Err(Error::forbidden(
@@ -654,7 +656,7 @@ impl PluginPackageOperation {
                         })
                     })?
             }
-            "activate_plugin_package" => {
+            PluginPackageOperationId::ActivatePluginPackage => {
                 let input: ActivatePluginPackageInput = decode(input)?;
                 let service = s.clone();
                 let auth = authority.clone();
@@ -677,15 +679,15 @@ impl PluginPackageOperation {
                     },
                 )?
             }
-            "delete_plugin_package" => {
+            PluginPackageOperationId::DeletePluginPackage => {
                 let input: PluginPackageInput = decode(input)?;
                 registry::uninstall_authorized(s, &input.plugin_id, authority.clone()).await?
             }
-            "list_plugin_programs" => {
+            PluginPackageOperationId::ListPluginPrograms => {
                 let input: ListPluginProgramsInput = decode(input)?;
                 program_installation::list(s, &input.plugin_id).await?
             }
-            "prepare_plugin_program" => {
+            PluginPackageOperationId::PreparePluginProgram => {
                 let input: PluginProgramInput = decode(input)?;
                 if !owner {
                     return Err(Error::forbidden(
@@ -719,9 +721,9 @@ impl PluginPackageOperation {
                         Ok(PluginOperationResult::Program { program })
                     })?
             }
-            "get_plugin_operation"
-            | "get_plugin_resource_operation"
-            | "cancel_plugin_operation" => {
+            PluginPackageOperationId::GetPluginOperation
+            | PluginPackageOperationId::GetPluginResourceOperation
+            | PluginPackageOperationId::CancelPluginOperation => {
                 let input: PluginOperationInput = decode(input)?;
                 let caller = member_audience.clone().unwrap_or_else(|| {
                     operations::Audience::from_bearer(authority.bearer.as_deref(), false)
@@ -732,7 +734,7 @@ impl PluginPackageOperation {
                 result_authority = s.plugins.operations.result_authority(&input.operation_id)?;
                 resource_result = s.plugins.operations.resource_read(
                     &input.operation_id,
-                    self.name == "get_plugin_resource_operation",
+                    self.id == PluginPackageOperationId::GetPluginResourceOperation,
                 )?;
                 let protected_result = resource_result.is_some() || result_authority.is_some();
                 // A member's read rechecks their membership and access to its agent below.
@@ -771,12 +773,11 @@ impl PluginPackageOperation {
                         "A current public MCP authorization is required.",
                     ));
                 }
-                if self.name == "cancel_plugin_operation" {
+                if self.id == PluginPackageOperationId::CancelPluginOperation {
                     s.plugins.operations.cancel(&input.operation_id)?;
                 }
                 s.plugins.operations.get(&input.operation_id)?
             }
-            _ => return Err(Error::not_found("Unknown plugin package operation.")),
         };
         let check = authority.clone();
         s.store.read(move |db| check.authorize(db)).await?;

@@ -6,11 +6,12 @@ import UiButton from './UiButton.vue'
 
 const props = defineProps<{
   name: string
+  /** Removes it and tells the rest of the app, which must hear of it even once this page is left. */
   remove: () => Promise<unknown>
   // Takes the keyboard after a removal, which takes along the control the dialog was opened from.
   returnFocus?: HTMLElement
 }>()
-const emit = defineEmits<{ close: [], removed: [] }>()
+const emit = defineEmits<{ close: [] }>()
 const removing = ref(false)
 const error = ref('')
 let removed = false
@@ -29,7 +30,7 @@ async function confirm() {
   try {
     await props.remove()
     removed = true
-    emit('removed')
+    emit('close')
   }
   catch (e) {
     error.value = (e as Error).message

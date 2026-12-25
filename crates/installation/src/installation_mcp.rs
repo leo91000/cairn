@@ -3,8 +3,6 @@
 use crate::{
     error::{Error, Result},
     mcp_server::empty_listing,
-    mcps::grant_key,
-    run_status::RunStatus,
     service::{Service, allowed, covers, policy},
     store::Db,
     validation::text,
@@ -39,15 +37,10 @@ pub(crate) async fn authorize_with_authority(
 
 pub(crate) fn authorize_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
     let denied = || Error::unauthorized("Installation access expired or was revoked.");
-    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(denied)?;
-    let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
-    if !grant.installation
-        || grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
-        || run["status"] != RunStatus::Running
-        || !run["cancelRequestedAt"].is_null()
-    {
-        return Err(denied());
-    }
+    let (_, run) = db
+        .live_run_grant(bearer)?
+        .filter(|(grant, _)| grant.installation)
+        .ok_or_else(denied)?;
     let agent = &run["snapshot"]["agent"];
     let current = db.agent_snapshot(text(agent, "id"))?.ok_or_else(denied)?;
     if policy(agent)["installation"] != true || !agent_allowed(&current, agent) {
@@ -57,128 +50,27 @@ pub(crate) fn authorize_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
     Ok(run)
 }
 
-/// Operations that return no content of another conversation, run or task. Any other
-/// operation, including one added later, reaches the caller's conversation unless it
-/// only targets that conversation or its run.
-const OUTSIDE_CONVERSATIONS: &[&str] = &[
-    // Hook rules
-    "list_hook_rules",
-    "get_hook_rule",
-    "list_hook_rule_versions",
-    "list_hook_rule_runs",
-    "get_hook_rule_catalog",
-    "list_hook_rule_templates",
-    "validate_hook_rule",
-    "preview_schedule",
-    "create_hook_rule",
-    "install_hook_rule_template",
-    "replace_hook_rule",
-    "set_hook_rule_enabled",
-    "set_hook_rule_emergency_pause",
-    "lift_hook_rule_budget",
-    "run_hook_rule",
-    "duplicate_hook_rule",
-    "delete_hook_rule",
-    // Agents
-    "list_agents",
-    "get_agent",
-    "get_agent_plugin_grants",
-    "replace_agent_plugin_grants",
-    "save_agent",
-    "replace_agent",
-    "preview_agent",
-    "merge_agents",
-    "delete_agent",
-    "set_agent_avatar",
-    "generate_agent_avatar",
-    "get_agent_avatar_configuration",
-    "list_agent_accounts",
-    "get_agent_browser_profile",
-    "delete_agent_browser_profile",
-    "create_chat",
-    // Projects and skills
-    "list_projects",
-    "get_project",
-    "save_project",
-    "replace_project",
-    "delete_project",
-    "import_project",
-    "list_source_projects",
-    "list_skills",
-    "read_skill",
-    "save_skill",
-    "edit_skill_files",
-    "stage_skill_upload",
-    "import_skill",
-    "delete_skill",
-    "export_skill_archive",
-    "get_skill_source_status",
-    "update_skill_source",
-    "forget_skill_source",
-    // Models, accounts and settings
-    "list_models",
-    "list_coding_agent_accounts",
-    "get_coding_agent_account_sign_in",
-    "list_coding_agent_account_providers",
-    "replace_coding_agent_account",
-    "order_coding_agent_accounts",
-    "refresh_coding_agent_accounts",
-    "connect_coding_agent_account",
-    "reconnect_coding_agent_account",
-    "replace_coding_agent_account_key",
-    "submit_coding_agent_account_code",
-    "cancel_coding_agent_account_sign_in",
-    "delete_coding_agent_account",
-    "get_installation_settings",
-    "get_coding_agent_configuration",
-    "preview_coding_agent_configuration",
-    "save_coding_agent_configuration",
-    "get_storage_settings",
-    "save_storage_settings",
-    "check_storage",
-    "get_build_cache_settings",
-    "save_build_cache_settings",
-    "get_task_storage_limits",
-    "save_task_storage_limits",
-    "get_chat_plan_settings",
-    "save_chat_plan_settings",
-    "get_conversation_retention",
-    "set_conversation_retention",
-    // MCP connections and plugins
-    "list_mcps",
-    "create_mcp",
-    "update_mcp",
-    "probe_mcp",
-    "test_mcp",
-    "disconnect_mcp",
-    "delete_mcp",
-    "begin_mcp_connection",
-    "mcp_connection_status",
-    "cancel_mcp_connection",
-    "manage_plugin",
-    "list_plugins",
-    "list_plugin_resources",
-    "resolve_plugin_resource",
-    "install_plugin_package",
-    "approve_plugin_package",
-    "activate_plugin_package",
-    "delete_plugin_package",
-    "list_plugin_programs",
-    "prepare_plugin_program",
-    "get_plugin_operation",
-    "get_plugin_resource_operation",
-    "cancel_plugin_operation",
-    // Nodes
-    "list_nodes",
-    "list_native_callers",
-    "create_node_enrollment",
-    "update_node",
-    "change_native_node_mode",
-    "update_node_storage",
-    "delete_stale_disks",
-    "get_stale_disk_cleanup",
-    "revoke_node",
-];
+/// Whether an operation returns no content of another conversation, run or task: each
+/// declares it with its schema. Any other operation, an unknown one included, reaches
+/// the caller's conversation unless it only targets that conversation or its run.
+fn outside_conversations(name: &str) -> bool {
+    use crate::capabilities::*;
+
+    name == "manage_plugin"
+        || project_operation(name).is_some_and(|op| op.outside_conversations)
+        || agent_operation(name).is_some_and(|op| op.outside_conversations)
+        || mcp_operation(name).is_some_and(|op| op.outside_conversations)
+        || plugin_package_operation(name).is_some_and(|op| op.outside_conversations)
+        || node_operation(name).is_some_and(|op| op.outside_conversations)
+        || account_operation(name).is_some_and(|op| op.outside_conversations)
+        || chat_resource_operation(name).is_some_and(|op| op.outside_conversations)
+        || chat_operation(name).is_some_and(|op| op.outside_conversations)
+        || personal_operation(name).is_some_and(|op| op.outside_conversations)
+        || settings_operation(name).is_some_and(|op| op.outside_conversations)
+        || resource_operation(name).is_some_and(|op| op.outside_conversations)
+        || artifact_operation(name).is_some_and(|op| op.outside_conversations)
+        || crate::rules::rule_operation(name).is_some_and(|op| op.outside_conversations)
+}
 
 /// Reading another conversation, run or task through these tools (a delegated task's
 /// report included) is an agent entry in the caller's own conversation (ADR-0075): that
@@ -189,7 +81,7 @@ pub(crate) async fn record_reading(
     name: &str,
     args: &Value,
 ) -> Result<()> {
-    if OUTSIDE_CONVERSATIONS.contains(&name) {
+    if outside_conversations(name) {
         return Ok(());
     }
     let unattested_side_questions = matches!(
@@ -237,6 +129,11 @@ pub(crate) fn agent_allowed(caller: &Value, target: &Value) -> bool {
 }
 
 /// Authorization for management effects after asynchronous preparation.
+///
+/// A public caller gets no second check here on purpose: Beacon rechecks the credential
+/// immediately before dispatch and keeps its permit until the installation answers, so the
+/// scopes verified for that request hold for the whole request (docs/MCP.md). Families whose
+/// effects outlive the request recheck the public credential themselves.
 pub(crate) async fn management_authorization(
     s: &Service,
     bearer: Option<&str>,
@@ -349,19 +246,4 @@ pub(crate) async fn operation(
             .await;
     }
     call.await
-}
-
-pub(crate) async fn invoke(
-    s: &Arc<Service>,
-    bearer: &str,
-    name: &str,
-    args: Value,
-) -> Result<Value> {
-    let run = authorize(s, bearer).await?;
-    crate::native::policy::PARENT
-        .scope(
-            text(&run, "chatId").to_owned(),
-            crate::mcp_server::invoke(s, name, args, Some(bearer)),
-        )
-        .await
 }

@@ -939,28 +939,40 @@ pub struct HookRuleCatalog {
     pub limits: RuleCatalogLimits,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub enum HookRuleTriggeringStatus {
-    Running,
-    /// Waiting for a wait step, or to verify its creator's membership.
-    Waiting,
-    /// Retrying an action the service confirmed it did not perform.
-    Retrying,
-    Completed,
-    Failed,
-    /// Stopped because the rule was disabled, paused or lost its rights.
-    Stopped,
+wire_status! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum HookRuleTriggeringStatus {
+        Running => "running",
+        /// Waiting for a wait step, or to verify its creator's membership.
+        Waiting => "waiting",
+        /// Retrying an action the service confirmed it did not perform.
+        Retrying => "retrying",
+        Completed => "completed",
+        Failed => "failed",
+        /// Stopped because the rule was disabled, paused or lost its rights.
+        Stopped => "stopped",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub enum HookRuleStepStatus {
-    Running,
-    Completed,
-    Failed,
-    Retrying,
-    Waiting,
+impl HookRuleTriggeringStatus {
+    /// Whether the triggering ended for good: nothing makes it act again.
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Running | Self::Waiting | Self::Retrying => false,
+            Self::Completed | Self::Failed | Self::Stopped => true,
+        }
+    }
+}
+
+wire_status! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum HookRuleStepStatus {
+        Running => "running",
+        Completed => "completed",
+        Failed => "failed",
+        Retrying => "retrying",
+        Waiting => "waiting",
+    }
 }
 
 /// The event a triggering started from.

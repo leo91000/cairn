@@ -85,24 +85,8 @@ impl AgentAvatars {
     }
 
     pub async fn generate(&self, s: &Arc<Service>, agent_id: &str) -> Result<Agent> {
-        self.generate_authorized(s, agent_id, |_| Ok(())).await
-    }
-
-    pub(crate) async fn generate_authorized<F>(
-        &self,
-        s: &Arc<Service>,
-        agent_id: &str,
-        authorize: F,
-    ) -> Result<Agent>
-    where
-        F: FnOnce(&crate::store::Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.generate_live(
-            s,
-            agent_id,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
+        self.generate_live(s, agent_id, crate::authorization::Authorization::default())
+            .await
     }
 
     pub(crate) async fn generate_live(

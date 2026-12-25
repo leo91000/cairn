@@ -486,7 +486,9 @@ impl std::fmt::Display for ConversationId {
 
 // Client-generated identities are case-sensitive persisted keys. Validate the UUID
 // without changing its spelling, including when replaying a version-12 command.
-fn uuid_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn uuid_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     uuid::Uuid::parse_str(&value).map_err(serde::de::Error::custom)?;
     Ok(value)

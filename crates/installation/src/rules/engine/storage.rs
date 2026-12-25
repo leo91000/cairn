@@ -1,10 +1,11 @@
 use super::*;
 use crate::store::columns;
+use cairn_contracts::{HookRuleStepStatus, HookRuleTriggeringStatus};
 
 /// What one action of a triggering did.
 #[derive(Clone, Copy)]
 pub(super) struct StepRecord<'a> {
-    pub(super) status: &'a str,
+    pub(super) status: HookRuleStepStatus,
     pub(super) input: Option<&'a Json>,
     pub(super) result: Option<&'a Json>,
     pub(super) error: Option<&'a str>,
@@ -26,7 +27,7 @@ pub(super) struct Triggering {
     pub(super) rule_id: String,
     pub(super) version: u32,
     pub(super) event: Json,
-    pub(super) status: String,
+    pub(super) status: HookRuleTriggeringStatus,
     pub(super) cursor: Cursor,
     pub(super) pending: Option<Pending>,
     pub(super) in_flight: bool,
@@ -42,12 +43,11 @@ const COLUMNS: &str = "id,rule_id,version,event,status,cursor,pending,in_flight,
 
 fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering> {
     let event: String = row.get(3)?;
-    let status: String = row.get(4)?;
+    let status: HookRuleTriggeringStatus = columns::tag(row, 4)?;
     let cursor: String = row.get(5)?;
 
     // v40 used {} for imported history. Never reset a resumable execution.
-    let terminal = matches!(status.as_str(), "completed" | "failed" | "stopped");
-    let cursor = if terminal && cursor == "{}" {
+    let cursor = if status.is_terminal() && cursor == "{}" {
         Cursor::default()
     } else {
         columns::decode(5, &cursor)?
@@ -116,11 +116,11 @@ impl Db<'_> {
     pub(super) fn save_hook_triggering(
         &self,
         t: &Triggering,
-        status: &str,
+        status: HookRuleTriggeringStatus,
         next_at: Option<i64>,
         error: Option<&str>,
     ) -> Result<()> {
-        let terminal = matches!(status, "completed" | "failed" | "stopped");
+        let terminal = status.is_terminal();
         if terminal && t.actions == t.cursor.skipped && t.cursor.overlap.is_none() {
             let removed = self
                 .0
@@ -153,7 +153,7 @@ impl Db<'_> {
             .prepare_cached("UPDATE hook_rule_triggerings SET status=?2,cursor=?3,pending=?4,in_flight=?5,actions=?6,tool_calls=?7,counted_at=?8,verify=?9,verify_since=?10,next_at=?11,error=?12,updated_at=?13,finished_at=?14,lease_until=CASE WHEN ?2='running' THEN ?13+?15 ELSE NULL END WHERE id=?1")?
             .execute(params![
                 t.id,
-                status,
+                status.as_str(),
                 cursor,
                 pending.map(serde_json::to_string).transpose()?,
                 !terminal && t.in_flight,
@@ -269,7 +269,11 @@ impl Db<'_> {
             ));
         }
         let at = now();
-        let finished = matches!(status, "completed" | "failed").then_some(at);
+        let finished = matches!(
+            status,
+            HookRuleStepStatus::Completed | HookRuleStepStatus::Failed
+        )
+        .then_some(at);
         self.0
             .prepare_cached("INSERT INTO hook_rule_steps VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(triggering_id,position) DO UPDATE SET status=excluded.status,result=excluded.result,error=excluded.error,attempts=excluded.attempts,finished_at=excluded.finished_at")?
             .execute(params![
@@ -278,7 +282,7 @@ impl Db<'_> {
                 node.id(),
                 label,
                 kind,
-                status,
+                status.as_str(),
                 input,
                 result,
                 error,

@@ -5,7 +5,7 @@ use crate::{
     error::{Error, Result, required},
     service::Service,
     skills::lifecycle::Authority,
-    validation::{parse, text},
+    validation::text,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cairn_protocol::live::{Kind, Operation, Request, SessionId};
@@ -115,9 +115,10 @@ pub(crate) async fn manage(s: &Service, context: ResumeContext, input: Value) ->
         _ => None,
     };
     let auth = Authority::new(s, context, "manage", false).await?;
-    let input = parse("mcp:manage_live_session", input)?;
-    let mut body: Request =
-        serde_json::from_value(input).map_err(|_| Error::bad("Invalid Live management action."))?;
+    let input: cairn_contracts::ManageLiveSessionInput =
+        serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))?;
+    let mut body: Request = serde_json::from_value(serde_json::to_value(input)?)
+        .map_err(|_| Error::bad("Invalid Live management action."))?;
     body.owner_id = owner;
     check(s, auth.clone(), body.chat_id.clone()).await?;
     let response = gateway(s, &body).await?;

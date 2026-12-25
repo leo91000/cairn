@@ -13,32 +13,32 @@ use std::sync::Arc;
 const ACCOUNT_DESCRIPTION: &str = "Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
 
 crate::capabilities::operations! {
-    AccountOperation, ACCOUNT_OPERATIONS, account_operation;
-    "list_models", "read", ListModelsInput => ModelCatalog,
+    AccountOperation, AccountOperationId, ACCOUNT_OPERATIONS, account_operation;
+    ListModels = "list_models", "read" [outside], ListModelsInput => ModelCatalog,
         "List the models a coding agent offers on its enabled accounts: reasoning levels and, for Codex, the speeds (service tiers) each model offers with Codex's own description of their usage. Use a serviceTiers id, or \"standard\", as an agent or message speed. A tier marked limited is not confirmed by every account able to run the model; runs that ask for it prefer an account that confirms it. Before each turn attempt the run checks the tier against its Codex process model list and records a status event when the outcome changes: speed.applied is standard when the turn runs at Standard, speed.confirmed when the Codex process and the account's recent catalog both list the tier and the turn asks for it, speed.unconfirmed when it cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes).";
-    "get_coding_agent_account_sign_in", "read", ListAccountsInput => AccountSignInProgressOutput,
+    GetCodingAgentAccountSignIn = "get_coding_agent_account_sign_in", "read" [outside], ListAccountsInput => AccountSignInProgressOutput,
         "Read account identity, provider, state and phase of a sign-in already started by the human owner. Never returns its challenge URL, code, credentials or errors containing provider details.";
-    "list_coding_agent_account_providers", "read", AccountProviderInput => AccountProvidersOutput,
+    ListCodingAgentAccountProviders = "list_coding_agent_account_providers", "read" [outside], AccountProviderInput => AccountProvidersOutput,
         ACCOUNT_DESCRIPTION;
-    "list_coding_agent_accounts", "read", ListAccountsInput => CodingAgentAccounts,
+    ListCodingAgentAccounts = "list_coding_agent_accounts", "read" [outside], ListAccountsInput => CodingAgentAccounts,
         ACCOUNT_DESCRIPTION;
-    "replace_coding_agent_account", "manage", ReplaceAccountInput => CodingAgentAccount,
+    ReplaceCodingAgentAccount = "replace_coding_agent_account", "manage" [outside], ReplaceAccountInput => CodingAgentAccount,
         ACCOUNT_DESCRIPTION;
-    "order_coding_agent_accounts", "manage", OrderAccountsInput => OrderAccountsOutput,
+    OrderCodingAgentAccounts = "order_coding_agent_accounts", "manage" [outside], OrderAccountsInput => OrderAccountsOutput,
         ACCOUNT_DESCRIPTION;
-    "refresh_coding_agent_accounts", "manage", ListAccountsInput => RefreshAccountsOutput,
+    RefreshCodingAgentAccounts = "refresh_coding_agent_accounts", "manage" [outside], ListAccountsInput => RefreshAccountsOutput,
         ACCOUNT_DESCRIPTION;
-    "connect_coding_agent_account", "manage", ConnectAccountInput => ConnectAccountOutput,
+    ConnectCodingAgentAccount = "connect_coding_agent_account", "manage" [outside], ConnectAccountInput => ConnectAccountOutput,
         ACCOUNT_DESCRIPTION;
-    "reconnect_coding_agent_account", "manage", AccountInput => ConnectAccountOutput,
+    ReconnectCodingAgentAccount = "reconnect_coding_agent_account", "manage" [outside], AccountInput => ConnectAccountOutput,
         ACCOUNT_DESCRIPTION;
-    "replace_coding_agent_account_key", "manage", ReplaceAccountKeyInput => ConnectAccountOutput,
+    ReplaceCodingAgentAccountKey = "replace_coding_agent_account_key", "manage" [outside], ReplaceAccountKeyInput => ConnectAccountOutput,
         ACCOUNT_DESCRIPTION;
-    "submit_coding_agent_account_code", "manage", AccountCodeInput => AccountMutationOutput,
+    SubmitCodingAgentAccountCode = "submit_coding_agent_account_code", "manage" [outside], AccountCodeInput => AccountMutationOutput,
         ACCOUNT_DESCRIPTION;
-    "cancel_coding_agent_account_sign_in", "manage", ListAccountsInput => AccountMutationOutput,
+    CancelCodingAgentAccountSignIn = "cancel_coding_agent_account_sign_in", "manage" [outside], ListAccountsInput => AccountMutationOutput,
         ACCOUNT_DESCRIPTION;
-    "delete_coding_agent_account", "manage", AccountInput => AccountMutationOutput,
+    DeleteCodingAgentAccount = "delete_coding_agent_account", "manage" [outside], AccountInput => AccountMutationOutput,
         ACCOUNT_DESCRIPTION;
 }
 
@@ -53,38 +53,30 @@ impl AccountOperation {
         input: Value,
         context: ResumeContext,
     ) -> Result<Value> {
-        let (human, bearer, public_credential) = match context {
-            ResumeContext::Human(_) => (true, None, None),
-            ResumeContext::Public(scopes, credential) => {
-                if !scopes.iter().any(|scope| scope == self.scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {} scope is required.",
-                        self.scope
-                    )));
-                }
-                if matches!(
-                    self.name,
-                    "replace_coding_agent_account" | "order_coding_agent_accounts"
-                ) && credential.is_none()
-                {
-                    return Err(Error::unauthorized(
-                        "A current public MCP authorization is required.",
-                    ));
-                }
-                (false, None, credential)
-            }
-            ResumeContext::Installation(bearer) => {
-                crate::installation_mcp::authorize(s, &bearer).await?;
-                (false, Some(bearer), None)
-            }
+        context.require_scope(self.scope)?;
+        let (human, public_credential) = match &context {
+            ResumeContext::Human(_) => (true, None),
+            ResumeContext::Public(_, credential) => (false, credential.clone()),
+            ResumeContext::Installation(_) => (false, None),
         };
-        let authorize =
-            crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
+        if matches!(context, ResumeContext::Public(..))
+            && matches!(
+                self.id,
+                AccountOperationId::ReplaceCodingAgentAccount
+                    | AccountOperationId::OrderCodingAgentAccounts
+            )
+            && public_credential.is_none()
+        {
+            return Err(Error::unauthorized(
+                "A current public MCP authorization is required.",
+            ));
+        }
+        let (_, authorize) = context.management(s, self.scope).await?;
         let before = authorize.clone();
         s.store.read(move |db| before.authorize(db)).await?;
         // A manual poll may refresh credentials and redeem a banked reset.
         // Preserve the human owner policy before entering any Driver or lock wait.
-        if !human && self.name == "refresh_coding_agent_accounts" {
+        if !human && self.id == AccountOperationId::RefreshCodingAgentAccounts {
             let _: ListAccountsInput = decode(input)?;
             return Ok(serde_json::to_value(RefreshAccountsOutput::HumanRequired {
                 message: "An authenticated installation owner must refresh accounts in Connections. Agents can read the latest available usage.".into(),
@@ -93,8 +85,8 @@ impl AccountOperation {
         }
         s.accounts.initialize(s).await?;
         authorize.recheck().await?;
-        let result = match self.name {
-            "list_models" => {
+        let result = match self.id {
+            AccountOperationId::ListModels => {
                 let input: ListModelsInput = decode(input)?;
                 let provider: crate::provider::Provider = input.provider.into();
                 let mut catalog: ModelCatalog = serde_json::from_value(
@@ -122,7 +114,7 @@ impl AccountOperation {
                 });
                 serde_json::to_value(catalog)?
             }
-            "get_coding_agent_account_sign_in" => {
+            AccountOperationId::GetCodingAgentAccountSignIn => {
                 let _: ListAccountsInput = decode(input)?;
                 let sign_in = s
                     .accounts
@@ -136,7 +128,7 @@ impl AccountOperation {
                     });
                 serde_json::to_value(AccountSignInProgressOutput { sign_in })?
             }
-            "list_coding_agent_account_providers" => {
+            AccountOperationId::ListCodingAgentAccountProviders => {
                 let input: AccountProviderInput = decode(input)?;
                 let provider: crate::provider::Provider = input.provider.into();
                 let output = if provider.driver().accepts_api_keys() {
@@ -152,16 +144,17 @@ impl AccountOperation {
                 };
                 serde_json::to_value(output)?
             }
-            "list_coding_agent_accounts" | "refresh_coding_agent_accounts" => {
+            AccountOperationId::ListCodingAgentAccounts
+            | AccountOperationId::RefreshCodingAgentAccounts => {
                 let _: ListAccountsInput = decode(input)?;
-                if self.name == "refresh_coding_agent_accounts" {
+                if self.id == AccountOperationId::RefreshCodingAgentAccounts {
                     s.accounts.poll(s, false).await?;
                 }
                 let mut result = s.accounts.overview(s).await?;
                 if !human {
                     result.sign_in = None;
                 }
-                if self.name == "refresh_coding_agent_accounts" {
+                if self.id == AccountOperationId::RefreshCodingAgentAccounts {
                     authorize.recheck().await?;
                     crate::accounts::antigravity::schedule_quota_refresh(s);
                     serde_json::to_value(RefreshAccountsOutput::Refreshed { overview: result })?
@@ -169,7 +162,7 @@ impl AccountOperation {
                     serde_json::to_value(result)?
                 }
             }
-            "replace_coding_agent_account" => {
+            AccountOperationId::ReplaceCodingAgentAccount => {
                 let input: ReplaceAccountInput = decode(input)?;
                 uuid(&input.account_id)?;
                 serde_json::to_value(
@@ -185,7 +178,7 @@ impl AccountOperation {
                         .await?,
                 )?
             }
-            "order_coding_agent_accounts" => {
+            AccountOperationId::OrderCodingAgentAccounts => {
                 let input: OrderAccountsInput = decode(input)?;
                 for id in &input.ids {
                     uuid(id)?;
@@ -213,152 +206,124 @@ impl AccountOperation {
                 }
                 serde_json::to_value(OrderAccountsOutput::Ordered { overview: result })?
             }
-            "connect_coding_agent_account"
-            | "reconnect_coding_agent_account"
-            | "replace_coding_agent_account_key" => {
-                // No CLI, vault, account creation or challenge read before the human proof.
-                if !human {
-                    match self.name {
-                        "connect_coding_agent_account" => {
-                            let _: ConnectAccountInput = decode(input)?;
-                        }
-                        "reconnect_coding_agent_account" => {
-                            let input: AccountInput = decode(input)?;
-                            uuid(&input.account_id)?;
-                        }
-                        _ => {
-                            let input: ReplaceAccountKeyInput = decode(input)?;
-                            uuid(&input.account_id)?;
-                        }
+            // No CLI, vault, account creation or challenge read before the human proof.
+            AccountOperationId::ConnectCodingAgentAccount => {
+                let input: ConnectAccountInput = decode(input)?;
+                let provider: crate::provider::Provider = input.provider.into();
+                let accepts_keys = provider.driver().accepts_api_keys();
+                let with_key = input.api_key.is_some() || input.model_provider.is_some();
+                serde_json::to_value(if !human {
+                    owner_connects()
+                } else if !accepts_keys && with_key {
+                    ConnectAccountOutput::Unsupported {
+                        provider: input.provider,
+                        capability: "apiKey".into(),
+                        message: "This coding agent does not accept API keys.".into(),
                     }
-                    serde_json::to_value(ConnectAccountOutput::HumanRequired { message:"An authenticated installation owner must connect this account in Connections.".into(),path:"/connections".into() })?
+                } else if accepts_keys && (with_key || !provider.driver().signs_in(None)) {
+                    ConnectAccountOutput::Connected {
+                        account: Box::new(
+                            s.accounts
+                                .connect_api_key(
+                                    s,
+                                    provider,
+                                    &input.name,
+                                    input.model_provider.as_deref().unwrap_or(""),
+                                    input.api_key.as_deref().unwrap_or(""),
+                                    None,
+                                )
+                                .await?,
+                        ),
+                    }
                 } else {
-                    let output = match self.name {
-                        "connect_coding_agent_account" => {
-                            let input: ConnectAccountInput = decode(input)?;
-                            let provider: crate::provider::Provider = input.provider.into();
-                            let with_key =
-                                input.api_key.is_some() || input.model_provider.is_some();
-                            if !provider.driver().accepts_api_keys() && with_key {
-                                ConnectAccountOutput::Unsupported {
-                                    provider: input.provider,
-                                    capability: "apiKey".into(),
-                                    message: "This coding agent does not accept API keys.".into(),
-                                }
-                            } else if provider.driver().accepts_api_keys()
-                                && (with_key || !provider.driver().signs_in(None))
-                            {
-                                ConnectAccountOutput::Connected {
-                                    account: Box::new(
-                                        s.accounts
-                                            .connect_api_key(
-                                                s,
-                                                provider,
-                                                &input.name,
-                                                input.model_provider.as_deref().unwrap_or(""),
-                                                input.api_key.as_deref().unwrap_or(""),
-                                                None,
-                                            )
-                                            .await?,
-                                    ),
-                                }
-                            } else {
-                                ConnectAccountOutput::SignIn {
-                                    sign_in: s.accounts.add(s, provider, &input.name).await?,
-                                }
-                            }
-                        }
-                        "reconnect_coding_agent_account" => {
-                            let input: AccountInput = decode(input)?;
-                            uuid(&input.account_id)?;
-                            let account = s.accounts.account(s, &input.account_id).await?;
-                            if !account.provider.driver().signs_in(Some(&account)) {
-                                ConnectAccountOutput::Unsupported {
-                                    provider: account.provider.into(), capability: "signIn".into(),
-                                    message: "Reconnect this coding agent by replacing its provider API key.".into(),
-                                }
-                            } else {
-                                ConnectAccountOutput::SignIn {
-                                    sign_in: s.accounts.reconnect(s, &input.account_id).await?,
-                                }
-                            }
-                        }
-                        _ => {
-                            let input: ReplaceAccountKeyInput = decode(input)?;
-                            uuid(&input.account_id)?;
-                            let account = s.accounts.account(s, &input.account_id).await?;
-                            if !account.provider.driver().accepts_api_keys()
-                                || account.provider.driver().signs_in(Some(&account))
-                            {
-                                ConnectAccountOutput::Unsupported {
-                                    provider: account.provider.into(),
-                                    capability: "apiKey".into(),
-                                    message: "This coding agent does not accept API keys.".into(),
-                                }
-                            } else {
-                                ConnectAccountOutput::Connected {
-                                    account: Box::new(
-                                        s.accounts
-                                            .connect_api_key(
-                                                s,
-                                                account.provider,
-                                                &account.name,
-                                                &input.model_provider,
-                                                &input.api_key,
-                                                Some(&input.account_id),
-                                            )
-                                            .await?,
-                                    ),
-                                }
-                            }
-                        }
-                    };
-                    serde_json::to_value(output)?
-                }
+                    ConnectAccountOutput::SignIn {
+                        sign_in: s.accounts.add(s, provider, &input.name).await?,
+                    }
+                })?
             }
-            _ => {
+            AccountOperationId::ReconnectCodingAgentAccount => {
+                let input: AccountInput = decode(input)?;
+                uuid(&input.account_id)?;
+                serde_json::to_value(if !human {
+                    owner_connects()
+                } else {
+                    let account = s.accounts.account(s, &input.account_id).await?;
+                    if account.provider.driver().signs_in(Some(&account)) {
+                        ConnectAccountOutput::SignIn {
+                            sign_in: s.accounts.reconnect(s, &input.account_id).await?,
+                        }
+                    } else {
+                        ConnectAccountOutput::Unsupported {
+                            provider: account.provider.into(),
+                            capability: "signIn".into(),
+                            message:
+                                "Reconnect this coding agent by replacing its provider API key."
+                                    .into(),
+                        }
+                    }
+                })?
+            }
+            AccountOperationId::ReplaceCodingAgentAccountKey => {
+                let input: ReplaceAccountKeyInput = decode(input)?;
+                uuid(&input.account_id)?;
+                serde_json::to_value(if !human {
+                    owner_connects()
+                } else {
+                    let account = s.accounts.account(s, &input.account_id).await?;
+                    let driver = account.provider.driver();
+                    if !driver.accepts_api_keys() || driver.signs_in(Some(&account)) {
+                        ConnectAccountOutput::Unsupported {
+                            provider: account.provider.into(),
+                            capability: "apiKey".into(),
+                            message: "This coding agent does not accept API keys.".into(),
+                        }
+                    } else {
+                        ConnectAccountOutput::Connected {
+                            account: Box::new(
+                                s.accounts
+                                    .connect_api_key(
+                                        s,
+                                        account.provider,
+                                        &account.name,
+                                        &input.model_provider,
+                                        &input.api_key,
+                                        Some(&input.account_id),
+                                    )
+                                    .await?,
+                            ),
+                        }
+                    }
+                })?
+            }
+            AccountOperationId::SubmitCodingAgentAccountCode => {
+                let input: AccountCodeInput = decode(input)?;
                 if !human {
-                    match self.name {
-                        "submit_coding_agent_account_code" => {
-                            let _: AccountCodeInput = decode(input)?;
-                        }
-                        "cancel_coding_agent_account_sign_in" => {
-                            let _: ListAccountsInput = decode(input)?;
-                        }
-                        _ => {
-                            let input: AccountInput = decode(input)?;
-                            uuid(&input.account_id)?;
-                        }
-                    }
-                    return Ok(serde_json::to_value(AccountMutationOutput::HumanRequired {
-                        message: "An authenticated installation owner is required to manage account credentials or sign-in.".into(),
-                        path: "/connections".into(),
-                    })?);
+                    return owner_manages();
                 }
-                match self.name {
-                    "submit_coding_agent_account_code" => {
-                        let input: AccountCodeInput = decode(input)?;
-                        let code = input.code.trim();
-                        if code.is_empty()
-                            || code.len() > 4096
-                            || code.chars().any(char::is_whitespace)
-                        {
-                            return Err(Error::bad(
-                                "Paste the authorization code shown by the sign-in page.",
-                            ));
-                        }
-                        s.accounts.submit_code(code).await?;
-                    }
-                    "cancel_coding_agent_account_sign_in" => {
-                        let _: ListAccountsInput = decode(input)?;
-                        s.accounts.cancel(s).await?;
-                    }
-                    _ => {
-                        let input: AccountInput = decode(input)?;
-                        uuid(&input.account_id)?;
-                        s.accounts.remove(s, &input.account_id).await?;
-                    }
+                let code = input.code.trim();
+                if code.is_empty() || code.len() > 4096 || code.chars().any(char::is_whitespace) {
+                    return Err(Error::bad(
+                        "Paste the authorization code shown by the sign-in page.",
+                    ));
                 }
+                s.accounts.submit_code(code).await?;
+                serde_json::to_value(AccountMutationOutput::Completed { done: true })?
+            }
+            AccountOperationId::CancelCodingAgentAccountSignIn => {
+                let _: ListAccountsInput = decode(input)?;
+                if !human {
+                    return owner_manages();
+                }
+                s.accounts.cancel(s).await?;
+                serde_json::to_value(AccountMutationOutput::Completed { done: true })?
+            }
+            AccountOperationId::DeleteCodingAgentAccount => {
+                let input: AccountInput = decode(input)?;
+                uuid(&input.account_id)?;
+                if !human {
+                    return owner_manages();
+                }
+                s.accounts.remove(s, &input.account_id).await?;
                 serde_json::to_value(AccountMutationOutput::Completed { done: true })?
             }
         };
@@ -370,6 +335,21 @@ impl AccountOperation {
             })
             .await
     }
+}
+
+fn owner_connects() -> ConnectAccountOutput {
+    ConnectAccountOutput::HumanRequired {
+        message: "An authenticated installation owner must connect this account in Connections."
+            .into(),
+        path: "/connections".into(),
+    }
+}
+
+fn owner_manages() -> Result<Value> {
+    Ok(serde_json::to_value(AccountMutationOutput::HumanRequired {
+        message: "An authenticated installation owner is required to manage account credentials or sign-in.".into(),
+        path: "/connections".into(),
+    })?)
 }
 
 pub(crate) async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {

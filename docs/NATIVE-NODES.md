@@ -70,7 +70,7 @@ and retirement controls: `list_nodes`, `list_native_callers`,
 access is required for mutations; read-only public MCP access cannot enroll,
 configure or revoke a node. Agent installation grants are checked again in each
 mutation transaction. Enroll the other backend, wait for the returned `nodeId`,
-configure its native trust when applicable, and grant agents through `update_agent`.
+configure its native trust when applicable, and grant agents through `replace_agent`.
 Only after the replacement is ready, revoke the old identity with
 `discardWorkingFiles: true` and `releasePlacements: true`. Plain revocation also
 requires the discard confirmation but preserves existing placement choices.

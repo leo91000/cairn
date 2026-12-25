@@ -1,6 +1,7 @@
-use super::{Server, history, model_id};
+use super::{Server, model_id};
 use crate::{
     accounts::broker,
+    chat_inbox::MessageKind,
     config::Config,
     error::{Error, Result},
     skills::atomic_write,
@@ -18,8 +19,8 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const LIMIT: usize = 2_000_000;
-// Match the v1 reader as well. This is the encoded receipt including both
+pub(crate) const STOPPED: &str = "OpenCode execution stopped.";
+// This is the encoded receipt including both
 // the plain answer and the timeline items needed for replay.
 const RECEIPT_LIMIT: usize = 8_000_000;
 // V1 could write its 16 MB transcript response twice (answer and items)
@@ -515,7 +516,6 @@ struct Turn<'a> {
     session: String,
     sessions: HashSet<String>,
     receipt: Receipt,
-    home: PathBuf,
     receipt_path: PathBuf,
     retries: HashMap<String, String>,
     submitted: HashSet<String>,
@@ -535,53 +535,12 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    // A v1 worker retries the initial prompt on recovery. Preserve the
-    // delivered follow-up and its precedence before Cairn removes it from
-    // the inbox, even if a quota refusal prevents a completed answer.
-    async fn project_steering(&self, id: &str) -> Result<()> {
-        let messages = self.messages(&self.parked).await?;
-        let mut users = Vec::new();
-        let mut confirmed = false;
-        for mut row in messages {
-            if row["type"] != "user" {
-                continue;
-            }
-            let Some((source, _)) = self
-                .receipt
-                .submissions
-                .iter()
-                .find(|(_, wire)| row["id"] == wire.as_str())
-            else {
-                continue;
-            };
-            if source == id {
-                confirmed = true;
-                row["text"] = format!(
-                    "Cairn follow-up. If automatic recovery repeats the earlier request, this instruction still applies.\n{}",
-                    text(&row, "text")
-                ).into();
-            } else if source != &self.receipt.message_id {
-                continue;
-            }
-            users.push(row);
-        }
-        if !confirmed {
-            return Err(Error::conflict(
-                "OpenCode could not confirm the follow-up in the saved history.",
-            ));
-        }
-        history::project(&self.home, &self.session, self.plan, users).await
-    }
-
     async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
         let first = self.receipt.delivered.insert(id.into());
         if first {
-            if id != self.receipt.message_id {
-                self.project_steering(id).await?;
-            }
             self.receipt.save(&self.receipt_path).await?;
         }
         if first || resumed {
@@ -641,7 +600,7 @@ impl Turn<'_> {
         let path = format!("/api/session/{}/prompt", self.session);
         tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
+            () = self.cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
             result = self.server.post(&path, &message) => result?,
         }
         if id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
@@ -693,16 +652,15 @@ impl Turn<'_> {
         // has since edited or withdrawn. Reconcile before any wakeup.
         if !queued.is_empty() {
             let directory = Path::new(text(self.plan, "inputDirectory"));
-            let current: Vec<Value> = match crate::chat_inbox::read(directory, LIMIT).await? {
-                Some(bytes) => serde_json::from_slice(&bytes)?,
-                None => Vec::new(),
-            };
+            let current: Vec<Value> =
+                match crate::chat_inbox::read(directory, crate::chat_inbox::ADAPTER_LIMIT).await? {
+                    Some(bytes) => serde_json::from_slice(&bytes)?,
+                    None => Vec::new(),
+                };
             let mut authorized = HashMap::new();
             for message in current {
                 if crate::chat_inbox::joins_turn(&message, self.plan)
-                    && !message["sideQuestion"].is_object()
-                    && message["sideQuestionCancelled"] != true
-                    && message["questionCancelled"] != true
+                    && matches!(MessageKind::of(&message), MessageKind::Input)
                 {
                     authorized.insert(text(&message, "id").to_owned(), fingerprint(&message));
                 }
@@ -897,13 +855,7 @@ impl Turn<'_> {
 
     async fn poll_inbox(&mut self) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
-        let Some(bytes) = crate::chat_inbox::read(directory, LIMIT).await? else {
-            return Ok(());
-        };
-        let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return Ok(());
-        };
-        for message in messages {
+        for message in crate::chat_inbox::poll(directory).await? {
             let id = text(&message, "id");
             if message["operationalNotice"] == true {
                 self.receipt.operational_notices.insert(id.to_owned());
@@ -916,16 +868,17 @@ impl Turn<'_> {
             {
                 continue;
             }
-            // OpenCode never announces side questions, so none should arrive. Never
-            // mistake one for steering if the inbox carries it anyway.
-            if message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true {
-                continue;
+            match MessageKind::of(&message) {
+                // OpenCode never announces side questions, so none should arrive. Never
+                // mistake one for steering if the inbox carries it anyway.
+                MessageKind::SideQuestion(_) | MessageKind::SideWithdrawal(_) => {}
+                MessageKind::QuestionWithdrawal => {
+                    self.submitted.insert(id.into());
+                }
+                MessageKind::Input => {
+                    self.submit(id, text(&message, "text"), &message).await?;
+                }
             }
-            if message["questionCancelled"] == true {
-                self.submitted.insert(id.into());
-                continue;
-            }
-            self.submit(id, text(&message, "text"), &message).await?;
         }
         Ok(())
     }
@@ -1179,7 +1132,7 @@ impl Turn<'_> {
                 return self.settle_when_idle().await;
             }
             "session.execution.interrupted" if !self.interrupt_requested => {
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
+                return Err(Error::bad_gateway(STOPPED));
             }
             "session.execution.failed" => {
                 return Err(native_error(
@@ -1298,7 +1251,7 @@ impl Turn<'_> {
             }
         }
         if stream.is_closed() || !stream.is_empty() {
-            return Err(Error::bad_gateway("OpenCode execution stopped."));
+            return Err(Error::bad_gateway(STOPPED));
         }
         Ok(false)
     }
@@ -1464,7 +1417,7 @@ impl Turn<'_> {
                 .position(|row| row["id"] == wire.as_str() && row["type"] == "user")
         };
         if self.interrupt_requested && current.and_then(position).is_none() {
-            return Err(Error::bad_gateway("OpenCode execution stopped."));
+            return Err(Error::bad_gateway(STOPPED));
         }
 
         // Several steering prompts may settle together or in reverse order.
@@ -1509,10 +1462,7 @@ impl Turn<'_> {
                         .is_some_and(|row| row["type"] == "idle" && row["outcome"] == "interrupted")
                     && latest_work.first().is_some_and(|row| row["type"] == "idle")
                 {
-                    return Err(crate::coding_agent::stopped(
-                        502,
-                        "OpenCode execution stopped.",
-                    ));
+                    return Err(crate::coding_agent::stopped(502, STOPPED));
                 }
                 return Ok(false);
             }
@@ -1568,6 +1518,21 @@ impl Turn<'_> {
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
         for id in settled {
+            // An answer to a later follow-up does not prove that this one was
+            // read. It can still be parked in the native inbox.
+            if id != self.receipt.message_id
+                && !self.receipt.delivered.contains(&id)
+                && !self.receipt.operational_notices.contains(&id)
+                && !self
+                    .receipt
+                    .submissions
+                    .iter()
+                    .any(|(source, wire)| *source == id && position(wire).is_some())
+            {
+                return Err(Error::conflict(
+                    "OpenCode could not confirm the follow-up in the saved history.",
+                ));
+            }
             self.deliver(&id, false).await?;
             if !later.contains(&id) {
                 self.pending.remove(&id);
@@ -1602,16 +1567,6 @@ impl Turn<'_> {
                 }));
             }
         }
-        let mut history = messages;
-        if let Some(start) = history.iter().rposition(|row| {
-            self.receipt
-                .submissions
-                .iter()
-                .any(|(_, id)| row["id"] == id.as_str())
-        }) {
-            history.truncate(start + 1);
-            history::project(&self.home, &self.session, self.plan, history).await?;
-        }
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }
@@ -1638,10 +1593,10 @@ pub async fn run(
         result = &mut running => result,
         () = cancel.cancelled() => {
             if !active.load(Ordering::Relaxed) {
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
+                return Err(Error::bad_gateway(STOPPED));
             }
             tokio::time::timeout(Duration::from_millis(1200), &mut running).await
-                .unwrap_or_else(|_| Err(Error::bad_gateway("OpenCode execution stopped.")))
+                .unwrap_or_else(|_| Err(Error::bad_gateway(STOPPED)))
         }
     }
 }
@@ -1766,7 +1721,7 @@ async fn execute(
             "opencode_startup",
             Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials), plan["backend"] == "native"),
         ) => result?,
-        () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
+        () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
     };
     crate::performance::startup::phase("session_open");
     let resume = plan["sessionId"]
@@ -1802,11 +1757,6 @@ async fn execute(
     };
     if !valid_id(&session, "ses_") {
         return Err(Error::bad_gateway("OpenCode returned an invalid session."));
-    }
-    // Once thread.started is observed, a downgraded worker can be asked
-    // to resume this session even if no prompt has been delivered yet.
-    if resume.is_none() {
-        history::project(&home, &session, &plan, Vec::new()).await?;
     }
     // A shell must not inherit the server's inline provider and MCP keys.
     server
@@ -1847,7 +1797,6 @@ async fn execute(
         sessions: HashSet::from([session.clone()]),
         session,
         receipt,
-        home,
         receipt_path,
         retries: HashMap::new(),
         submitted: HashSet::new(),
@@ -1907,7 +1856,7 @@ async fn execute(
                         return turn.complete().await;
                     }
                     if !turn.interrupt_requested {
-                        return Err(Error::bad_gateway("OpenCode execution stopped."));
+                        return Err(Error::bad_gateway(STOPPED));
                     }
                     if turn.settle_when_idle().await? {
                         return turn.complete().await;
