@@ -44,8 +44,9 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   conversation missing from the person's list is only counted. An installation not updated
   yet does not send the field: the web card says how many slots are in use, and Android
   keeps that number in the state line.
-- A machine out of contact shows neither its measures nor its conversations on the card,
-  only its state and the agents allowed there.
+- A machine out of contact shows neither the memory and disk it uses nor its conversations on
+  the card. Its state, how it runs and the agents allowed there stay, with its CPU budget on
+  the web.
 
 ## Web redesign, fourth step: projects and connections (2026-12-25)
 
