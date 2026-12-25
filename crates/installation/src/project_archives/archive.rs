@@ -65,7 +65,7 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 }
 
 pub(super) fn pack(source: &Path, file: File) -> Result<u64> {
-    pack_bounded(source, file, super::CACHE_BYTES)
+    pack_bounded(source, file, super::MAX_ARCHIVE_BYTES)
 }
 
 fn pack_bounded(source: &Path, file: File, limit: u64) -> Result<u64> {
@@ -550,7 +550,7 @@ mod tests {
         let result = pack_for_refresh(
             root.path(),
             output.try_clone().unwrap(),
-            super::super::CACHE_BYTES,
+            super::super::MAX_ARCHIVE_BYTES,
         )
         .unwrap();
         assert!(result.is_none());

@@ -1,4 +1,4 @@
-//! How background work and people share the slots of each node (ADR-0103).
+//! How background work and people share the slots of each node (ADR-0104).
 use super::*;
 use crate::common::{ChatRunFixture, StoreAgentFixture};
 use cairn_installation::{

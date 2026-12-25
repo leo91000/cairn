@@ -2,7 +2,7 @@
 
 > Update 2026-11-07: [ADR-0082](0082-move-vm-disks-between-execution-backends.md) permits explicit cross-backend node moves. VM-created disks are mounted directly by authorized native controllers; only native-created disks need physical conversion before VM execution. Automatic placement and priorities remain as defined in ADR-0073.
 
-> Update 2026-12-24: [ADR-0103](0103-people-before-background-work.md) keeps some slots for people on each node that has at least four. Background work treats a node with only those slots left as full, and a person's new conversation prefers another eligible node before using them.
+> Update 2026-12-24: [ADR-0104](0104-people-before-background-work.md) keeps some slots for people on each node that has at least four. Background work treats a node with only those slots left as full, and a person's new conversation prefers another eligible node before using them.
 
 # Automatic placement with per-agent node priorities
 

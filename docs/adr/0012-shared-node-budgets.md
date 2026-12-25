@@ -1,6 +1,6 @@
 > Status: Superseded by [ADR-0070](0070-automatic-native-disk-growth.md) for disk admission on compatible native nodes: their unused granted capacity is protected; CPU and RAM remain shared. [ADR-0083](0083-local-conversation-disks-without-s3.md) removes S3 volumes, clean-cache eviction, and the wait timeout of `move_to_node`: the disk budget applies to entirely local environments, and changing nodes no longer reserves or retains the disk.
 
-> Update 2026-12-24: [ADR-0103](0103-people-before-background-work.md) defines which queued turns take a free slot first and how many slots background work leaves to people.
+> Update 2026-12-24: [ADR-0104](0104-people-before-background-work.md) defines which queued turns take a free slot first and how many slots background work leaves to people.
 
 # Slots and shared budgets per node
 

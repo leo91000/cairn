@@ -1,5 +1,5 @@
 //! Which queued turns answer a person, and what background work leaves free for
-//! them on each node (ADR-0103).
+//! them on each node (ADR-0104).
 //!
 //! The class of a turn is derived from who wrote its message, as Cairn recorded it when
 //! it accepted the message. It decides scheduling only, never what a turn may do. A turn
