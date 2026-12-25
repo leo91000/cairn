@@ -596,7 +596,7 @@ impl Control {
                     if let Some(origin) =
                         canonical["mcpEnv"][crate::plugins::cli::ORIGIN_ENV].as_str()
                     {
-                        replace_origin(&mut updated["chat"], origin);
+                        crate::microvm::mcp::replace_origin(&mut updated["chat"], origin);
                         updated["mcpEnv"][crate::plugins::cli::ORIGIN_ENV] = origin.into();
                     }
                     *plan = updated;
@@ -957,25 +957,6 @@ impl Control {
         state.native_bindings.clear();
         state.canonical_plan = None;
         self.changed.notify_waiters();
-    }
-}
-
-fn replace_origin(value: &mut serde_json::Value, origin: &str) {
-    match value {
-        serde_json::Value::String(value) => {
-            *value = value.replace(crate::microvm::mcp::ORIGIN, origin);
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                replace_origin(value, origin);
-            }
-        }
-        serde_json::Value::Object(values) => {
-            for value in values.values_mut() {
-                replace_origin(value, origin);
-            }
-        }
-        _ => {}
     }
 }
 

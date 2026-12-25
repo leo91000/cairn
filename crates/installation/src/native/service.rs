@@ -2551,11 +2551,11 @@ impl Controller {
             let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
             for field in MCP_FIELDS {
                 if let Some(value) = plan["chat"].get_mut(field) {
-                    replace_origin(value, &origin);
+                    crate::microvm::mcp::replace_origin(value, &origin);
                 }
             }
             if let Some(value) = plan.get_mut("args") {
-                replace_origin(value, &origin);
+                crate::microvm::mcp::replace_origin(value, &origin);
             }
             plan["mcpEnv"][crate::plugins::cli::ORIGIN_ENV] = origin.into();
             tokio::spawn(relay(
