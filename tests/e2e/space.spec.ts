@@ -295,6 +295,44 @@ test('a sign-in that ends well leaves no refusal on the page', async ({ page }) 
   await expect(page.getByText('The code could not be sent.', { exact: true })).toHaveCount(0)
 })
 
+test('a sign-in started elsewhere waits for the form in use to close', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let started = false
+  let cancelled = 0
+  let polls = 0
+  const pending: SignIn = {
+    accountId: 'fixture',
+    provider: 'claude',
+    state: 'pending',
+    phase: 'authorizing',
+    url: 'https://claude.example.test/authorize',
+    code: null,
+    acceptsCode: true,
+    expiresAt: null,
+    error: '',
+  }
+  await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
+    if (route.request().method() === 'DELETE')
+      cancelled++
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...await response.json(), signIn: started ? pending : null } })
+    if (started)
+      polls++
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Connect something', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'An MCP server', exact: true }).click()
+  const form = page.getByRole('dialog')
+  await expect(form).toHaveCount(1)
+  started = true
+  await expect.poll(() => polls, { timeout: 15000 }).toBeGreaterThan(1)
+  await expect(form).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog', { name: 'Connect your Claude account' })).toBeVisible()
+  expect(cancelled).toBe(0)
+})
+
 test('an account that changes place while the page is read again keeps the keyboard', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const model = await seedCodexAccount(workspace, 'Studio', limits(34, 39))

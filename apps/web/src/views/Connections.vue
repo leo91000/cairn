@@ -95,7 +95,9 @@ const groups = computed(() => (Object.keys(providers) as Provider[]).map((provid
 }).filter(group => group.items.length).sort((a, b) => Number(b.waits) - Number(a.waits)))
 const missing = computed(() => awaited.value.filter(provider => !groups.value.some(group => group.provider === provider)))
 // A sign-in that is still pending or failed reopens its window, including after a reload.
-const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
+// Started elsewhere, it waits until the form in use here is closed: closing its window would cancel it.
+const addingMcp = ref(false)
+const signingIn = computed(() => adding.value !== undefined || (!opened.value && !addingMcp.value && ['pending', 'failed'].includes(accounts.signIn.value?.state ?? '')))
 
 // The card of a coding agent without account leaves the page once its sign-in starts.
 // Each window starts and ends without the refusal of the previous one.
@@ -247,7 +249,6 @@ useSteadyFocus((held) => {
     return () => heading.value
   return toolList.value?.contains(held) ? () => toolsHeading.value : undefined
 })
-const addingMcp = ref(false)
 const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>
 
