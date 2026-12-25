@@ -193,7 +193,7 @@ const cookies = [
             Relayed content passes through Beacon’s memory on its way; Beacon does not store it or write it to its logs.
           </li>
           <li>
-            <strong>Execution nodes.</strong> A machine you add to your installation without a manager address is put in touch with it the same way and connects to it directly when the networks allow it.
+            <strong>Your machines.</strong> A machine you add to your installation without a manager address is put in touch with it the same way and connects to it directly when the networks allow it.
             Otherwise Beacon relays their exchanges, including conversation disks, encrypted end to end to your installation: Beacon cannot read them and does not store them.
           </li>
         </ul>

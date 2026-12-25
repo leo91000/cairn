@@ -89,6 +89,15 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
   return focusIsUnclaimed(document) && focusAndReveal(target)
 }
 
+/** After an update: the control that had the focus keeps it when it only moved, and leaves it to `fallback` when it is gone. */
+export function keepFocusOn(held: Element | null, fallback: HTMLElement | null | undefined) {
+  if (!(held instanceof HTMLElement) || !focusIsUnclaimed(held.ownerDocument))
+    return
+
+  if (!held.isConnected || !focusAndReveal(held))
+    focusAndReveal(fallback)
+}
+
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
   if (document.activeElement === opener || focusIsUnclaimed(document))
     return focusAndReveal(destination) || restoreUnclaimedFocus(document, opener)

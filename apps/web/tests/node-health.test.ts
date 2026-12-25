@@ -62,7 +62,7 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
 
 describe('node health', () => {
   it('reports a usable node with its free slots', () => {
-    expect(nodeHealth(node())).toEqual({ state: 'ready', label: 'Ready', detail: '1 running · 3 of 4 slots free' })
+    expect(nodeHealth(node())).toEqual({ state: 'ready', label: 'Ready', detail: '1 in use · 3 of 4 slots free' })
     expect(nodeHealth(node({ occupiedSlots: 0, availableSlots: 4 })).detail).toBe('4 of 4 slots free')
     expect(nodeHealth(node({ occupiedSlots: 4, availableSlots: 0 }))).toMatchObject({ state: 'full', detail: 'All 4 slots in use' })
   })

@@ -15,16 +15,26 @@ export function isWorking(item: Pick<FilItem, 'kind' | 'runs'>) {
   return item.kind === 'running' || !!item.runs
 }
 
-/** Why a conversation that holds a slot is not working; empty while it works, or when its line only names its agent. */
-export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'agent'>) {
-  return isWorking(item) || item.subtitle.startsWith(item.agent) ? '' : item.subtitle
+/** Why a conversation that holds a slot is not working; empty while it works. */
+export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'finished' | 'outcome' | 'untouched' | 'parked'>) {
+  if (isWorking(item))
+    return ''
+
+  // A resting conversation's line names its agent and project instead of its state.
+  if (item.kind === 'recent' && !item.finished && !item.outcome)
+    return item.untouched ? 'Not started' : item.parked ? 'Waiting' : 'Stopped'
+
+  return item.subtitle
 }
 
-/** What stops a machine, as short sentences: its state, then the cause unless that already says it. */
-export function machineAlarm(node: ExecutionNode, state: string, reasons: readonly string[]) {
+/**
+ * What stops a machine, as short sentences: its state, then the cause unless that already says it.
+ * The first reason of a `silent` machine dates its last contact, as its state does, and says what to check.
+ */
+export function machineAlarm(node: ExecutionNode, state: string, reasons: readonly string[], silent = false) {
   const failed = node.maintenance != null && node.maintenanceError ? [`Update preparation failed: ${node.maintenanceError}`] : []
   const sentence = (text: string) => /[.!?]$/.test(text) ? text : `${text}.`
-  const cause = [...failed, ...reasons].find(reason => reason.startsWith(state.replace(/\.$/, '')))
+  const cause = silent ? reasons[0] : [...failed, ...reasons].find(reason => reason.startsWith(state.replace(/\.$/, '')))
   if (cause)
     return { state: '', cause: sentence(cause) }
 

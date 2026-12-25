@@ -446,11 +446,12 @@ fun nodeHealth(
                 else -> "Aucun slot disponible"
             },
         )
-    val running = node.occupiedSlots
+    val used = node.occupiedSlots
     return NodeHealth(
         NodeHealthState.READY,
         "Prête",
-        if (running > 0) "$running en cours · $free slots libres sur $slots"
+        if (used > 0)
+            "${if (used == 1L) "1 occupé" else "$used occupés"} · $free slots libres sur $slots"
         else "$free slots libres sur $slots",
     )
 }

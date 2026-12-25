@@ -109,7 +109,7 @@ class NodesTest {
     fun healthNamesTheFirstBlocker() {
         val ready = node.copy(slots = 4, availableSlots = 3, occupiedSlots = 1)
         assertEquals(
-            NodeHealth(NodeHealthState.READY, "Prête", "1 en cours · 3 slots libres sur 4"),
+            NodeHealth(NodeHealthState.READY, "Prête", "1 occupé · 3 slots libres sur 4"),
             nodeHealth(ready),
         )
         assertEquals(

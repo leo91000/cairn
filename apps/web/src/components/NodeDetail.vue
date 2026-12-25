@@ -23,6 +23,7 @@ import { nodeBackend } from '../agent-access'
 import { state } from '../api'
 import { Server, Settings2 } from '../icons'
 import { isWorking, machineWork, slotState } from '../machine-work'
+import { keepFocusOn } from '../navigation-focus'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -93,11 +94,17 @@ const live = computed(() => !['offline', 'revoked'].includes(health.value.state)
 const shell = inject(workspaceFilKey, undefined)
 const conversations = computed(() => machineWork(props.node, shell?.fil.value).conversations)
 
-// A control that did its job disappears (old disks freed, reservation released), so does a conversation that leaves its slot: keep focus in the panel.
-watch([() => conversations.value.map(item => item.chatId).join(), () => live.value, () => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
+// A control that did its job disappears (old disks freed, reservation released): keep focus in the panel.
+watch([() => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
   await nextTick()
   if (!content.value?.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement?.isConnected))
     content.value?.focus()
+})
+// So does the link of a conversation that leaves its slot; one that only moves keeps it.
+watch(() => live.value ? conversations.value.map(item => item.chatId).join() : '', async () => {
+  const held = content.value?.contains(document.activeElement) ? document.activeElement : null
+  await nextTick()
+  keepFocusOn(held, content.value)
 })
 
 const diagnostics = computed(() => nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null))

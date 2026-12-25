@@ -51,6 +51,8 @@ export interface FilItem {
   chatId: string
   /** A waiting or snoozed conversation's deadline. */
   wakeAt?: number
+  /** A resting conversation whose turn waits for its schedule, rather than being stopped. */
+  parked?: boolean
   /** A snoozed conversation whose agent works meanwhile. */
   runs?: boolean
   /** It waits for quota or for someone else, rather than for its own schedule. */
@@ -250,6 +252,7 @@ export function filOf(
         kind: 'recent',
         finished: chat.status === 'succeeded',
         ...(chat.status === 'idle' ? { untouched: true } : {}),
+        ...(chat.status === 'waiting' ? { parked: true } : {}),
         subtitle: chat.status === 'succeeded' ? 'Finished' : [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
       })
     }

@@ -30,7 +30,7 @@ import {
   machineWork,
   slotState,
 } from '../machine-work'
-import { restoreUnclaimedFocus } from '../navigation-focus'
+import { keepFocusOn } from '../navigation-focus'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -54,7 +54,7 @@ const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? 
 const alarm = computed(() => ['offline', 'attention'].includes(health.value.state))
 // What it last said is not what happens on it now.
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
-const problem = computed(() => alarm.value ? machineAlarm(props.node, health.value.detail, nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null)) : undefined)
+const problem = computed(() => alarm.value ? machineAlarm(props.node, health.value.detail, nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null), !live.value) : undefined)
 const resources = computed(() => {
   const { usage, limits } = props.node
   if (!live.value || !usage)
@@ -95,8 +95,7 @@ onBeforeUpdate(() => {
   focused = card.value?.contains(document.activeElement) ? document.activeElement : null
 })
 onUpdated(() => {
-  if (focused && !focused.isConnected)
-    restoreUnclaimedFocus(document, opener.value)
+  keepFocusOn(focused, opener.value)
   focused = null
 })
 

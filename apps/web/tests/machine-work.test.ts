@@ -1,6 +1,7 @@
 import type { ExecutionNode } from '../../../packages/contracts/nodes'
 import type { Fil, FilItem } from '../src/signal'
 import { describe, expect, it } from 'vitest'
+import { nodeDiagnostics, nodeHealth } from '../../../packages/contracts/nodes'
 import { machineAlarm, machineWork, slotState } from '../src/machine-work'
 
 function node(overrides: Partial<ExecutionNode> = {}) {
@@ -54,16 +55,20 @@ describe('what takes the slots of a machine', () => {
   })
 
   it('says what stops a conversation, and nothing while it works', () => {
-    expect(slotState({ kind: 'question', agent: 'Builder', subtitle: 'Needs your answer' })).toBe('Needs your answer')
-    expect(slotState({ kind: 'running', agent: 'Builder', subtitle: 'Working' })).toBe('')
-    expect(slotState({ kind: 'snoozed', agent: 'Builder', subtitle: 'Snoozed' })).toBe('Snoozed')
+    expect(slotState({ kind: 'question', subtitle: 'Needs your answer' })).toBe('Needs your answer')
+    expect(slotState({ kind: 'running', subtitle: 'Working' })).toBe('')
+    expect(slotState({ kind: 'snoozed', subtitle: 'Snoozed' })).toBe('Snoozed')
     expect(slotState({
       kind: 'snoozed',
       runs: true,
-      agent: 'Builder',
       subtitle: 'Snoozed',
     })).toBe('')
-    expect(slotState({ kind: 'recent', agent: 'Builder', subtitle: 'Builder · Atlas' })).toBe('')
+    // A resting line names its agent and project: its state is said instead.
+    expect(slotState({ kind: 'recent', subtitle: 'Builder · Atlas' })).toBe('Stopped')
+    expect(slotState({ kind: 'recent', parked: true, subtitle: 'Builder · Atlas' })).toBe('Waiting')
+    expect(slotState({ kind: 'recent', untouched: true, subtitle: 'Builder · Atlas' })).toBe('Not started')
+    expect(slotState({ kind: 'recent', finished: true, subtitle: 'Finished' })).toBe('Finished')
+    expect(slotState({ kind: 'recent', outcome: 'blocked', subtitle: 'Blocked · CI' })).toBe('Blocked · CI')
   })
 
   it('counts the slots it cannot name', () => {
@@ -81,8 +86,16 @@ describe('what a card says about a stopped machine', () => {
     const reasons = ['The runtime is not ready yet.', 'KVM is unavailable: enable virtualization.']
 
     expect(machineAlarm(node(), 'KVM is unavailable', reasons)).toEqual({ state: '', cause: 'KVM is unavailable: enable virtualization.' })
-    expect(machineAlarm(node(), 'Last contact 5 min ago', reasons)).toEqual({ state: 'Last contact 5 min ago.', cause: 'The runtime is not ready yet.' })
+    expect(machineAlarm(node(), 'The privilege change failed', reasons)).toEqual({ state: 'The privilege change failed.', cause: 'The runtime is not ready yet.' })
     expect(machineAlarm(node(), 'Restart it when it is idle.', [])).toEqual({ state: 'Restart it when it is idle.', cause: '' })
+  })
+
+  it('dates the last contact of a silent machine once', () => {
+    const lost = node({ status: 'offline', lastSeen: 0, capabilities: { backend: 'firecracker', kvm: true } as ExecutionNode['capabilities'] })
+    for (const machine of [lost, { ...lost, lastSeen: null }]) {
+      const reasons = nodeDiagnostics(machine, 300_000)
+      expect(machineAlarm(machine, nodeHealth(machine, 300_000).detail, reasons, true)).toEqual({ state: '', cause: reasons[0] })
+    }
   })
 
   it('shows why an update could not be prepared', () => {

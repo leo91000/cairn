@@ -1381,7 +1381,7 @@ test('a silent built-in runner needs attention, and cards open and return focus 
     await page.setViewportSize({ width, height: 844 })
     // What a silent machine last measured is not shown as what happens now; who may run there still is.
     await expect(runner.locator('[role="progressbar"]')).toHaveCount(0)
-    await expect(runner.getByText(/^(\d+ agents?|No agents)$/)).toBeVisible()
+    await expect(runner.getByText('1 agent', { exact: true })).toBeVisible()
     await expect(row.getByText('1 GiB of 4 GiB')).toBeVisible()
     await expect(row.getByText('28 GiB of 32 GiB')).toBeVisible()
     await expect(row.getByText('VM', { exact: true })).toBeVisible()
