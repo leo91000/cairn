@@ -146,6 +146,40 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
     expect(existsSync(join(root, 'started'))).toBe(false)
   })
 
+  it('releases the permit even when a noisy service fills undrained stderr', async () => {
+    writeFileSync(policy, '{"idleSeconds":1,"expireSeconds":1,"stopGraceSeconds":1}')
+    const job = start(['--interactive', '--', 'sh', '-c', 'exec yes noise >&2'])
+    job.child.stderr.pause()
+    try {
+      await vi.waitFor(() => expect(existsSync(join(root, 'released'))).toBe(true), { timeout: 7000 })
+    }
+    finally {
+      job.child.stderr.resume()
+    }
+
+    expect(await job.closed).toBe(0)
+  })
+
+  it('preserves test status when launched with ignored SIGCHLD', () => {
+    const run = spawnSync('/bin/sh', [
+      '-c',
+      'trap "" CHLD; exec /usr/bin/python3 -I "$@"',
+      'sh',
+      shim,
+      'run',
+      '--memory-mib',
+      '3072',
+      '--',
+      'sleep',
+      '10',
+      ':::',
+      'sh',
+      '-c',
+      'exit 17',
+    ], { cwd: root, env, timeout: 5000 })
+    expect(run.status).toBe(17)
+  })
+
   it('rejects interactive launches with closed stdin', async () => {
     const job = start(['--interactive', '--', 'touch', 'started'])
     job.child.stdin.end()

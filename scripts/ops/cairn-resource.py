@@ -74,7 +74,20 @@ def under_pressure():
 
 
 def log(message):
-    print(f"Cairn: {message}", file=sys.stderr, flush=True)
+    # A quiet agent may stop draining a busy service's stderr. Bound our
+    # own write without changing file status flags shared with that service.
+    def timeout(_signum, _frame):
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.1)
+        os.write(2, f"Cairn: {message}\n".encode())
+    except OSError:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 class Control:
@@ -181,6 +194,8 @@ def supervise(args, service_command, test_command, policy, env):
         nonlocal interrupted
         interrupted = 128 + sig
 
+    # An inherited SIG_IGN auto-reaps children and discards test status.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, cancel)
 
