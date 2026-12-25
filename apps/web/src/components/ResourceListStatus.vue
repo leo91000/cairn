@@ -21,12 +21,12 @@ const status = computed(() => {
 const label = computed(() => props.kind === 'mcps' ? 'connections' : props.kind)
 
 if (!props.errorsOnly) {
-  watch(() => props.kind, checkResourceList, { immediate: true })
+  watch(() => props.kind, kind => checkResourceList(kind), { immediate: true })
 
   // A background tab can miss both disconnect and reconnect events.
   const visible = () => {
     if (!document.hidden && !state[props.kind].length)
-      checkResourceList(props.kind)
+      checkResourceList(props.kind, { quiet: true })
   }
 
   document.addEventListener('visibilitychange', visible)

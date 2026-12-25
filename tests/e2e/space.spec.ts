@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
@@ -152,19 +153,35 @@ test('a paused account says which runs wait for it, on a phone too', async ({ pa
   await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription(/needs? you$/)
 })
 
-test('an empty list of servers keeps the keyboard in place while it is read again', async ({ page }) => {
+/** Answers the reads of the MCP servers normally until told to fail or to hold them. */
+async function serversRead(page: Page) {
   await useRelayForHttpMocks(page)
-  let slow = false
-  const asked = Promise.withResolvers<void>()
-  const answer = Promise.withResolvers<void>()
+  const control = { failing: false, held: undefined as Promise<void> | undefined, asked: () => {} }
   await page.route(/\/api\/mcps$/, async (route) => {
-    if (slow && route.request().method() === 'GET') {
-      asked.resolve()
-      await answer.promise
+    if (route.request().method() === 'GET') {
+      control.asked()
+      await control.held
+      if (control.failing)
+        return route.fulfill({ status: 500, json: { error: 'The servers are out of reach.' } })
     }
 
-    await route.continue()
+    return route.continue()
   })
+  return {
+    fail: (failing: boolean) => control.failing = failing,
+    /** Holds the next reads: `asked` once one arrives, and `answer` lets them go. */
+    hold() {
+      const asked = Promise.withResolvers<void>()
+      const answer = Promise.withResolvers<void>()
+      control.asked = asked.resolve
+      control.held = answer.promise
+      return { asked: asked.promise, answer: answer.resolve }
+    },
+  }
+}
+
+test('an empty list of servers keeps the keyboard in place while it is read again', async ({ page }) => {
+  const servers = await serversRead(page)
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath('/mcps'))
   await signIn(page)
@@ -172,15 +189,56 @@ test('an empty list of servers keeps the keyboard in place while it is read agai
   await expect(add).toBeVisible()
   await add.focus()
 
-  slow = true
+  const { asked, answer } = servers.hold()
   // Coming back to the tab reads what the list beside the page shows.
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-  await asked.promise
+  await asked
   await expect(page.getByText('Loading connections…')).toHaveCount(0)
   await expect(add).toBeFocused()
 
-  answer.resolve()
+  answer()
   await expect(add).toBeFocused()
+})
+
+test('a list of servers that failed keeps its message and the keyboard while it is read again', async ({ page }) => {
+  const servers = await serversRead(page)
+  servers.fail(true)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  const failure = page.getByRole('alert').filter({ hasText: 'The servers are out of reach.' })
+  const retry = failure.getByRole('button', { name: 'Try again', exact: true })
+  await expect(retry).toBeVisible()
+  await retry.focus()
+
+  const { asked, answer } = servers.hold()
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await asked
+  await expect(retry).toBeFocused()
+
+  servers.fail(false)
+  answer()
+  await expect(failure).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Add your first MCP', exact: true })).toBeVisible()
+})
+
+test('a lost connection does not leave the servers said to be missing while they are read again', async ({ page }) => {
+  const servers = await serversRead(page)
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  const add = page.getByRole('button', { name: 'Add your first MCP', exact: true })
+  await expect(add).toBeVisible()
+
+  const { asked, answer } = servers.hold()
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+  await expect(add).toHaveCount(0)
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await asked
+  await expect(page.getByText('Loading connections…')).toBeVisible()
+  await expect(add).toHaveCount(0)
+
+  answer()
+  await expect(add).toBeVisible()
 })
 
 test('accounts that could not be read are not said to be missing', async ({ page }) => {

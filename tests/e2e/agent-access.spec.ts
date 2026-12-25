@@ -630,6 +630,8 @@ isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scro
   await page.setViewportSize({ width: 1100, height: 800 })
   const instructions = page.getByLabel('Instructions', { exact: true })
   await instructions.click()
+  // The page brings the focused field into view on the next frame: a reader scrolls after it.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await pane.evaluate((element) => {
     const field = element.querySelector('textarea')!
     element.scrollTop += field.getBoundingClientRect().bottom - element.getBoundingClientRect().top - 130

@@ -358,7 +358,7 @@ test('account settings expose bounded local performance diagnostics on desktop a
   }
 })
 
-test('the header and settings sections support keyboard navigation, deep links and mobile back navigation', async ({ page }) => {
+isolatedWorkspaceTest('the header and settings sections support keyboard navigation, deep links and mobile back navigation', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/'))
@@ -803,7 +803,7 @@ test('temporary HTTP failures stay quiet and settings finish loading after recov
   await expect(page.getByRole('alert').filter({ hasText: 'Installation busy.' })).toHaveCount(0)
 })
 
-test('conversation retention confirms and persists the inactivity delay and native disk reserve', async ({ page }) => {
+isolatedWorkspaceTest('conversation retention confirms and persists the inactivity delay and native disk reserve', async ({ page }) => {
   await page.goto(workspacePath('/'))
   await signIn(page)
   await page.goto(workspacePath('/settings/installation'))

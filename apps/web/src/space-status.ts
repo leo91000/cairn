@@ -266,7 +266,7 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
       if (all) {
         allReadAt = Date.now()
         // A server can break or be fixed elsewhere: from the Android app, by an agent or in another tab.
-        checkResourceList('mcps')
+        checkResourceList('mcps', { quiet: true })
         due.push(
           read('accounts', () => listCodingAgentAccounts(api, {})),
           read('plugins', () => listPluginPackages(api, {})),

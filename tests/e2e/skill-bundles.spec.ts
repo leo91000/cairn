@@ -568,6 +568,7 @@ test('plugin skill source candidates reset when its fields or the folder change'
         enabled: true,
         settings: {},
         status: { state: 'ready' },
+        requests: [],
       }],
     },
   }))

@@ -613,7 +613,7 @@ impl Mcps {
         });
         if busy && self_connection {
             return Err(Error::conflict(
-                "This self-connection is serving an active request. Manage other connections here; test or change this connection directly from the MCPs UI after the request finishes.",
+                "This self-connection is serving an active request. Manage other connections here; test or change this connection directly from the MCP servers page after the request finishes.",
             ));
         }
         Ok(())

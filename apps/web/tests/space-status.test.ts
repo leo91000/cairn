@@ -233,7 +233,7 @@ describe('the notes beside a page', () => {
     active.value = true
     await vi.waitFor(() => expect(notes.value['/connections']).toEqual({ text: '1 account, 0 tools' }))
     expect(notes.value['/nodes']?.text).toContain('slots taken')
-    expect(checkResourceList).toHaveBeenCalledWith('mcps')
+    expect(checkResourceList).toHaveBeenCalledWith('mcps', { quiet: true })
     effect.stop()
   })
 
