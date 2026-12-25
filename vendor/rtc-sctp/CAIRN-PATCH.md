@@ -11,7 +11,8 @@ Compared with the archive, this directory patches only
 `src/association/association_test.rs`, `src/endpoint/endpoint_test.rs`,
 `src/queue/pending_queue.rs` and `src/association/timer.rs`, adds the
 MIT/Apache licenses from the same upstream revision, this file and `.gitignore`,
-and omits packaging metadata (`.cargo*`) and the archive's `Cargo.lock`.
+and omits packaging metadata (`.cargo*`), the archive's `Cargo.lock` and
+`examples/`, whose targets `Cargo.toml` drops.
 All other files are byte-identical to the archive. Cairn's root lockfile pins
 the dependency graph; a standalone test lockfile is local and ignored.
 
@@ -106,5 +107,5 @@ pnpm test:backend --manifest-path vendor/rtc-sctp/Cargo.toml -p rtc-sctp
 ```
 
 Verify provenance by extracting the pinned `.crate` and comparing its tree with
-this directory; only the files listed above may differ. Remove this patch when an
+this directory; only the differences listed above may appear. Remove this patch when an
 approved pinned upstream release includes the repair, retaining the gateway test.

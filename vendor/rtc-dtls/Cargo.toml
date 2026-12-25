@@ -51,15 +51,6 @@ default = ["crypto-ring"]
 name = "rtc_dtls"
 path = "src/lib.rs"
 
-[[example]]
-name = "dtls_micro"
-path = "examples/dtls_micro.rs"
-
-[[bench]]
-name = "record_protection"
-path = "benches/record_protection.rs"
-harness = false
-
 [dependencies.bytecheck]
 version = "0.8"
 
@@ -105,30 +96,8 @@ package = "rtc-shared"
 [dependencies.x509-parser]
 version = "0.16.0"
 
-[dev-dependencies.anyhow]
-version = "1.0.80"
-
 [dev-dependencies.chrono]
 version = "0.4.45"
 
-[dev-dependencies.clap]
-version = "4.6.1"
-features = ["derive"]
-
-[dev-dependencies.core_affinity]
-version = "0.8.1"
-
-[dev-dependencies.criterion]
-version = "0.8.2"
-
-[dev-dependencies.ctrlc]
-version = "3.5.2"
-
 [dev-dependencies.env_logger]
 version = "0.11.11"
-
-[dev-dependencies.futures]
-version = "0.3.30"
-
-[dev-dependencies.local-sync]
-version = "0.1.1"
