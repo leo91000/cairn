@@ -16,13 +16,16 @@ export function isWorking(item: Pick<FilItem, 'kind' | 'runs'>) {
 }
 
 /** Why a conversation that holds a slot is not working; empty while it works. */
-export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'finished' | 'outcome' | 'untouched' | 'parked'>) {
+export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'condition' | 'finished' | 'outcome' | 'untouched' | 'parked'>) {
   if (isWorking(item))
     return ''
 
   // It already has its slot: only its next turn is waiting.
   if (item.kind === 'queued')
     return 'Queued'
+  // Its line only names what it waits for, under the Fil's “Waiting” heading.
+  if (item.kind === 'waiting' && item.condition)
+    return `Waiting · ${item.subtitle}`
 
   // A resting conversation's line names its agent and project instead of its state.
   if (item.kind === 'recent' && !item.finished && !item.outcome)

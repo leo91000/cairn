@@ -64,8 +64,9 @@ internal fun slotState(chat: Chat): String? {
         chat.exclusiveSuspended -> "Suspendue"
         isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
-        chat.status == "succeeded" && chat.outcome?.status == "blocked" ->
-            "Bloquée · ${chat.outcome.reason}"
+        chat.status == "succeeded" &&
+            chat.outcome?.status == "blocked" &&
+            (chat.unread || chat.wakeup == null) -> "Bloquée · ${chat.outcome.reason}"
         chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
         else -> statusLabel(chat.status)
     }
@@ -154,15 +155,17 @@ private fun MachineWork(conversations: List<Chat>) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         AgentAvatar(latest.agentName, latest.agentId, size = 26.dp)
-        Text(
-            when (others) {
-                0 -> latest.title
-                1 -> "${latest.title} et 1 autre"
-                else -> "${latest.title} et $others autres"
-            },
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                when (others) {
+                    0 -> latest.title
+                    1 -> "${latest.title} et 1 autre"
+                    else -> "${latest.title} et $others autres"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            slotState(latest)?.let { Note(it) }
+        }
     }
 }
 

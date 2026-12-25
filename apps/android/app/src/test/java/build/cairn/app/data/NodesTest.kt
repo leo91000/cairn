@@ -5,6 +5,7 @@ import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
 import build.cairn.app.ui.machineConversations
 import build.cairn.app.ui.slotState
+import build.cairn.app.ui.wakeupFixture
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -57,6 +58,17 @@ class NodesTest {
                 chats[2].copy(
                     status = "succeeded",
                     outcome = TaskOutcome(status = "blocked", reason = "En attente de la CI"),
+                )
+            ),
+        )
+        // Once read, what it waits for matters more than why it stopped.
+        assertEquals(
+            "Reprise prévue",
+            slotState(
+                chats[2].copy(
+                    status = "succeeded",
+                    outcome = TaskOutcome("blocked"),
+                    wakeup = wakeupFixture("wait", "message", "Attendre la CI", 60, 1, 60_001),
                 )
             ),
         )
