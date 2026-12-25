@@ -5,7 +5,7 @@
 //! kept here, it stays in the source event.
 mod timing;
 
-use crate::{error::Result, validation::text};
+use crate::{coding_agent, error::Result, validation::text};
 use cairn_contracts::{
     AccountNotice, EngineRetry, EventKind, FailureOrigin, NoticeCode, QuotaFailure, SpeedNotice,
     TimelineContent, TimelineNotice, TimelineRetry, TimelineState, TokenUsage, UsageLimit,
@@ -297,9 +297,10 @@ const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 // Adapters report a stop that Cairn requested as a failed turn.
 const STOP_ECHOES: &[&str] = &[
-    "Conversation stopped.",
-    "Claude execution stopped.",
-    "OpenCode execution stopped.",
+    coding_agent::codex_process::STOPPED,
+    coding_agent::claude_process::STOPPED,
+    coding_agent::opencode_runtime::STOPPED,
+    coding_agent::antigravity_runtime::STOPPED,
 ];
 
 const INTERRUPTED: &str = "Conversation interrupted.";

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     accounts::broker,
+    chat_inbox::MessageKind,
     config::Config,
     error::{Error, Result},
     skills::{atomic_write, private_dir},
@@ -26,7 +27,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const LIMIT: usize = 2_000_000;
 const LINE_LIMIT: usize = 16_000_000;
 pub(super) const ANSWER_LIMIT: usize = 8_000_000;
 // Every answer byte can expand to six JSON bytes. Allow room for the turn's metadata.
@@ -40,7 +40,7 @@ const ACP_SNAPSHOT_BUDGET: usize = 16_000_000;
 // Native controller logs cap the base64-encoded stream at 64 MiB. Keep
 // headroom for its framing and other output after accounting for the answer.
 const ACP_ANSWER_LOG_BUDGET: usize = 49_000_000;
-const STOPPED: &str = "Antigravity execution stopped.";
+pub(crate) const STOPPED: &str = "Antigravity execution stopped.";
 /// The fresh native HOME of a plan turn, inside the run's native state.
 pub(crate) const PLAN_HOME: &str = "plan-turn";
 /// A Google account's access token outlives no more than one hour of work; `agy` cannot
@@ -1084,15 +1084,9 @@ impl Turn<'_> {
 
     async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
         let directory = Path::new(text(self.plan, "inputDirectory"));
-        let inbox = tokio::select! {
-            result = crate::chat_inbox::read(directory, LIMIT) => result?,
+        let messages = tokio::select! {
+            result = crate::chat_inbox::poll(directory) => result?,
             () = self.cancel.cancelled(), if self.pending_headless_preview.is_some() => return Ok(()),
-        };
-        let Some(bytes) = inbox else {
-            return Ok(());
-        };
-        let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return Ok(());
         };
         for message in messages {
             if self.cancel.is_cancelled() {
@@ -1110,17 +1104,13 @@ impl Turn<'_> {
             {
                 continue;
             }
-            if message["sideQuestionCancelled"] == true {
-                self.sides.withdraw(text(&message, "sideQuestionId"));
-                self.submitted.insert(id.into());
-                continue;
+            let kind = MessageKind::of(&message);
+            match kind {
+                MessageKind::SideWithdrawal(question) => self.sides.withdraw(question),
+                MessageKind::SideQuestion(side) => self.sides.ask(side, &self.conversation),
+                MessageKind::QuestionWithdrawal | MessageKind::Input => {}
             }
-            if message["sideQuestion"].is_object() {
-                self.sides.ask(&message["sideQuestion"], &self.conversation);
-                self.submitted.insert(id.into());
-                continue;
-            }
-            if message["questionCancelled"] == true {
+            if !matches!(kind, MessageKind::Input) {
                 self.submitted.insert(id.into());
                 continue;
             }

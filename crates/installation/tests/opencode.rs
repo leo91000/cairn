@@ -435,9 +435,7 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
         .find(|e| e["type"] == "thread.started")
         .unwrap()["thread_id"]
         .clone();
-    let path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let before: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
     let key = session.as_str().unwrap();
@@ -495,9 +493,7 @@ async fn missing_or_queued_first_prompt_recovers_beyond_the_turn_history_limit()
             .find(|e| e["type"] == "thread.started")
             .unwrap()["thread_id"]
             .clone();
-        let path = Provider::Opencode
-            .driver()
-            .home(&s, "protocol-test")
+        let path = common::run_home(&s, Provider::Opencode, "protocol-test")
             .join("data/opencode/fixture-sessions.json");
         let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let saved = &mut history[session.as_str().unwrap()];
@@ -582,9 +578,7 @@ async fn a_new_turn_discards_withdrawn_steering_before_waking_the_native_session
     input["execution"]["messageId"] = "next".into();
     input["execution"]["text"] = "New request".into();
     run(&s, input).await.0.unwrap();
-    let path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let history = std::fs::read_to_string(path).unwrap();
     assert!(!history.contains("withdraw me"));
@@ -739,9 +733,7 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
     std::fs::write(receipt_path, receipt.to_string()).unwrap();
     std::fs::remove_file(root.path().join("result.md")).unwrap();
 
-    let path = Provider::Opencode
-        .driver()
-        .home(s, "protocol-test")
+    let path = common::run_home(s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let saved = &mut history[session.as_str().unwrap()];
@@ -920,9 +912,7 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
         };
         assert_eq!(answer, expected, "{phase}");
         run(&s, input).await.0.unwrap();
-        let path = Provider::Opencode
-            .driver()
-            .home(&s, "protocol-test")
+        let path = common::run_home(&s, Provider::Opencode, "protocol-test")
             .join("data/opencode/fixture-sessions.json");
         let history = std::fs::read_to_string(path).unwrap();
         assert_eq!(history.matches("Run this once").count(), 1);
@@ -957,9 +947,7 @@ async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
             .unwrap();
         let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
         assert_eq!(answer, expected_answer, "{phase}");
-        let path = Provider::Opencode
-            .driver()
-            .home(&s, "protocol-test")
+        let path = common::run_home(&s, Provider::Opencode, "protocol-test")
             .join("data/opencode/fixture-sessions.json");
         let history = std::fs::read_to_string(path).unwrap();
         assert_eq!(history.matches("Run this once").count(), 1, "{phase}");
@@ -1003,9 +991,7 @@ async fn imported_v1_receipt_recovers_completed_text_and_continues_tool_stop() {
         serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
     receipt.as_object_mut().unwrap().remove("sessionId");
     std::fs::write(&receipt_path, receipt.to_string()).unwrap();
-    let history_path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let history_path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value =
         serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
@@ -1456,9 +1442,7 @@ async fn returning_to_opencode_transfers_delivered_steering_once_into_a_new_sess
             .iter()
             .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "steer")
     );
-    let path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let users = history[session.as_str().unwrap()]["messages"]
@@ -1484,9 +1468,7 @@ async fn provider_replacement_preserves_the_latest_delivered_steering() {
             .iter()
             .any(|e| e["type"] == "chat.delivered" && e["messageId"] == "initial")
     );
-    let path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let history = std::fs::read_to_string(path).unwrap();
     assert_eq!(history.matches("Implement the change").count(), 1);
@@ -1518,9 +1500,7 @@ async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
         "thread_id",
     )
     .to_owned();
-    let native_path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
+    let native_path = common::run_home(&s, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value =
         serde_json::from_slice(&tokio::fs::read(&native_path).await.unwrap()).unwrap();
@@ -2684,9 +2664,7 @@ async fn dispatched_native_input_requires_a_readable_transcript_before_reusing_a
         .unwrap()["thread_id"]
         .as_str()
         .unwrap();
-    let path = Provider::Opencode
-        .driver()
-        .home(&service, "protocol-test")
+    let path = common::run_home(&service, Provider::Opencode, "protocol-test")
         .join("data/opencode/fixture-sessions.json");
     let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let original = history[session]["pending"]["id"].clone();

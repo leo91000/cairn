@@ -8,8 +8,12 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::{Mutex, mpsc, watch};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    sync::{Mutex, mpsc, watch},
+};
 use tokio_util::sync::CancellationToken;
 
 pub use cairn_contracts::{SignInPhase as Phase, SignInState};
@@ -84,6 +88,86 @@ impl Login {
     fn accepts_code(&self) -> bool {
         self.view.borrow().accepts_code
     }
+
+    /// Drives a CLI's sign-in command until it exits, publishing its link and passing pasted
+    /// codes. Answers whether the CLI reported success; it has exited in every case.
+    pub(super) async fn follow(
+        &self,
+        s: &Service,
+        mut command: Command,
+        cli: &PastedCodeCli,
+    ) -> Result<bool> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|_| Error::unavailable(cli.missing))?;
+        let result = self.follow_child(s, &mut child, cli).await;
+        // The CLI may already have exited.
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        result
+    }
+
+    async fn follow_child(
+        &self,
+        s: &Service,
+        child: &mut Child,
+        cli: &PastedCodeCli,
+    ) -> Result<bool> {
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut output = String::new();
+        let mut a = [0u8; 4096];
+        let mut b = [0u8; 4096];
+        let (mut stdout_open, mut stderr_open) = (true, true);
+        let deadline = tokio::time::sleep(Duration::from_millis(SIGN_IN_MS as u64));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => return Err(Error::conflict("Sign-in cancelled.")),
+                () = s.shutdown.cancelled() => return Err(Error::conflict("Sign-in cancelled.")),
+                () = &mut deadline => {
+                    return Err(Error::timeout("Sign-in expired. Start again to get a new link."));
+                }
+                code = self.code() => {
+                    if let Some(code) = code {
+                        stdin.write_all(code.trim().as_bytes()).await?;
+                        stdin.write_all(b"\n").await?;
+                    }
+                }
+                status = child.wait() => return Ok(status?.success()),
+                n = stdout.read(&mut a), if stdout_open => {
+                    let n = n?;
+                    stdout_open = n > 0;
+                    output.push_str(&String::from_utf8_lossy(&a[..n]));
+                }
+                n = stderr.read(&mut b), if stderr_open => {
+                    let n = n?;
+                    stderr_open = n > 0;
+                    output.push_str(&String::from_utf8_lossy(&b[..n]));
+                }
+            }
+            if output.len() > 64_000 {
+                return Err(Error::bad_gateway(cli.too_much_output));
+            }
+            if let Some(url) = (cli.login_url)(&output) {
+                self.update(|v| {
+                    v.phase = Phase::Authorizing;
+                    v.url = Some(url);
+                    v.accepts_code = true;
+                });
+            }
+        }
+    }
+}
+
+/// A CLI that prints a sign-in link, then reads the code the user pastes from stdin.
+pub(super) struct PastedCodeCli {
+    pub missing: &'static str,
+    pub too_much_output: &'static str,
+    /// Finds the provider's own link in the output; other links are never shown.
+    pub login_url: fn(&str) -> Option<String>,
 }
 
 pub(super) struct SignIn {

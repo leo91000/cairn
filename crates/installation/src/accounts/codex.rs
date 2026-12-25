@@ -936,10 +936,6 @@ impl Driver for Codex {
         crate::models::account_supports(s, id, model, speed).await
     }
 
-    fn home(&self, s: &Service, run_id: &str) -> PathBuf {
-        s.config.data_dir.join("runs").join(run_id).join("codex")
-    }
-
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await?;
         atomic_write(&home.join("cairn-managed-auth"), b"1").await?;
@@ -948,14 +944,6 @@ impl Driver for Codex {
 
     async fn clear(&self, home: &Path) -> Result<()> {
         remove_file(&home.join("auth.json")).await
-    }
-
-    async fn recover(&self, s: &Service, run_id: &str) -> Result<()> {
-        let run = s.config.data_dir.join("runs").join(run_id);
-        for home in ["codex", "home/.codex"] {
-            self.clear(&run.join(home)).await?;
-        }
-        Ok(())
     }
 
     async fn access(&self, s: &Service, lease: &Lease, request: &broker::Request) -> Result<Value> {

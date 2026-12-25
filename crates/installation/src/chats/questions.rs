@@ -424,25 +424,8 @@ impl Service {
     }
 
     pub async fn question_cancel(&self, chat_id: &str, id: &str) -> Result<Value> {
-        self.question_cancel_authorized(chat_id, id, |_| Ok(()))
+        self.question_cancel_live(chat_id, id, crate::authorization::Authorization::default())
             .await
-    }
-
-    pub(crate) async fn question_cancel_authorized<F>(
-        &self,
-        chat_id: &str,
-        id: &str,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.question_cancel_live(
-            chat_id,
-            id,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
     }
 
     pub(crate) async fn question_cancel_live(

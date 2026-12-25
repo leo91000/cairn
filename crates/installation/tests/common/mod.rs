@@ -960,3 +960,13 @@ pub async fn provider_event(
         .await
         .unwrap();
 }
+
+/// The home a run's CLI reads its credentials from outside an isolated workspace.
+pub fn run_home(
+    service: &Service,
+    provider: cairn_installation::provider::Provider,
+    run_id: &str,
+) -> PathBuf {
+    let directory = service.config.data_dir.join("runs").join(run_id);
+    provider.adapter().state_home(&directory, false)
+}

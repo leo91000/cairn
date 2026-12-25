@@ -1233,7 +1233,7 @@ impl RunCheckpoint {
             || run.cancel_requested_at.is_some()
             || self.finalization_error().is_some()
             || self.output_error().is_some()
-            || matches!(self.remaining_ms, Some(Some(i64::MIN..=0)))
+            || self.budget_spent()
             || self
                 .recovery_deadline_ms
                 .is_some_and(|deadline| now() >= deadline)
@@ -2349,6 +2349,13 @@ impl RunCheckpoint {
             .filter(|_| self.codex_quota == Some(true))
     }
 
+    /// Whether the checkpoint proves that no active time remains. An absent budget
+    /// was never recorded, so recovery must not settle the run as out of time, even
+    /// though `deadline` grants it none until a turn records one.
+    pub(super) fn budget_spent(&self) -> bool {
+        matches!(self.remaining_ms, Some(Some(i64::MIN..=0)))
+    }
+
     /// Absolute deadline for a checkpoint resumed now.
     fn deadline(&self) -> Option<i64> {
         if let Some(deadline) = self.account_wait_deadline() {
@@ -3014,6 +3021,24 @@ mod tests {
         let empty = RunCheckpoint::from_value(json!({})).unwrap();
         assert_eq!(empty.to_value().unwrap(), json!({}));
         assert!(empty.deadline().is_some());
+    }
+
+    #[test]
+    fn only_a_recorded_budget_can_be_spent() {
+        // An absent budget grants no time to a new launch, yet it is not evidence
+        // that the previous one ran out.
+        for (stored, spent, reached) in [
+            (json!({}), false, true),
+            (json!({ "remainingMs": -1 }), true, true),
+            (json!({ "remainingMs": 0 }), true, true),
+            (json!({ "remainingMs": 60_000 }), false, false),
+            (json!({ "remainingMs": null }), false, false),
+        ] {
+            let saved = RunCheckpoint::from_value(stored.clone()).unwrap();
+            assert_eq!(saved.budget_spent(), spent, "{stored}");
+            let deadline = saved.deadline();
+            assert_eq!(deadline.is_some_and(|at| at <= now()), reached, "{stored}");
+        }
     }
 
     #[test]
