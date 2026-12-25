@@ -186,7 +186,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
             </button>
           </p>
           <p v-else-if="empty && !runsTruncated" role="status" class="message text-[13px] text-muted">
-            {{ loaded ? 'Nothing ran and nothing is planned this week.' : 'Loading the week…' }}
+            {{ loaded ? 'No run to show and nothing planned this week. An event that led to no action leaves no run.' : 'Loading the week…' }}
           </p>
         </div>
 

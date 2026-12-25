@@ -547,10 +547,21 @@ test('the settings fields save with the code and Discard returns to the saved ve
   await expect(page.getByRole('button', { name: 'Save version 2', exact: true })).toBeDisabled()
   await page.getByLabel('Runs an hour', { exact: true }).fill('7')
   await page.getByRole('combobox', { name: 'When', exact: true }).selectOption('clock')
+  // The schedule fields follow the trigger typed under Advanced, even back to a value they wrote.
+  const cron = page.getByLabel('Cron (five fields)', { exact: true })
+  const trigger = page.getByLabel('Trigger (JSON)', { exact: true })
+  await cron.fill('0 10 * * *')
+  await page.getByText('Advanced', { exact: true }).click()
+  const written = await trigger.inputValue()
+  expect(written).toContain('0 10 * * *')
+  await trigger.fill(written.replace('0 10', '0 1'))
+  await expect(cron).toHaveValue('0 1 * * *')
+  await trigger.fill(written)
+  await expect(cron).toHaveValue('0 10 * * *')
   await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition).toMatchObject({
     code,
-    trigger: { type: 'clock' },
+    trigger: { type: 'clock', cron: '0 10 * * *' },
     limits: { triggeringsPerHour: 7 },
   })
 })

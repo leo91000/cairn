@@ -232,8 +232,9 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
             { "ruleId": recurring["id"], "at": next + 2 * HOUR },
         ])
     );
-    assert_eq!(listed["runsTruncated"], false);
-    assert_eq!(listed["upcomingTruncated"], false);
+    assert_eq!(listed["latest"], listed["runs"]);
+    assert_eq!(listed["runsTruncated"], json!([]));
+    assert_eq!(listed["upcomingTruncated"], json!([]));
 
     // Members read the same states, and no detail reaches anyone here.
     let (status, seen) = period(&app.member, start, next + 3 * HOUR, "").await;
@@ -245,6 +246,7 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
     let monday = next + 7 * DAY;
     let (_, later) = period(&app.owner, monday, monday + 2 * HOUR, "").await;
     assert_eq!(later["runs"], json!([]));
+    assert_eq!(later["latest"], listed["runs"]);
     assert_eq!(
         later["upcoming"],
         json!([
@@ -266,8 +268,8 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
     let only = format!("&ruleId={}", text(&minutes, "id"));
     let (_, cut) = period(&app.owner, start, now() + 7 * DAY, &only).await;
     assert_eq!(cut["upcoming"].as_array().unwrap().len(), 200);
-    assert_eq!(cut["upcomingTruncated"], true);
-    assert_eq!(cut["runsTruncated"], false);
+    assert_eq!(cut["upcomingTruncated"], json!([minutes["id"]]));
+    assert_eq!(cut["runsTruncated"], json!([]));
 
     for (from, to) in [
         (start, start),

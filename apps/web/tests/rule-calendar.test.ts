@@ -68,6 +68,11 @@ describe('rule calendar', () => {
     const { days } = calendarWeek(monday, runs, [])
     expect(days[1]!.entries).toEqual([])
     expect(days[1]!.often).toMatchObject([{ ruleId: 'queue', count: 24, state: 'done' }])
+
+    // On the day itself, what is still to come does not hide how the rest ended.
+    const ahead = Array.from({ length: 12 }, (_, hour) => ({ ruleId: 'queue', at: at(22, hour + 12) }))
+    const today = calendarWeek(monday, runs.slice(0, 12), ahead).days[1]!
+    expect(today.often).toMatchObject([{ count: 12, state: 'done' }, { count: 12, state: 'next' }])
   })
 
   it('stacks entries of one moment without covering any, and says when the place no longer tells the time', () => {

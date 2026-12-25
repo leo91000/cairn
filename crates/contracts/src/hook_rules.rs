@@ -1138,15 +1138,17 @@ pub struct HookRuleOccurrence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListHookRuleRunsOutput {
-    /// Oldest first.
+    /// Oldest first. An event that led to no action leaves no run.
     pub runs: Vec<HookRuleRun>,
     /// What the active clock rules still have to run in the period, soonest first.
     pub upcoming: Vec<HookRuleOccurrence>,
-    /// Runs of the period may be missing: Cairn keeps the 200 newest triggerings of
-    /// each rule.
-    pub runs_truncated: bool,
-    /// The period has more occurrences than the first 200 returned for each rule.
-    pub upcoming_truncated: bool,
+    /// The newest run of each rule, whatever the period.
+    pub latest: Vec<HookRuleRun>,
+    /// Rules whose runs of the period may be missing: Cairn keeps the 200 newest
+    /// triggerings of each rule.
+    pub runs_truncated: Vec<HookRuleId>,
+    /// Rules with more occurrences in the period than the 200 returned.
+    pub upcoming_truncated: Vec<HookRuleId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

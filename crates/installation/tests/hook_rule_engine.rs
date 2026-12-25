@@ -704,6 +704,12 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
     let id = rule.clone();
     f.s.store.transaction(move |db| {
         let at = cairn_installation::config::now();
+        // One that still waits outlives the finished ones around it.
+        db.0.execute(
+            "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,counted_at,verify,next_at,created_at,updated_at) \
+             VALUES(?1,?2,1,'waiting','{}','waiting','{\"frames\":[],\"steps\":{},\"count\":1}',0,1,1,?3,0,?4,?5,?5)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), id, at, at + DAY, at - 8 * DAY],
+        )?;
         for index in 0..250 {
             let event = format!("failed-{index}");
             db.0.execute(
@@ -735,7 +741,7 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
             })
             .await
             .unwrap();
-    assert_eq!(retained, (200, 250, 0));
+    assert_eq!(retained, (201, 250, 0));
     // The calendar shows what remains and admits which periods may have had more: the one of
     // the oldest run kept and those before it, back to the creation of the rule.
     let today = cairn_installation::config::now() - DAY / 2;
@@ -748,7 +754,9 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
         let path = format!("/api/hook-rules/runs?from={from}&to={}", from + DAY);
         let (_, listed) = f.get(OWNER, &path).await;
         assert_eq!(listed["runs"].as_array().unwrap().len(), kept);
-        assert_eq!(listed["runsTruncated"], truncated);
+        let missing = if truncated { vec![&rule] } else { vec![] };
+        assert_eq!(listed["runsTruncated"], json!(missing));
+        assert_eq!(listed["latest"][0]["status"], "failed");
     }
     support_message(&f, "over-cap", "alice").await;
     engine::tick(&f.s).await.unwrap();

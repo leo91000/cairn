@@ -1470,47 +1470,75 @@ pub(crate) fn list(
     })
 }
 
-/// Adds a rule's triggerings of a period. True when older ones of that period may
-/// already have been forgotten.
-pub(crate) fn runs(
-    db: &Db<'_>,
-    rule: &RuleRow,
-    from: i64,
-    to: i64,
-    found: &mut Vec<cairn_contracts::HookRuleRun>,
-) -> Result<bool> {
-    let mut statement = db.0.prepare_cached(
-        "SELECT id,rule_id,status,created_at,finished_at FROM hook_rule_triggerings \
-         WHERE rule_id=?1 AND created_at>=?2 AND created_at<?3",
-    )?;
-    let mut rows = statement.query(params![rule.id, from, to])?;
-    while let Some(row) = rows.next()? {
-        let run = || -> rusqlite::Result<_> {
-            Ok(cairn_contracts::HookRuleRun {
-                id: columns::uuid(row, 0)?,
-                rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
-                status: columns::tag(row, 2)?,
-                created_at: row.get(3)?,
-                finished_at: row.get(4)?,
-            })
-        };
-        match run() {
-            Ok(run) => found.push(run),
-            Err(error) if unreadable_field(&error) => {
-                tracing::warn!(rule = %rule.id, "Skipping unreadable rule history entry");
-            }
-            Err(error) => return Err(error.into()),
-        }
+pub(crate) struct RunHistory {
+    pub(crate) runs: Vec<cairn_contracts::HookRuleRun>,
+    /// The newest one kept, whatever the period.
+    pub(crate) latest: Option<cairn_contracts::HookRuleRun>,
+    /// Whether runs of the period may already have been forgotten.
+    pub(crate) truncated: bool,
+}
+
+/// The triggerings of a rule kept for a period.
+pub(crate) fn runs(db: &Db<'_>, rule: &RuleRow, from: i64, to: i64) -> Result<RunHistory> {
+    const COLUMNS: &str = "id,rule_id,status,created_at,finished_at";
+
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<cairn_contracts::HookRuleRun> {
+        Ok(cairn_contracts::HookRuleRun {
+            id: columns::uuid(row, 0)?,
+            rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
+            status: columns::tag(row, 2)?,
+            created_at: row.get(3)?,
+            finished_at: row.get(4)?,
+        })
     }
 
-    // A full history can have lost what the rule ran before its oldest entry.
-    let from = from.max(rule.created_at);
+    let collect = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<_>> {
+        let mut found = Vec::new();
+        let mut statement = db.0.prepare_cached(sql)?;
+        let mut rows = statement.query(params)?;
+        while let Some(row) = rows.next()? {
+            match read(row) {
+                Ok(run) => found.push(run),
+                Err(error) if unreadable_field(&error) => {
+                    tracing::warn!(rule = %rule.id, "Skipping unreadable rule history entry");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(found)
+    };
+    let runs = collect(
+        &format!(
+            "SELECT {COLUMNS} FROM hook_rule_triggerings \
+             WHERE rule_id=?1 AND created_at>=?2 AND created_at<?3"
+        ),
+        &[&rule.id, &from, &to],
+    )?;
+    let latest = collect(
+        &format!(
+            "SELECT {COLUMNS} FROM hook_rule_triggerings \
+             WHERE rule_id=?1 ORDER BY created_at DESC,id DESC LIMIT 1"
+        ),
+        &[&rule.id],
+    )?
+    .pop();
+
+    // Finished triggerings older than the newest ones kept are pruned. An older one that still
+    // works or waits stays, so the oldest entry of all says nothing about them.
     let (kept, oldest): (i64, Option<i64>) =
         db.0.prepare_cached(
-            "SELECT count(*),min(created_at) FROM hook_rule_triggerings WHERE rule_id=?",
+            "SELECT count(*),min(created_at) FROM (SELECT created_at FROM hook_rule_triggerings \
+             WHERE rule_id=?1 ORDER BY created_at DESC,id DESC LIMIT ?2)",
         )?
-        .query_row([&rule.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest > from))
+        .query_row(params![rule.id, super::KEPT], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let from = from.max(rule.created_at);
+    Ok(RunHistory {
+        runs,
+        latest,
+        truncated: kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest > from),
+    })
 }
 
 pub(crate) fn get(

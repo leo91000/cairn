@@ -88,7 +88,7 @@ function actionStep(action: RuleAction, { agent, catalog }: Names): Omit<FlowSte
       return {
         kind: 'agent',
         label: `${agent(action.agentId)} does`,
-        title: action.ifBound === 'steer' ? 'Start a conversation, or continue the one of its key' : 'Start a conversation',
+        title: `Start a conversation${action.ifBound === 'steer' ? ', or continue the one of its key' : ''}${action.unlessRuleWorking ? ', unless one of this rule is still working' : ''}`,
         detail: words(action.prompt),
         agentId: action.agentId,
       }

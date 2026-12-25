@@ -135,3 +135,16 @@ it.each(['light', 'dark'] as const)('keeps the shared input placeholder above 4.
   for (const surface of controlSurfaces)
     expect(textContrast(placeholder, color(`color-${surface}`, scheme)), `placeholder on ${surface}`).toBeGreaterThanOrEqual(4.5)
 })
+
+it.each(['light', 'dark'] as const)('keeps highlighted code readable on the changed lines of a rule in %s mode', (scheme) => {
+  const content = readFileSync(new URL('../src/styles/content.css', import.meta.url), 'utf8')
+  const input = readFileSync(new URL('../src/components/RuleCodeInput.vue', import.meta.url), 'utf8')
+  const [, token, opacity] = /border-l-3 border-success bg-([\w-]+)\/(\d+)/.exec(input)!
+  const [surface, tint] = [color('color-surface', scheme), color(`color-${token}`, scheme)]
+  const fill = surface.map((channel, index) => channel + (tint[index]! - channel) * Number(opacity) / 100)
+  // Deletions have their own background, and code of a rule never holds one.
+  const inks = Array.from(content.matchAll(/^\.hljs-(?!deletion)[^{]*\{\s*color: ([^;]+);/gm), match => match[1]!)
+  expect(inks.length).toBeGreaterThan(5)
+  for (const ink of [...inks.map(value => colorValue(value, scheme)), color('color-ink', scheme)])
+    expect(textContrast(ink, fill), String(ink)).toBeGreaterThanOrEqual(4.5)
+})

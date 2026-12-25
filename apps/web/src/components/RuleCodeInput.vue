@@ -104,7 +104,7 @@ onUpdated(syncScroll)
         v-for="{ line, count } in changed"
         :key="line"
         data-changed-lines
-        class="absolute inset-x-0 border-l-3 border-success bg-success-surface"
+        class="absolute inset-x-0 border-l-3 border-success bg-success-surface/25"
         :style="{ top: `calc(1rem + ${line} * 1.5rem)`, height: `${count * 1.5}rem` }"
       />
       <div class="numbers relative w-14 pr-3.5 text-right whitespace-pre text-muted phone:w-10 phone:pr-2">

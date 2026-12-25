@@ -90,7 +90,7 @@ export function calendarWeek(monday: Date, runs: HookRuleRun[], upcoming: HookRu
       // What already ran stays apart from what is still to come in the same hour.
       const hours = Map.groupBy(own, moment => `${ruleId}:${date.getTime()}:${new Date(moment.at).getHours()}:${moment.state === 'next'}`)
       if (new Set(own.map(moment => new Date(moment.at).getHours())).size > OFTEN)
-        often.push(gather(`${ruleId}:${date.getTime()}`, own))
+        often.push(...[...Map.groupBy(own, moment => `${ruleId}:${date.getTime()}:${moment.state === 'next'}`)].map(([key, group]) => gather(key, group)))
       else
         entries.push(...[...hours].map(([key, group]) => gather(key, group)))
     }

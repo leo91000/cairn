@@ -32,6 +32,8 @@ const props = defineProps<{
   /** Rules whose latest run failed. */
   failed: Set<string>
   loading: boolean
+  /** The list could not be read. */
+  unavailable: boolean
   agentName: (id: string) => string
 }>()
 const query = defineModel<string>('query', { required: true })
@@ -156,7 +158,7 @@ const row = 'flex scroll-mt-13 items-center gap-3 rounded-[14px] px-2.5 transiti
     </div>
 
     <p v-if="!shown.length" role="status" class="px-2.5 py-4 text-[13px] text-muted">
-      {{ loading ? 'Loading the rules…' : query ? `No rule matches “${query.trim()}”.` : mine ? 'You have no rules yet.' : 'No rules yet' }}
+      {{ loading ? 'Loading the rules…' : unavailable && !rules.length ? 'The rules could not be loaded.' : query ? `No rule matches “${query.trim()}”.` : mine ? 'You have no rules yet.' : 'No rules yet' }}
     </p>
     <template v-for="group in groups" :key="group.title">
       <h2 :id="`rules-${group.title}`" class="mt-4 mb-1 px-2.5 font-sans text-[13px]! font-semibold! text-muted">

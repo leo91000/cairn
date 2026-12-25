@@ -250,8 +250,11 @@ watch(error, async (next) => {
           <p class="mt-2.5 text-[13px] text-muted">
             <span class="font-semibold text-ink">{{ summary.total }} {{ summary.total === 1 ? 'run' : 'runs' }}</span>{{ summaryDetail }}
           </p>
-          <p v-if="runs.runsTruncated" class="mt-1 text-xs text-muted">
+          <p v-if="runs.runsTruncated.length" class="mt-1 text-xs text-muted">
             Some may be missing: Cairn keeps the 200 latest runs of a rule.
+          </p>
+          <p class="mt-1 text-xs text-muted">
+            An event that led to no action leaves no run here.
           </p>
           <ul v-if="recent.length" class="mt-3 divide-y divide-line border-y border-line">
             <li v-for="run in recent" :key="run.id" class="flex min-h-10 items-center gap-2.5 text-[13px]">

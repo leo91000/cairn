@@ -557,7 +557,7 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
   await week.getByRole('button', { name: 'Try again', exact: true }).press('Enter')
   await expect(week.getByRole('alert')).toHaveCount(0)
   await expect(week.getByRole('heading', { level: 2 })).toBeFocused()
-  await expect(week.getByRole('status')).toHaveText('Nothing ran and nothing is planned this week.')
+  await expect(week.getByRole('status')).toContainText('No run to show and nothing planned this week.')
   await week.getByRole('button', { name: 'Today', exact: true }).click()
   await expect(entry).toHaveCount(1)
 })

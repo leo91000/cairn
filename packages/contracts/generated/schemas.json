@@ -16489,16 +16489,27 @@
     "ListHookRuleRunsOutput": {
       "additionalProperties": false,
       "properties": {
+        "latest": {
+          "description": "The newest run of each rule, whatever the period.",
+          "items": {
+            "$ref": "#/definitions/HookRuleRun"
+          },
+          "type": "array"
+        },
         "runs": {
-          "description": "Oldest first.",
+          "description": "Oldest first. An event that led to no action leaves no run.",
           "items": {
             "$ref": "#/definitions/HookRuleRun"
           },
           "type": "array"
         },
         "runsTruncated": {
-          "description": "Runs of the period may be missing: Cairn keeps the 200 newest triggerings of\neach rule.",
-          "type": "boolean"
+          "description": "Rules whose runs of the period may be missing: Cairn keeps the 200 newest\ntriggerings of each rule.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
         },
         "upcoming": {
           "description": "What the active clock rules still have to run in the period, soonest first.",
@@ -16508,13 +16519,18 @@
           "type": "array"
         },
         "upcomingTruncated": {
-          "description": "The period has more occurrences than the first 200 returned for each rule.",
-          "type": "boolean"
+          "description": "Rules with more occurrences in the period than the 200 returned.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
         "runs",
         "upcoming",
+        "latest",
         "runsTruncated",
         "upcomingTruncated"
       ],

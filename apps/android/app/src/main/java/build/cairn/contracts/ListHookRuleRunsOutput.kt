@@ -6,10 +6,11 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class ListHookRuleRunsOutput(
+    val latest: List<HookRuleRun>,
     val runs: List<HookRuleRun>,
-    val runsTruncated: Boolean,
+    val runsTruncated: List<String>,
     val upcoming: List<HookRuleOccurrence>,
-    val upcomingTruncated: Boolean,
+    val upcomingTruncated: List<String>,
 ) {
     init {}
 }

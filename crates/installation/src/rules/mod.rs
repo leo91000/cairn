@@ -1486,11 +1486,19 @@ pub(crate) async fn runs(
             };
             let mut runs = Vec::new();
             let mut upcoming = Vec::new();
-            let mut runs_truncated = false;
-            let mut upcoming_truncated = false;
+            let mut latest = Vec::new();
+            let mut runs_truncated = Vec::new();
+            let mut upcoming_truncated = Vec::new();
 
             for row in rows {
-                runs_truncated |= engine::runs(db, &row, input.from, input.to, &mut runs)?;
+                let rule_id = HookRuleId(uuid(&row.id)?);
+                let history = engine::runs(db, &row, input.from, input.to)?;
+                runs.extend(history.runs);
+                latest.extend(history.latest);
+                if history.truncated {
+                    runs_truncated.push(rule_id);
+                }
+
                 let version = required(
                     db.hook_rule_version(&row.id, row.version)?,
                     "Rule version not found",
@@ -1500,10 +1508,11 @@ pub(crate) async fn runs(
                 let Some(next) = next_run(db, &row, &blocks)? else {
                     continue;
                 };
-                let rule_id = HookRuleId(uuid(&row.id)?);
                 let (times, more) =
                     engine::clock::upcoming(&definition.trigger, next, input.from, input.to)?;
-                upcoming_truncated |= more;
+                if more {
+                    upcoming_truncated.push(rule_id);
+                }
                 upcoming.extend(
                     times
                         .into_iter()
@@ -1517,6 +1526,7 @@ pub(crate) async fn runs(
             Ok(ListHookRuleRunsOutput {
                 runs,
                 upcoming,
+                latest,
                 runs_truncated,
                 upcoming_truncated,
             })

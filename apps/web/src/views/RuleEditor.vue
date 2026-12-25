@@ -119,8 +119,10 @@ const clock = computed({
 })
 // The schedule fields read their trigger once: start them again when it changed elsewhere.
 watch(() => fields.value?.trigger, (value) => {
-  if (value !== ownClock)
-    clockFields.value++
+  if (value === ownClock)
+    return
+  ownClock = ''
+  clockFields.value++
 }, { flush: 'sync' })
 
 const limits = computed(() => fields.value ? optionLimits(fields.value.options) : undefined)
@@ -148,6 +150,7 @@ function setDescription(event: Event) {
 function legacyBuilder() {
   if (!catalog.value || rule.value || draft.value !== original.value)
     return
+  unreadLimits.value = {}
   fields.value = null
   code.value = starterCode(catalog.value, route.query.agent, route.query.instance)
   original.value = draft.value

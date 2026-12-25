@@ -52,6 +52,21 @@ describe('what a rule does, in words', () => {
     ])
   })
 
+  it('says when a launch waits for the previous one to end', () => {
+    expect(flowSteps(definition({
+      steps: [{
+        id: 'start',
+        type: 'action',
+        action: {
+          type: 'startAgent',
+          agentId: 'reviewer',
+          prompt: { type: 'literal', value: 'Go' },
+          unlessRuleWorking: true,
+        },
+      }],
+    }), names)).toMatchObject([{ title: 'Start a conversation, unless one of this rule is still working' }])
+  })
+
   it('keeps the name its author gave to a step', () => {
     expect(flowSteps(definition({
       steps: [{

@@ -240,6 +240,8 @@ const mine = computed({
 
 // The calendar follows the choice of whose rules, not the words that look one up in the list.
 const calendarRules = computed(() => mine.value ? rules.value.filter(rule => rule.creatorAccountId === state.accountId) : rules.value)
+const calendarIds = computed(() => new Set(calendarRules.value.map(rule => rule.id)))
+const concerns = (ids: string[] = []) => ids.some(id => calendarIds.value.has(id))
 const now = ref(Date.now())
 const thisWeek = computed(() => startOfWeek(new Date(now.value)).getTime())
 const monday = ref(new Date(thisWeek.value))
@@ -253,7 +255,6 @@ function weekFrom(from: Date) {
 }
 
 const recent = useRuleRuns(() => weekFrom(new Date(thisWeek.value)))
-const before = useRuleRuns(() => weekFrom(startOfWeek(new Date(thisWeek.value), -1)))
 const other = useRuleRuns(() => currentWeek.value ? undefined : weekFrom(monday.value))
 const week = computed(() => currentWeek.value ? recent : other)
 const weekRuns = computed(() => week.value.runs.value)
@@ -264,19 +265,13 @@ const weekCount = computed(() => {
   const output = recent.runs.value
   if (!output)
     return undefined
-  const known = new Set(calendarRules.value.map(rule => rule.id))
-  const count = output.runs.filter(run => known.has(run.ruleId)).length
-  return `${count}${output.runsTruncated ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
+  const count = output.runs.filter(run => calendarIds.value.has(run.ruleId)).length
+  return `${count}${concerns(output.runsTruncated) ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
 })
-// The week before tells whether the latest run of a rule that has not run since failed.
-const failed = computed(() => {
-  const latest = new Map([before, recent].flatMap(source => source.runs.value?.runs ?? []).map(run => [run.ruleId, run.status]))
-  return new Set([...latest].filter(([, status]) => status === 'failed').map(([id]) => id))
-})
+const failed = computed(() => new Set(recent.runs.value?.latest.filter(run => run.status === 'failed').map(run => run.ruleId)))
 
 function loadRuns() {
   void recent.load()
-  void before.load()
   if (!currentWeek.value)
     void other.load()
 }
@@ -546,6 +541,7 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
         :week-runs="weekCount"
         :failed="failed"
         :loading="loading"
+        :unavailable="!!error"
         :agent-name="agentName"
       >
         <RulesNotices v-bind="notices" @retry="loadCatalog" @clear="clearScope" />
@@ -578,8 +574,8 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
           :now="now"
           :loaded="!!weekRuns"
           :error="week.error.value"
-          :runs-truncated="!!weekRuns?.runsTruncated"
-          :upcoming-truncated="!!weekRuns?.upcomingTruncated"
+          :runs-truncated="concerns(weekRuns?.runsTruncated)"
+          :upcoming-truncated="concerns(weekRuns?.upcomingTruncated)"
           :agent-name="agentName"
           @retry="loadRuns"
         />
