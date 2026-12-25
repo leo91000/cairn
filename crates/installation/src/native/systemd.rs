@@ -436,11 +436,16 @@ fn io_properties(path: &Path, bytes_per_second: u64) -> Result<Vec<String>> {
 
 fn budget_properties(budget: &crate::microvm::budget::Budget) -> Vec<String> {
     let memory = budget.limits.memory_mi_b.saturating_mul(1_048_576);
+
+    // Above MemoryHigh the kernel reclaims instead of killing. Without swap it
+    // can only drop file cache, so anonymous memory over the threshold throttles
+    // every attempt indefinitely (ADR-0030). Let the host swap absorb such peaks,
+    // bounded by the RAM budget so workloads cannot fill the host's swap.
     vec![
         format!("CPUQuota={}%", u64::from(budget.limits.cpu) * 100),
         format!("MemoryMax={memory}"),
         format!("MemoryHigh={}", memory - memory / 10),
-        "MemorySwapMax=0".into(),
+        format!("MemorySwapMax={memory}"),
         "CPUWeight=10".into(),
         "IOWeight=10".into(),
     ]
@@ -768,6 +773,27 @@ fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
     ))
 }
 
+/// Fixed properties of every attempt's unit. Swap is bounded by the shared
+/// workload slice (`budget_properties`): forbidding it here would leave the
+/// slice's MemoryHigh reclaim unable to move anonymous memory out.
+const UNIT_PROPERTIES: [&str; 15] = [
+    "KillMode=control-group",
+    "ExecStop=!/run/cairn-entrypoint/cairn native-docker-stop",
+    "TimeoutStopSec=10s",
+    "SendSIGKILL=yes",
+    "ProtectProc=invisible",
+    "ProtectSystem=strict",
+    "MountAPIVFS=yes",
+    "DevicePolicy=closed",
+    "UMask=0077",
+    "TasksMax=4096",
+    "OOMScoreAdjust=1000",
+    "OOMPolicy=kill",
+    "CPUWeight=10",
+    "IOWeight=10",
+    "Nice=10",
+];
+
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     let resources = &launch.plan["resources"];
     let cpu = resources["cpu"]
@@ -796,24 +822,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     ];
     let administrator = launch.plan["nativeMode"]["mode"] == "administrator";
     let mut property = |value: String| args.push(format!("--property={value}"));
-    for value in [
-        "KillMode=control-group",
-        "ExecStop=!/run/cairn-entrypoint/cairn native-docker-stop",
-        "TimeoutStopSec=10s",
-        "SendSIGKILL=yes",
-        "ProtectProc=invisible",
-        "ProtectSystem=strict",
-        "MountAPIVFS=yes",
-        "DevicePolicy=closed",
-        "UMask=0077",
-        "TasksMax=4096",
-        "MemorySwapMax=0",
-        "OOMScoreAdjust=1000",
-        "OOMPolicy=kill",
-        "CPUWeight=10",
-        "IOWeight=10",
-        "Nice=10",
-    ] {
+    for value in UNIT_PROPERTIES {
         let restriction = value.starts_with("Protect")
             || value.starts_with("Restrict")
             || value.starts_with("NoNewPrivileges=")
@@ -1546,8 +1555,20 @@ mod tests {
         let properties = budget_properties(&budget);
         assert!(properties.contains(&"CPUQuota=1200%".into()));
         assert!(properties.contains(&format!("MemoryMax={}", 32768_u64 * 1_048_576)));
-        assert!(properties.contains(&"MemorySwapMax=0".into()));
+        assert!(properties.contains(&format!("MemorySwapMax={}", 32768_u64 * 1_048_576)));
+        assert!(!properties.contains(&"MemorySwapMax=0".into()));
         assert!(workload_slice().unwrap().ends_with("-workloads.slice"));
+    }
+
+    #[test]
+    fn attempts_may_swap_within_the_shared_budget() {
+        // A unit-level MemorySwapMax=0 overrides the slice's allowance and
+        // turns MemoryHigh reclaim into an indefinite stall of every attempt.
+        assert!(
+            !UNIT_PROPERTIES
+                .iter()
+                .any(|property| property.starts_with("MemorySwapMax="))
+        );
     }
 
     fn fake_bdi(sys: &Path, max_bytes: u64, strict: u64) -> PathBuf {

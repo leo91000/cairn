@@ -104,3 +104,23 @@ holds that lock during its own API exchange, bounded by its request timeouts.
 Locking the directory itself creates no entry inside it that could otherwise
 prevent its removal on teardown. The 3 s acknowledgement timeout and the
 pressure thresholds are unchanged.
+
+## Addendum (2026-12-25): native workloads may swap
+
+Native execution applied the same `memory.high` threshold to its shared
+workload slice, but also set `MemorySwapMax=0` on the slice and on every
+attempt's unit. On 2026-12-25 a native node with 132 GB of host swap (zram and a
+swap file) reached the slice's threshold with 54.5 GB of anonymous memory:
+about 2 billion `high` events, memory PSI `full` around 74%, no OOM. Every
+attempt on the node stalled for more than two hours, including provider
+processes that had just started. Reclaim could only drop file cache, exactly
+the state this decision describes for hosts without swap.
+
+The shared slice now allows swap up to its RAM budget (`MemorySwapMax` equal to
+`MemoryMax`), and attempt units no longer forbid it, so they inherit the slice's
+bound. Peaks above `memory.high` move to the host swap and slow down instead of
+freezing the node, and workloads cannot fill the host's swap. Native execution
+is trusted host execution ([ADR-0050](0050-trusted-native-execution.md)): its
+memory already shares the host swap with the owner's other processes. Hosts
+should still prefer compressed swap as described in
+[DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap).
