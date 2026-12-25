@@ -5,7 +5,6 @@ import type { AgentAccess, ConnectionHealth, ToolEffect } from '../mcp-tools'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
-  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -632,22 +631,13 @@ function open(target?: Section, showOAuthSettings = false) {
   void router.push({ query })
 }
 
-function confirmNavigation() {
-  // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
-  return leaving.value || !dirty.value ? true : confirmLeave()
-}
-
-guardEditorNavigation(confirmNavigation, 'id')
+// Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
+guardEditorNavigation(() => dirty.value && !leaving.value, confirmLeave, 'id')
 
 function answerLeave(discard: boolean) {
   if (discard)
     reset()
   resolveLeave(discard)
-}
-
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value && !leaving.value)
-    event.preventDefault()
 }
 
 watch([id, () => section.value === 'agents'], () => {
@@ -667,7 +657,6 @@ async function loadConnection() {
 }
 
 onMounted(() => {
-  window.addEventListener('beforeunload', beforeUnload)
   const message = oauthMessages[String(route.query.oauth ?? '')]
   if (message) {
     notify(message)
@@ -675,10 +664,6 @@ onMounted(() => {
   }
 
   void loadConnection()
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', beforeUnload)
-  resolveLeave(false)
 })
 
 const signInChoices = computed(() => [

@@ -85,6 +85,8 @@ it('invalidates a pending popstate confirmation when the editor moves to another
   const state = { position: 3 }
   const location = { pathname: '/agents/a', search: '?section=identity', hash: '' }
   vi.stubGlobal('window', {
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
     location,
     history: {
       get state() { return state },
@@ -107,7 +109,7 @@ it('invalidates a pending popstate confirmation when the editor moves to another
     resolvePrompt = resolve
   }))
   const scope = effectScope()
-  scope.run(() => guardEditorNavigation(confirm, 'id'))
+  scope.run(() => guardEditorNavigation(() => true, confirm, 'id'))
   try {
     const leaveGuard = routerMocks.leaveGuards[0]!
     const updateGuard = routerMocks.updateGuards[0]!
@@ -142,4 +144,23 @@ it('invalidates a pending popstate confirmation when the editor moves to another
   finally {
     scope.stop()
   }
+})
+
+it('warns before the tab closes only while the editor has unsaved changes', () => {
+  const events = Object.assign(new EventTarget(), { history: { state: null } })
+  vi.stubGlobal('window', events)
+  let unsaved = false
+  const closing = () => {
+    const event = new Event('beforeunload', { cancelable: true })
+    events.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+
+  const scope = effectScope()
+  scope.run(() => guardEditorNavigation(() => unsaved, async () => false, 'id'))
+  expect(closing()).toBe(false)
+  unsaved = true
+  expect(closing()).toBe(true)
+  scope.stop()
+  expect(closing()).toBe(false)
 })

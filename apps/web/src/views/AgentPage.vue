@@ -20,7 +20,6 @@ import {
   computed,
   inject,
   nextTick,
-  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -136,7 +135,7 @@ import {
 import { pluginRequest } from '../plugin-operations'
 import { cachedPluginResourcePath, resolvePluginResourcePath } from '../plugin-resource-paths'
 import { useResourceSave } from '../resourceSave'
-import { modifier } from '../shortcuts'
+import { modifier, useSaveShortcut } from '../shortcuts'
 import { identityColor } from '../signal'
 import { useStickySaveBar } from '../sticky-save-bar'
 import { workspaceFilKey } from '../workspace-actions'
@@ -1217,26 +1216,11 @@ watch(creating, (value) => {
     creatingFrom.focus({ preventScroll: true })
 }, { flush: 'post' })
 
-function saveShortcut(event: KeyboardEvent) {
-  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's')
-    return
-  if (document.querySelector('dialog:modal') || (!dirty.value && !isNew.value))
-    return
+useSaveShortcut(() => dirty.value || isNew.value, requestSave)
 
-  event.preventDefault()
-  void requestSave()
-}
-
-guardEditorNavigation(() => leaving.value || !dirty.value ? true : confirmLeave(), 'id')
-
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value && !leaving.value)
-    event.preventDefault()
-}
+guardEditorNavigation(() => dirty.value && !leaving.value, confirmLeave, 'id')
 
 onMounted(async () => {
-  window.addEventListener('beforeunload', beforeUnload)
-  window.addEventListener('keydown', saveShortcut)
   if (isNew.value && !section.value && route.query.tab !== 'access')
     await router.replace({ query: { section: 'identity' } })
   await load()
@@ -1244,10 +1228,6 @@ onMounted(async () => {
   // A link straight to a section written further down a tab shows it.
   if (section.value && section.value !== 'identity')
     page.value?.querySelector(`#agent-section-${section.value}`)?.scrollIntoView({ block: 'start' })
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', beforeUnload)
-  window.removeEventListener('keydown', saveShortcut)
 })
 
 const barButton = 'press min-h-9 shrink-0 rounded-xl px-3.5 text-[13px] font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-canvas disabled:opacity-50 phone:min-h-11'
