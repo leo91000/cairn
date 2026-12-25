@@ -4,7 +4,6 @@ import type { HookRuleSummary } from '../../../../packages/contracts/generated/t
 import { computed, ref, watch } from 'vue'
 import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
-  CalendarClock,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -21,8 +20,6 @@ import UiSwitch from './UiSwitch.vue'
 const props = defineProps<{
   rules: HookRuleSummary[]
   catalog: HookRuleCatalog | null
-  selected?: string
-  overview: boolean
   busy: boolean
 }>()
 defineEmits<{ select: [rule: HookRuleSummary], toggle: [rule: HookRuleSummary] }>()
@@ -76,7 +73,7 @@ function triggerLabel(rule: HookRuleSummary) {
 </script>
 
 <template>
-  <div class="agenda" :class="{ overview: overview && agenda.upcoming.length && groups.length }">
+  <div class="agenda">
     <section v-if="agenda.upcoming.length" class="min-w-0" aria-label="Upcoming">
       <div class="rounded-[20px] bg-soft p-3 text-accent">
         <div class="flex items-center pl-2">
@@ -124,19 +121,13 @@ function triggerLabel(rule: HookRuleSummary) {
         </div>
         <div class="axis" />
         <button
-          class="entry my-1.5 min-w-0 flex-1 rounded-[16px] border border-line"
-          :class="selected === rule.id ? 'bg-soft' : 'bg-surface'"
+          class="entry my-1.5 min-w-0 flex-1 rounded-[16px] border border-line bg-surface"
+          :data-responsive-nav="`rule-${rule.id}`"
           :aria-label="`Open ${rule.name}`"
           :data-rule-row="rule.id"
           :aria-describedby="rule.repeatedOverlap ? `overlap-${rule.id} when-${rule.id}` : `when-${rule.id}`"
           @click="$emit('select', rule)"
         >
-          <Icon
-            v-if="overview"
-            :name="CalendarClock"
-            class="text-accent phone:hidden"
-            :size="21"
-          />
           <span class="min-w-0 flex-1">
             <b>{{ rule.name }}</b>
             <span v-if="rule.repeatedOverlap" :id="`overlap-${rule.id}`" class="block text-xs font-semibold text-danger">Repeated overlaps</span>
@@ -148,12 +139,6 @@ function triggerLabel(rule: HookRuleSummary) {
             </span>
           </span>
           <time :datetime="date.toISOString()" class="font-bold text-accent tabular-nums">{{ time.format(date) }}</time>
-          <Icon
-            v-if="overview"
-            :name="ChevronRight"
-            class="text-muted phone:hidden"
-            :size="16"
-          />
         </button>
       </div>
     </section>
@@ -163,17 +148,13 @@ function triggerLabel(rule: HookRuleSummary) {
           {{ group.title }} <span>{{ group.rules.length }}</span>
         </h2>
         <div class="divide-y divide-line overflow-hidden rounded-[19px] border border-line bg-surface">
-          <div
-            v-for="rule in group.rules"
-            :key="rule.id"
-            class="flex items-center pr-3"
-            :class="{ 'bg-soft': selected === rule.id }"
-          >
+          <div v-for="rule in group.rules" :key="rule.id" class="flex items-center pr-3">
             <button
               class="entry min-w-0 flex-1"
               :aria-label="`Open ${rule.name}`"
               :aria-describedby="rule.repeatedOverlap ? `overlap-${rule.id} state-${rule.id}` : `state-${rule.id}`"
               :data-rule-row="rule.id"
+              :data-responsive-nav="`rule-${rule.id}`"
               @click="$emit('select', rule)"
             >
               <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent">
@@ -207,10 +188,6 @@ function triggerLabel(rule: HookRuleSummary) {
 
 <style scoped>
 .agenda { display: grid; gap: 24px; align-items: start; grid-template-columns: minmax(0, 1fr); }
-@media (width > 1180px) {
-  .overview { grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr); gap: 36px; }
-  .overview .entry { padding: 21px; }
-}
 .day { display: grid; justify-items: center; gap: 3px; border-radius: 13px; padding: 8px 0; background: var(--color-surface); }
 .day::after { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .day:disabled { background: transparent; opacity: 1; }

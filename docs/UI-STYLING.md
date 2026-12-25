@@ -39,9 +39,10 @@ Wide windows lay the workspace on a table, in three parts:
 
 - **Rail** (`NavRail.vue`): the places of the workspace, always in reach. Search,
   Settings and the account sit at its foot.
-- **List** (`App.vue`): the conversations, the agents, the pages of the Space or the
-  settings, depending on the open page. `workspace-section.ts` is the only place
-  that maps a page to its rail entry and list; add new pages there.
+- **List** (`App.vue`): the conversations, the agents, the rules, the pages of the Space
+  or the settings, depending on the open page. `workspace-section.ts` is the only place
+  that maps a page to its rail entry and list; add new pages there. `Rules.vue` fills the
+  list of the rules itself, and the rule editor takes the place of the list.
 - **Sheet**: the page itself, on the canvas, with rounded corners. Pages do not draw
   their own frame.
 

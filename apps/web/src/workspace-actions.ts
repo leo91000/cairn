@@ -30,6 +30,8 @@ export const workspaceActionsKey: InjectionKey<{
   connectionOpen: Readonly<Ref<boolean>>
   openConnection: (opener: HTMLButtonElement | undefined) => void
   followNewConversation: (event: MouseEvent, query?: LocationQueryRaw) => void
+  /** Opens a new conversation with these words ready to be sent. False when the reader stayed, or it could not open. */
+  startConversationWith: (text: string, opener: HTMLElement | null, query?: LocationQueryRaw) => Promise<boolean>
   followWorkspacePage: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) => Promise<void>
   followSettings: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) => Promise<void> | undefined
   openPhoneFilConversation: (to: string, origin: FilConversationOrigin, keyboard: boolean) => Promise<void>

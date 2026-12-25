@@ -1454,6 +1454,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "get_hook_rule",
         "list_hook_rule_versions",
         "list_hook_rule_triggerings",
+        "list_hook_rule_runs",
         "get_hook_rule_triggering",
         "get_hook_rule_catalog",
         "validate_hook_rule",

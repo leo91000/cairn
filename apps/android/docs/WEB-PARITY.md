@@ -18,6 +18,31 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, third step: rules (2026-12-25)
+
+- **The week**: on wide windows, Rules opens on a calendar of the week with the runs
+  that took place, their result and the next planned ones. Rules that run many times a
+  day are gathered above the hours. Phones on the web keep the agenda, as Android does.
+  The calendar reads the new `list_hook_rule_runs` operation, also in the public MCP and
+  `cairn_installation`. It is a presentation for wide windows: on a phone, the runs of a
+  rule stay in its history, on Android as on the web.
+- **The list beside the page** groups the rules that are on and the stopped ones, marks a
+  failed latest run and finds a rule with `/`, then the arrows. A rule is turned on or
+  off on its page; the agenda of phones keeps the switch on its rows.
+- **A rule's page** has four tabs: Overview, History, Code and Versions. Overview reads
+  the code as steps and shows the last 30 days. Android's single page shows the same steps
+  (**Ce qui se passe**) and the same 30 days above its history, and keeps the code and the
+  versions one tap away. A launch skipped because a conversation of the rule still worked
+  is told apart in both and is not counted as a run.
+- **The editor** has fields for the name, the description, the trigger, the schedule, the
+  execution agent and the hourly limits. The JSON of the trigger and settings stays under
+  Advanced (**Réglages avancés**). On the web it takes the whole window, with line numbers
+  and the lines changed since the saved version beside the code: phones and Android stack
+  the same parts, and Android does not mark the changed lines.
+- A sentence given to the main agent opens a conversation that starts with it: from the week
+  or the editor on the web, from the editor or the sheet that creates a rule on Android.
+  Nothing is saved until the agent does it there.
+
 ## Web redesign, second step: agents (2026-12-24)
 
 - **An agent's page** has the same three tabs as Android: Activity, Access and
@@ -634,7 +659,7 @@ changes and returns focus to the visible control. Canceling a new conversation
 started from the palette returns focus to the field being edited.
 
 Web has an icon rail with, beside it, the column of the current place: the Fil, the
-agents, the Space or the settings. It has no permanent top bar (one still appears as
+agents, the rules, the Space or the settings. It has no permanent top bar (one still appears as
 a fallback when an installation update is required or on a protocol error). In recovery mode, web
 restricts this navigation to settings sections and Android shows its recovery
 screen. Android keeps its dock on phones and its rail on large screens. Its main
@@ -652,8 +677,9 @@ The form picks the agent, project, brief, and either a five-field cron or a
 single date with an IANA time zone. Android uses native date and time pickers and
 writes the cron of daily and weekly schedules itself.
 Both editors preview the next occurrences of a cron in its time zone; Android does
-so without a button. The list
-and detail view show the next run saved by the server. The form creates a Clock
+so without a button. The
+detail and the agenda show the next run saved by the server; wide web windows show it
+in the week calendar, and what the rule waits for in the list. The form creates a Clock
 rule with an overlap condition that the full editor can modify. **Lancer
 maintenant** (“Run now”) appears when allowed by the server and opens the
 rule’s history. On both platforms, this history opens conversations started by
@@ -1058,20 +1084,21 @@ in the device time zone. The week starts on Monday. Pick a day, page by week
 or return to all dates. Clocks without a date, event rules and stopped rules
 stay visible in their own groups, except that Android moves rules stopped by
 their switch to **Toutes** while others run. The agenda never projects future occurrences.
-Event and undated rows offer the creator switch when allowed. Only a sole
+Event and undated rows of the agenda offer the creator switch when allowed. Only a sole
 disabled block offers reactivation. Other blocks open the detail for resolution.
 Android searches rules from its global search and offers **Créer** beside its first
-section; web keeps a stopped filter where Android groups rules by state. Web retains direct
-schedule and new-rule shortcuts, shows two columns for a wide agenda and
-keeps automatic detail selection for event-only lists. Both retain technical
+section; the web agenda, on phones, keeps a stopped filter where Android groups rules by
+state. Web retains direct schedule and new-rule shortcuts; its wide windows show the
+[week and the list](#web-redesign-third-step-rules-2026-12-25) instead of the agenda. Both retain technical
 schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `list_hook_rules` fields (trigger, nextRun, blocks, allowed) and the existing
 `set_hook_rule_enabled` operation under their respective grants.
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
-Both editors default to an event handler with separate name, execution agent,
-trigger JSON and advanced settings (limits, description and allowed targets).
-Android accepts the execution agent ID from the reference, web offers a selector.
+Both editors default to an event handler with a field for its name, description,
+trigger, schedule, execution agent and hourly limits. The trigger and the settings
+stay readable as JSON, with the allowed targets. A limit that is not a whole number
+stays in its field and blocks saving.
 Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls,
 including `ruleConversationWorking()`, `valueEquals(name, expected)` and the
 `unlessRuleWorking` option of `startAgent`. Both

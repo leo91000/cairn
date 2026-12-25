@@ -228,7 +228,7 @@ test('native rules persist edits, integer waits and every creator control agains
   await page.screenshot({ path: info.outputPath('web-history.png'), animations: 'disabled' })
   await page.getByRole('button', { name: 'Code', exact: true }).click()
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeEnabled()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveValue(/Acknowledge the message/)
   await page.screenshot({ path: info.outputPath('web-editor.png'), animations: 'disabled', fullPage: true })
   const port = new URL(workspace.url).port

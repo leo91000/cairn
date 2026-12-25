@@ -135,6 +135,8 @@ impl Db<'_> {
         let cursor = if terminal {
             Cursor {
                 overlap: t.cursor.overlap.clone(),
+                // Tells a run that only skipped launches from one that also acted.
+                skipped: t.cursor.skipped,
                 ..Cursor::default()
             }
         } else {
