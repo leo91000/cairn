@@ -1,5 +1,5 @@
 use super::*;
-use std::env::VarError;
+use std::{env::VarError, sync::Arc};
 
 #[test]
 fn the_window_is_bounded_and_can_be_disabled() {
@@ -76,4 +76,33 @@ fn only_per_turn_choices_keep_the_same_identity() {
         &|run| run["snapshot"]["agent"]["futureField"] = true.into()
     ));
     assert!(!same(&|run| run["snapshot"]["projects"] = json!([])));
+}
+
+#[tokio::test]
+async fn closing_an_idle_environment_does_not_wait_for_the_next_owner_of_its_run() {
+    let worker = Arc::new(Worker::default());
+    let next = Arc::new(Hold::default());
+    let (started, hold) = (worker.clone(), next.clone());
+    worker
+        .hold_idle_fixture("run", "node", async move {
+            // The scheduler starts the queued message before anyone looks again.
+            tokio::spawn(async move {
+                let mut active = started.active.lock().await;
+                while active.contains_key("run") {
+                    drop(active);
+                    tokio::task::yield_now().await;
+                    active = started.active.lock().await;
+                }
+                active.insert("run".into(), CancellationToken::new());
+                started.held.lock().await.insert("run".into(), hold);
+            });
+            tokio::task::yield_now().await;
+        })
+        .await;
+    tokio::time::timeout(RELEASE_TIMEOUT / 3, worker.release_idle("run"))
+        .await
+        .expect("the wait continued with the next owner");
+    assert!(worker.active.lock().await.contains_key("run"));
+    assert!(!next.release.is_cancelled());
+    assert!(worker.leaving.lock().await.is_empty());
 }

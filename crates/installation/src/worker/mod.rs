@@ -49,6 +49,8 @@ pub struct Worker {
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     codex_receipts: Mutex<HashMap<String, crate::chat_process::Receipts>>,
     held: Mutex<HashMap<String, Arc<idle::Hold>>>,
+    /// Signals that the current owner of a run left `active`.
+    leaving: Mutex<HashMap<String, CancellationToken>>,
     idle_window: std::sync::OnceLock<Duration>,
     // A held owner can reserve a new provider slot before it hands off the checkpoint.
     resuming: Mutex<std::collections::HashSet<String>>,

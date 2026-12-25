@@ -422,9 +422,8 @@ impl Worker {
                     .live_handoffs
                     .remove(&run_id);
                 worker.resuming.lock().await.remove(&run_id);
-                active.remove(&run_id);
+                worker.owner_left(&mut active, &run_id).await;
             }
-            worker.held.lock().await.remove(&run_id);
             worker.job_contexts.lock().await.remove(&run_id);
             worker.notify();
             worker.notify_retirement();

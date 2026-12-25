@@ -43,7 +43,8 @@ enum TurnReply {
 #[derive(Default)]
 struct Controller {
     closed: AtomicBool,
-    unreachable: AtomicBool,
+    /// Activity requests get this status, with a code that names the failure.
+    unreachable: Mutex<Option<(StatusCode, &'static str)>>,
     jobs: AtomicBool,
     frozen: AtomicBool,
     close_fails: AtomicBool,
@@ -104,11 +105,12 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                         }
                         Ok(Json(Event::Accepted { request_id }))
                     }
-                    Request::Activity { .. } if state.unreachable.load(Ordering::SeqCst) => {
-                        Err(StatusCode::NOT_FOUND)
-                    }
                     Request::Activity { request_id } => {
                         *state.activity.lock().unwrap() += 1;
+                        let failure = *state.unreachable.lock().unwrap();
+                        if let Some((status, code)) = failure {
+                            return (status, Json(json!({ "code": code }))).into_response();
+                        }
                         let _reply = state.replies.lock().await;
                         Ok(Json(Event::Activity {
                             request_id,
@@ -1119,16 +1121,22 @@ async fn a_changed_construction_or_right_starts_a_new_environment() {
 
 #[tokio::test]
 async fn a_lost_environment_leaves_the_message_for_an_ordinary_start() {
-    let fixture = fixture(Provider::Codex, WINDOW).await;
-    let resumed = fixture
-        .hold(async {
-            fixture.idle().await;
-            fixture.controller.unreachable.store(true, Ordering::SeqCst);
-            fixture.follow_up(|_| {}).await;
-        })
-        .await;
-    assert!(!resumed);
-    fixture.assert_returned_to_queue().await;
+    for failure in [
+        (StatusCode::NOT_FOUND, "not_found"),
+        (StatusCode::BAD_GATEWAY, protocol::CONTROL_INTERRUPTED),
+        (StatusCode::BAD_GATEWAY, protocol::INVALID_CONTROL_FRAME),
+    ] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let resumed = fixture
+            .hold(async {
+                fixture.idle().await;
+                *fixture.controller.unreachable.lock().unwrap() = Some(failure);
+                fixture.follow_up(|_| {}).await;
+            })
+            .await;
+        assert!(!resumed, "{failure:?}");
+        fixture.assert_returned_to_queue().await;
+    }
 }
 
 #[tokio::test]

@@ -18,8 +18,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::Mutex,
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
@@ -367,9 +367,14 @@ pub(super) fn took(db: &Db<'_>, id: &str, run: &Value) -> Result<bool> {
 /// is nothing to stop, and losing that environment loses no work. The marker
 /// outlives the hold: a manager can restart after its deadline.
 pub(crate) fn resting(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<bool> {
-    let Some(attempt) = saved.runner_id() else {
-        return Ok(false);
-    };
+    saved
+        .runner_id()
+        .map_or(Ok(false), |attempt| rests_in(db, id, attempt))
+}
+
+/// Whether `attempt` is the idle environment of a finished turn of `run`, also
+/// while the next message waits for it to close.
+pub(crate) fn rests_in(db: &Db<'_>, id: &str, attempt: &str) -> Result<bool> {
     Ok(db
         .kv(&marker(id))?
         .is_some_and(|marker| marker["attempt"] == attempt))
@@ -526,50 +531,29 @@ impl Worker {
     /// allowances are free, for a start that would otherwise lose its node.
     pub(crate) async fn close_idle_on(&self, node: &str) {
         let node = [node.to_owned()];
-        let holds = self
-            .held
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, hold)| hold.is_idle_on(&node))
-            .map(|(run, hold)| (run.clone(), hold.clone()))
-            .collect();
-        self.release_holds(holds).await;
+        self.release_holds(|_, hold| hold.is_idle_on(&node)).await;
     }
 
     /// Close the idle environment of `run` before an operation that needs its
     /// worker gone. A live turn or background work is left alone.
     pub(crate) async fn release_idle(&self, run: &str) {
-        let hold = self.held.lock().await.get(run).cloned();
-        self.release_holds(
-            hold.map(|hold| (run.to_owned(), hold))
-                .into_iter()
-                .collect(),
-        )
-        .await;
+        self.release_holds(|held, _| held == run).await;
     }
 
     pub(crate) async fn release_all_idle(&self) {
-        let holds = self
-            .held
-            .lock()
-            .await
-            .iter()
-            .map(|(run, hold)| (run.clone(), hold.clone()))
-            .collect();
-        self.release_holds(holds).await;
+        self.release_holds(|_, _| true).await;
     }
 
     /// Own an idle environment whose worker leaves `active` once `closed`
     /// finishes. The future starts when the environment is asked to close.
     #[cfg(test)]
     pub(crate) async fn hold_idle_fixture(
-        self: &Arc<Self>,
+        self: &std::sync::Arc<Self>,
         run: &str,
         node: &str,
         closed: impl Future<Output = ()> + Send + 'static,
     ) {
-        let hold = Arc::new(Hold::default());
+        let hold = std::sync::Arc::new(Hold::default());
         hold.set_idle(Some(node.to_owned()));
         let release = hold.release.clone();
         self.held.lock().await.insert(run.to_owned(), hold);
@@ -581,20 +565,47 @@ impl Worker {
         tokio::spawn(async move {
             release.cancelled().await;
             closed.await;
-            worker.held.lock().await.remove(&run);
-            worker.active.lock().await.remove(&run);
+            let mut active = worker.active.lock().await;
+            worker.owner_left(&mut active, &run).await;
         });
     }
 
-    async fn release_holds(&self, mut holds: Vec<(String, Arc<Hold>)>) {
-        holds.retain(|(_, hold)| hold.is_idle());
-        for (_, hold) in &holds {
-            hold.release.cancel();
+    /// The owner of `run` finished. Runs with `active` locked: the next owner of
+    /// that run must not be mistaken for the one whose environment had to close.
+    pub(super) async fn owner_left(
+        &self,
+        active: &mut HashMap<String, CancellationToken>,
+        run: &str,
+    ) {
+        active.remove(run);
+        self.held.lock().await.remove(run);
+        if let Some(left) = self.leaving.lock().await.remove(run) {
+            left.cancel();
         }
+    }
+
+    /// Close the idle environments that `chosen` accepts and wait for their owners.
+    async fn release_holds(&self, chosen: impl Fn(&str, &Hold) -> bool) {
         let closed = async {
-            for (run, hold) in &holds {
+            let mut closing = Vec::new();
+            {
+                let active = self.active.lock().await;
+                let held = self.held.lock().await;
+                let mut leaving = self.leaving.lock().await;
+                for (run, hold) in held.iter() {
+                    if !hold.is_idle() || !chosen(run, hold) {
+                        continue;
+                    }
+                    hold.release.cancel();
+                    if active.contains_key(run) {
+                        let left = leaving.entry(run.clone()).or_default().clone();
+                        closing.push((hold.clone(), left));
+                    }
+                }
+            }
+            for (hold, left) in closing {
                 // A message can resume the environment first. Its turn is live work.
-                while hold.is_idle() && self.active.lock().await.contains_key(run) {
+                while hold.is_idle() && !left.is_cancelled() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
