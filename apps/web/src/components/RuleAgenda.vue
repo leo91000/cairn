@@ -2,7 +2,7 @@
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import { computed, ref, watch } from 'vue'
-import { blockTitles, describeTrigger } from '../hook-rules'
+import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
   CalendarClock,
   ChevronLeft,
@@ -68,10 +68,6 @@ watch(dates, (value) => {
   if (!value.size || (selectedDay.value && !value.has(selectedDay.value)))
     resetDates()
 })
-
-function canToggle(rule: HookRuleSummary) {
-  return rule.blocks.length === 0 ? rule.allowed.disable : rule.blocks.length === 1 && rule.blocks[0].kind === 'disabled' && rule.allowed.enable
-}
 
 function triggerLabel(rule: HookRuleSummary) {
   const { source, title } = describeTrigger(rule.trigger, props.catalog)
@@ -195,7 +191,7 @@ function triggerLabel(rule: HookRuleSummary) {
               </span>
             </button>
             <UiSwitch
-              v-if="canToggle(rule)"
+              v-if="canToggleRule(rule)"
               :label="`Enable ${rule.name}`"
               :model-value="!rule.blocks.length"
               :disabled="busy"

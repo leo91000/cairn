@@ -19,7 +19,7 @@ import * as stickySaveBar from '../src/sticky-save-bar'
 
 // Execute the actual page setup and save path without mounting its unrelated presentation.
 // API calls are observed at the generated-client boundary; draft/computed logic stays real.
-function pageSetup() {
+function pageSetup(preview: Record<string, unknown> = {}) {
   const source = readFileSync(new URL('../src/views/AgentPage.vue', import.meta.url), 'utf8')
   const script = compileScript(parse(source).descriptor, { id: 'agent-page-test' }).content
   const code = ts.transpileModule(script, {
@@ -94,7 +94,7 @@ function pageSetup() {
       }
 
       if (path.endsWith('/previewAgent'))
-        return { previewAgent: async () => ({ runs: { queued: 0, running: 0 }, delegations: [] }) }
+        return { previewAgent: async () => ({ runs: { queued: 0, running: 0 }, delegations: [], ...preview }) }
 
       if (path.endsWith('/replaceAgentPluginGrants')) {
         return {
@@ -146,6 +146,19 @@ it('reviews a grant-only addition with the people it reaches', async () => {
   expect(page.review.value.lines[0]).toMatchObject({ title: 'Plugin · Removed instance', change: 'No access → Full access' })
   expect(profileRequests).toHaveLength(0)
   expect(grantRequests).toHaveLength(0)
+})
+
+it('offers a bot stopped by an earlier change for reapproval, even when only grants change', async () => {
+  const bot = {
+    instanceId: 'bot',
+    name: 'Support bot',
+    suspended: true,
+    alreadySuspended: true,
+  }
+  const { page } = pageSetup({ delegations: [bot] })
+  page.grants.value = { grants: [{ instanceId: 'one', access: { type: 'full' } }], runCredentialInstances: [] }
+  await page.requestSave()
+  expect(page.review.value.delegations).toEqual([bot])
 })
 
 it('warns for selected disabled/unavailable instances and drops warnings after local revocation', () => {

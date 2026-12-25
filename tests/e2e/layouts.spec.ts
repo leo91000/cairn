@@ -34,7 +34,7 @@ async function screenshotLayout(page: Page, testInfo: TestInfo, name: string, co
   await page.evaluate(() => document.fonts.ready)
   await fits(page)
   if (colorScheme === 'dark') {
-    const brightSurfaces = await page.locator('.run-facts, .settings-section, .resource-card, .skill-card, .connection-card, dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
+    const brightSurfaces = await page.locator('.run-facts, .settings-section, .resource-card, li[data-agent-card], .skill-card, .connection-card, dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
       const color = getComputedStyle(el).backgroundColor.match(/[\d.]+/g)?.map(Number)
       return color && color.length >= 3 && (color[3] ?? 1) > 0.5 && Math.min(...color.slice(0, 3)) > 180
     }).map(el => el.className))
@@ -141,7 +141,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   const screens = [
     ['overview', '/', '.fil'],
     ['rules', '/rules', '[aria-label="Rule list"]'],
-    ['agents', '/agents', '.resource-card'],
+    ['agents', '/agents', 'li[data-agent-card]'],
     ['projects', '/projects', '.resource-card'],
     ['skills', '/skills', '.skill-card'],
     ['connections', '/connections', '.account-group'],
@@ -283,7 +283,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     // Agents are edited on their own page rather than in a dialog.
     await navigate('/agents')
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Identity & instructions', level: 2 })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Who it is', level: 2 })).toBeVisible()
     await screenshot(`${viewport.width}-agent-editor`)
     await openAgentSection(page, 'Nodes')
     await screenshot(`${viewport.width}-agent-editor-nodes`)

@@ -150,9 +150,9 @@ test('keeps projects compact and agent summaries readable with several resources
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
-  for (const resource of ['projects', 'agents']) {
+  for (const [resource, cards] of [['projects', '.resource-card'], ['agents', 'li[data-agent-card]']] as const) {
     await page.goto(workspacePath(`/${resource}`))
-    await expect(page.locator('.resource-card')).toHaveCount(4)
+    await expect(page.locator(cards)).toHaveCount(4)
     for (const colorScheme of ['dark', 'light'] as const) {
       await page.emulateMedia({ colorScheme })
       for (const width of [1440, 1100, 390, 320]) {

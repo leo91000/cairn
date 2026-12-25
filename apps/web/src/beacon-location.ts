@@ -62,7 +62,7 @@ function workspaceReturnStorageKey(accountId?: string, installationId?: string) 
   return `${workspaceReturnStoragePrefix}${accountId || 'local'}:${installationId || 'local'}`
 }
 
-const workspaceSelectors = new Set(['agent', 'bookmark', 'instance', 'project', 'question', 'rule', 'section', 'source'])
+const workspaceSelectors = new Set(['agent', 'bookmark', 'instance', 'project', 'question', 'rule', 'section', 'source', 'tab'])
 
 /** Return links can cross origins and appear in request logs. Keep only navigation state. */
 export function sanitizeWorkspaceReturnUrl(url: URL) {
