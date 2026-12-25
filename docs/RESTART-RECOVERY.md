@@ -52,7 +52,9 @@ UUID. The adapter then restores a finished reply, or sends a short continuation
 prompt without the request or its attachments, and acknowledges the messages
 already received without sending them again. A missing entry cannot rule out
 delivery, so the whole turn stays uncertain. This includes messages Claude Code
-merged into one entry, which keeps only the last UUID.
+merged into one entry, which keeps only the last UUID. It also
+includes a message still queued behind a running tool, even when a planned pause
+stops a turn that was already reconciling.
 
 A reconciliation keeps the deadline of the environment that held the
 conversation. Once it passes, the turn fails as uncertain.
