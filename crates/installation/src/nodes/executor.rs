@@ -29,18 +29,11 @@ pub struct Session {
 
 impl Session {
     async fn json(&self, operation: &str, body: &Value) -> Result<Value> {
-        fetch(
-            &self.client,
-            &self.master,
-            &self.token,
-            &self.attempt,
-            operation,
-            body,
-        )
-        .await?
-        .json()
-        .await
-        .map_err(Error::internal)
+        fetch(self, operation, body)
+            .await?
+            .json()
+            .await
+            .map_err(Error::internal)
     }
 
     /// The attempt's plan. With `defer`, the manager reports a project archive it
@@ -54,52 +47,12 @@ impl Session {
 
     async fn receive_plan(&self, defer: bool, observation: &mut PlanObservation) -> Result<Value> {
         let request = json!({ "deferArchives": defer });
-        let response = send(
-            &self.client,
-            &self.master,
-            &self.token,
-            &self.attempt,
-            "plan",
-            &request,
-        )
-        .await?;
+        let response = send(self, "plan", &request).await?;
         observation.responded(&response);
         let response = accept(response, "plan").await?;
         let bytes = response.bytes().await.map_err(Error::internal)?;
         observation.received(bytes.len());
         serde_json::from_slice(&bytes).map_err(Error::internal)
-    }
-
-    async fn seed(&self, selection: Value, target: &Path) -> Result<()> {
-        seed(
-            &self.client,
-            &self.master,
-            &self.token,
-            &self.attempt,
-            selection,
-            target,
-        )
-        .await
-    }
-
-    async fn seed_preparation(
-        &self,
-        selection: Value,
-        target: &Path,
-        stop: &CancellationToken,
-        publication: Option<&Mutex<()>>,
-    ) -> Result<()> {
-        seed_with_stop(
-            &self.client,
-            &self.master,
-            &self.token,
-            &self.attempt,
-            selection,
-            target,
-            stop,
-            publication,
-        )
-        .await
     }
 }
 
@@ -166,19 +119,7 @@ impl Executor {
         }
     }
 
-    pub async fn prepare(
-        self: &Arc<Self>,
-        client: &reqwest::Client,
-        master: &url::Url,
-        token: &str,
-        attempt: &str,
-    ) -> Result<()> {
-        let session = Session {
-            client: client.clone(),
-            master: master.clone(),
-            token: token.into(),
-            attempt: attempt.into(),
-        };
+    pub async fn prepare(self: &Arc<Self>, session: Session) -> Result<()> {
         if self.native {
             return self.prepare_native(session).await;
         }
@@ -295,10 +236,7 @@ impl Executor {
         }
         let auth = super::workspace::auth_listener(
             home.join("cairn-auth.sock"),
-            session.client.clone(),
-            session.master.clone(),
-            session.token.clone(),
-            attempt.into(),
+            session.clone(),
             active.clone(),
         );
         tokio::spawn(auth);
@@ -367,6 +305,12 @@ impl Executor {
         path: &str,
         body: &[u8],
     ) -> Result<Option<super::coordination::Operation>> {
+        let session = |attempt: &str| Session {
+            client: client.clone(),
+            master: master.clone(),
+            token: token.into(),
+            attempt: attempt.into(),
+        };
         let path = path.split_once('?').map_or(path, |(path, _)| path);
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
         if let ["runs", attempt, "projects", project] = parts.as_slice() {
@@ -395,16 +339,8 @@ impl Executor {
             }
             let selection = json!({ "kind": "project", "projectId": project });
             let owner = self.project_seeds.clone().read_owned().await;
-            super::workspace::seed_owned(
-                client,
-                master,
-                token,
-                attempt,
-                selection,
-                &target,
-                Some(owner),
-            )
-            .await?;
+            super::workspace::seed_owned(&session(attempt), selection, &target, Some(owner))
+                .await?;
         }
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
@@ -436,7 +372,7 @@ impl Executor {
                         "The environment could not be prepared before starting the turn.",
                     )
                 };
-                self.stage_continuation(client, master, token, attempt, &continuation)
+                self.stage_continuation(&session(attempt), &continuation)
                     .await
                     .map_err(staging_error)?;
             }
@@ -451,14 +387,8 @@ impl Executor {
 
     /// Bring what the next turn of a held environment needs. The controller
     /// has not received the turn yet, so a failure proves it was not sent.
-    async fn stage_continuation(
-        &self,
-        client: &reqwest::Client,
-        master: &url::Url,
-        token: &str,
-        attempt: &str,
-        continuation: &Value,
-    ) -> Result<()> {
+    async fn stage_continuation(&self, session: &Session, continuation: &Value) -> Result<()> {
+        let attempt = session.attempt.as_str();
         let plan: Value =
             serde_json::from_slice(&tokio::fs::read(plan_path(&self.data, attempt)).await?)?;
         let _guard = self.preparation.lock(text(&plan, "runId")).await;
@@ -467,15 +397,7 @@ impl Executor {
             .join("runs")
             .join(text(&plan, "runId"))
             .join("home");
-        seed(
-            client,
-            master,
-            token,
-            attempt,
-            json!({"kind":"runtime"}),
-            &home,
-        )
-        .await?;
+        seed(session, json!({"kind":"runtime"}), &home).await?;
         // The first input travels in ResumeTurn, outside messages.json.
         // The regular steer poll may never observe a change for this turn.
         if self.native
@@ -488,10 +410,7 @@ impl Executor {
                 .join(text(&plan, "runId"))
                 .join("chat-input");
             seed(
-                client,
-                master,
-                token,
-                attempt,
+                session,
                 json!({"kind":"inbox", "turnAttachments": files}),
                 &inbox,
             )
@@ -513,18 +432,9 @@ impl Executor {
                 "Retained turn attachments ready"
             );
         }
-        let descriptor = fetch(
-            client,
-            master,
-            token,
-            attempt,
-            "plan",
-            &json!({"credentialsOnly":true}),
-        )
-        .await?
-        .json::<Value>()
-        .await
-        .map_err(Error::internal)?;
+        let descriptor = session
+            .json("plan", &json!({ "credentialsOnly": true }))
+            .await?;
         let credentials = descriptor["credentialFiles"].clone();
         if self.native {
             let data = self.data.clone();
@@ -548,22 +458,17 @@ impl Executor {
         Ok(())
     }
 
-    pub async fn result(
-        client: &reqwest::Client,
-        master: &url::Url,
-        token: &str,
-        attempt: &str,
-    ) -> Result<()> {
+    pub async fn result(session: &Session) -> Result<()> {
         let data = super::node_data_dir();
         let plan: Value =
-            serde_json::from_slice(&tokio::fs::read(plan_path(&data, attempt)).await?)?;
+            serde_json::from_slice(&tokio::fs::read(plan_path(&data, &session.attempt)).await?)?;
         let path = data
             .join("runs")
             .join(text(&plan, "runId"))
             .join("output/result.md");
         if let Ok(result) = tokio::fs::read_to_string(path).await {
             let body = json!({ "result": result });
-            fetch(client, master, token, attempt, "result", &body).await?;
+            fetch(session, "result", &body).await?;
         }
         Ok(())
     }
@@ -708,28 +613,28 @@ async fn stage_plan(
         && archives.is_none()
         && !retained;
     timing.next("initial_seed");
-    session
-        .seed_preparation(
-            json!({
-                "kind": "initial",
-                "workspace": seed_workspace,
-                // A manager that knows nothing of retained projects uses the
-                // archives it offered. Others need not look them up again: the
-                // branch may have moved since the plan.
-                "projectArchives": archives.is_some(),
-                "projectsRetained": retained,
-                "keepArchives": archives.as_ref().map(|archives| {
-                    archives
-                        .iter()
-                        .map(|archive| &archive.hash)
-                        .collect::<Vec<_>>()
-                }),
+    seed_with_stop(
+        session,
+        json!({
+            "kind": "initial",
+            "workspace": seed_workspace,
+            // A manager that knows nothing of retained projects uses the
+            // archives it offered. Others need not look them up again: the
+            // branch may have moved since the plan.
+            "projectArchives": archives.is_some(),
+            "projectsRetained": retained,
+            "keepArchives": archives.as_ref().map(|archives| {
+                archives
+                    .iter()
+                    .map(|archive| &archive.hash)
+                    .collect::<Vec<_>>()
             }),
-            &root,
-            stop,
-            publication,
-        )
-        .await?;
+        }),
+        &root,
+        stop,
+        publication,
+    )
+    .await?;
     timing.next("project_archives");
     plan["workspaceSeeded"] = seed_workspace.into();
     if let Some(archives) = archives {
@@ -817,14 +722,14 @@ async fn fallback_seed(
         status = error.status,
         "Archive staging unavailable; requesting the complete seed"
     );
-    session
-        .seed_preparation(
-            json!({ "kind": "initial", "workspace": true }),
-            root,
-            stop,
-            publication,
-        )
-        .await
+    seed_with_stop(
+        session,
+        json!({ "kind": "initial", "workspace": true }),
+        root,
+        stop,
+        publication,
+    )
+    .await
 }
 
 /// Keep mount-source validation intact without copying the projects held by the
@@ -939,7 +844,7 @@ async fn refresh_with_slots(
                 if observing {
                     selection["expectedInboxFile"] = value["inboxRevision"]["file"].clone();
                 }
-                session.seed(selection, &target).await?;
+                seed(&session, selection, &target).await?;
                 previous = value;
             }
             Ok::<_, Error>(slot.is_some())
@@ -1036,21 +941,18 @@ mod tests {
         let manager = tokio::spawn(async move { axum::serve(listener, seed).await.unwrap() });
         let executor = Arc::new(Executor::default());
         let client = reqwest::Client::new();
+        let session = Session {
+            client: client.clone(),
+            master: master.clone(),
+            token: "fixture".into(),
+            attempt: attempt.clone(),
+        };
         let finishing_writer = crate::native::disk::lock_staging(&state, &run)
             .await
             .unwrap();
         let mut preparing = {
-            let (executor, client, master, attempt) = (
-                executor.clone(),
-                client.clone(),
-                master.clone(),
-                attempt.clone(),
-            );
-            tokio::spawn(async move {
-                executor
-                    .prepare(&client, &master, "fixture", &attempt)
-                    .await
-            })
+            let (executor, session) = (executor.clone(), session.clone());
+            tokio::spawn(async move { executor.prepare(session).await })
         };
         tokio::time::timeout(Duration::from_secs(5), plan_requested.notified())
             .await
@@ -1113,23 +1015,14 @@ mod tests {
         // A racing prepare cannot enter before the forwarded DELETE leaves
         // the local controller stopped receipt.
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(30),
-                executor.prepare(&client, &master, "fixture", &attempt)
-            )
-            .await
-            .is_err()
+            tokio::time::timeout(Duration::from_millis(30), executor.prepare(session.clone()))
+                .await
+                .is_err()
         );
         std::fs::write(state.join(format!("{attempt}.stopped")), b"1").unwrap();
         drop(released);
         drop(fence);
-        assert!(
-            executor
-                .prepare(&client, &master, "fixture", &attempt)
-                .await
-                .unwrap_err()
-                .is_conflict()
-        );
+        assert!(executor.prepare(session).await.unwrap_err().is_conflict());
         late_live_seed_cannot_recreate_retired_staging(&data, &state, &client).await;
         manager.abort();
         budget_server.abort();
@@ -1170,14 +1063,13 @@ mod tests {
             .unwrap();
         let server = tokio::spawn(async move { axum::serve(server, route).await.unwrap() });
         let target = data.join("runs").join(&run).join("chat-input");
-        let seed = seed(
-            client,
-            &origin,
-            "fixture",
-            &attempt,
-            json!({ "kind": "inbox" }),
-            &target,
-        );
+        let session = Session {
+            client: client.clone(),
+            master: origin,
+            token: "fixture".into(),
+            attempt,
+        };
+        let seed = seed(&session, json!({ "kind": "inbox" }), &target);
         tokio::pin!(seed);
         tokio::select! {
             request = tokio::time::timeout(Duration::from_secs(5), requested.notified()) => { request.unwrap(); },
@@ -1410,12 +1302,7 @@ mod tests {
             .await
             .unwrap();
         let executor = Arc::new(Executor::default());
-        let preparing = executor.prepare(
-            &session.client,
-            &session.master,
-            &session.token,
-            &session.attempt,
-        );
+        let preparing = executor.prepare(session.clone());
         tokio::pin!(preparing);
         let waiting = async {
             while !planned() {

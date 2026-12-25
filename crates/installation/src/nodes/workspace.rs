@@ -4,6 +4,7 @@ pub(super) mod plan_observation;
 pub(super) mod seed_observation;
 mod skill_cache;
 
+use super::executor::Session;
 use crate::{
     error::{Error, Result},
     http::{App, Input},
@@ -1131,34 +1132,22 @@ async fn relay_auth(path: &Path, value: &Value) -> Result<Value> {
     .map_err(|_| Error::unavailable("Authentication unavailable."))?
 }
 
-pub async fn fetch(
-    client: &reqwest::Client,
-    master: &url::Url,
-    token: &str,
-    attempt: &str,
-    operation: &str,
-    body: &Value,
-) -> Result<reqwest::Response> {
-    let response = send(client, master, token, attempt, operation, body).await?;
+pub async fn fetch(session: &Session, operation: &str, body: &Value) -> Result<reqwest::Response> {
+    let response = send(session, operation, body).await?;
     accept(response, operation).await
 }
 
 /// The manager's response, whatever its status.
 pub(super) async fn send(
-    client: &reqwest::Client,
-    master: &url::Url,
-    token: &str,
-    attempt: &str,
+    session: &Session,
     operation: &str,
     body: &Value,
 ) -> Result<reqwest::Response> {
-    client
-        .post(
-            master
-                .join(&format!("internal/node-workspace/{attempt}/{operation}"))
-                .map_err(Error::internal)?,
-        )
-        .bearer_auth(token)
+    let path = format!("internal/node-workspace/{}/{operation}", session.attempt);
+    session
+        .client
+        .post(session.master.join(&path).map_err(Error::internal)?)
+        .bearer_auth(&session.token)
         .timeout(Duration::from_secs(300))
         .json(body)
         .send()
@@ -1202,24 +1191,14 @@ async fn is_capacity_reply(mut response: reqwest::Response) -> bool {
         .is_ok_and(|error| error["code"].as_str() == Some(crate::native::ingress::CAPACITY_REFUSAL))
 }
 
-pub async fn seed(
-    client: &reqwest::Client,
-    master: &url::Url,
-    token: &str,
-    attempt: &str,
-    selection: Value,
-    target: &Path,
-) -> Result<()> {
+pub async fn seed(session: &Session, selection: Value, target: &Path) -> Result<()> {
     // A dropped relay cancels the stream. Keep the staging owner alive until
     // all accepted writes and project syncs drain, on either backend.
     if crate::native::enabled() || selection["kind"] == "project" {
-        return seed_owned(client, master, token, attempt, selection, target, None).await;
+        return seed_owned(session, selection, target, None).await;
     }
     seed_with_stop(
-        client,
-        master,
-        token,
-        attempt,
+        session,
         selection,
         target,
         &tokio_util::sync::CancellationToken::new(),
@@ -1229,29 +1208,17 @@ pub async fn seed(
 }
 
 pub(super) async fn seed_owned(
-    client: &reqwest::Client,
-    master: &url::Url,
-    token: &str,
-    attempt: &str,
+    session: &Session,
     selection: Value,
     target: &Path,
     owner: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) -> Result<()> {
-    let (client, master, token, attempt, target) = (
-        client.clone(),
-        master.clone(),
-        token.to_owned(),
-        attempt.to_owned(),
-        target.to_owned(),
-    );
+    let (session, target) = (session.clone(), target.to_owned());
     let stop = tokio_util::sync::CancellationToken::new();
     let _cancel = stop.clone().drop_guard();
     tokio::spawn(async move {
         let _owner = owner;
-        seed_with_stop(
-            &client, &master, &token, &attempt, selection, &target, &stop, None,
-        )
-        .await
+        seed_with_stop(&session, selection, &target, &stop, None).await
     })
     .await
     .map_err(Error::internal)?
@@ -1317,18 +1284,15 @@ pub(crate) async fn await_preparation<T>(
         .ok_or_else(|| Error::unavailable("Node workspace preparation stopped."))?
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn seed_with_stop(
-    client: &reqwest::Client,
-    master: &url::Url,
-    token: &str,
-    attempt: &str,
+    session: &Session,
     mut selection: Value,
     target: &Path,
     stop: &tokio_util::sync::CancellationToken,
     publication: Option<&tokio::sync::Mutex<()>>,
 ) -> Result<()> {
     use futures_util::StreamExt;
+    let attempt = session.attempt.as_str();
     // The manager can authorize and open the source while unrelated local
     // storage operations run. No bytes enter staging before disk admission.
     let native_initial = crate::native::enabled() && selection["kind"] == "initial";
@@ -1349,11 +1313,7 @@ pub(super) async fn seed_with_stop(
         .as_object_mut()
         .and_then(|fields| fields.remove("expectedInboxFile"));
     timing.next("response_headers");
-    let mut response = await_preparation(
-        stop,
-        fetch(client, master, token, attempt, "seed", &selection),
-    )
-    .await?;
+    let mut response = await_preparation(stop, fetch(session, "seed", &selection)).await?;
     let mut skill_hit = native_initial
         && response
             .headers()
@@ -1384,11 +1344,7 @@ pub(super) async fn seed_with_stop(
         // An offered entry can be evicted while the manager prepares the reply.
         timing.next("cache_eviction_retry_headers");
         selection[skill_cache::NEGOTIATE] = Value::Null;
-        response = await_preparation(
-            stop,
-            fetch(client, master, token, attempt, "seed", &selection),
-        )
-        .await?;
+        response = await_preparation(stop, fetch(session, "seed", &selection)).await?;
         if response.headers().contains_key(skill_cache::HIT) {
             return Err(Error::bad(
                 "Manager omitted native skills after a cache miss.",
@@ -1674,10 +1630,7 @@ pub(super) async fn seed_with_stop(
             drop(timing);
             selection[skill_cache::NEGOTIATE] = Value::Null;
             return Box::pin(seed_with_stop(
-                client,
-                master,
-                token,
-                attempt,
+                session,
                 selection,
                 target,
                 stop,
@@ -1715,10 +1668,7 @@ pub(super) async fn seed_with_stop(
                     drop(timing);
                     selection[skill_cache::NEGOTIATE] = Value::Null;
                     return Box::pin(seed_with_stop(
-                        client,
-                        master,
-                        token,
-                        attempt,
+                        session,
                         selection,
                         target,
                         stop,
@@ -1960,10 +1910,7 @@ async fn install_native_inbox(source: &Path, target: &Path) -> Result<()> {
 
 pub async fn auth_listener(
     path: PathBuf,
-    client: reqwest::Client,
-    master: url::Url,
-    token: String,
-    attempt: String,
+    session: Session,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     if path.exists() {
@@ -1982,7 +1929,7 @@ pub async fn auth_listener(
             let request = crate::microvm::wire::read(&mut stream)
                 .await?
                 .ok_or_else(|| Error::bad("Empty authentication request."))?;
-            let value: Value = fetch(&client, &master, &token, &attempt, "auth", &request)
+            let value: Value = fetch(&session, "auth", &request)
                 .await?
                 .json()
                 .await

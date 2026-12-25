@@ -1,5 +1,8 @@
 //! Node-side HTTP relay. The master can address only the private VM controller.
-use super::{executor::Executor, transport::RELAY_CONTROLLER_UNAVAILABLE};
+use super::{
+    executor::{Executor, Session},
+    transport::RELAY_CONTROLLER_UNAVAILABLE,
+};
 use crate::{
     error::{Error, Result},
     validation::text,
@@ -66,6 +69,15 @@ struct Master<'a> {
 }
 
 impl Master<'_> {
+    fn session(&self, attempt: &str) -> Session {
+        Session {
+            client: self.client.clone(),
+            master: self.url.clone(),
+            token: self.token.into(),
+            attempt: attempt.into(),
+        }
+    }
+
     async fn send(&self, frame: &impl Serialize) -> Result<()> {
         let response = self
             .client
@@ -379,7 +391,7 @@ async fn forward(
         crate::validation::uuid(attempt)?;
         let prepared = tokio::time::timeout(
             Duration::from_secs(280),
-            executor.prepare(master.client, master.url, master.token, attempt),
+            executor.prepare(master.session(attempt)),
         )
         .await;
         let reply = match prepared {
@@ -512,7 +524,7 @@ async fn forward(
         // A refused start owns no result. Exporting could publish a previous
         // result or fail before the receipt reaches the manager.
         if !refused {
-            Executor::result(master.client, master.url, master.token, attempt).await?;
+            Executor::result(&master.session(attempt)).await?;
         }
     }
     let end = End {
@@ -735,10 +747,9 @@ mod tests {
             assert_eq!(reply["status"], 507);
             assert_eq!(reply["data"].as_str(), expected.as_deref());
         }
-        let refused =
-            super::super::workspace::fetch(&client, &url, "fixture", &typed, "seed", &json!({}))
-                .await
-                .unwrap_err();
+        let refused = super::super::workspace::fetch(&master.session(&typed), "seed", &json!({}))
+            .await
+            .unwrap_err();
         assert_eq!(
             refused.code.as_deref(),
             Some(crate::native::ingress::CAPACITY_REFUSAL)
