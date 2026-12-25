@@ -258,3 +258,19 @@ test('accounts that could not be read are not said to be missing', async ({ page
   await page.getByRole('button', { name: 'Check usage now', exact: true }).click()
   await expect(none).toBeVisible()
 })
+
+test('lists that fail together are reported once', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/api\/(?:agents|projects|mcps)$/, route => route.request().method() === 'GET'
+    ? route.fulfill({ status: 500, json: { error: 'Something broke.' } })
+    : route.continue())
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const failures = page.getByRole('main').getByRole('alert').filter({ hasText: 'Something broke.' })
+  await expect(failures).toHaveCount(1)
+
+  await openSettings(page, 'Connections')
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
+  await expect(failures).toHaveCount(1)
+})

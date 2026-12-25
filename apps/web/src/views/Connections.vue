@@ -386,7 +386,12 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
       </div>
     </UiAlert>
     <ResourceListStatus kind="mcps" errors-only class="mb-3" />
-    <ResourceListStatus kind="agents" errors-only class="mb-3" />
+    <ResourceListStatus
+      v-if="listStatus.mcps.phase !== 'error'"
+      kind="agents"
+      errors-only
+      class="mb-3"
+    />
     <p v-if="!toolsRead && !tools.length && !plugins.error.value && listStatus.mcps.phase !== 'error'" class="py-4 text-muted" role="status">
       Loading tools…
     </p>

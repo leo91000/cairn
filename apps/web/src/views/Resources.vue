@@ -29,6 +29,7 @@ import {
   api,
   canStartChatAs,
   listKnown,
+  listStatus,
   notify,
   refresh,
   state,
@@ -343,7 +344,7 @@ async function remove() {
   </UiAlert>
   <ResourceListStatus :kind="props.kind" />
   <ResourceListStatus
-    v-if="!isAgent"
+    v-if="!isAgent && listStatus.projects.phase !== 'error'"
     kind="agents"
     errors-only
     class="mb-4"
