@@ -475,22 +475,20 @@ impl Controller {
             .saturating_mul(1_048_576)
     }
 
-    pub(super) async fn disk_limit(&self) -> Result<u64> {
-        self.budget.lock().await["limits"]["diskMiB"]
-            .as_u64()
-            .map(|limit| limit.saturating_mul(disk::MIB))
-            .ok_or_else(|| Error::unavailable("Native node disk budget is unavailable."))
+    pub(super) async fn disk_limit(&self) -> u64 {
+        let limit = self.budget.lock().await.limits.disk_mi_b;
+        limit.saturating_mul(disk::MIB)
     }
 
     pub(super) async fn disk_growth(&self) -> Result<u64> {
         Ok(disk::available(
-            self.disk_limit().await?,
+            self.disk_limit().await,
             disk::used(&self.data, &self.state).await?,
         ))
     }
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
-        let limit = self.disk_limit().await?;
+        let limit = self.disk_limit().await;
         if let Some(target) = reply[crate::nodes::FREE_SPACE_TARGET].as_u64()
             && let Err(error) =
                 crate::project_archives::follow_free_space_target(&self.data, target).await
@@ -568,7 +566,7 @@ impl Controller {
     }
 
     async fn apply_growth_locked(&self, reply: &Value) -> Result<()> {
-        let limit = self.disk_limit().await?;
+        let limit = self.disk_limit().await;
         let current = Arc::new(self.capacity.lock().await.clone());
         let mut proposed = (*current).clone();
         proposed.apply(reply, limit);
@@ -626,7 +624,7 @@ impl Controller {
         usage: disk::Usage,
         capacity: Arc<Capacity>,
     ) -> Result<Shortage> {
-        let limit = self.disk_limit().await?;
+        let limit = self.disk_limit().await;
         let run = text(plan, "runId");
         let granted = self.disk_budget(plan);
         let headroom = self
@@ -659,7 +657,7 @@ impl Controller {
     }
 
     async fn measure_staging(&self) -> Result<disk::StagingSample> {
-        let limit = self.disk_limit().await?;
+        let limit = self.disk_limit().await;
         if !disk::active_allowances_only(&self.state) {
             let used = disk::used(&self.data, &self.state).await?;
             return Ok(disk::StagingSample {
@@ -809,7 +807,7 @@ impl Controller {
             && crate::project_archives::exceeds_floor(&self.data).await?
         {
             let capacity = Arc::new(self.capacity.lock().await.clone());
-            let limit = self.disk_limit().await?;
+            let limit = self.disk_limit().await;
             let headroom = self.allowance_headroom(capacity, limit, None).await?;
             let policy = storage::policy::Policy::default();
             let archives = self.filesystem_headroom(&self.data, &policy, &headroom)?;
@@ -918,7 +916,7 @@ impl Controller {
         // Callers hold the storage gate, so no reservation can be published
         // between samples: one full scan suffices unless reclamation changed
         // the pool.
-        let limit = self.disk_limit().await?;
+        let limit = self.disk_limit().await;
         let observed = std::time::Instant::now();
         let active = if for_new_start && disk::active_allowances_only(&self.state) {
             Some(Arc::new(self.capacity.lock().await.clone()))
@@ -1114,7 +1112,7 @@ impl Controller {
         let (growth, physical) =
             if workload_attempt.is_none() && disk::active_allowances_only(&self.state) {
                 let (growth, physical, _) = self
-                    .independent_copy_headroom(filesystem, policy, self.disk_limit().await?)
+                    .independent_copy_headroom(filesystem, policy, self.disk_limit().await)
                     .await?;
                 let growth = growth.saturating_sub(disk::METADATA_RESERVE.into());
                 (
@@ -1173,7 +1171,7 @@ impl Controller {
                 let exports = controller.state.join("exports");
                 let independent_write = disk::begin_independent_storage_write(&controller.state).await?;
                 let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-                let limit = controller.disk_limit().await?;
+                let limit = controller.disk_limit().await;
                 let mut admission = super::super::ingress::Admission::new(&controller.data, &controller.state, &exports, &controller.state, limit, &policy)?;
                 admission.admit(5120)?;
                 private_dir(&exports).await?;
@@ -1250,7 +1248,7 @@ impl Controller {
                             &controller.state,
                             staged.path(),
                             &workspace::data_root(&controller.state),
-                            controller.disk_limit().await?,
+                            controller.disk_limit().await,
                             &policy,
                         )?
                         .with_reservation(&reservation, true)?;

@@ -707,7 +707,7 @@ async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
     let reserve = |mib: u64| {
         std::fs::write(&policy, json!({ "reserveMiB": mib }).to_string()).unwrap();
     };
-    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+    controller.budget.lock().await.limits.disk_mi_b = 1u64 << 30;
 
     // The pool is the scarcest: whatever the archives free is of no use to it.
     reserve(64);
@@ -747,7 +747,7 @@ async fn preloads_leave_the_room_that_trimming_keeps_for_growth() {
         .await
         .unwrap();
     let gib = 1024 * disk::MIB;
-    controller.budget.lock().await["limits"]["diskMiB"] = (100 * 1024).into();
+    controller.budget.lock().await.limits.disk_mi_b = 100 * 1024;
     let mut capacity = controller.capacity.lock().await;
     capacity.register("growing", "run", 4 * gib);
     capacity.register("settled", "other", 4 * gib);
@@ -886,7 +886,8 @@ async fn native_budget_validates_persisted_protocol_and_keeps_fresh_bootstrap() 
         "slots": 6,
         "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 },
     });
-    assert_eq!(budget_request(&request).unwrap().slots, 6);
+    let budget = budget_request(&request).unwrap();
+    assert_eq!(budget.slots, 6);
     for protocol in [None, Some(json!(null)), Some(json!(2)), Some(json!("1"))] {
         let mut record = request.clone();
         if let Some(protocol) = protocol {
@@ -898,12 +899,9 @@ async fn native_budget_validates_persisted_protocol_and_keeps_fresh_bootstrap() 
         assert!(error.message.contains("native mode storage protocol"));
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     }
-    atomic_write(
-        &path,
-        &serde_json::to_vec(&budget_record(&request)).unwrap(),
-    )
-    .await
-    .unwrap();
+    atomic_write(&path, &serde_json::to_vec(&budget_record(&budget)).unwrap())
+        .await
+        .unwrap();
     assert_eq!(load_budget(&path).await.unwrap().slots, 6);
 }
 
@@ -1018,7 +1016,7 @@ async fn preparation_space_check_scans_usage_once_unless_it_reclaims() {
 
     // Reclamation changes the pool, so exactly one more sample follows it.
     let before = disk::usage_scans_of(&controller.state);
-    let huge = controller.disk_limit().await.unwrap() * 2;
+    let huge = controller.disk_limit().await * 2;
     assert!(
         controller
             .check_preparation_space(&plan(huge), false)
@@ -1041,7 +1039,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
         "resources": { "diskMiB": 16 },
         "imports": [{ "source": project, "target": project }],
     });
-    controller.budget.lock().await["limits"]["diskMiB"] = 10.into();
+    controller.budget.lock().await.limits.disk_mi_b = 10;
     let error = controller
         .check_preparation_space(&plan, false)
         .await
@@ -1060,7 +1058,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
     assert_eq!(error.status, 409);
 
     plan["resources"]["diskMiB"] = 16.into();
-    controller.budget.lock().await["limits"]["diskMiB"] = 16.into();
+    controller.budget.lock().await.limits.disk_mi_b = 16;
     controller
         .check_preparation_space(&plan, false)
         .await
@@ -1086,7 +1084,7 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
             "resources": { "diskMiB": 16 },
             "imports": [{ "source": project, "target": project }],
         });
-        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        controller.budget.lock().await.limits.disk_mi_b = budget;
         controller.check_preparation_space(&plan, false).await
     };
 
@@ -1111,7 +1109,7 @@ async fn a_start_beyond_the_node_budget_takes_no_archive_in_vain() {
     }
     // So does what the disk itself lacks, here to keep a reserve of 16 TiB.
     std::fs::write(&policy, r#"{"reserveMiB":16777216}"#).unwrap();
-    controller.budget.lock().await["limits"]["diskMiB"] = (1u64 << 30).into();
+    controller.budget.lock().await.limits.disk_mi_b = 1u64 << 30;
     let sample = controller.staging_sample(0).await.unwrap();
     assert_eq!(sample.available_bytes, 0);
     assert!(sample.lacks(disk::MIB) > 1024 * 1024 * disk::MIB);
@@ -1198,7 +1196,7 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
         // The logical budget must cover the source, the incoming copy and the
         // cached base.
         let budget = limit + seed.div_ceil(disk::MIB) + 1024;
-        controller.budget.lock().await["limits"]["diskMiB"] = budget.into();
+        controller.budget.lock().await.limits.disk_mi_b = budget;
         assert!(controller.disk_growth().await.unwrap() > seed);
         controller.check_preparation_space(&plan, false).await
     };
@@ -1222,7 +1220,7 @@ async fn budget_update_does_not_block_budget_reads_while_waiting_for_storage() {
     let owner =
         crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
             .unwrap();
-    let mut value = controller.budget.lock().await.clone();
+    let mut value = json!(*controller.budget.lock().await);
     value["slots"] = 2.into();
     let updating = controller.clone();
     let pending =
@@ -1348,12 +1346,15 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         archives_spent: Arc::default(),
         exclusive: Arc::default(),
         base_warmer: Arc::default(),
-        mode: Arc::new(Mutex::new(
-            json!({ "mode": "protected", "generation": null, "status": "applied" }),
-        )),
-        budget: Arc::new(Mutex::new(
-            json!({ "slots": 1, "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 } }),
-        )),
+        mode: Arc::new(Mutex::new(mode::State::applied(mode::Request::default()))),
+        budget: Arc::new(Mutex::new(Budget {
+            slots: 1,
+            limits: crate::nodes::Resources {
+                cpu: 1,
+                memory_mi_b: 1024,
+                disk_mi_b: 1024,
+            },
+        })),
         log_changes: Arc::default(),
         log_lock: Arc::default(),
         telemetry: health::Telemetry::default(),
@@ -3261,7 +3262,7 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
             request("/storage-policy", &json!(policy)),
         )
         .await?;
-        let mut budget = controller.budget.lock().await.clone();
+        let mut budget = json!(*controller.budget.lock().await);
         budget["slots"] = 2.into();
         route(controller.clone(), request("/node-budget", &budget)).await?;
         for path in [
@@ -4691,7 +4692,7 @@ async fn native_disk_pool_charges_retained_conversations_archives_and_staging() 
     let usage = controller.usage().await.unwrap();
     assert_eq!(usage["diskBytes"], expected_bytes);
     assert_eq!(usage["diskMiB"], expected_mib);
-    controller.budget.lock().await["limits"]["diskMiB"] = (expected_mib + 8).into();
+    controller.budget.lock().await.limits.disk_mi_b = expected_mib + 8;
 
     // A second 20 MiB conversation cannot consume the remaining shared pool.
     // The transfer checks the size frame before reading/writing its contents.
@@ -4841,18 +4842,17 @@ async fn native_mode_final_write_failure_reports_unconfirmed_privileges() {
     let (_root, controller) = fixture().await;
     let target = json!({ "mode": "administrator", "generation": crate::config::id() });
     {
-        let mut pending = controller.mode.lock().await;
-        pending["status"] = "pending".into();
-        pending["target"] = target.clone();
+        let mut mode = controller.mode.lock().await;
+        *mode = mode.pending(mode::request(target.clone()).unwrap());
     }
     private_dir(&controller.state.join(mode::FILE))
         .await
         .unwrap();
-    let applied =
-        json!({ "mode": target["mode"], "generation": target["generation"], "status": "applied" });
+    let applied = mode::State::applied(mode::request(target.clone()).unwrap());
     // Exercise final acknowledgement persistence without invoking host sudo.
     assert!(controller.persist_mode(&applied).await.is_err());
-    let observed = controller.mode.lock().await.clone();
+    let state = controller.mode.lock().await.clone();
+    let observed = json!(state);
     assert_eq!(observed["status"], "failed");
     assert_eq!(
         observed["mode"], "protected",
@@ -4860,8 +4860,8 @@ async fn native_mode_final_write_failure_reports_unconfirmed_privileges() {
     );
     assert_eq!(observed["target"], target);
     assert!(!text(&observed, "error").is_empty());
-    assert!(mode::check_plan(&observed, &json!({})).is_err());
-    assert!(mode::check_plan(&observed, &json!({ "nativeMode": target })).is_err());
+    assert!(mode::check_plan(&state, &json!({})).is_err());
+    assert!(mode::check_plan(&state, &json!({ "nativeMode": target })).is_err());
 }
 
 #[tokio::test]
@@ -4910,7 +4910,7 @@ async fn native_mode_persistence_failure_blocks_previously_leased_plans() {
         .unwrap();
     let request = json!({ "mode": "administrator", "generation": crate::config::id() });
     assert!(controller.change_mode(request.clone()).await.is_err());
-    let state = controller.mode.lock().await.clone();
+    let state = json!(*controller.mode.lock().await);
     assert_eq!(state["status"], "failed");
     assert!(!text(&state, "error").is_empty());
     assert_eq!(state["target"], request);
@@ -5304,7 +5304,7 @@ async fn native_budget_supports_six_slots_and_rejects_invalid_capacities() {
     )
     .await
     .unwrap();
-    assert_eq!(controller.budget.lock().await["slots"], 6);
+    assert_eq!(controller.budget.lock().await.slots, 6);
     for slots in [json!(0), json!(4097), json!(1.5), json!(null)] {
         assert!(
             route(
@@ -5320,7 +5320,7 @@ async fn native_budget_supports_six_slots_and_rejects_invalid_capacities() {
             .is_err()
         );
     }
-    assert_eq!(controller.budget.lock().await["slots"], 6);
+    assert_eq!(controller.budget.lock().await.slots, 6);
 }
 
 #[tokio::test]
@@ -5330,7 +5330,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
     };
 
     let (_root, controller) = fixture().await;
-    controller.budget.lock().await["slots"] = 0.into();
+    controller.budget.lock().await.slots = 0;
     let (run, attempt, turn) = (
         crate::config::id(),
         crate::config::id(),
@@ -5405,7 +5405,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         .unwrap()
         .capacity
     );
-    controller.budget.lock().await["slots"] = 1.into();
+    controller.budget.lock().await.slots = 1;
     assert_eq!(
         controller.start(&attempt).await.unwrap_err().message,
         "Attempt has already stopped."
@@ -5442,7 +5442,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
 #[tokio::test]
 async fn controller_enforces_all_configured_slots_before_preparing_an_attempt() {
     let (_root, controller) = fixture().await;
-    controller.budget.lock().await["slots"] = 6.into();
+    controller.budget.lock().await.slots = 6;
     let attempt = crate::config::id();
     controller
         .leases
@@ -5493,12 +5493,15 @@ async fn controller_enforces_all_configured_slots_before_preparing_an_attempt() 
 
 #[test]
 fn build_parallelism_respects_the_grant_and_shared_node_capacity() {
-    let budget = json!({ "limits": { "cpu": 32 }, "slots": 8 });
+    let budget = |cpu| Budget {
+        slots: 8,
+        limits: crate::nodes::Resources {
+            cpu,
+            ..Default::default()
+        },
+    };
     let plan = |cpu| json!({ "resources": { "cpu": cpu } });
-    assert_eq!(build_jobs(&plan(32), &budget), 4);
-    assert_eq!(build_jobs(&plan(2), &budget), 2);
-    assert_eq!(
-        build_jobs(&plan(2), &json!({ "limits": { "cpu": 2 }, "slots": 8 })),
-        1
-    );
+    assert_eq!(build_jobs(&plan(32), &budget(32)), 4);
+    assert_eq!(build_jobs(&plan(2), &budget(32)), 2);
+    assert_eq!(build_jobs(&plan(2), &budget(2)), 1);
 }

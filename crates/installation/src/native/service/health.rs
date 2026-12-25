@@ -288,10 +288,7 @@ impl Controller {
             .map_err(Error::internal)??;
         let budget = self.budget.lock().await.clone();
         let capacity = self.capacity.lock().await.clone();
-        let budget_bytes = budget["limits"]["diskMiB"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_mul(disk::MIB);
+        let budget_bytes = budget.limits.disk_mi_b.saturating_mul(disk::MIB);
         let (data, state) = (self.data.clone(), self.state.clone());
         let mut observation = capacity
             .report(&self.state, budget_bytes, captured, move || {
@@ -337,7 +334,7 @@ impl Controller {
             "capabilities": capabilities,
             "activeRuns": self.active.lock().await.len(),
             "nativeMode": self.mode.lock().await.clone(),
-            "pool": { "capacity": budget["slots"] },
+            "pool": { "capacity": budget.slots },
             "sharedResources": true,
             "budget": budget,
             "usage": usage,
@@ -861,7 +858,7 @@ mod tests {
             "slots": 1,
             "limits": {"cpu": 1, "memoryMiB": 512, "diskMiB": 5},
         });
-        *controller.budget.lock().await = budget.clone();
+        *controller.budget.lock().await = serde_json::from_value(budget.clone()).unwrap();
         controller.telemetry.0.lock().await.latest = Some((
             Instant::now(),
             json!({

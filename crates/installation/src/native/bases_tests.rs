@@ -1,5 +1,6 @@
 use super::{bases::*, capacity::Shortage, disk};
 use crate::{
+    microvm::budget::Budget,
     project_archives::Archive,
     skills::private_dir,
     storage::{self},
@@ -7,6 +8,17 @@ use crate::{
 use serde_json::json;
 use std::{io::Write, os::unix::fs::MetadataExt, path::Path};
 use tokio_util::sync::CancellationToken;
+
+fn warm_budget() -> std::sync::Arc<tokio::sync::Mutex<Budget>> {
+    std::sync::Arc::new(tokio::sync::Mutex::new(Budget {
+        slots: 1,
+        limits: crate::nodes::Resources {
+            cpu: 1,
+            memory_mi_b: 1024,
+            disk_mi_b: 16384,
+        },
+    }))
+}
 
 pub(super) async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Policy) {
     let root = tempfile::tempdir().unwrap();
@@ -436,9 +448,7 @@ async fn background_preparation_discards_missing_and_evicted_archives_while_stor
         crate::file_lock::exclusive(&bases.state.join("storage.lock"), "fixture storage owner")
             .unwrap();
     let warm = Arc::new(super::bases_warmer::Warmer::default());
-    let budget = Arc::new(tokio::sync::Mutex::new(
-        json!({ "limits": { "diskMiB": 16384 } }),
-    ));
+    let budget = warm_budget();
     let stop = CancellationToken::new();
     let missing = Archive {
         hash: "c".repeat(64),
@@ -505,9 +515,7 @@ async fn one_unreadable_warming_group_does_not_block_later_projects() {
             .join("ready.json"),
     )
     .unwrap();
-    let budget = Arc::new(tokio::sync::Mutex::new(json!({
-        "limits": { "diskMiB": 16384 },
-    })));
+    let budget = warm_budget();
 
     let storage =
         crate::file_lock::exclusive(&bases.state.join("storage.lock"), "fixture storage owner")
@@ -571,9 +579,7 @@ fn warming_acknowledgement_does_not_wait_for_filesystem_workers() {
                 warmer.enqueue(
                     bases,
                     json!({ "archives": [archive], "diskMiB": 128, "individual": true }),
-                    Arc::new(tokio::sync::Mutex::new(json!({
-                        "limits": { "diskMiB": 16384 },
-                    }))),
+                    warm_budget(),
                     stop.clone(),
                 ),
             )
@@ -607,9 +613,7 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
     )
     .unwrap();
     let warmer = Arc::new(super::bases_warmer::Warmer::default());
-    let budget = Arc::new(tokio::sync::Mutex::new(
-        json!({ "limits": { "diskMiB": 16384 } }),
-    ));
+    let budget = warm_budget();
     let stop = CancellationToken::new();
     warmer
         .enqueue(
@@ -671,9 +675,7 @@ async fn a_background_build_runs_beside_foreground_work_and_yields_its_space_on_
         .await
         .register("active", "run", 1024 * disk::MIB);
     let warmer = Arc::new(super::bases_warmer::Warmer::new(capacity));
-    let budget = Arc::new(tokio::sync::Mutex::new(
-        json!({ "limits": { "diskMiB": 16384 } }),
-    ));
+    let budget = warm_budget();
     let stop = CancellationToken::new();
     warmer
         .enqueue(
@@ -808,16 +810,10 @@ async fn deferred_growth_removes_spares_in_the_background_when_that_helps() {
 
     // Leaving the last project also checks the room, without any job.
     let empty = std::sync::Arc::new(super::bases_warmer::Warmer::default());
-    let budget = json!({ "limits": { "diskMiB": 16384 } });
     let request = json!({ "archives": [], "diskMiB": 128, "individual": true });
     super::spares::unfinish(&bases.state, &ready.key);
     empty
-        .enqueue(
-            bases.clone(),
-            request,
-            std::sync::Arc::new(tokio::sync::Mutex::new(budget)),
-            stop.clone(),
-        )
+        .enqueue(bases.clone(), request, warm_budget(), stop.clone())
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(20), empty.wait_idle())

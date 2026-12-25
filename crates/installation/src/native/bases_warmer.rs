@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     error::{Error, Result},
+    microvm::budget::Budget,
     project_archives::Archive,
     storage::policy::Policy,
 };
@@ -263,7 +264,7 @@ impl Warmer {
         self: &Arc<Self>,
         bases: Bases,
         value: Value,
-        budget: Arc<Mutex<Value>>,
+        budget: Arc<Mutex<Budget>>,
         stop: CancellationToken,
     ) -> Result<()> {
         let archives: Vec<Archive> = serde_json::from_value(value["archives"].clone())?;
@@ -470,7 +471,7 @@ impl Warmer {
     async fn work(
         self: Arc<Self>,
         bases: Bases,
-        budget: Arc<Mutex<Value>>,
+        budget: Arc<Mutex<Budget>>,
         stop: CancellationToken,
     ) {
         let mut contention = FIRST_RETRY;
@@ -591,7 +592,7 @@ impl Warmer {
         }
     }
 
-    async fn gate(&self, bases: &Bases, budget: &Mutex<Value>, key: &str) -> Result<Option<Gate>> {
+    async fn gate(&self, bases: &Bases, budget: &Mutex<Budget>, key: &str) -> Result<Option<Gate>> {
         // The budget lock orders this step with a node budget change.
         let limits = budget.lock().await;
         match storage_gate(bases, key) {
@@ -633,7 +634,7 @@ impl Warmer {
     async fn prepare(
         &self,
         bases: &Bases,
-        budget: &Mutex<Value>,
+        budget: &Mutex<Budget>,
         stop: &CancellationToken,
         job: &Job,
     ) -> Result<Step> {
@@ -688,7 +689,7 @@ impl Warmer {
     async fn prepare_base(
         &self,
         bases: &Bases,
-        budget: &Mutex<Value>,
+        budget: &Mutex<Budget>,
         stop: &CancellationToken,
         job: &Job,
     ) -> Result<Prepared> {
@@ -780,7 +781,7 @@ impl Warmer {
     async fn publish(
         &self,
         bases: &Bases,
-        budget: &Mutex<Value>,
+        budget: &Mutex<Budget>,
         copying: &Copying<'_>,
         build: &super::bases::Build,
         ready: Ready,
@@ -803,7 +804,7 @@ impl Warmer {
     async fn prepare_spare(
         &self,
         bases: &Bases,
-        budget: &Mutex<Value>,
+        budget: &Mutex<Budget>,
         stop: &CancellationToken,
         job: &Job,
         ready: &Ready,
@@ -857,7 +858,7 @@ impl Warmer {
     async fn retire_superseded(
         &self,
         bases: &Bases,
-        budget: &Mutex<Value>,
+        budget: &Mutex<Budget>,
         ready: &Ready,
     ) -> Result<Step> {
         if !spares::any_where(&bases.state, |spare| spares::superseded(spare, ready))? {
@@ -878,7 +879,7 @@ impl Warmer {
     /// Grants issued since preparation can leave less room than the spares
     /// hold. Remove the least used ones until they hold no more than remains,
     /// and whatever an earlier removal could not finish.
-    async fn shrink(&self, bases: &Bases, budget: &Mutex<Value>) -> Result<Step> {
+    async fn shrink(&self, bases: &Bases, budget: &Mutex<Budget>) -> Result<Step> {
         let idle = self.capacity.lock().await.attempts.is_empty();
         let needed = if idle {
             spares::any_unfinished(&bases.state)?
@@ -1046,11 +1047,8 @@ fn projects(archives: &[Archive]) -> Vec<(String, String)> {
     projects
 }
 
-fn disk_limit(budget: &Value) -> u64 {
-    budget["limits"]["diskMiB"]
-        .as_u64()
-        .unwrap_or(0)
-        .saturating_mul(disk::MIB)
+fn disk_limit(budget: &Budget) -> u64 {
+    budget.limits.disk_mi_b.saturating_mul(disk::MIB)
 }
 
 /// Yield to foreground intent before trying the gate itself.
