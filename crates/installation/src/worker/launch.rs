@@ -48,16 +48,7 @@ use tracing::Instrument;
 /// Exit code reported for processes the worker had to stop.
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
-
-/// How long a held environment without jobs may fail its Docker activity check
-/// before Cairn treats it as having no useful work left.
-const ACTIVITY_REFUSAL_GRACE: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(30)
-};
-
-const DOCKER_UNANSWERED: &str = "Docker in this environment stopped answering, so Cairn closed the environment and its containers.";
+const DOCKER_UNANSWERED: &str = "Docker in this environment could not report its containers for 30 seconds, so Cairn closed the environment and its containers.";
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -2054,11 +2045,13 @@ impl Execution<'_> {
                                 "Held environment could not report its activity"
                             );
                         }
-                        if resting.is_some() || pending {
+                        if resting.is_some() {
                             return Err(Error::unavailable(message));
                         }
                         let since = refused_since.unwrap_or_else(std::time::Instant::now);
-                        if since.elapsed() < ACTIVITY_REFUSAL_GRACE {
+                        // A job whose outcome is not recorded yet keeps the hold,
+                        // as it does when the environment answers.
+                        if pending || since.elapsed() < s.worker.activity_refusal_grace() {
                             activity_refused_since = Some(since);
                             continue;
                         }

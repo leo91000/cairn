@@ -94,6 +94,9 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
     service.config.public_url = format!("http://{}", listener.local_addr().unwrap());
     let service = Arc::new(service);
     service.worker.set_idle_window(window);
+    service
+        .worker
+        .set_activity_refusal_grace(Duration::from_secs(2));
     let state = controller.clone();
     let router = Router::new().route(
         &format!("/internal/execution/{node}/runs/{attempt}/environment"),

@@ -52,6 +52,8 @@ pub struct Worker {
     /// Signals that the current owner of a run left `active`.
     leaving: Mutex<HashMap<String, CancellationToken>>,
     idle_window: std::sync::OnceLock<Duration>,
+    /// Set only by tests; see `activity_refusal_grace`.
+    activity_refusal_grace: std::sync::OnceLock<Duration>,
     // A held owner can reserve a new provider slot before it hands off the checkpoint.
     resuming: Mutex<std::collections::HashSet<String>>,
     native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
