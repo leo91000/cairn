@@ -29,8 +29,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 - Both apps list the machines by name, so a refresh does not move them.
 - **Each machine is a card**: its state, the conversations on its slots, the free slots, the
   memory and disk in use against their limits and the agents allowed there. A machine that
-  needs the owner says why at the top of its card. The web card opens each conversation and
-  frees old disks directly; Android's card names the latest conversation and counts the
+  needs the owner says why at the top of its card. The web card opens up to six of its
+  conversations, counts the others and frees old disks directly; Android's card names the latest conversation and counts the
   others, with the state of the latest when it is not working, and its page does both.
   Android gives the memory and disk in use as percentages on the card, and in amounts on
   the page. The web card also gives the machine's CPU budget, which Android shows under
