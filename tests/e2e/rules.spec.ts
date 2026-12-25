@@ -322,7 +322,7 @@ test('creator controls persist pauses, versions and disabled duplicates', async 
   await page.getByRole('menuitem', { name: 'Emergency pause', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('emergencyPaused')
   await page.getByRole('button', { name: 'Resume', exact: true }).click()
-  await page.getByRole('switch', { name: 'Enable Control checks', exact: true }).click()
+  await page.getByRole('article', { name: 'Control checks' }).getByRole('switch', { name: 'Enable Control checks', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('disabled')
   await page.getByRole('button', { name: 'Versions', exact: true }).click()
   await page.getByText('View this version’s code', { exact: true }).click()
