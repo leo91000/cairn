@@ -97,7 +97,8 @@ onBeforeUnmount(close)
         }
       "
     >
-      <div class="modal-inner max-h-[calc(100dvh_-_34px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] overflow-auto overscroll-contain">
+      <!-- Without a header, the page inside keeps its own controls at the top. -->
+      <div :class="{ '[scroll-padding-top:4rem]': headless }" class="modal-inner max-h-[calc(100dvh_-_34px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] overflow-auto overscroll-contain">
         <div class="sticky top-0 z-2 shrink-0 bg-raised">
           <header v-if="!headless" class="modal-head flex items-center justify-between border-b border-line px-6.5 py-5.5 phone:p-[19px]">
             <h2 :id="titleId" class="min-w-0">

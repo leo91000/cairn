@@ -119,7 +119,7 @@ import {
   restoreAccountDrafts,
   validAccountDraftReturn,
 } from './workspace-drafts'
-import { workspaceSection } from './workspace-section'
+import { fullWidthPage, workspaceSection } from './workspace-section'
 
 const emit = defineEmits<{ newComposer: [] }>()
 
@@ -189,6 +189,7 @@ provide(workspaceActionsKey, {
     connectionOpen.value = true
   },
   followNewConversation,
+  startConversationWith: (text, opener, query) => openNewConversation(text, true, opener, query),
   followWorkspacePage,
   followSettings,
   openPhoneFilConversation,
@@ -287,6 +288,10 @@ watch([routerReady, () => route.hash, conversationView], async ([ready, hash, vi
 const installation = inject(installationKey, null)
 const settingsMode = computed(() => settingsPage(route.path))
 const settingsScope = computed(() => workspaceSection(route.path) === 'settings' ? 'settings' : workspaceSection(route.path) === 'agents' ? 'agents' : 'space')
+// The Rules page fills this list itself. Its editor takes the whole width instead.
+const rulesPage = computed(() => workspaceSection(route.path) === 'rules')
+const listHidden = computed(() => fullWidthPage(route.path))
+const rulesList = computed(() => rulesPage.value && !listHidden.value)
 const integrations = computed(() => [
   { to: '/connections', label: 'Connections' },
   { to: '/plugins', label: 'Plugins' },
@@ -462,13 +467,16 @@ async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLEle
 
 async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null, query?: LocationQueryRaw) {
   try {
-    if (await handOffNavigation(() => newConversation(text, keyboard, query), keyboard, opener) && keyboard && route.path === '/chats')
+    const opened = await handOffNavigation(() => newConversation(text, keyboard, query), keyboard, opener)
+    if (opened && keyboard && route.path === '/chats')
       focusDestination(route.path)
+    return opened
   }
   catch (error) {
     notify(error instanceof Error ? error.message : 'Unable to open the conversation. Please try again.')
     if (keyboard)
       restoreUnclaimedFocus(document, opener)
+    return false
   }
 }
 
@@ -918,11 +926,21 @@ function submitSnooze() {
         @shortcuts="shortcutsOpen = true"
       />
       <div
+        v-show="!listHidden"
         id="workspace-sidebar"
         class="list-column flex min-h-0 w-76 shrink-0 flex-col max-[1400px]:w-68 max-[1000px]:w-59"
         :inert="sidebarCollapsed"
       >
-        <div v-if="!settingsMode" data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
+        <template v-if="rulesList">
+          <div class="flex min-h-15.5 shrink-0 items-center gap-1 pt-2 pr-3 pl-5.5">
+            <p class="mr-auto font-heading text-[21px] font-bold tracking-tight text-ink">
+              Rules
+            </p>
+            <div id="rules-list-actions" class="flex items-center gap-1" />
+          </div>
+          <div id="rules-list" class="flex min-h-0 flex-1 flex-col" />
+        </template>
+        <div v-else-if="!settingsMode && !listHidden" data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
           <FilColumn
             v-if="!phone"
             class="min-h-0 flex-1 short:h-auto short:flex-none"
@@ -934,7 +952,7 @@ function submitSnooze() {
             :pointer-outside-conversation="pointerOutsideConversation"
           />
         </div>
-        <template v-else>
+        <template v-else-if="settingsMode">
           <div class="flex min-h-15.5 shrink-0 items-center gap-1 px-3 pt-2">
             <a
               v-if="backToWorkspaceUrl"
@@ -1020,10 +1038,12 @@ function submitSnooze() {
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-top:var(--editor-top-clearance,0px)] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
-          'page-tasks': route.path === '/rules',
+          'page-tasks': rulesPage,
+          'phone:pb-0!': rulesPage && reading,
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
-          'page-default': !filPage && !route.path.startsWith('/chats'),
+          // Wide windows give the week, a rule and its editor the whole sheet.
+          'page-default': !filPage && !route.path.startsWith('/chats') && !(rulesPage && !phone),
           'phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))]': !configurationActions,
           '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.

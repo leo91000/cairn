@@ -108,17 +108,17 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
   await expect(heading).toBeFocused()
   await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeEnabled()
   await page.keyboard.press('Tab')
-  await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Create a rule', exact: true })).toBeFocused()
 
   for (const key of ['j', 'k']) {
     await page.keyboard.press(key)
-    await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+    await expect(page.getByRole('button', { name: 'Create a rule', exact: true })).toBeFocused()
   }
 
   await skip.press('Enter')
   await expect(page.getByRole('main')).toBeFocused()
   await page.keyboard.press('Tab')
-  await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+  await expect(page.getByRole('button', { name: 'Create a rule', exact: true })).toBeFocused()
 
   const create = navigation.getByRole('link', { name: 'New conversation', exact: true })
   const composer = page.locator('.chat-composer textarea')
@@ -467,11 +467,10 @@ test.describe('hover previews', () => {
     expect(tip.y + tip.height <= row.y || tip.y >= row.y + row.height).toBe(true)
   })
 
-  test('a hovered Fil result leaves the focused Rules filter uncovered', async ({ page, workspace }) => {
+  test('a hovered Fil result leaves the focused message field uncovered', async ({ page, workspace }) => {
     await seedUnreadPreviews(page, workspace, index => index === 8, { width: 720, height: 320 })
-    await sidebar(page).getByRole('link', { name: 'Rules', exact: true }).click()
-    const filter = page.getByRole('group', { name: 'Filter rules' }).getByRole('button', { name: /^All/ })
-    await filter.focus()
+    const field = page.locator('.chat-composer textarea')
+    await field.focus()
     const trigger = filList(page).getByRole('button', { name: 'Open “Preview result 8”', exact: true })
     await trigger.evaluate((button) => {
       const scroller = button.closest('[data-fil-scroller]')!
@@ -480,11 +479,11 @@ test.describe('hover previews', () => {
     const row = trigger.locator('xpath=..')
     await expect.poll(async () => Math.abs((await row.boundingBox())!.y - 220)).toBeLessThan(3)
     await trigger.hover()
-    await expect(filter).toBeFocused()
+    await expect(field).toBeFocused()
     const preview = page.getByRole('tooltip')
     await expect(preview).toContainText('Result 8, line 1')
     const tip = (await preview.boundingBox())!
-    for (const control of [filter, row]) {
+    for (const control of [field, row]) {
       const bounds = (await control.boundingBox())!
       expect(tip.x + tip.width <= bounds.x || tip.x >= bounds.x + bounds.width
         || tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height).toBe(true)
@@ -1805,7 +1804,7 @@ test('the Fil, sidebar and shortcuts lead through the workspace', async ({ page,
   await capture(page, testInfo, 'signal-settings-desktop')
   await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
-  // G A opens the agents, and narrow desktops switch Rules to a full-width list + sheet.
+  // G A opens the agents, and the week of the rules fits a narrow window.
   const desktopViewport = page.viewportSize()!
   await page.setViewportSize({ width: 920, height: 900 })
   await expect(page.getByRole('region', { name: 'Selected rule', exact: true })).toHaveCount(0)

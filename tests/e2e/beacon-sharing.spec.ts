@@ -274,8 +274,10 @@ test('owner shares an installation and member works without management controls'
     await member.goto(`${installationUrl}rules?rule=${ownerTask.id}`)
     await expect(member.getByRole('heading', { name: 'Owner commitment' })).toBeVisible()
     await expect(member.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
-    await expect(member.getByRole('button', { name: 'Enable', exact: true })).toHaveCount(0)
-    await expect(member.getByRole('button', { name: 'Duplicate', exact: true })).toBeVisible()
+    await expect(member.getByRole('switch')).toHaveCount(0)
+    await member.getByRole('button', { name: 'More for Owner commitment', exact: true }).click()
+    await expect(member.getByRole('menuitem')).toHaveText(['Duplicate'])
+    await member.keyboard.press('Escape')
     await member.goto(installationUrl)
     await openSettings(member, 'Installation')
     await expect(member.getByRole('button', { name: 'Rename installation', exact: true })).toHaveCount(0)
@@ -451,7 +453,8 @@ test('owner shares an installation and member works without management controls'
     await page.goto(`${installationUrl}rules?rule=${task.id}`)
     await expect(page.getByText('Creator left', { exact: true }).first()).toBeVisible()
     await expect(page.getByRole('button', { name: 'Run now', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: /^More for / }).click()
+    await expect(page.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible()
   }
   finally {
     await memberContext.close()

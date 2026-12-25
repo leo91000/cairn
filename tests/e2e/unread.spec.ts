@@ -84,6 +84,8 @@ isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focus
   await expect(rules).toBeFocused()
   await expect(page.getByRole('heading', { name: 'Rules', exact: true })).toBeVisible()
   await page.keyboard.press('e')
+  // The Fil left with its page: coming back shows whether the key reached it.
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
   await expect(row).toHaveAttribute('data-unread', '')
   expect(await unreadOf(workspace, chat.id)).toBe(true)
   expect(requests).toHaveLength(0)
@@ -587,24 +589,24 @@ isolatedWorkspaceTest('E acknowledges the focused Fil row after Tab and stays di
   expect(scrollPaddingBottom).toBeGreaterThanOrEqual(dockFootprint)
   await page.setViewportSize({ width: 680, height: 800 })
 
-  // Widening back to desktop while another input (Search rules) holds focus does not steal focus to an old Fil filter.
-  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Rules', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
+  // Widening back to desktop while another input (Find a rule) holds focus does not steal focus to an old Fil filter.
   await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   const sidebarFilter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
   await sidebarFilter.fill('Weekly')
   await expect(sidebarFilter).toBeFocused()
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Rules', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeAttached()
   await page.setViewportSize({ width: 390, height: 800 })
-  const rulesSearch = page.getByRole('textbox', { name: 'Search rules', exact: true })
+  const rulesSearch = page.getByRole('searchbox', { name: 'Find a rule', exact: true })
   await rulesSearch.focus()
   await page.keyboard.type('a')
   await page.setViewportSize({ width: 680, height: 800 })
   await page.keyboard.type('b')
   await expect(rulesSearch).toBeFocused()
   await expect(rulesSearch).toHaveValue('ab')
+  await page.getByRole('link', { name: 'Fil', exact: true }).click()
   await expect(sidebarFilter).toHaveValue('Weekly')
   await page.getByRole('button', { name: 'Close the filter', exact: true }).click()
-  await page.getByRole('link', { name: 'Fil', exact: true }).click()
 
   await desktopBottomOpen.focus()
   await expect(desktopBottomOpen).toBeFocused()
