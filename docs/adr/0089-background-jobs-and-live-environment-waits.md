@@ -145,8 +145,10 @@ The keep belongs to one environment attempt and lasts across the later turns
 that environment serves, until it ends; the agent releases it with zero. It is stored under the key
 `environment-keep:<conversation>` in the key-value table, beside the
 checkpoint, which does not change. It stops counting as soon as the
-checkpoint names another attempt or the attempt is released, and it is deleted
-when the environment is retired or the conversation deleted. Scheduler
+checkpoint names another attempt or the attempt is released. Retiring a held
+environment or deleting the conversation deletes it; after a turn that closed
+its environment directly (a failed or cancelled turn), the inactive record
+remains until the next retirement or the deletion. Scheduler
 continuation, Stop, cancellation and restart are unchanged: a restarted manager
 fences the old environment as before, and a new environment starts without a
 keep.

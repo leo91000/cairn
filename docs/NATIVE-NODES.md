@@ -167,7 +167,8 @@ A changed node resource limit also applies from the next normal start.
 Running containers alone do not extend this time: they stop when the
 environment closes. A running job, a pending wait with running containers, or an
 agent's `keep_environment` keeps the environment until it ends; a person who ends
-that keep closes it at once. See
+that keep closes it at once unless a job, or running containers with a pending
+wait, still hold it. See
 [the containers addendum](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment).
 
 Set `CAIRN_ENVIRONMENT_IDLE_SECONDS` on the manager to a value from 0 to 300 to

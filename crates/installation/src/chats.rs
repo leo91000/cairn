@@ -344,7 +344,10 @@ fn conversation_view_with_run(
         }
     }
     let goal = goals::view(db, &chat.id)?;
-    let environment_keep = crate::worker::keep::view(db, &chat.id, now())?;
+    let environment_keep = crate::worker::keep::view(db, &chat.id, now()).unwrap_or_else(|error| {
+        tracing::warn!(chat_id = %chat.id, error = %error, "Environment keep unavailable");
+        None
+    });
     let mut view = Chat {
         next_selection: None,
         answers_held: None,
