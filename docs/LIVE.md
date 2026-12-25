@@ -176,8 +176,8 @@ authorized, writable execution. Start the server or emulator first using
 Check readiness with `{"action":"list"}`. Use `input` with a browser ID and
 an event like `{"action":"navigate","url":"https://example.org/"}`, or
 `frame` with that ID for an image. Ask the person to open Live through
-`ask_questions` when needed. Use existing job waits to keep the environment
-active. Use `stop` with the ID to disconnect the connector. Other jobs,
+`ask_questions` when needed. Use existing job waits, or `keep_environment`
+between turns, to keep the environment active. Use `stop` with the ID to disconnect the connector. Other jobs,
 including the development server and emulator, have their own lifetime.
 
 Public MCP and `cairn_installation` expose `manage_live_session` with

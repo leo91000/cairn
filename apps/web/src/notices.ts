@@ -10,6 +10,7 @@ import {
   usageLimitDetail,
   usageLimitTitle,
 } from './engine-status'
+import { upcomingTime } from './time'
 
 const statusTitles: Record<string, string> = {
   succeeded: 'Run succeeded',
@@ -23,6 +24,23 @@ const failureTitles: Record<NonNullable<TimelineNotice['origin']>, string> = {
   run: 'Run failed',
   engine: 'Cairn couldn’t run the agent',
   runner: 'Runner failed',
+}
+
+const keepEndTitles = {
+  agent: 'The agent released its environment',
+  person: 'Environment keep ended',
+  expired: 'Environment keep expired',
+} as const
+
+/** An agent asked to keep its running environment, or that keep ended (ADR-0089). */
+function environmentKeep(notice: TimelineNotice): Pick<ActivityArtifact, 'title' | 'subtitle'> {
+  const keep = notice.environmentKeep
+  if (keep?.ended)
+    return { title: keepEndTitles[keep.ended], subtitle: 'Running containers and processes stop unless a job or wait still needs them' }
+  return {
+    title: keep?.until ? `Environment kept until ${upcomingTime(keep.until)}` : 'Environment kept',
+    subtitle: keep?.reason ?? '',
+  }
 }
 
 function readable(value: string) {
@@ -99,6 +117,8 @@ function presentation(notice: TimelineNotice): Pick<ActivityArtifact, 'title' | 
       return { title: engineNoticeTitle(notice.level), subtitle: '' }
     case 'diagnostic':
       return { title: 'Agent diagnostic', subtitle: '', verbatim: true }
+    case 'environmentKeep':
+      return environmentKeep(notice)
   }
 }
 

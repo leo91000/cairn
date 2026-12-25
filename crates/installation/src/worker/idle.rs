@@ -89,9 +89,16 @@ pub(super) struct Hold {
     pub(super) release: CancellationToken,
     /// Set only while the environment is idle.
     idle_node: Mutex<Option<String>>,
+    /// A person ended the agent's keep: once nothing else holds the environment,
+    /// it closes without an idle period.
+    keep_ended: std::sync::atomic::AtomicBool,
 }
 
 impl Hold {
+    pub(super) fn keep_ended(&self) -> bool {
+        self.keep_ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(super) fn set_idle(&self, node: Option<String>) {
         *self.idle_node.lock().unwrap() = node;
     }
@@ -497,6 +504,16 @@ impl Worker {
     /// Environments close with their turn until the manager enables this.
     pub(super) fn idle_window(&self) -> Duration {
         self.idle_window.get().copied().unwrap_or_default()
+    }
+
+    /// A person ended the keep of `run`: its environment closes as soon as no job
+    /// or wait holds it, without the idle period of a finished turn.
+    pub(crate) async fn keep_ended(&self, run: &str) {
+        if let Some(hold) = self.held.lock().await.get(run) {
+            hold.keep_ended
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            hold.wake.notify_one();
+        }
     }
 
     /// Tell the owner of a held environment that its conversation changed.

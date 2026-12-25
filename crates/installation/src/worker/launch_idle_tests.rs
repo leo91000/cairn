@@ -1,6 +1,7 @@
 //! A finished turn keeps its environment only while nothing else needs it.
 use super::tests::preparation_fixture;
 use super::*;
+use crate::worker::keep;
 use crate::{
     accounts::{Account, AccountState},
     attempt_fixture::DbAttemptFixture,
@@ -46,6 +47,8 @@ struct Controller {
     /// Activity requests get this status, with a code that names the failure.
     unreachable: Mutex<Option<(StatusCode, &'static str)>>,
     jobs: AtomicBool,
+    /// Containers still run in the environment.
+    containers: AtomicBool,
     frozen: AtomicBool,
     close_fails: AtomicBool,
     /// The agent loses access after the environment took the message.
@@ -118,7 +121,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                         Ok(Json(Event::Activity {
                             request_id,
                             jobs: state.jobs.load(Ordering::SeqCst),
-                            containers: false,
+                            containers: state.containers.load(Ordering::SeqCst),
                             disk: state.frozen.load(Ordering::SeqCst).then(|| DiskActivity {
                                 pending: true,
                                 results: Vec::new(),
@@ -545,6 +548,66 @@ impl Fixture {
             })
             .await
             .unwrap();
+    }
+
+    /// The agent keeps its environment for `duration`, as keep_environment does.
+    async fn keep(&self, duration: Duration) {
+        let (id, attempt) = (self.id(), self.attempt.clone());
+        let seconds = duration.as_secs() as i64;
+        self.service
+            .store
+            .transaction(move |db| {
+                let until = now() + duration.as_millis() as i64;
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                let deadline = saved.held_environment.unwrap().expires_at;
+                keep::apply(
+                    db,
+                    keep::Application {
+                        chat: id,
+                        attempt,
+                        deadline: deadline.min(until),
+                        call: crate::config::id(),
+                        arguments: String::new(),
+                        request: keep::Request {
+                            seconds: seconds.max(1),
+                            reason: "Postgres for the next step".into(),
+                        },
+                    },
+                    now(),
+                )
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Wait until the owner has asked the environment what runs `count` more times.
+    async fn observed(&self, count: usize) {
+        let target = *self.controller.activity.lock().unwrap() + count;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while *self.controller.activity.lock().unwrap() < target {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owner stopped observing the environment");
+    }
+
+    async fn keep_ends(&self) -> Vec<String> {
+        let id = self.id();
+        self.service
+            .store
+            .read(move |db| {
+                let mut statement = db.0.prepare(
+                    "SELECT json_extract(payload,'$.environmentKeep.ended') FROM events
+                     WHERE chat_id=? AND type='status'
+                     AND json_type(payload,'$.environmentKeep.ended')='text' ORDER BY id",
+                )?;
+                Ok(statement
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
     }
 
     async fn status(&self) -> RunStatus {
@@ -2168,4 +2231,126 @@ async fn consecutive_messages_of_one_person_keep_the_same_identity() {
         let expected = idle.then_some(120_000);
         assert_eq!(saved.unwrap().remaining_ms, Some(expected));
     }
+}
+
+#[tokio::test]
+async fn running_containers_alone_close_the_environment_after_its_rest() {
+    let fixture = fixture(Provider::Codex, Duration::from_millis(300)).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert!(!fixture.hold(fixture.idle()).await);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn running_containers_close_with_the_turn_when_it_cannot_rest() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    assert!(!fixture.hold(async {}).await);
+    assert!(!fixture.marked().await);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
+async fn running_containers_still_hold_the_environment_for_a_pending_wait() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            let mut chat = db.conversation(&id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake", "messageId": "first", "reason": "Wait for the build",
+                "seconds": 600, "createdAt": now(), "wakeAt": now() + 600_000,
+            }))?);
+            db.save_conversation(&chat)
+        })
+        .await
+        .unwrap();
+    let resumed = fixture
+        .hold(async {
+            fixture.observed(3).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+}
+
+#[tokio::test]
+async fn a_kept_environment_holds_until_its_keep_expires() {
+    // The keep holds even when nothing runs, and without an idle period after it.
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.keep(Duration::from_secs(2)).await;
+    let started = std::time::Instant::now();
+    let resumed = fixture
+        .hold(async {
+            fixture.observed(2).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            assert!(!fixture.marked().await);
+        })
+        .await;
+    assert!(!resumed);
+    assert!(started.elapsed() >= Duration::from_millis(1_500));
+    fixture.assert_closed_quietly().await;
+    assert_eq!(fixture.keep_ends().await, ["expired"]);
+    let id = fixture.id();
+    let keep = fixture
+        .service
+        .store
+        .read(move |db| db.kv(&keep::key(&id)))
+        .await
+        .unwrap();
+    assert!(keep.is_none(), "the closed environment keeps nothing");
+}
+
+#[tokio::test]
+async fn a_kept_environment_with_containers_takes_the_next_message() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    fixture.keep(Duration::from_secs(600)).await;
+    let node = vec![fixture.node.clone()];
+    let resumed = fixture
+        .hold(async {
+            fixture.observed(3).await;
+            assert!(!fixture.marked().await, "a kept environment is not idle");
+            // Pressure on idle environments does not close a kept one.
+            fixture.service.worker.release_idle_nodes(&node).await;
+            fixture.observed(1).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn ending_a_keep_closes_the_environment_without_an_idle_period() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    fixture.keep(Duration::from_secs(600)).await;
+    let started = std::time::Instant::now();
+    let resumed = fixture
+        .hold(async {
+            fixture.observed(2).await;
+            let id = fixture.id();
+            let ended = fixture
+                .service
+                .store
+                .transaction(move |db| keep::end_in(db, &id, now()))
+                .await
+                .unwrap();
+            assert!(ended);
+            fixture.service.worker.keep_ended(&fixture.id()).await;
+        })
+        .await;
+    assert!(!resumed);
+    assert!(started.elapsed() < WINDOW);
+    assert!(!fixture.marked().await);
+    fixture.assert_closed_quietly().await;
+    assert_eq!(fixture.keep_ends().await, ["person"]);
 }

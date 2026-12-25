@@ -61,6 +61,8 @@ crate::capabilities::operations! {
         "Pause or resume the follow-up queue. Pausing lets the current turn finish; resuming permits queued agent work. Resuming a stopped or failed turn replays it, unless its message was returned to its author, or a message was written since it ended while the turn holds nothing (no message from before it ended, and no steering or answer it claimed after Stop): that message is sent instead. When Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Use stop_chat to interrupt the current turn.";
     StopChat = "stop_chat", "run", ChatInput => Chat,
         "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. This also stops all working delegated descendants. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.";
+    EndChatEnvironmentKeep = "end_chat_environment_keep", "run", ChatInput => Chat,
+        "End the environment keep an agent set with keep_environment (chat.environmentKeep). Its running containers and processes then stop: the environment closes at once unless a managed job or a pending wait still holds it; use stop_chat to stop those. Workspace files, the managed home and Docker images, volumes and stopped containers remain. The conversation is not paused and its finished turn keeps its result. Repeated calls are safe and change nothing once no keep is active.";
     CompactChat = "compact_chat", "run", ChatInput => Chat,
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Supports Codex, Claude Code and Antigravity with ACP. Check get_chat for chat.compaction availability and chat.contextUsage.";
     UpdateChatGoal = "update_chat_goal", "run", UpdateChatGoalInput => Chat,
@@ -256,7 +258,7 @@ impl ChatOperation {
                 let input: SetChatPausedInput = decode(input)?;
                 serde_json::to_value(input)?
             }
-            ChatOperationId::StopChat => {
+            ChatOperationId::StopChat | ChatOperationId::EndChatEnvironmentKeep => {
                 let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
@@ -382,6 +384,7 @@ impl ChatOperation {
                 | ChatOperationId::RenameChat
                 | ChatOperationId::SetChatPaused
                 | ChatOperationId::StopChat
+                | ChatOperationId::EndChatEnvironmentKeep
                 | ChatOperationId::CompactChat
                 | ChatOperationId::UpdateChatGoal
                 | ChatOperationId::DeleteChat

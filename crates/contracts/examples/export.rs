@@ -394,6 +394,7 @@ fn main() {
         GET "/chats/{chatId}/history" => readChatHistory(ReadChatHistoryInput) -> HistoryPage, {"query": ["before", "history"]};
         POST "/chats/{chatId}/activity" => readChatActivity(ReadChatActivityInput) -> ChatActivityPage;
         POST "/chats/{chatId}/wait/resume" => resumeChatWait(ResumeChatWaitInput) -> Chat;
+        POST "/chats/{chatId}/environment-keep/end" => endChatEnvironmentKeep(ChatInput) -> Chat;
         DELETE "/chats/{chatId}" => deleteChat(ConfirmChatInput) -> Chat;
     );
 

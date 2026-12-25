@@ -62,6 +62,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "unread",
         "preview",
         "waitResume",
+        "environmentKeep",
         "resolvedDeliveryIds",
     ] {
         result[key] = chat[key].clone();
@@ -561,6 +562,7 @@ pub(crate) async fn invoke(
             ChatOperationId::SetChatPaused
             | ChatOperationId::UpdateChatGoal
             | ChatOperationId::StopChat
+            | ChatOperationId::EndChatEnvironmentKeep
             | ChatOperationId::RenameChat
             | ChatOperationId::DeleteChatMessage
             | ChatOperationId::CancelChatSideQuestion
@@ -794,6 +796,9 @@ pub(crate) async fn invoke(
             s.worker
                 .stop_chat_live(s, text(&args, "chatId"), commit_authority)
                 .await
+        }
+        ChatOperationId::EndChatEnvironmentKeep => {
+            crate::worker::keep::end_live(s, text(&args, "chatId"), commit_authority).await
         }
         ChatOperationId::ResumeChatWait => {
             let mut accepted = s

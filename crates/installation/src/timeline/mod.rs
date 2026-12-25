@@ -183,6 +183,13 @@ fn stored_content(content: &TimelineContent) -> Result<String> {
             if let Some(level) = &mut stored.level {
                 level.clear();
             }
+            if let Some(reason) = stored
+                .environment_keep
+                .as_mut()
+                .and_then(|keep| keep.reason.as_mut())
+            {
+                reason.clear();
+            }
             serde_json::to_string(&stored)?
         }
     })
@@ -379,6 +386,7 @@ fn reads_payload(content: &TimelineContent) -> bool {
                     .is_some_and(|retry| retry.reason.is_some())
                 || notice.usage_limit.is_some()
                 || notice.level.is_some()
+                || notice.environment_keep.is_some()
         }
         _ => true,
     }

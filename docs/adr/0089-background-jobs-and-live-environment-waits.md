@@ -1,7 +1,10 @@
 # Background jobs and live environment waits
 
 Date: 2026-11-16. Updates the execution-release rule in ADR-0065 and ADR-0067;
-ordinary waits without useful background work retain that rule.
+ordinary waits without useful background work retain that rule. The
+[addendum of 2026-12-25](#addendum-2026-12-25-containers-no-longer-keep-an-environment)
+replaces "jobs or useful containers" below: running containers alone hold an
+environment only while a wait is pending, or while the agent keeps it.
 
 A provider turn ending and its environment stopping are separate lifecycle
 boundaries. A run-owned environment supervises provider turns and explicit
@@ -90,3 +93,104 @@ Plan/read-only turns cannot start arbitrary background commands. Moving from a
 plan turn to execution may restore the original environment sandbox; it never
 widens that pinned sandbox. Existing jobs remain subject to the same deadline
 and cancellation owner while an agent plans its next action.
+
+## Addendum (2026-12-25): containers no longer keep an environment
+
+### Context
+
+The rule above let running containers hold an environment after its provider
+turn, as if they were useful work. Nothing told a forgotten container from a
+service the next step needed. In conversation `40d5ec3c`, a buildx builder
+left running after a finished turn held 31.8 GiB of RAM and 9.2 GiB of swap
+for 43 minutes, with no job, wait or person needing it.
+
+### Decision
+
+Running containers alone no longer keep an environment. After a turn with no
+running managed job (`start_job`) and no pending wait, the environment follows
+the ordinary end of a turn: the idle window of
+[ADR-0105](0105-idle-native-environments.md) when it applies, then closure,
+which stops its containers and processes. Jobs keep their meaning. Running
+containers still hold the environment while a wait is pending, so a wait can
+still observe a service it started.
+
+An agent that needs its services for the next message asks for it explicitly
+with the `cairn_workspace` tool `keep_environment`:
+
+- `durationSeconds` (0 to 46,800) and a `reason` (1 to 200 characters, no
+  control characters) are both required, and no other argument is accepted.
+- The keep ends at `now + durationSeconds`, cut to the environment's fixed
+  deadline. It never moves that deadline; the answer says when it was cut.
+- A new call replaces the keep, so it can shorten or extend it within the
+  deadline. Zero ends it. A retried call (same tool-call identity) returns its
+  first answer without changing the current keep; the same identity with other
+  arguments is refused.
+- Planning and read-only turns cannot keep an environment, as they cannot
+  start jobs.
+- While it lasts, the keep holds the environment whether or not anything runs
+  in it, and the environment is not idle in the ADR-0105 sense: node pressure on
+  idle environments does not close it.
+
+The keep belongs to one environment attempt. It is stored under the key
+`environment-keep:<conversation>` in the key-value table, beside the
+checkpoint, which does not change. It stops counting as soon as the
+checkpoint names another attempt or the attempt is released, and it is deleted
+when the environment is retired or the conversation deleted. Scheduler
+continuation, Stop, cancellation and restart are unchanged: a restarted manager
+fences the old environment as before, and a new environment starts without a
+keep.
+
+When the keep ends and no job or wait holds the environment, it closes as in
+the first rule. A keep that ran out is recorded once in the timeline. A person
+who ends it (`end_chat_environment_keep`, the **End keep** action on web and
+Android) closes the environment at once, without the idle window, unless a job
+or pending wait still holds it. Stop still stops those.
+
+The timeline shows each keep and its end through the shared reducer
+(ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
+whether the agent, the person or the deadline ended it. The reason is read from
+the source event, never stored in the projection. `get_chat` and `list_chats`
+expose the active keep as `environmentKeep`.
+
+### What survives closure
+
+Closing an environment never deletes its durable storage:
+
+- Native: the workspace, the managed home and the conversation's Docker data
+  (`/docker`: images, build cache, named volumes and stopped containers)
+  remain. The managed `/tmp` is cleared on every attempt.
+- VM: the retained disk image keeps the workspace and Docker data.
+- Running containers and processes, their memory, network connections, runtime
+  sockets and network namespaces do not survive. A native closure asks Docker
+  to stop containers before the outer fence. Cairn does not restart them in
+  the next environment: they stay stopped until something starts them.
+
+A successful Codex VM conversation can still be CPU-paused and retained for a
+short time (ADR-0020), so its frozen processes may resume when the next message
+comes within that window. Agents must not rely on it.
+
+### Security
+
+The keep adds no authority. The tool uses the run's existing workspace bearer,
+is re-authorized inside the transaction that saves the keep, and is pinned to
+the environment attempt that was current when the call arrived. It cannot
+outlive or extend that environment's deadline, start a process, or widen its
+sandbox. Ending a keep needs the same `run` scope and conversation authority as
+`stop_chat`, on HTTP, the public MCP and `cairn_installation`. The agent's
+reason is untrusted text: it is bounded, shown as plain text and kept out of
+the stored projection.
+
+### Consequences
+
+Forgotten containers no longer hold memory and a node slot after a turn. An
+agent that wants a database or dev server for the next message must say so,
+and the person sees it and can end it. Agents told by earlier guidance that
+"useful containers keep the environment" now see the new rule in their
+instructions and tool descriptions, for every provider and backend.
+
+No database migration is needed and the node protocol does not change.
+Rolling back to an earlier manager ignores the key, so running containers hold
+environments again. An earlier manager cannot decode timeline cards of the
+`environmentKeep` notice already stored, and Android apps older than this
+release reject that notice code: update apps and installation together, and
+prefer a forward fix over a rollback once keeps have been recorded.

@@ -1,5 +1,19 @@
 # Android 0.6.0 / web parity
 
+## Environment keep (2026-12-25)
+
+Running containers no longer keep a conversation's environment after a turn; an
+agent asks for it with `keep_environment`
+([ADR-0089](../../../docs/adr/0089-background-jobs-and-live-environment-waits.md)).
+Both apps show the keep and how it ended as an `environmentKeep` timeline notice
+from the shared reducer, and a notice above the composer while it lasts: the end
+time and the agent's reason, with **End keep** on the web and **Arrêter le
+maintien** on Android. Read-only members see the notice without the action. Ending
+it calls `end_chat_environment_keep`, also in the public MCP and
+`cairn_installation`, and records `conversation_environment_keep_ended` without
+properties. Neither app asks for confirmation, as for Stop: the agent can start its
+services again in a later turn. There is no platform difference.
+
 ## Cargo build cache (2026-12-24)
 
 Web Installation and Android Storage and cleanup expose the same administrator

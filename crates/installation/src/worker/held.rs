@@ -312,6 +312,8 @@ pub(super) fn settle_retirement(
     let run = db
         .run_state(id)?
         .ok_or_else(|| Error::not_found("Run not found"))?;
+    // The keep belongs to the environment being retired.
+    super::keep::forget(db, id)?;
     if let Some(deadline) = expired_at.or_else(|| {
         run.cancel_requested_at
             .filter(|cancelled| *cancelled >= held_deadline)
@@ -1517,7 +1519,12 @@ async fn record_job_control_failure(
     }
 }
 
-fn job_request_id(bearer: &str, run: &serde_json::Value, call: &serde_json::Value) -> String {
+/// The identity of one authenticated tool call within its turn, for idempotent retries.
+pub(super) fn job_request_id(
+    bearer: &str,
+    run: &serde_json::Value,
+    call: &serde_json::Value,
+) -> String {
     crate::auth::digest(&format!(
         "{}:{}:{}",
         crate::mcps::grant_key(bearer),
@@ -1650,7 +1657,7 @@ pub(crate) async fn start_job_bound(
 pub(crate) fn tool() -> serde_json::Value {
     serde_json::json!({
         "name": "start_job",
-        "description": "Start background work owned by this run. Give it a short, descriptive name for the wait card, without secrets or commands. Use job_finished with wait_for to end this agent turn while the job keeps running. Completion includes exit status, duration and a bounded log tail.",
+        "description": "Start background work owned by this run. Give it a short, descriptive name for the wait card, without secrets or commands. Use job_finished with wait_for to end this agent turn while the job keeps running; a running job keeps the environment alive. Completion includes exit status, duration and a bounded log tail. To keep idle services such as a database for the next message, use keep_environment instead of a job that never ends.",
         "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "command": { "type": "string", "minLength": 1, "maxLength": 131072 }

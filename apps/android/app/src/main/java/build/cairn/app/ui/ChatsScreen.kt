@@ -96,6 +96,7 @@ import build.cairn.contracts.compactChat
 import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
+import build.cairn.contracts.endChatEnvironmentKeep
 import build.cairn.contracts.forkChat
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
@@ -944,6 +945,13 @@ internal fun ChatPage(
         }
     }
     fun togglePause(current: Chat) = setPaused(current, !current.paused)
+    // Ends the agent's environment keep; its running containers and processes then stop.
+    fun endEnvironmentKeep(current: Chat) {
+        vm.perform {
+            api.endChatEnvironmentKeep(ChatInput(chatId = current.id))
+            Analytics.track("conversation_environment_keep_ended")
+        }
+    }
     // One callback for every wait card, so a new page state does not invalidate their rows.
     val latestChat by rememberUpdatedState(chat)
     val busy by rememberUpdatedState(state.busy)
@@ -1581,6 +1589,16 @@ internal fun ChatPage(
                         // Labels align with the error banner above.
                         if (chat?.environmentExpired == true && chat.environmentError != null)
                             EnvironmentCleanupError(chat.environmentError)
+                        chat?.environmentKeep?.let { keep ->
+                            EnvironmentKeepNotice(
+                                keep,
+                                onEnd =
+                                    if (readOnly) null
+                                    else {
+                                        { if (!state.busy) endEnvironmentKeep(chat) }
+                                    },
+                            )
+                        }
                         val unconfirmed =
                             chat?.messages.orEmpty().filter {
                                 it.status == "cancelled" && it.returnedTo == null

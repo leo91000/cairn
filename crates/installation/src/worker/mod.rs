@@ -11,6 +11,7 @@ mod execution;
 pub(crate) mod held;
 pub(crate) mod idle;
 pub(crate) mod jobs;
+pub(crate) mod keep;
 mod launch;
 mod output;
 pub(crate) mod progress;

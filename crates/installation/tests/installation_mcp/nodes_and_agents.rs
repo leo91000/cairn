@@ -1329,6 +1329,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "set_chat_paused",
         "stop_chat",
         "resume_chat_wait",
+        "end_chat_environment_keep",
         "compact_chat",
         "update_chat_goal",
         "delete_chat",

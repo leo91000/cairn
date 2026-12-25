@@ -117,6 +117,30 @@ for (const lateStart of [false, true]) {
   })
 }
 
+test('a person ends the environment an agent kept', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Start Postgres for the review' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  workspace.service.store.environmentKeep(chat.id, 3600, 'Postgres for the review')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).environmentKeep.reason).toBe('Postgres for the review')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const notice = page.getByTestId('environment-keep')
+  await expect(notice).toContainText('Environment kept until')
+  await expect(notice).toContainText('Postgres for the review')
+  await expect(page.getByText(/^Environment kept until/).first()).toBeVisible()
+
+  const ended = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith(`/chats/${chat.id}/environment-keep/end`))
+  await notice.getByRole('button', { name: 'End keep' }).click()
+  await ended
+  await expect(notice).toHaveCount(0)
+  await expect(page.getByText('Environment keep ended', { exact: true })).toBeVisible()
+  const detail = await workspace.api(`/api/chats/${chat.id}`)
+  expect(detail.environmentKeep ?? null).toBeNull()
+  expect(detail.paused).toBe(false)
+})
+
 test('stopping a scheduled wait cancels its wakeup and pauses the conversation', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Wait for a remote review' })

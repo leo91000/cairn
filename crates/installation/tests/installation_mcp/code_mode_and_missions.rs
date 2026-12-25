@@ -968,6 +968,89 @@ async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
 }
 
 #[tokio::test]
+async fn ending_an_environment_keep_matches_public_mcp_and_installation_tools() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, client) = active_run(&s, &main).await;
+        let (target, _) = active_run(&s, &main).await;
+        let chat_id = text(&target, "chatId").to_owned();
+        let attempt = format!("{chat_id}:attempt");
+        common::set_checkpoint(&s.store, &chat_id, json!({ "runnerId": attempt })).await;
+        // What keep_environment saves for the environment that runs now.
+        let until = cairn_installation::config::now() + 600_000;
+        s.store
+            .set(
+                &format!("environment-keep:{chat_id}"),
+                json!({
+                    "attempt": attempt, "until": until, "reason": "Postgres for the next step",
+                    "keptAt": cairn_installation::config::now(), "calls": [],
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let invoke = client.caller(internal, &["read", "run"]);
+
+        let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
+        let keep = &result(&read)["chat"]["environmentKeep"];
+        assert_eq!(keep["until"], until, "{read}");
+        assert_eq!(keep["reason"], "Postgres for the next step");
+        let listed = invoke("list_chats", json!({})).await;
+        assert!(
+            result(&listed)["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|chat| chat["id"] == chat_id.as_str()
+                    && chat["environmentKeep"]["until"] == until),
+            "{listed}"
+        );
+
+        // Ending a keep stops running work: reading alone is not enough.
+        let args = json!({ "chatId": chat_id });
+        let denied = public_call(&s, &["read"], "end_chat_environment_keep", args.clone()).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            s.store
+                .kv(&format!("environment-keep:{chat_id}"))
+                .await
+                .unwrap()
+                .unwrap()["ended"]
+                .is_null()
+        );
+
+        let ended = invoke("end_chat_environment_keep", args.clone()).await;
+        assert_ne!(ended["result"]["isError"], true, "{ended}");
+        assert!(result(&ended)["environmentKeep"].is_null(), "{ended}");
+        assert_eq!(result(&ended)["paused"], false);
+        let saved = s
+            .store
+            .kv(&format!("environment-keep:{chat_id}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["ended"], "person");
+        let again = invoke("end_chat_environment_keep", args).await;
+        assert_ne!(again["result"]["isError"], true, "{again}");
+        let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
+        assert!(result(&read)["chat"]["environmentKeep"].is_null(), "{read}");
+        let id = chat_id.clone();
+        let events = s
+            .store
+            .read(move |db| Ok(db.events_between(&id, 0, i64::MAX)?.0))
+            .await
+            .unwrap();
+        let ends = events
+            .iter()
+            .filter(|event| event.text == "Environment keep ended.")
+            .count();
+        assert_eq!(ends, 1, "a repeated end changes nothing");
+    }
+}
+
+#[tokio::test]
 async fn resume_chat_is_one_capability_on_http_public_and_installation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

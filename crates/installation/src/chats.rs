@@ -339,6 +339,7 @@ fn conversation_view_with_run(
         }
     }
     let goal = goals::view(db, &chat.id)?;
+    let environment_keep = crate::worker::keep::view(db, &chat.id, now())?;
     let mut view = Chat {
         next_selection: None,
         answers_held: None,
@@ -378,6 +379,7 @@ fn conversation_view_with_run(
         wakeup,
         wait_resume,
         goal,
+        environment_keep,
         requester,
         origin_rule,
         person_participated,

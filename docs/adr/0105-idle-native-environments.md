@@ -48,8 +48,11 @@ An idle environment gives way to everything else:
 - Its Git and plugin credential files stay readable until it closes, so a
   removed or changed connection that supplied them closes it.
 - A message that cannot lease an account immediately returns to the queue.
-- A job or container found later makes it an ordinary ADR-0089 hold again, so
-  reuse and pressure never stop observed work.
+- A job found later, a pending wait with running containers, or an agent's
+  `keep_environment` makes it an ordinary ADR-0089 hold again, so reuse and
+  pressure never stop observed work. Since the
+  [ADR-0089 addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment),
+  running containers alone no longer do: they stop when the window ends.
 
 The turn queued next must match the one that built the environment. Compare its
 saved snapshot and execution rights, excluding the task and the agent fields
@@ -96,10 +99,16 @@ version can still read it.
 
 ## Consequences
 
-A process the engine left behind without a job can live until the window ends.
+A process or container the engine left behind without a job can live until the window ends.
 It stays in the same cgroup, privileges and conversation, and closing the
 environment stops it as before.
 
 Claude Code on a VM still starts cold. Extending the VM retention pool needs
 its own memory measurements. Keeping the engine process itself was rejected:
 it saves less than 100 ms and would retain account credentials between turns.
+
+## Addendum (2026-12-25): the end of a keep
+
+When a person ends an agent's environment keep, the environment closes at once,
+without this window: the person asked for its running work to stop. A keep that
+runs out leaves the environment to this decision like any finished turn.

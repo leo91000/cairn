@@ -331,6 +331,19 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             crate::worker::held::start_job(s, bearer, args).await,
             summary,
         ),
+        "keep_environment" => {
+            ToolResult::from_result(crate::worker::keep::keep(s, bearer, args).await, |result| {
+                if result["kept"] == true {
+                    format!(
+                        "Environment kept until {} (deadline {}). It closes when the keep ends unless a job or wait holds it.",
+                        text(result, "until"),
+                        text(result, "deadline")
+                    )
+                } else {
+                    "Environment keep ended. Running containers and processes stop shortly after this turn unless a job or wait holds the environment.".into()
+                }
+            })
+        }
         "wait_for" => {
             ToolResult::from_result(crate::waits::schedule(s, bearer, args).await, |result| {
                 if result["deferred"] == true {
@@ -500,6 +513,7 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::chats::questions::cancel_tool(),
         crate::waits::tool(&conditions, delegates),
         crate::worker::held::tool(),
+        crate::worker::keep::tool(),
         crate::nodes::exclusive::acquire_tool(),
         crate::nodes::exclusive::release_tool(),
         crate::nodes::exclusive::status_tool(),

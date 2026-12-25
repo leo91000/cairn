@@ -259,6 +259,30 @@ async fn main() -> Result<()> {
                 }
                 "addRun" => db.add_run_fixture(&arg(0))?,
                 "updateRun" => run_fixture::change_run_fixture(&db, string(0), &arg(1))?,
+                // What `keep_environment` records for a conversation's current environment.
+                "environmentKeep" => {
+                    let id = string(0);
+                    let attempt = cairn_installation::config::id();
+                    let now = cairn_installation::config::now();
+                    let until = now + args[1].as_i64().unwrap_or(600) * 1000;
+                    let reason = args[2].as_str().unwrap_or_default();
+                    db.save_checkpoint_boundary(id, &json!({ "runnerId": attempt }))?;
+                    db.set(
+                        &format!("environment-keep:{id}"),
+                        &json!({
+                            "attempt": attempt, "until": until, "reason": reason,
+                            "keptAt": now, "calls": [],
+                        }),
+                        None,
+                    )?;
+                    db.event(
+                        id,
+                        &cairn_contracts::EventKind::Status,
+                        "Environment kept.",
+                        Some(&json!({ "environmentKeep": { "until": until, "reason": reason } })),
+                    )?;
+                    Value::Null
+                }
                 "deferNativeCleanup" => {
                     let id = string(0);
                     let run = db

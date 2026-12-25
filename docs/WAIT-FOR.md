@@ -58,6 +58,30 @@ if the system hides its identity, the UID of the account that launched the
 command. Identify the service involved and explicitly stop it before the command
 ends. Verify any files produced before restarting the work.
 
+## Keeping services for the next message
+
+Running containers do not keep the environment after a turn on their own. Without
+a running job or a pending wait, Cairn closes the environment shortly after the
+turn ends (after the idle window of
+[ADR-0105](adr/0105-idle-native-environments.md) when it applies, otherwise at
+once). Closing stops running containers and processes; workspace files, the
+managed home and Docker images, volumes and stopped containers remain, and the
+next turn can start them again. Running containers still hold the environment
+while a wait is pending.
+
+When the next message needs a database or development server still running, call
+`keep_environment` before ending the turn:
+
+```json
+{ "durationSeconds": 3600, "reason": "Postgres and the dev server for the review" }
+```
+
+The keep lasts at most until the environment's fixed deadline (13 hours from its
+start) and never extends it. A later call replaces it; `durationSeconds: 0` ends
+it. The person sees it in the conversation and can end it, which closes the
+environment unless a job or wait still holds it
+([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
+
 ## Waiting for a duration or date
 
 ```json

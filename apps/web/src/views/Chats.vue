@@ -29,6 +29,7 @@ import { compactChat } from '../../../../packages/contracts/generated/compactCha
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
+import { endChatEnvironmentKeep } from '../../../../packages/contracts/generated/endChatEnvironmentKeep'
 import { resolveChatDelivery } from '../../../../packages/contracts/generated/resolveChatDelivery'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
@@ -147,6 +148,7 @@ import {
   Play,
   Plug,
   Plus,
+  Server,
   Settings,
   Share2,
   Shield,
@@ -192,6 +194,7 @@ import {
   openSubagentKey,
   subagentState,
 } from '../subagents'
+import { upcomingTime } from '../time'
 import { iconButton } from '../ui'
 import { useChatAttachments } from '../use-chat-attachments'
 import { useLiveRun } from '../use-live-run'
@@ -1845,6 +1848,22 @@ async function resumeWait(wakeupId: string) {
   finally { busy.value = false }
 }
 
+/** Ends the agent's environment keep; its running containers and processes then stop. */
+async function endEnvironmentKeep() {
+  if (!detail.value || busy.value || readOnly.value)
+    return
+  busy.value = true
+  error.value = ''
+  try {
+    await endChatEnvironmentKeep(api, { chatId: detail.value.id })
+    analytics.track('conversation_environment_keep_ended')
+  }
+  catch (e) {
+    error.value = (e as Error).message
+  }
+  finally { busy.value = false }
+}
+
 const reportResumeDiagnostic = createResumeDiagnosticReporter()
 
 async function resumeQuota() {
@@ -2542,6 +2561,26 @@ function key(event: KeyboardEvent) {
               tone="info"
             >
               Cleanup will retry: {{ detail.environmentError }}
+            </UiNotice>
+            <UiNotice
+              v-if="detail?.environmentKeep"
+              role="status"
+              class="mb-3"
+              :icon="Server"
+              :title="`Environment kept until ${upcomingTime(detail.environmentKeep.until)}`"
+              data-testid="environment-keep"
+            >
+              <p>{{ detail.environmentKeep.reason }}</p>
+              <template v-if="!readOnly" #action>
+                <UiButton
+                  size="small"
+                  class="shrink-0"
+                  :disabled="busy"
+                  @click="endEnvironmentKeep"
+                >
+                  End keep
+                </UiButton>
+              </template>
             </UiNotice>
             <ChatQuestions
               v-if="detail"

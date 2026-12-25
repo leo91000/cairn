@@ -164,6 +164,12 @@ message arrives. If they differ, the environment closes and that message starts
 normally. Agents with a time limit and delegated tasks always start normally.
 A changed node resource limit also applies from the next normal start.
 
+Running containers alone do not extend this time: they stop when the
+environment closes. A running job, a pending wait with running containers, or an
+agent's `keep_environment` keeps the environment until it ends; a person who ends
+that keep closes it at once. See
+[the containers addendum](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment).
+
 Set `CAIRN_ENVIRONMENT_IDLE_SECONDS` on the manager to a value from 0 to 300 to
 change this time. Zero disables it. See [the decision](adr/0105-idle-native-environments.md).
 

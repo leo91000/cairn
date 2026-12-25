@@ -36,6 +36,25 @@ internal fun retriedFailureTitle(retries: Long): String =
     if (retries == 1L) "L’agent a rencontré une erreur après 1 nouvelle tentative automatique"
     else "L’agent a rencontré une erreur après $retries nouvelles tentatives automatiques"
 
+private val KEEP_END_TITLES =
+    mapOf(
+        "agent" to "L’agent a libéré son environnement",
+        "person" to "Maintien de l’environnement arrêté",
+        "expired" to "Maintien de l’environnement expiré",
+    )
+
+/** An agent asked to keep its running environment, or that keep ended (ADR-0089). */
+private fun environmentKeepTitles(notice: TimelineNotice): Pair<String, String> {
+    val keep = notice.environmentKeep
+    val ended = keep?.ended?.let { KEEP_END_TITLES[it] ?: "Maintien de l’environnement terminé" }
+    if (ended != null)
+        return ended to
+            "Les conteneurs et processus en cours s’arrêtent, sauf si un job ou une attente en a besoin"
+    val until = keep?.until?.let(::upcomingStamp)
+    return (if (until == null) "Environnement maintenu"
+    else "Environnement maintenu jusqu’à $until") to keep?.reason.orEmpty()
+}
+
 /** Whether a conversation shows the card now; a usage limit stops applying once it resets. */
 internal fun TimelineNotice.shown(now: Long = System.currentTimeMillis()): Boolean =
     prominent && (code != "usageLimit" || usageLimit?.let { limitApplies(it, now) } != false)
@@ -113,6 +132,7 @@ internal fun presentNotice(
                 }
             "engineNotice" -> engineNoticeTitle(notice.level) to ""
             "diagnostic" -> "Diagnostic de l’agent" to ""
+            "environmentKeep" -> environmentKeepTitles(notice)
             else -> "Résultat enregistré" to ""
         }
     val process = notice.code == "diagnostic"

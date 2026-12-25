@@ -1955,15 +1955,27 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Resume);
                 }
                 let id = self.id.clone();
-                let (pending, recovering) = s
+                let attempt = held.attempt.clone();
+                let (pending, recovering, kept, lapsed, waiting) = s
                     .store
                     .read(move |db| {
+                        let at = now();
                         Ok((
                             super::jobs::has_pending_job(db, &id, None)?,
                             super::jobs::has_recovering_job(db, &id)?,
+                            super::keep::kept(db, &id, &attempt, at)?,
+                            super::keep::lapsed(db, &id, &attempt, at)?,
+                            db.conversation(&id)?
+                                .is_some_and(|chat| chat.wakeup.is_some()),
                         ))
                     })
                     .await?;
+                if lapsed {
+                    let (id, attempt) = (self.id.clone(), held.attempt.clone());
+                    s.store
+                        .transaction(move |db| super::keep::expire(db, &id, &attempt, now()))
+                        .await?;
+                }
                 if recovering {
                     // The node already received a settled receipt. Its guest may
                     // be frozen at the shared disk reserve during classification.
@@ -2006,7 +2018,10 @@ impl Execution<'_> {
                                 continue;
                             }
                         }
-                        if pending || jobs || containers {
+                        // Running containers alone hold the environment only for a
+                        // pending wait; an agent's keep holds it, containers or not (ADR-0089).
+                        let waited_on = containers && waiting;
+                        if pending || jobs || kept || waited_on {
                             // Something in the environment started work after the turn.
                             self.end_rest(&mut resting, &hold, "working").await?;
                         } else if resting.is_none() {
@@ -2206,7 +2221,7 @@ impl Execution<'_> {
         let Some(identity) = self.construction.clone() else {
             return Ok(None);
         };
-        if window.is_zero() || hold.release.is_cancelled() {
+        if window.is_zero() || hold.release.is_cancelled() || hold.keep_ended() {
             return Ok(None);
         }
         let (id, held, built) = (self.id.clone(), held.clone(), identity.clone());
@@ -2288,15 +2303,11 @@ impl Execution<'_> {
         )
         .await?;
         Ok(match activity {
-            crate::background_jobs::protocol::Event::Activity {
-                jobs,
-                containers,
-                disk,
-                ..
-            } => {
+            crate::background_jobs::protocol::Event::Activity { jobs, disk, .. } => {
                 if disk.is_some_and(|disk| disk.pending) {
                     Answer::Refused
-                } else if jobs || containers {
+                } else if jobs {
+                    // Containers alone no longer hold the environment (ADR-0089).
                     Answer::Working
                 } else {
                     Answer::Ready

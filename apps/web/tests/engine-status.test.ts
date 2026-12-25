@@ -147,4 +147,15 @@ describe('engine status', () => {
     const past = card(3, { code: 'failure', state: 'error', quota: { message, resetsAt, current: false } })
     expect(chatQuota(run, [past])).toMatchObject({ message: '', reset: null })
   })
+
+  it('shows an environment keep and how it ended', () => {
+    const until = new Date(2026, 11, 25, 15, 30).getTime()
+    const kept = present({ code: 'environmentKeep', prominent: true, environmentKeep: { until, reason: 'Postgres for the next step' } })
+    expect(kept.title).toMatch(/^Environment kept until .*15:30$/)
+    expect(kept.subtitle).toBe('Postgres for the next step')
+    expect(kept.attention).toBe(true)
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'person' } }).title).toBe('Environment keep ended')
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'expired' } }).title).toBe('Environment keep expired')
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'agent' } }).title).toBe('The agent released its environment')
+  })
 })

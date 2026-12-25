@@ -141,7 +141,7 @@ pub struct TimelineNotice {
     #[schemars(
         with = "String",
         pattern(
-            "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic)$"
+            "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic|environmentKeep)$"
         )
     )]
     pub code: NoticeCode,
@@ -211,6 +211,40 @@ pub struct TimelineNotice {
     #[ts(optional, type = "number")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub waiting_since: Option<i64>,
+    /// The agent kept the live environment, or its keep ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_keep: Option<EnvironmentKeepNotice>,
+}
+
+/// An `environmentKeep` card: the agent kept the environment until `until`, or the keep
+/// ended as `ended` says. `reason` is the agent's own words, read from the source event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentKeepNotice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    pub until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(with = "Option<String>", pattern("^(agent|person|expired)$"))]
+    pub ended: Option<EnvironmentKeepEnd>,
+}
+
+/// Who or what ended an environment keep before the environment closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvironmentKeepEnd {
+    /// The agent released it with a zero duration.
+    Agent,
+    /// A person ended it from the conversation or through a management tool.
+    Person,
+    /// Its time ran out.
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -238,6 +272,8 @@ pub enum NoticeCode {
     EngineNotice,
     /// Process stderr, shown as written.
     Diagnostic,
+    /// The agent kept the live environment after its turn, or that keep ended.
+    EnvironmentKeep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
