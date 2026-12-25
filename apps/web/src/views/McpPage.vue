@@ -183,6 +183,7 @@ const {
   sectionPanel,
   compactReturn,
 } = useEditorSectionReturn(section)
+const overview = ref<HTMLElement>()
 const saveBar = useStickySaveBar()
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
   { group: 'Connection', items: draft.value.transport === 'http' ? ['server', 'sign-in'] : ['server'] },
@@ -504,6 +505,22 @@ async function release(held: Element | null) {
     keepFocusOn(held, editorHeading.value)
 }
 
+/**
+ * The bar leaves once nothing waits to be saved, and the page stays where it is: the keyboard goes to the
+ * open section as a whole, since its heading would be brought back into view when the content changes size.
+ */
+async function leaveSaveBar(held: Element | null) {
+  await nextTick()
+  if (held !== document.body && !held?.isConnected && focusIsUnclaimed(document))
+    (sectionPanel.value ?? overview.value)?.focus({ preventScroll: true })
+}
+
+function discard() {
+  const held = document.activeElement
+  reset()
+  void leaveSaveBar(held)
+}
+
 async function save() {
   const saved = base.value
   if (!saved || !dirty.value)
@@ -523,6 +540,7 @@ async function save() {
     if (!latest)
       return
     reset(latest)
+    await leaveSaveBar(held)
     analytics.track('mcp_server_updated')
     notify('MCP saved')
     await refreshMcps().catch(() => {})
@@ -825,7 +843,13 @@ const accountState = computed(() => {
         :disabled="!!busy"
         class="m-0 grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 border-0 p-0 @max-[660px]:grid-cols-1 @max-[660px]:gap-0"
       >
-        <section v-if="!section" class="grid min-w-0 gap-4 pb-6 @min-[660px]:col-start-2 @min-[660px]:row-start-1" aria-label="Overview">
+        <section
+          v-if="!section"
+          ref="overview"
+          tabindex="-1"
+          class="grid min-w-0 gap-4 pb-6 outline-none @min-[660px]:col-start-2 @min-[660px]:row-start-1"
+          aria-label="Overview"
+        >
           <div
             v-if="health !== 'connected'"
             data-health-panel
@@ -1004,7 +1028,12 @@ const accountState = computed(() => {
             </a>
           </RouterLink>
 
-          <section ref="sectionPanel" :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
+          <section
+            ref="sectionPanel"
+            tabindex="-1"
+            :aria-labelledby="`mcp-section-${section}`"
+            class="grid min-w-0 gap-5 outline-none"
+          >
             <h2
               :id="`mcp-section-${section}`"
               ref="heading"
@@ -1399,7 +1428,7 @@ const accountState = computed(() => {
         <span class="size-2 rounded-full bg-warning" />{{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }}
       </p>
       <div class="flex shrink-0 gap-2 phone:w-full phone:justify-end">
-        <UiButton :disabled="!!busy" @click="reset()">
+        <UiButton :disabled="!!busy" @click="discard">
           Discard
         </UiButton>
         <UiButton variant="primary" :disabled="!!busy || !draft.name.trim()" @click="save">

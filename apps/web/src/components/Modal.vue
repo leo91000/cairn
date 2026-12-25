@@ -63,6 +63,23 @@ function close() {
   restoreDialogOpener(previous, () => target)
 }
 
+// Asked to close twice in a row, the browser closes the dialog even when its page keeps it open,
+// as during an action: it comes back, with what the action has to say.
+let left: Element | null = null
+
+function stay() {
+  if (!props.open || !dialog.value || dialog.value.open)
+    return
+  show()
+  if (left instanceof HTMLElement && dialog.value.contains(left))
+    left.focus()
+}
+
+function cancel() {
+  left = document.activeElement
+  emit('close')
+}
+
 onMounted(async () => {
   await nextTick()
   if (props.open && !dialog.value?.open)
@@ -90,7 +107,8 @@ onBeforeUnmount(close)
       :aria-labelledby="headless ? undefined : titleId"
       :aria-label="headless ? title : undefined"
       :class="{ wide, drawer, lateral, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
-      @cancel.prevent="emit('close')"
+      @cancel.self.prevent="cancel"
+      @close="stay"
       @click="
         (e) => {
           if (e.target === dialog) emit('close');

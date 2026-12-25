@@ -749,6 +749,80 @@ test('a removal asked twice is done once, even when the list cannot be read righ
   expect(removals).toBe(1)
 })
 
+test('a removal that fails says so in its dialog, even after Escape was pressed twice', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const answer = Promise.withResolvers<void>()
+  await page.route(/\/api\/projects\/[^/]+$/, async (route) => {
+    if (route.request().method() !== 'DELETE')
+      return route.continue()
+    await answer.promise
+    return route.fulfill({ status: 503, json: { error: 'The project could not be removed.' } })
+  })
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const ask = async () => {
+    await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Delete Design system', exact: true }).click()
+  }
+
+  await ask()
+  const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).click()
+  // The browser closes a dialog asked twice in a row, whatever its page answers.
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  await expect(dialog.getByRole('button', { name: 'Removing…', exact: true })).toBeVisible()
+  answer.resolve()
+  await expect(dialog.getByText('The project could not be removed.')).toBeVisible()
+
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await ask()
+  await expect(dialog).toBeVisible()
+})
+
+test('leaving the choice of a file keeps the window that asked for it', async ({ page }) => {
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add an account' })
+  await expect(dialog).toBeVisible()
+  // The event a file input sends when its picker is dismissed, up to the dialog.
+  await dialog.getByRole('button', { name: 'Continue to sign-in' }).evaluate(element => element.dispatchEvent(new Event('cancel', { bubbles: true })))
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect(dialog).toBeVisible()
+})
+
+test('saving or discarding far down a server keeps the page in place and the keyboard in its section', async ({ page, workspace }) => {
+  const server = await workspace.api('/api/mcps', 'POST', {
+    name: 'Tickets',
+    transport: 'stdio',
+    command: 'node',
+    args: Array.from({ length: 40 }, (_, index) => `arg-${index}`),
+    auth: 'none',
+  })
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await page.goto(workspacePath(`/mcps/${server.id}?section=server`))
+  await signIn(page)
+  const field = page.getByRole('textbox', { name: 'Argument 28', exact: true })
+  const top = () => field.evaluate(element => Math.round(element.getBoundingClientRect().top))
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  for (const name of ['Discard', 'Save']) {
+    await field.fill('changed')
+    await expect(bar).toBeVisible()
+    // Reaching the sticky bar may already scroll the page: what matters is what the action does.
+    await bar.getByRole('button', { name, exact: true }).focus()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const before = await top()
+    await page.keyboard.press('Enter')
+    await expect(bar).toHaveCount(0)
+    await expect(page.getByRole('region', { name: 'Server', exact: true })).toBeFocused()
+    if (name === 'Save')
+      await expect(page.getByText('MCP saved').first()).toBeVisible()
+    expect(Math.abs(await top() - before)).toBeLessThanOrEqual(2)
+  }
+})
+
 test('the first project and the first servers leave the keyboard on their page', async ({ page, workspace }) => {
   const [system] = (await workspace.api('/api/projects')).projects
   initializeRepository(workspace.projectPath)
