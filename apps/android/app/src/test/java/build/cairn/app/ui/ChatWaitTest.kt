@@ -1016,7 +1016,6 @@ class ChatWaitTest {
                 )
             )
         assertEquals(listOf("chat:answered", "chat:sooner"), feed.waiting.map { it.key })
-        assertEquals("2 reprises prévues", feedSummary(feed))
     }
 
     @Test

@@ -624,7 +624,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         ""
     };
     let tooling = if crate::native::policy::native(&run["snapshot"]["agent"])
-        && run["nativeMode"]["mode"] == "administrator"
+        && crate::native::administrator(run)
     {
         "Tooling: This execution uses Native administrator on the real Linux host as an ordinary user with unrestricted passwordless sudo. The owner entrusted this machine to admitted conversations. Keep the managed HOME/workspace for durable work. System changes persist on this node and may affect other work. Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Root can read credentials present on this host and alter or escape its supervisor, cooperative budgets, leases and cancellation. Do not expose credentials. Returning to protected does not clean or restore this machine."
     } else if crate::native::policy::native(&run["snapshot"]["agent"]) {

@@ -27,11 +27,7 @@ pub(super) async fn task_authors(
     ),
     ApiError,
 > {
-    let token = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let token = super::bearer_token(&headers).unwrap_or("");
     let mut transaction = service.pool.begin().await?;
     let owner: Option<(String,)> = query_as(
         "SELECT owner_id FROM installations WHERE id = $1 AND token_digest = $2 AND owner_id IS NOT NULL FOR SHARE",
@@ -78,11 +74,7 @@ pub(super) async fn native_authority(
     ),
     ApiError,
 > {
-    let token = headers
-        .get("authorization")
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let token = super::bearer_token(&headers).unwrap_or("");
     let mut transaction = service.pool.begin().await?;
     let owner: Option<(String, String)> = query_as("SELECT a.id,a.email FROM installations i JOIN cairn_accounts a ON a.id=i.owner_id WHERE i.id=$1 AND i.token_digest=$2 FOR SHARE OF i")
         .bind(&installation).bind(super::digest(token)).fetch_optional(&mut *transaction).await?;

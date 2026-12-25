@@ -222,7 +222,7 @@ test('selects installations, remembers the last one and honours deep workspace U
         else {
           const header = sidebar(page).getByRole('group', { name: 'Installation', exact: true })
           await expect(header).toBeVisible()
-          await expect(header.getByRole('button', { name: /^Connection: Online · (Direct|Relais)$/ })).toBeVisible()
+          await expect(header.getByRole('button', { name: /^Connection: Online · (Direct|Relay)$/ })).toBeVisible()
         }
 
         await expect(selector).toHaveAttribute('title', homeName)

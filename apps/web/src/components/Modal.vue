@@ -13,6 +13,7 @@ import { state } from '../api'
 import { useDrawerViewport } from '../conversation-drawers'
 import { X } from '../icons'
 import { restoreDialogOpener } from '../navigation-focus'
+import { dialogClosed, dialogOpened, dialogsAbove } from '../open-dialogs'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 
@@ -33,7 +34,9 @@ const props = withDefaults(defineProps<{
   returnFocus?: DialogReturnFocus
   open?: boolean
 }>(), { open: true })
+
 const emit = defineEmits<{ close: [] }>()
+
 const dialog = ref<HTMLDialogElement>()
 const titleId = useId()
 let previous = document.activeElement as HTMLElement | null
@@ -44,12 +47,17 @@ function show() {
   const setAutofocus = target && !target.hasAttribute('autofocus')
   if (setAutofocus)
     target.setAttribute('autofocus', '')
-  dialog.value?.showModal()
+  if (!dialog.value)
+    return
+  dialog.value.showModal()
+  dialogOpened(dialog.value)
   if (setAutofocus)
     target.removeAttribute('autofocus')
 }
 
 function close() {
+  if (dialog.value)
+    dialogClosed(dialog.value)
   if (!dialog.value?.open)
     return
   const target = typeof props.returnFocus === 'function' ? props.returnFocus() : props.returnFocus
@@ -61,6 +69,30 @@ function close() {
   if (held)
     held.inert = false
   restoreDialogOpener(previous, () => target)
+}
+
+// Asked to close twice in a row, the browser closes the dialog even when its page keeps it open,
+// as during an action: it comes back, with what the action has to say.
+let left: Element | null = null
+
+function stay() {
+  if (!props.open || !dialog.value || dialog.value.open)
+    return
+  // What it asked meanwhile, such as to discard changes, stays above it.
+  const above = dialogsAbove(dialog.value)
+  show()
+  if (left instanceof HTMLElement && dialog.value.contains(left))
+    left.focus()
+  for (const element of above) {
+    element.close()
+    element.showModal()
+    dialogOpened(element)
+  }
+}
+
+function cancel() {
+  left = document.activeElement
+  emit('close')
 }
 
 onMounted(async () => {
@@ -90,7 +122,8 @@ onBeforeUnmount(close)
       :aria-labelledby="headless ? undefined : titleId"
       :aria-label="headless ? title : undefined"
       :class="{ wide, drawer, lateral, floating, workbench, 'mobile-fullscreen': mobileFullscreen, 'mobile-sheet': sheet || drawer }"
-      @cancel.prevent="emit('close')"
+      @cancel.self.prevent="cancel"
+      @close="stay"
       @click="
         (e) => {
           if (e.target === dialog) emit('close');

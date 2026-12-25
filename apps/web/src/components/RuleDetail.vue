@@ -17,11 +17,7 @@ import { setHookRuleEmergencyPause } from '../../../../packages/contracts/genera
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
 import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
-import {
-  blockLifters,
-  blockTitles,
-  relativeTime,
-} from '../hook-rules'
+import { blockLifters, blockTitles } from '../hook-rules'
 import {
   CirclePause,
   Copy,
@@ -33,6 +29,7 @@ import {
   X,
 } from '../icons'
 import { restoreUnclaimedFocus } from '../navigation-focus'
+import { relativeTime } from '../time'
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
 import Modal from './Modal.vue'

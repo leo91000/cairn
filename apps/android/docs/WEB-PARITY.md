@@ -63,8 +63,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   last conversation, the agents that may work there, the branch and repository, and a
   button that starts a task there. Editing and deleting are in the card's menu.
   Android's list counts, in the same order, the questions, the conversations to handle,
-  in progress and to read of each project, and opens a page for it with all of its
-  conversations and its skills. The web has no such page: its card shows one
+  in progress and to read of each project, and opens a page for it with its current
+  and latest conversations, a link to the others in the **Fil**, and its skills. The web has no such page: its card shows one
   conversation, and the Fil and Skills list the others.
 - **Connections** gathers the accounts and the tools in use on one page, as
   **Connexions** does. What waits for the owner comes first in each part, with the
@@ -838,12 +838,14 @@ late answer can update the draft until that server's creation is submitted. A UR
 probed. URLs with a query or token-shaped path are tested after adding. A probe error is shown even when the server answered, and the private-network switch stays
 visible while a new probe runs. A URL or command already used by a connection the list shows gets
 a warning that adding it creates a
-second connection. Commands get their environment rows. For a recognized direct launch, changing
-only the server arguments keeps typed replacements for matching pasted variables. Editing the
-program, its lookup settings or an opaque launcher option uses the values or placeholders in the
-new paste. A temporary syntax error keeps the previous command available
-for comparison until the command is valid again. Hand-added rows and values stay in the form.
-A pasted literal with the same name leaves both rows visible so the user can resolve the duplicate.
+second connection. Commands get their environment rows. Typed
+values stay only while the parsed command, its arguments and its pasted variables are identical
+to the last valid ones: rewriting the same command or a temporary syntax error keeps them. Any
+other command starts from the values or placeholders in the new paste, so a secret never reaches
+a different program. Hand-added rows then keep their names and ask for their values again; one
+whose name the new command assigns goes away. In the form, editing a variable that can change
+which program runs (`PATH`, `PYTHONPATH`, `UV_INDEX`…) clears the other
+typed values too. A row whose typed value was dropped needs one again before adding.
 A required pasted variable needs a value until its assignment is removed from the command.
 A URL never carries variables. Configurations become a checklist that disables servers
 already added (as the list shows them), carrying headers other than `Authorization: Bearer`

@@ -67,27 +67,6 @@ internal fun ChatRunWaitingNotice(
     chatWaitNotice(execution, now)?.let { ChatWaitingNotice(it, openConnections, canManage) }
 }
 
-@Composable
-internal fun RunWaitingReason(
-    execution: ConversationExecution,
-    busy: Boolean = false,
-    cancelRetry: (() -> Unit)? = null,
-) {
-    val now = retryNow(execution)
-    if (retryNotice(execution, now) != null) {
-        RecoveryNotice(execution, now, busy, cancelRetry)
-        return
-    }
-    execution.accountWaitReason?.let {
-        Notice(
-            it,
-            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            title = "En attente",
-            icon = CairnIcons.Hourglass,
-        )
-    }
-}
-
 /** One local clock, an attempt budget and a real pause/stop action. */
 @Composable
 internal fun RecoveryNotice(

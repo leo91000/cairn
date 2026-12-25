@@ -3,8 +3,9 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { ActivityArtifact, ActivityEntry, ActivitySubagent } from './activity'
 import { teamEntries } from './activity'
 import { useLiveChanges } from './live-changes'
-import { identityColor, liveElapsed } from './signal'
+import { identityColor } from './signal'
 import { loadedSteps } from './subagent-steps'
+import { liveElapsed } from './time'
 
 export type SubagentState = ActivitySubagent['state'] | 'loading'
 

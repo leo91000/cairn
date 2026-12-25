@@ -3,6 +3,7 @@ import type { NodeConfiguration } from '../../../../packages/contracts/generated
 import type { StaleDiskCleanup } from '../../../../packages/contracts/generated/typescript/StaleDiskCleanup'
 import type {
   ExecutionNode,
+  NativeCaller,
   NodeEnrollment,
   NodeRuntimeSettings,
   RunnerObservation,
@@ -20,9 +21,12 @@ import { createNodeEnrollment } from '../../../../packages/contracts/generated/c
 import { deleteStaleDisks } from '../../../../packages/contracts/generated/deleteStaleDisks'
 import { getNodeRuntimeSettings } from '../../../../packages/contracts/generated/getNodeRuntimeSettings'
 import { getStaleDiskCleanup } from '../../../../packages/contracts/generated/getStaleDiskCleanup'
+import { listNativeCallers } from '../../../../packages/contracts/generated/listNativeCallers'
+import { listNodes } from '../../../../packages/contracts/generated/listNodes'
 import { releaseNodeReservation } from '../../../../packages/contracts/generated/releaseNodeReservation'
 import { revokeNode } from '../../../../packages/contracts/generated/revokeNode'
 import { saveNodeRuntimeSettings } from '../../../../packages/contracts/generated/saveNodeRuntimeSettings'
+import { updateNode } from '../../../../packages/contracts/generated/updateNode'
 import {
   diskCapacity,
   fleetClock,
@@ -37,6 +41,7 @@ import {
   api,
   ApiError,
   apiOnce,
+  listKnown,
   notify,
   refresh,
   state,
@@ -46,16 +51,18 @@ import Icon from '../components/Icon.vue'
 import MachineCard from '../components/MachineCard.vue'
 import Modal from '../components/Modal.vue'
 import NodeDetail from '../components/NodeDetail.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
 import { Plus, Settings2 } from '../icons'
 import { machineOrder } from '../machine-work'
+import { useBusyFocus, useSteadyFocus } from '../navigation-focus'
 import { shareSpaceRead } from '../space-status'
 
 const nodes = ref<ExecutionNode[]>([])
 const share = shareSpaceRead('nodes')
-const nativeCallers = ref<Array<{ id: string, email: string }>>([])
+const nativeCallers = ref<NativeCaller[]>([])
 const enrollmentBackend = ref<'firecracker' | 'native'>('firecracker')
 
 // Stops before deleting while a conversation disk is mounted and keeps the unit until the rest is gone, so it can be rerun.
@@ -141,6 +148,12 @@ const fleetLine = computed(() => {
   return parts.join(' · ')
 })
 let timer: ReturnType<typeof setInterval> | undefined
+let disposed = false
+
+useBusyFocus(() => busy.value)
+// A machine that changes place keeps the keyboard; one that leaves the list hands it to the list's title.
+const machineList = ref<HTMLElement>()
+useSteadyFocus(held => machineList.value?.contains(held) ? () => machinesHeading.value : undefined)
 
 // A machine that leaves the listing while its panel is open closes it; focus returns to the list.
 watch(opened, async (now, before) => {
@@ -171,8 +184,8 @@ let failed = 0
 async function load() {
   const request = ++started
   try {
-    const listed = await api<ExecutionNode[]>('/nodes')
-    if (request < applied)
+    const listed = await listNodes(api, {})
+    if (disposed || request < applied)
       return
     applied = request
     nodes.value = machineOrder(listed)
@@ -185,7 +198,7 @@ async function load() {
       refreshError.value = ''
   }
   catch (e) {
-    if (request > applied) {
+    if (!disposed && request > applied) {
       refreshError.value = (e as Error).message
       share(undefined)
       failed = request
@@ -196,10 +209,15 @@ async function load() {
 
   if (nodes.value.some(node => node.capabilities.backend === 'native')) {
     try {
-      nativeCallers.value = await api('/nodes/native-callers')
+      const callers = await listNativeCallers(api, {})
+      if (disposed || request < applied)
+        return
+      nativeCallers.value = callers
       callersError.value = ''
     }
     catch (e) {
+      if (disposed || request < applied)
+        return
       callersError.value = `Trusted people could not be loaded: ${(e as Error).message}`
     }
   }
@@ -237,7 +255,10 @@ onMounted(() => {
   void load()
   timer = setInterval(load, 10_000)
 })
-onBeforeUnmount(() => clearInterval(timer))
+onBeforeUnmount(() => {
+  disposed = true
+  clearInterval(timer)
+})
 
 // `nodeId` names the machine an action concerns, so its panel shows only its own errors.
 async function action(operation: () => Promise<void>, nodeId: string | null = null) {
@@ -357,7 +378,7 @@ function save() {
       browserGpuDisabled: node.capabilities.backend === 'native' ? node.browserGpuDisabled : null,
       confirmNativeAdministration: node.capabilities.backend === 'native' && node.nativeModeRequest?.mode === 'administrator',
     }
-    await api(`/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify(configuration) })
+    await updateNode(api, { nodeId: node.id, node: configuration })
     editing.value = null
     notify('Machine saved')
     if (grantAfterConfigure === node.id) {
@@ -566,7 +587,7 @@ function allowed(agentId: string) {
 }
 
 function agentNames(ids: string[]) {
-  return ids.map(id => state.agents.find(agent => agent.id === id)?.name ?? 'Removed agent').join(', ')
+  return ids.map(id => state.agents.find(agent => agent.id === id)?.name ?? (listKnown('agents') ? 'Removed agent' : 'an agent not known yet')).join(', ')
 }
 
 function configureRecovery() {
@@ -716,7 +737,12 @@ function revoke() {
       >
         Your machines
       </h2>
-      <ul v-if="visible.length" aria-label="Machines" class="grid grid-cols-1 gap-4">
+      <ul
+        v-if="visible.length"
+        ref="machineList"
+        aria-label="Machines"
+        class="grid grid-cols-1 gap-4"
+      >
         <li v-for="node in visible" :key="node.id" class="min-w-0">
           <MachineCard
             :node="node"
@@ -818,6 +844,7 @@ function revoke() {
         <p v-if="granting.nativeModeRequest?.mode === 'administrator'" class="text-power">
           Granting access here gives these agents unrestricted passwordless sudo on the real host. Every trusted person may direct them to administer this machine. Root can read local credentials and defeat cooperative limits. Saving confirms this access.
         </p>
+        <ResourceListStatus kind="agents" />
         <label v-for="agent in state.agents" :key="agent.id" class="access-row">
           <input
             v-if="mismatch(agent.id)"
@@ -996,7 +1023,7 @@ function revoke() {
             {{ editing.exclusiveAgents.length }} can reserve it exclusively: {{ agentNames(editing.exclusiveAgents) }}
           </p>
           <p class="text-xs">
-            Access is set on each agent’s page. <RouterLink to="/agents" class="text-accent hover:underline">
+            Access is set on each agent’s page. <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
               Manage access from the agents ›
             </RouterLink>
           </p>
@@ -1045,7 +1072,7 @@ function revoke() {
         <p>{{ retiring.next.name }} now runs with the {{ backendNames[nodeBackend(retiring.next)] }} runtime. Revoke {{ retiring.previous.name }}, its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.</p>
         <p v-if="retiring.previous.agents?.some(agent => !agent.allNodes)">
           Agents allowed on the previous runtime: {{ retiring.previous.agents.filter(agent => !agent.allNodes).map(agent => agent.name).join(', ') }}. To run them on the new one, set them to {{ backendNames[nodeBackend(retiring.next)] }} on their page and allow it.
-          <RouterLink to="/agents" class="text-accent hover:underline">
+          <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
             Open agents ›
           </RouterLink>
         </p>

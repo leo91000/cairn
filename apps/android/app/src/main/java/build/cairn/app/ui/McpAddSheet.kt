@@ -63,18 +63,18 @@ internal const val SLOW_PROBE_MS = 8_000L
 private const val EXAMPLE_URL = "https://mcp.linear.app/mcp"
 private const val EXAMPLE_COMMAND = "npx -y @playwright/mcp@latest"
 
-private fun resetPastedEnvironment(
+private fun resetEnvironment(
     rows: List<McpVariable>,
     sourceRows: List<McpVariable>,
     keep: McpVariable? = null,
 ): List<McpVariable> {
     val raw = sourceRows.associateBy { it.key }
     return rows.map { row ->
-        if (row === keep || !row.pasted) return@map row
-        val source = raw[row.key.trim()]
+        if (row === keep) return@map row
+        val value = raw[row.key.trim()]?.value?.takeIf { row.pasted }.orEmpty()
         row.copy(
-            value = source?.value.orEmpty(),
-            missing = source?.missing ?: (row.missing || row.value.isNotEmpty()),
+            value = value,
+            missing = row.missing || (value.isEmpty() && row.value.isNotEmpty()),
         )
     }
 }
@@ -533,7 +533,7 @@ internal fun McpAddSheet(
             // Same paste after rotation or process death: keep saved choices and in-memory edits,
             // only repopulating command variables if process death cleared memory.
             if (server.transport == "stdio" && !envInitialized) {
-                if (env.isEmpty()) env = mergeCommandVariables(emptyList(), server.env)
+                if (env.isEmpty()) env = replaceCommandVariables(emptyList(), server.env)
                 previousCommand = server
                 envInitialized = true
             }
@@ -544,25 +544,9 @@ internal fun McpAddSheet(
         appliedSingle = signature
         if (!nameEdited) name = limitMcpName(server.name)
         if (server.transport == "stdio") {
-            // Keep typed replacements for the same program and keep hand-added rows.
-            val lastValid = previousCommand
-            val sameProgram =
-                lastValid != null && commandProgram(lastValid) == commandProgram(server)
-            val previous =
-                if (sameProgram) {
-                    lastValid.env.filter { row ->
-                        lastValid.environmentPlaceholders[row.key] ==
-                            server.environmentPlaceholders[row.key]
-                    }
-                } else emptyList()
-            val merged = mergeCommandVariables(env, server.env, previous)
-            // A later paste can restore a removed lookup row and change which program will run.
-            env =
-                if (
-                    sameProgram && commandLookupEnvironment(env) != commandLookupEnvironment(merged)
-                )
-                    resetPastedEnvironment(merged, server.env)
-                else merged
+            // Typed values belong to the exact command and its pasted variables.
+            if (previousCommand != server)
+                env = replaceCommandVariables(env, server.env, previousCommand?.env.orEmpty())
             previousCommand = server
             envInitialized = true
         } else {
@@ -820,7 +804,7 @@ internal fun McpAddSheet(
             env = rows
             return
         }
-        env = resetPastedEnvironment(rows, single?.env.orEmpty(), replacement)
+        env = resetEnvironment(rows, single?.env.orEmpty(), replacement)
     }
     val lostCreationPayload =
         submission.inspectAfterRestore ||

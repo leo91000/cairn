@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import type { McpView } from '../../../../packages/contracts/mcp'
 import type { ConnectionHealth } from '../mcp-tools'
-import { computed, onMounted, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  ref,
+} from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   listKnown,
   listStatus,
   notify,
   refreshAgentList,
-  relative,
   state,
 } from '../api'
 import AgentAvatar from '../components/AgentAvatar.vue'
@@ -48,6 +52,8 @@ import {
   fixSection,
   needsAttention,
 } from '../mcp-tools'
+import { keepFocusOn, useSteadyFocus } from '../navigation-focus'
+import { relativeTime } from '../time'
 
 type Filter = 'all' | 'attention' | 'connected' | 'off'
 
@@ -58,7 +64,13 @@ const query = ref('')
 const filter = ref<Filter>('all')
 const error = ref('')
 const adding = ref(false)
+const heading = ref<HTMLElement>()
 const busy = ref<Record<string, 'test' | 'connect'>>({})
+// A server that is fixed, or breaks, gets a new row in another section.
+useSteadyFocus((held) => {
+  const server = held.closest<HTMLElement>('[data-mcp]')?.dataset.mcp
+  return server ? () => document.querySelector<HTMLElement>(`[data-mcp="${CSS.escape(server)}"] a`) ?? heading.value : undefined
+})
 
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
@@ -113,7 +125,20 @@ onMounted(() => {
     void router.replace({ query: {} })
 })
 
-async function run(item: McpView, kind: 'test' | 'connect') {
+// The first server replaces the invitation the dialog was opened from.
+let addOpener: HTMLElement | undefined
+
+function add(event: MouseEvent) {
+  addOpener = event.currentTarget as HTMLElement
+  adding.value = true
+}
+
+function focusAfterAdd() {
+  return addOpener?.isConnected ? undefined : heading.value
+}
+
+async function run(item: McpView, kind: 'test' | 'connect', event: MouseEvent) {
+  const button = event.currentTarget as HTMLElement
   busy.value[item.id] = kind
   error.value = ''
   try {
@@ -127,6 +152,10 @@ async function run(item: McpView, kind: 'test' | 'connect') {
   }
   finally {
     delete busy.value[item.id]
+    await nextTick()
+    // The button was disabled meanwhile, and a server that answers leaves this group with it.
+    const row = document.querySelector<HTMLElement>(`[data-mcp="${CSS.escape(item.id)}"] a`)
+    keepFocusOn(button, row ?? heading.value)
   }
 }
 
@@ -139,7 +168,7 @@ function reason(item: McpView) {
   if (health === 'credentials')
     return credentialsReason(item)
 
-  const when = item.checkedAt ? ` · ${relative(item.checkedAt)}` : ''
+  const when = item.checkedAt ? ` · ${relativeTime(item.checkedAt)}` : ''
   return `${item.error || 'The connection failed.'}${when}`
 }
 
@@ -155,12 +184,14 @@ function openFixSettings(item: McpView) {
 <template>
   <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
-      <h1>MCP servers</h1>
+      <h1 ref="heading" tabindex="-1" class="outline-none">
+        MCP servers
+      </h1>
       <p class="mt-2 text-sm! text-muted phone:hidden">
         Tools your agents can call. Each agent sees only the servers and tools you grant it.
       </p>
     </div>
-    <UiButton variant="primary" aria-label="Add MCP" @click="adding = true">
+    <UiButton variant="primary" aria-label="Add MCP" @click="add">
       <Icon :name="Plus" :size="16" /><span class="phone:hidden">Add MCP</span>
     </UiButton>
   </div>
@@ -172,7 +203,7 @@ function openFixSettings(item: McpView) {
   <ResourceListStatus v-if="listStatus.mcps.phase !== 'error'" kind="agents" errors-only />
   <template v-if="state.mcps.length">
     <div class="mb-4 flex flex-wrap items-center gap-2.5">
-      <label class="search-field flex h-9 w-75 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
+      <label class="search-field flex h-9 w-75 phone:h-11 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
         <Icon :name="Search" :size="15" /><input
           v-model="query"
           class="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none"
@@ -185,6 +216,7 @@ function openFixSettings(item: McpView) {
         label="Show"
         :options="filters"
         compact
+        class="phone:[&>button]:min-h-11"
       />
     </div>
 
@@ -208,6 +240,7 @@ function openFixSettings(item: McpView) {
               connectionHealth(item) === 'error' ? 'bg-[linear-gradient(90deg,color-mix(in_srgb,var(--color-coral)_7%,transparent),transparent_60%)]' : '',
             ]"
             :data-health="connectionHealth(item)"
+            :data-mcp="item.id"
           >
             <div class="flex min-w-0 items-center gap-3.5 @max-[820px]:items-start">
               <McpMark
@@ -235,7 +268,7 @@ function openFixSettings(item: McpView) {
                   </p>
                   <p v-if="connectionFix(item) !== 'oauth-settings' && item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
                     If the provider stops sign-in, return here and enter its registered client ID in
-                    <button type="button" class="font-semibold text-accent hover:underline" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
+                    <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
                       OAuth settings
                     </button>.
                   </p>
@@ -252,7 +285,7 @@ function openFixSettings(item: McpView) {
                     size="small"
                     variant="primary"
                     :disabled="!!busy[item.id]"
-                    @click="run(item, 'connect')"
+                    @click="run(item, 'connect', $event)"
                   >
                     <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in
                   </UiButton>
@@ -264,7 +297,7 @@ function openFixSettings(item: McpView) {
                   >
                     <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
                   </UiButton>
-                  <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+                  <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test', $event)">
                     <Icon
                       v-if="busy[item.id] === 'test'"
                       :name="LoaderCircle"
@@ -277,7 +310,7 @@ function openFixSettings(item: McpView) {
             </div>
 
             <div v-if="section.key === 'attention'" class="relative z-1 flex gap-2 @max-[820px]:hidden">
-              <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+              <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test', $event)">
                 <Icon
                   v-if="busy[item.id] === 'test'"
                   :name="LoaderCircle"
@@ -290,7 +323,7 @@ function openFixSettings(item: McpView) {
                 size="small"
                 variant="primary"
                 :disabled="!!busy[item.id]"
-                @click="run(item, 'connect')"
+                @click="run(item, 'connect', $event)"
               >
                 <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in to {{ item.name }}
               </UiButton>
@@ -346,10 +379,10 @@ function openFixSettings(item: McpView) {
     <p>
       Paste a server URL, a command or an mcpServers configuration. Then choose which agents can use it.
     </p>
-    <UiButton variant="primary" @click="adding = true">
+    <UiButton variant="primary" @click="add">
       <Icon :name="Plus" :size="16" />Add your first MCP
     </UiButton>
   </Empty>
 
-  <McpAddDialog v-if="adding" @close="adding = false" />
+  <McpAddDialog v-if="adding" :return-focus="focusAfterAdd" @close="adding = false" />
 </template>

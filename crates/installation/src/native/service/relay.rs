@@ -15,19 +15,6 @@ pub(super) const MCP_FIELDS: [&str; 5] = [
     "args",
 ];
 
-pub(super) fn replace_origin(value: &mut Value, origin: &str) {
-    match value {
-        Value::String(text) => *text = text.replace(crate::microvm::mcp::ORIGIN, origin),
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| replace_origin(value, origin)),
-        Value::Object(values) => values
-            .values_mut()
-            .for_each(|value| replace_origin(value, origin)),
-        _ => {}
-    }
-}
-
 /// A stable, controller-owned socket reconnects each request to the current
 /// turn's broker. The destination can be rebound without a stale bind inode.
 pub(super) async fn relay_unix(

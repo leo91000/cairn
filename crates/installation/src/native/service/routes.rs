@@ -97,13 +97,14 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 .await?;
             json!({ "queued": true })
         }
-        ("POST", ["native-mode"]) => controller.change_mode(input(request, 16384).await?).await?,
+        ("POST", ["native-mode"]) => {
+            json!(controller.change_mode(input(request, 16384).await?).await?)
+        }
         ("POST", ["node-budget"]) => {
-            let value = input(request, 16384).await?;
-            let budget = budget_request(&value)?;
+            let budget = budget_request(&input(request, 16384).await?)?;
             let _admission = controller.admission.lock().await;
             let previous = controller.budget.lock().await.clone();
-            if value != previous {
+            if budget != previous {
                 // Do not hold the budget mutex while waiting for storage:
                 // foreground transfers query health with their disk lease held.
                 let _disk =
@@ -127,15 +128,15 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         "Native cache reclamation deferred during budget update"
                     );
                 }
-                if value["limits"] != previous["limits"] {
+                if budget.limits != previous.limits {
                     systemd::apply_budget(&budget).await?;
                 }
                 atomic_write(
                     &controller.state.join(crate::microvm::budget::FILE),
-                    &serde_json::to_vec(&budget_record(&value))?,
+                    &serde_json::to_vec(&budget_record(&budget))?,
                 )
                 .await?;
-                *controller.budget.lock().await = value;
+                *controller.budget.lock().await = budget;
             }
             json!({ "ready": true })
         }

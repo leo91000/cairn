@@ -8,10 +8,9 @@ The server/container workflow continues to use the same tags.
 
 ## Fast tag publication
 
-For new commits the tag starts the full Android pipeline using the tag version.
-The resolver can still reuse a compatible historical main build at the exact
-tagged commit. It verifies the source run, commit, version and APK SHA-256.
-PRs and manual runs cannot supply reusable evidence.
+The tag starts the full Android pipeline using the tag version. Before signing,
+publication verifies the run, commit, version and SHA-256 of the APK that this
+run built and tested.
 
 Publication checks ZIP alignment, signs with the persistent key using
 `apksigner`, verifies the signature and publishes the APK and update manifest.

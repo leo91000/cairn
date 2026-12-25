@@ -11,7 +11,7 @@ so the same theme, utilities, and icons compile locally and in the release image
   arbitrary values for genuinely specific geometry, such as safe-area insets
   and virtualized rows, rather than adding one-off theme tokens.
 - Reuse behavior and visual states through `UiButton`, `UiSegments`, `UiAlert`,
-  `Status`, `Modal`, and `VirtualSelect`. Do not make a wrapper for every repeated
+  `Modal`, and `VirtualSelect`. Do not make a wrapper for every repeated
   flex row. Native fields share baseline typography and focus styles.
 - `apps/web/src/ui.ts` owns button variants and icon-button styles. `UiButton` and native
   icon buttons merge caller utilities with `tailwind-merge`, so local sizing or

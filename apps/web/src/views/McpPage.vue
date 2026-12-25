@@ -5,7 +5,7 @@ import type { AgentAccess, ConnectionHealth, ToolEffect } from '../mcp-tools'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
-  onBeforeUnmount,
+  nextTick,
   onMounted,
   ref,
   watch,
@@ -90,7 +90,13 @@ import {
   toolEffect,
   toolEnabled,
 } from '../mcp-tools'
-import { useEditorSectionReturn } from '../navigation-focus'
+import {
+  focusIsUnclaimed,
+  focusPageHeading,
+  keepFocusOn,
+  useEditorSectionReturn,
+  useSteadyFocus,
+} from '../navigation-focus'
 import { useStickySaveBar } from '../sticky-save-bar'
 import { iconButton } from '../ui'
 
@@ -138,6 +144,7 @@ function rememberMutation(item: McpView) {
 watch(() => state.mcps.find(item => item.id === id.value), observeConnection, { immediate: true, flush: 'sync' })
 const loaded = ref(false)
 const loadError = ref('')
+const agentsError = ref('')
 const error = ref('')
 const busy = ref('')
 const draft = ref<Draft>(blank())
@@ -176,6 +183,7 @@ const {
   sectionPanel,
   compactReturn,
 } = useEditorSectionReturn(section)
+const overview = ref<HTMLElement>()
 const saveBar = useStickySaveBar()
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
   { group: 'Connection', items: draft.value.transport === 'http' ? ['server', 'sign-in'] : ['server'] },
@@ -359,11 +367,12 @@ const enabledCount = computed(() => connection.value ? enabledToolCount({ enable
 const access = computed(() => connection.value
   ? agentsWithAccess(state.agents, { ...connection.value, enabled: draft.value.enabled, enabledTools: draft.value.enabledTools })
   : [])
+const accessKnown = computed(() => access.value.length > 0 || listKnown('agents'))
 const summaries = computed<Record<Section, string>>(() => ({
   'server': draft.value.transport === 'http' ? 'Remote' : 'Agent VM',
   'sign-in': authLabels[draft.value.auth],
   'tools': connection.value ? `${enabledCount.value} / ${connection.value.tools.length}` : '',
-  'agents': String(access.value.length),
+  'agents': accessKnown.value ? String(access.value.length) : '',
   'network': draft.value.allowPrivateNetwork ? 'Private allowed' : 'Public',
 }))
 
@@ -483,10 +492,40 @@ function payload(): McpReplacementInput {
   }
 }
 
+// What is wrong leaves the page once the server works again.
+useSteadyFocus(held => held.closest('[data-health-panel]')
+  ? () => health.value === 'connected' ? editorHeading.value : undefined
+  : undefined)
+
+/** An action disables its control, or takes it away: the keyboard stays there, then goes to the title. */
+async function release(held: Element | null) {
+  busy.value = ''
+  await nextTick()
+  if (held !== document.body)
+    keepFocusOn(held, editorHeading.value)
+}
+
+/**
+ * The bar leaves once nothing waits to be saved, and the page stays where it is: the keyboard goes to the
+ * open section as a whole, since its heading would be brought back into view when the content changes size.
+ */
+async function leaveSaveBar(held: Element | null) {
+  await nextTick()
+  if (held !== document.body && !held?.isConnected && focusIsUnclaimed(document))
+    (sectionPanel.value ?? overview.value)?.focus({ preventScroll: true })
+}
+
+function discard() {
+  const held = document.activeElement
+  reset()
+  void leaveSaveBar(held)
+}
+
 async function save() {
   const saved = base.value
   if (!saved || !dirty.value)
     return
+  const held = document.activeElement
   busy.value = 'save'
   error.value = ''
   // Saving resets the state to « not tested »: check again a remote connection that worked.
@@ -501,6 +540,7 @@ async function save() {
     if (!latest)
       return
     reset(latest)
+    await leaveSaveBar(held)
     analytics.track('mcp_server_updated')
     notify('MCP saved')
     await refreshMcps().catch(() => {})
@@ -515,7 +555,7 @@ async function save() {
     }
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -523,6 +563,7 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
   const saved = connection.value
   if (!saved || ((kind === 'test' || kind === 'connect') && dirty.value))
     return
+  const held = document.activeElement
   busy.value = kind
   error.value = ''
   try {
@@ -543,7 +584,7 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
     error.value = (e as Error).message
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -556,6 +597,7 @@ async function confirmRemoval() {
   const saved = connection.value
   if (!saved || !removing.value)
     return
+  const held = document.activeElement
   busy.value = 'remove'
   removalError.value = ''
   const sameScope = captureMcpScope()
@@ -571,6 +613,9 @@ async function confirmRemoval() {
       if (stillOnPage()) {
         leaving.value = true
         await router.replace('/mcps')
+        await nextTick()
+        if (focusIsUnclaimed(document))
+          focusPageHeading(document.querySelector('main') ?? undefined)
       }
 
       await refresh().catch(() => {})
@@ -608,7 +653,7 @@ async function confirmRemoval() {
     removalError.value = (e as Error).message
   }
   finally {
-    busy.value = ''
+    await release(held)
   }
 }
 
@@ -633,12 +678,8 @@ function open(target?: Section, showOAuthSettings = false) {
   void router.push({ query })
 }
 
-function confirmNavigation() {
-  // Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
-  return leaving.value || !dirty.value ? true : confirmLeave()
-}
-
-guardEditorNavigation(confirmNavigation, 'id')
+// Deleting sets `leaving`; any other navigation with unsaved edits asks, even during an action.
+guardEditorNavigation(() => dirty.value && !leaving.value, confirmLeave, 'id')
 
 function answerLeave(discard: boolean) {
   if (discard)
@@ -646,13 +687,12 @@ function answerLeave(discard: boolean) {
   resolveLeave(discard)
 }
 
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value && !leaving.value)
-    event.preventDefault()
-}
-
 watch([id, () => section.value === 'agents'], () => {
-  void refreshAgentList().catch(e => error.value = (e as Error).message)
+  void refreshAgentList().then(() => {
+    agentsError.value = ''
+  }, (e) => {
+    agentsError.value = (e as Error).message
+  })
 }, { immediate: true })
 
 async function loadConnection() {
@@ -668,7 +708,6 @@ async function loadConnection() {
 }
 
 onMounted(() => {
-  window.addEventListener('beforeunload', beforeUnload)
   const message = oauthMessages[String(route.query.oauth ?? '')]
   if (message) {
     notify(message)
@@ -676,10 +715,6 @@ onMounted(() => {
   }
 
   void loadConnection()
-})
-onBeforeUnmount(() => {
-  window.removeEventListener('beforeunload', beforeUnload)
-  resolveLeave(false)
 })
 
 const signInChoices = computed(() => [
@@ -786,8 +821,8 @@ const accountState = computed(() => {
       </div>
     </header>
 
-    <UiAlert v-if="error" class="mb-4">
-      {{ error }}
+    <UiAlert v-if="error || agentsError" class="mb-4">
+      {{ error || `The agents could not be read. ${agentsError}` }}
     </UiAlert>
 
     <UiAlert v-if="loadError && !connection" class="mb-4">
@@ -797,7 +832,7 @@ const accountState = computed(() => {
       </UiButton>
     </UiAlert>
     <div v-else-if="loaded && !connection" class="rounded-xl border border-dashed border-line p-6 text-sm text-muted">
-      This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline">
+      This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
         Back to MCP servers
       </RouterLink>
     </div>
@@ -808,9 +843,16 @@ const accountState = computed(() => {
         :disabled="!!busy"
         class="m-0 grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 border-0 p-0 @max-[660px]:grid-cols-1 @max-[660px]:gap-0"
       >
-        <section v-if="!section" class="grid min-w-0 gap-4 pb-6 @min-[660px]:col-start-2 @min-[660px]:row-start-1" aria-label="Overview">
+        <section
+          v-if="!section"
+          ref="overview"
+          tabindex="-1"
+          class="grid min-w-0 gap-4 pb-6 outline-none @min-[660px]:col-start-2 @min-[660px]:row-start-1"
+          aria-label="Overview"
+        >
           <div
             v-if="health !== 'connected'"
+            data-health-panel
             class="flex flex-wrap items-start gap-3 rounded-xl px-5 py-4 text-sm"
             :class="health === 'error' ? 'bg-coral-soft text-[light-dark(#8a3520,#ffb4a2)]' : health === 'off' ? 'bg-hover text-muted' : 'bg-warning-surface text-warning'"
             role="status"
@@ -834,7 +876,7 @@ const accountState = computed(() => {
               </template>
               <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
                 If the provider stops sign-in, return here and enter its registered client ID in
-                <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
+                <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="open('sign-in', true)">
                   OAuth settings
                 </button>.
               </span>
@@ -872,8 +914,8 @@ const accountState = computed(() => {
               <span class="text-xs text-muted">tools enabled</span>
             </button>
             <button type="button" class="grid gap-0.5 px-5 py-4 text-left hover:bg-hover" @click="open('agents')">
-              <span class="font-heading text-xl font-extrabold">{{ access.length }}</span>
-              <span class="text-xs text-muted">{{ access.length === 1 ? 'agent' : 'agents' }} with access</span>
+              <span class="font-heading text-xl font-extrabold">{{ accessKnown ? access.length : '—' }}</span>
+              <span class="text-xs text-muted">{{ !accessKnown ? 'agents not known yet' : access.length === 1 ? 'agent with access' : 'agents with access' }}</span>
             </button>
           </div>
 
@@ -924,7 +966,7 @@ const accountState = computed(() => {
                     /></span>
                     <span class="truncate">{{ access.map(entry => entry.agent.name).join(', ') }}</span>
                   </template>
-                  <span v-else class="text-muted">{{ listKnown('agents') ? 'No agent yet' : 'Not known yet' }}</span>
+                  <span v-else class="text-muted">{{ accessKnown ? 'No agent yet' : 'Not known yet' }}</span>
                 </span>
               </span>
               <Icon :name="ChevronRight" :size="16" class="text-subtle" />
@@ -986,7 +1028,12 @@ const accountState = computed(() => {
             </a>
           </RouterLink>
 
-          <section ref="sectionPanel" :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
+          <section
+            ref="sectionPanel"
+            tabindex="-1"
+            :aria-labelledby="`mcp-section-${section}`"
+            class="grid min-w-0 gap-5 outline-none"
+          >
             <h2
               :id="`mcp-section-${section}`"
               ref="heading"
@@ -1147,7 +1194,7 @@ const accountState = computed(() => {
                   </p>
                   <p v-else-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
                     If the provider stops sign-in, enter its registered client ID in
-                    <button type="button" class="font-semibold text-accent hover:underline" @click="oauthSettingsOpen = true">
+                    <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="oauthSettingsOpen = true">
                       OAuth settings
                     </button>.
                   </p>
@@ -1338,18 +1385,18 @@ const accountState = computed(() => {
                     v-else
                     :to="{ path: `/agents/${entry.agent.id}`, query: { section: 'mcps' } }"
                     :aria-label="`Edit access for ${entry.agent.name}`"
-                    class="inline-flex min-h-9 shrink-0 items-center gap-1 text-xs font-semibold text-accent hover:underline"
+                    class="inline-flex min-h-9 shrink-0 items-center gap-1 text-xs font-semibold text-accent hover:underline phone:min-h-11"
                   >
                     Edit access<Icon :name="ChevronRight" :size="14" />
                   </RouterLink>
                 </div>
                 <p v-if="!access.length" class="px-5 py-4 text-sm text-muted">
-                  {{ listKnown('agents') ? 'No agent can use this MCP yet.' : 'The agents are not known yet.' }}
+                  {{ accessKnown ? 'No agent can use this MCP yet.' : 'The agents are not known yet.' }}
                 </p>
               </div>
               <p class="flex items-start gap-2 text-xs leading-relaxed text-muted">
                 <Icon :name="Info" :size="15" class="mt-px shrink-0" />Give another agent access from its page, under MCP &amp; tools.
-                <RouterLink to="/agents" class="shrink-0 font-semibold text-accent hover:underline">
+                <RouterLink to="/agents" class="shrink-0 font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                   Agents
                 </RouterLink>
               </p>
@@ -1381,7 +1428,7 @@ const accountState = computed(() => {
         <span class="size-2 rounded-full bg-warning" />{{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }}
       </p>
       <div class="flex shrink-0 gap-2 phone:w-full phone:justify-end">
-        <UiButton :disabled="!!busy" @click="reset()">
+        <UiButton :disabled="!!busy" @click="discard">
           Discard
         </UiButton>
         <UiButton variant="primary" :disabled="!!busy || !draft.name.trim()" @click="save">

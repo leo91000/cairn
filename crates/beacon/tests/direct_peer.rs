@@ -919,13 +919,14 @@ async fn a_new_beacon_key_closes_real_peers_and_a_fresh_peer_still_works() {
         .await
         .unwrap();
     relay.app.relay = cairn_beacon::Relay::default();
-    let router = cairn_beacon::router_with_relay(
-        relay.app.pool.clone(),
-        relay.app.mail.clone(),
-        relay.app.url.clone(),
-        cairn_beacon::OAuthProviders::default(),
-        relay.app.relay.clone(),
-    )
+    let (router, _) = cairn_beacon::router(cairn_beacon::BeaconConfig {
+        relay: relay.app.relay.clone(),
+        ..cairn_beacon::BeaconConfig::new(
+            relay.app.pool.clone(),
+            relay.app.mail.clone(),
+            cairn_beacon::InstallationHosts::new(&relay.app.url, false).unwrap(),
+        )
+    })
     .await
     .unwrap();
     relay.app.server = tokio::spawn(async move {

@@ -9,8 +9,9 @@ import {
 import { getHookRuleTriggering } from '../../../../packages/contracts/generated/getHookRuleTriggering'
 import { listHookRuleTriggerings } from '../../../../packages/contracts/generated/listHookRuleTriggerings'
 import { api } from '../api'
-import { relativeTime, statusTitles, statusTone } from '../hook-rules'
+import { statusTitles, statusTone } from '../hook-rules'
 import { ChevronDown, ChevronRight, Lock } from '../icons'
+import { relativeTime } from '../time'
 import Icon from './Icon.vue'
 import RuleOverlapNotice from './RuleOverlapNotice.vue'
 

@@ -1,12 +1,7 @@
 <script setup lang="ts">
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
-import {
-  computed,
-  onBeforeUnmount,
-  onMounted,
-  ref,
-} from 'vue'
+import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { state } from '../api'
 import { blockTitles, describeTrigger } from '../hook-rules'
@@ -16,9 +11,9 @@ import {
   Search,
   TriangleAlert,
 } from '../icons'
-import { focusAndReveal, plainLinkActivation } from '../navigation-focus'
+import { useListSearch } from '../list-search'
+import { plainLinkActivation } from '../navigation-focus'
 import { scheduleSentence } from '../rule-agenda'
-import { typingTarget } from '../shortcuts'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
@@ -42,8 +37,12 @@ const emit = defineEmits<{ week: [] }>()
 const query = defineModel<string>('query', { required: true })
 const mine = defineModel<boolean>('mine', { required: true })
 const route = useRoute()
-const search = ref<HTMLInputElement>()
-const list = ref<HTMLElement>()
+const {
+  search,
+  list,
+  move,
+  clear,
+} = useListSearch(query)
 
 const own = computed(() => props.rules.filter(rule => rule.creatorAccountId === state.accountId))
 // The choice only means something when someone else also has rules here.
@@ -71,38 +70,6 @@ function when(rule: HookRuleSummary) {
   return `${source} · ${title}`
 }
 
-function searchKey(event: KeyboardEvent) {
-  if (event.key !== '/' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey
-    || typingTarget(event.target) || document.querySelector('dialog:modal, [popover]:popover-open')) {
-    return
-  }
-
-  if (focusAndReveal(search.value))
-    event.preventDefault()
-}
-
-function move(event: KeyboardEvent, step: number) {
-  // The same keys choose a word being composed.
-  if (event.isComposing)
-    return
-
-  const links = [...list.value?.querySelectorAll<HTMLElement>('a') ?? []]
-  const at = links.indexOf(document.activeElement as HTMLElement)
-  if (at < 0 && (step < 0 || document.activeElement !== search.value))
-    return
-  event.preventDefault()
-  focusAndReveal(at + step < 0 ? search.value : links[Math.min(at + step, links.length - 1)])
-}
-
-function clear(event: KeyboardEvent) {
-  if (!query.value || event.isComposing)
-    return
-  event.stopPropagation()
-  query.value = ''
-}
-
-onMounted(() => document.addEventListener('keydown', searchKey))
-onBeforeUnmount(() => document.removeEventListener('keydown', searchKey))
 const row = 'flex scroll-mt-13 items-center gap-3 rounded-[14px] px-2.5 transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent'
 </script>
 

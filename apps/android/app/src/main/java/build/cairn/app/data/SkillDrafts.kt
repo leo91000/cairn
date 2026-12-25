@@ -220,12 +220,6 @@ data class SkillDraft(
     private fun replace(path: String, file: DraftFile) =
         copy(files = files.map { if (it.path == path) file else it })
 
-    /** Folders shown in the tree: explicit ones and the parents of every file. */
-    fun folderPaths(): Set<String> =
-        (folders + files.flatMap { parents(it.path) } + deleted.flatMap { parents(it.path) })
-            .flatMap { listOf(it) + parents(it) }
-            .toSet()
-
     /**
      * The ordered batch: deletions free paths, then moves (cycles go through a temporary path),
      * then content writes on the final paths, then mode changes of untouched files.

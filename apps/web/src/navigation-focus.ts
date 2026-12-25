@@ -2,6 +2,8 @@ import type { Ref } from 'vue'
 import type { FilSection } from './signal'
 import {
   nextTick,
+  onBeforeUpdate,
+  onUpdated,
   ref,
   watch,
   watchPostEffect,
@@ -115,6 +117,42 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
 
   if (focusIsUnclaimed(held.ownerDocument))
     focusAndReveal(fallback)
+}
+
+/**
+ * Controls disabled while a dialog acts lose the keyboard: the one just used gets it back,
+ * or `fallback` when it stays disabled or left.
+ */
+export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined) {
+  let held: Element | null = null
+  // Read before the page updates and drops the focus.
+  watch(busy, (acting) => {
+    if (acting)
+      held = document.activeElement
+  })
+  watch(busy, (acting) => {
+    if (!acting && held !== document.body)
+      keepFocusOn(held, fallback())
+  }, { flush: 'post' })
+}
+
+/**
+ * What changes elsewhere moves, replaces or removes parts of the page, and the browser drops the focus they held.
+ * A part that only moved keeps it. For one that left, `place` tells before the update where the keyboard goes after it,
+ * or nothing when it does not know the part. Dialogs look after their own focus.
+ */
+export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement | null | undefined) | undefined) {
+  let held: HTMLElement | undefined
+  let next: (() => HTMLElement | null | undefined) | undefined
+  onBeforeUpdate(() => {
+    const active = document.activeElement
+    held = active instanceof HTMLElement && !active.closest('dialog') ? active : undefined
+    next = held && place(held)
+  })
+  onUpdated(() => {
+    if (held && next)
+      keepFocusOn(held, held.isConnected ? null : next())
+  })
 }
 
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {

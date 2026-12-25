@@ -121,25 +121,6 @@ internal suspend fun CairnApi.startDiskCleanup(
     return decodeDiskCleanup(response, onLegacy)
 }
 
-@Serializable
-data class NodeAlert(
-    val id: String,
-    val chatId: String = "",
-    val kind: String = "",
-    val title: String = "",
-    val body: String = "",
-    val createdAt: Long = 0,
-)
-
-/** The app speaks French; the master's English text remains the fallback for unknown kinds. */
-fun NodeAlert.localized(): Pair<String, String> =
-    when (kind) {
-        "waiting" ->
-            "Conversation en attente de sa node" to
-                "Sa machine est indisponible et aucune autre ne peut la reprendre pour l’instant. Elle repartira dès que possible."
-        else -> title to body
-    }
-
 /** Reply to a revocation. */
 typealias NodeRuntimeSettings = build.cairn.contracts.NodeRuntimeSettings
 

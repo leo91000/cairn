@@ -2,7 +2,13 @@
 import type { Account } from '../../../../packages/contracts/accounts'
 import type { Chat } from '../../../../packages/contracts/chats'
 import type { AccountsState } from '../accounts'
-import { computed, ref, watch } from 'vue'
+import type { DialogReturnFocus } from '../navigation-focus'
+import {
+  computed,
+  nextTick,
+  ref,
+  watch,
+} from 'vue'
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
 import { reconnectLabel, resetLabel } from '../accounts'
 import { api } from '../api'
@@ -13,6 +19,7 @@ import {
   RotateCcw,
   Trash2,
 } from '../icons'
+import { focusAfterAsyncAction } from '../navigation-focus'
 import AccountBadge from './AccountBadge.vue'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -20,11 +27,12 @@ import Modal from './Modal.vue'
 import ProviderMark from './ProviderMark.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiSwitch from './UiSwitch.vue'
 import UsageBar from './UsageBar.vue'
 import UsageRing from './UsageRing.vue'
 
 // Everything about one account: its usage windows, what runs on it and its settings.
-const props = defineProps<{ account: Account, accounts: AccountsState }>()
+const props = defineProps<{ account: Account, accounts: AccountsState, returnFocus?: DialogReturnFocus }>()
 const emit = defineEmits<{ close: [], reconnect: [] }>()
 const name = ref(props.account.name)
 const removing = ref(false)
@@ -64,7 +72,37 @@ watch(() => running.value.join(), async () => {
   activeChats.value = chats.filter(chat => running.value.includes(chat.id))
 }, { immediate: true })
 
+async function changeRuns(offset: number, event: MouseEvent) {
+  const button = event.currentTarget as HTMLButtonElement
+  await props.accounts.update(props.account.id, { maxConcurrentRuns: props.account.maxConcurrentRuns + offset })
+  await nextTick()
+  // At one run the button just used stays disabled: the other one goes on.
+  if (button.disabled)
+    focusAfterAsyncAction(document, button, button.parentElement?.querySelector<HTMLElement>('button:enabled') ?? undefined)
+}
+
+function renameWithEnter(event: KeyboardEvent) {
+  // This Enter confirms the word being composed.
+  if (event.isComposing)
+    return
+  event.preventDefault()
+  void rename()
+}
+
+function askRemoval() {
+  props.accounts.clearError()
+  removing.value = true
+}
+
+function cancelRemoval() {
+  props.accounts.clearError()
+  removing.value = false
+}
+
 async function rename() {
+  // Saving disables the field, whose change was already sent with Enter.
+  if (busy.value)
+    return
   if (name.value.trim() && name.value.trim() !== props.account.name)
     await props.accounts.update(props.account.id, { name: name.value.trim() })
 }
@@ -93,7 +131,12 @@ const note = computed(() => {
 </script>
 
 <template>
-  <Modal :title="account.name" drawer @close="emit('close')">
+  <Modal
+    :title="account.name"
+    drawer
+    :return-focus="returnFocus"
+    @close="emit('close')"
+  >
     <template #heading>
       <span class="flex min-w-0 items-center gap-3.5">
         <AgentAvatar
@@ -113,8 +156,8 @@ const note = computed(() => {
       </span>
     </template>
     <div class="flex flex-1 flex-col">
-      <div v-if="account.state === 'error' || accounts.error.value" class="px-6.5 pt-3 phone:px-5">
-        <UiAlert>{{ accounts.error.value || account.error || 'Reconnect this account to keep using it.' }}</UiAlert>
+      <div v-if="account.state === 'error' || (accounts.error.value && !removing)" class="px-6.5 pt-3 phone:px-5">
+        <UiAlert>{{ (!removing && accounts.error.value) || account.error || 'Reconnect this account to keep using it.' }}</UiAlert>
       </div>
 
       <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="account-usage">
@@ -211,44 +254,42 @@ const note = computed(() => {
             autocomplete="off"
             :disabled="busy"
             @change="rename"
-            @keydown.enter.prevent="rename"
+            @keydown.enter="renameWithEnter"
           >
         </label>
         <div class="flex items-center justify-between gap-4 text-sm">
           <span>Parallel runs<small class="block text-2xs text-muted">Lowering it lets current runs finish</small></span>
-          <span class="inline-flex h-9 items-center rounded-full border border-line">
+          <span class="inline-flex h-9 items-center rounded-full border border-line phone:h-11.5">
             <button
               type="button"
-              class="grid size-9 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
+              class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="Fewer parallel runs"
               :disabled="busy || account.maxConcurrentRuns <= 1"
-              @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns - 1 })"
+              @click="changeRuns(-1, $event)"
             >
               <Icon :name="Minus" :size="14" />
             </button>
             <b class="min-w-7 text-center font-heading tabular-nums" aria-live="polite">{{ account.maxConcurrentRuns }}</b>
             <button
               type="button"
-              class="grid size-9 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
+              class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="More parallel runs"
               :disabled="busy"
-              @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns + 1 })"
+              @click="changeRuns(1, $event)"
             >
               <Icon :name="Plus" :size="14" />
             </button>
           </span>
         </div>
-        <label class="flex-row items-center justify-between gap-4 text-sm text-ink">
+        <div class="flex items-center justify-between gap-4 text-sm">
           <span>Use for new runs<small class="block text-2xs text-muted">Turn off to pause this account</small></span>
-          <input
-            type="checkbox"
-            role="switch"
-            class="account-switch"
-            :checked="account.enabled"
+          <UiSwitch
+            :model-value="account.enabled"
+            label="Use for new runs"
             :disabled="busy || account.state === 'pending'"
-            @change="accounts.update(account.id, { enabled: !account.enabled })"
-          >
-        </label>
+            @update:model-value="accounts.update(account.id, { enabled: $event })"
+          />
+        </div>
       </section>
 
       <footer class="mt-auto flex flex-wrap items-center gap-2 border-t border-line px-6.5 py-4 phone:px-5">
@@ -259,14 +300,19 @@ const note = computed(() => {
           size="small"
           class="ml-auto border-transparent text-danger"
           :disabled="busy || running.length > 0"
-          @click="removing = true"
+          @click="askRemoval"
         >
           <Icon :name="Trash2" :size="14" />Remove
         </UiButton>
       </footer>
     </div>
   </Modal>
-  <Modal v-if="removing" :title="`Remove ${account.name}?`" @close="removing = false">
+  <Modal
+    v-if="removing"
+    :title="`Remove ${account.name}?`"
+    :return-focus="returnFocus"
+    @close="cancelRemoval"
+  >
     <div class="grid gap-4 p-6">
       <p>Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.</p>
       <UiAlert v-if="accounts.error.value">
@@ -274,7 +320,7 @@ const note = computed(() => {
       </UiAlert>
     </div>
     <footer class="flex justify-end gap-3 border-t border-line p-4">
-      <UiButton @click="removing = false">
+      <UiButton @click="cancelRemoval">
         Cancel
       </UiButton>
       <UiButton variant="danger" :disabled="busy" @click="remove">
@@ -283,36 +329,3 @@ const note = computed(() => {
     </footer>
   </Modal>
 </template>
-
-<style scoped>
-.account-switch {
-  appearance: none;
-  position: relative;
-  width: 38px;
-  height: 22px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background: var(--color-control);
-  transition: background-color 0.18s;
-  cursor: pointer;
-}
-.account-switch::after {
-  content: '';
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px #0003;
-  transition: transform 0.2s var(--ease-signal);
-}
-.account-switch:checked { background: var(--color-accent); }
-.account-switch:checked::after { transform: translateX(16px); }
-.account-switch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
-.account-switch:disabled { opacity: 0.5; cursor: not-allowed; }
-@media (prefers-reduced-motion: reduce) {
-  .account-switch, .account-switch::after { transition: none; }
-}
-</style>

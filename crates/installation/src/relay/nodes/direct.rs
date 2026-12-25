@@ -8,37 +8,24 @@ use crate::{
     error::{Error, Result},
 };
 use axum::Router;
+use cairn_node_transport::{GATHERING, SEND_BUFFER};
 use cairn_protocol::nodes::{CONTROL_CHANNEL, DATA_CHANNEL, MAX_PEERS, MAX_SDP};
-use rtc::{
-    ice::mdns::MulticastDnsMode,
-    peer_connection::configuration::setting_engine::{SctpMaxMessageSize, SettingEngineBuilder},
-};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Notify, Semaphore, mpsc},
-};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use webrtc::{
-    data_channel::{DataChannel, DataChannelEvent},
+    data_channel::DataChannel,
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
         RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription,
     },
 };
 
-// WebRTC delivers binary messages of at most this size.
-const MESSAGE: usize = 16_384;
 const BUFFER: usize = 256 * 1024;
-// A disk transfer needs a wide window: 4 MiB covers 80 MB/s at 50 ms.
-const RECEIVE_WINDOW: u32 = 4 << 20;
-const SEND_BUFFER: usize = 1 << 20;
-const GATHERING: Duration = Duration::from_secs(5);
 const CHANNELS_PER_PEER: usize = cairn_protocol::MAX_NODE_CHANNELS;
 
 #[derive(Clone)]
@@ -102,14 +89,8 @@ impl NodePeers {
 
     async fn negotiate(&self, offer: String) -> Result<(String, Arc<dyn PeerConnection>, Events)> {
         let certificate = NodeCertificate::load(&self.directory).await?.webrtc()?;
-        let interfaces = rtc::shared::ifaces::ifaces().map_err(Error::internal)?;
-        let (udp_addrs, network_types): (Vec<_>, Vec<_>) = crate::direct::peer::udp_bindings(
-            interfaces
-                .into_iter()
-                .filter_map(|interface| interface.addr.map(|address| address.ip())),
-        )
-        .into_iter()
-        .unzip();
+        let (udp_addrs, network_types) =
+            cairn_node_transport::udp_bindings().map_err(Error::internal)?;
         if udp_addrs.is_empty() {
             return Err(Error::unavailable("No usable network interface."));
         }
@@ -124,11 +105,6 @@ impl NodePeers {
             gathered: gathered.clone(),
             closed: events.closed.clone(),
         });
-        let settings = SettingEngineBuilder::new()
-            .with_network_types(network_types)
-            .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-            .with_sctp_max_message_size(SctpMaxMessageSize::Bounded(MESSAGE as u32))
-            .with_sctp_max_receive_buffer_size(RECEIVE_WINDOW);
         let stun_urls = if self.stun_urls.is_empty() {
             self.direct.stun_urls()
         } else {
@@ -145,7 +121,7 @@ impl NodePeers {
                         .with_certificates(vec![certificate])
                         .build(),
                 )
-                .with_setting_engine(settings.build())
+                .with_setting_engine(cairn_node_transport::settings(network_types))
                 .with_handler(handler)
                 .with_udp_addrs(udp_addrs)
                 .with_data_channel_send_buffer_limit(SEND_BUFFER)
@@ -262,20 +238,9 @@ async fn serve_peer(
                     }
                     Ok(CONTROL_CHANNEL) if !control => {
                         control = true;
-                        // SCTP can end while ICE and DTLS still look connected.
                         let lifetime = events.closed.clone();
                         tokio::spawn(async move {
-                            while let Some(event) = channel.poll().await {
-                                if matches!(
-                                    event,
-                                    DataChannelEvent::OnClosing
-                                        | DataChannelEvent::OnClose
-                                        | DataChannelEvent::OnError
-                                ) {
-                                    break;
-                                }
-                            }
-
+                            cairn_node_transport::control_ended(channel.as_ref()).await;
                             lifetime.cancel();
                         });
                     }
@@ -299,61 +264,8 @@ async fn serve_channel(channel: Arc<dyn DataChannel>, router: Router, peer: Sock
         return;
     }
     let (http_side, channel_side) = tokio::io::duplex(BUFFER);
-    let (mut from_http, mut to_http) = tokio::io::split(channel_side);
-    let inbound = {
-        let channel = channel.clone();
-        async move {
-            while let Some(event) = channel.poll().await {
-                match event {
-                    DataChannelEvent::OnMessage(message) if !message.is_string => {
-                        if to_http.write_all(&message.data).await.is_err() {
-                            break;
-                        }
-                    }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnClosing => break,
-                    DataChannelEvent::OnMessage(_) | DataChannelEvent::OnError => break,
-                    _ => {}
-                }
-            }
-            let _ = to_http.shutdown().await;
-        }
-    };
-    let outbound = {
-        let channel = channel.clone();
-        async move {
-            let mut buffer = vec![0; MESSAGE];
-            loop {
-                match from_http.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if channel
-                            .send(bytes::BytesMut::from(&buffer[..read]))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
-            close_when_sent(channel.as_ref()).await;
-        }
-    };
-    tokio::join!(serve_connection(http_side, router, peer), inbound, outbound);
-}
-
-/// Closing resets the stream at once; let the peer acknowledge what was
-/// queued first, so the end of a response is never lost.
-async fn close_when_sent(channel: &dyn DataChannel) {
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
-        while channel
-            .outstanding_bytes()
-            .await
-            .is_ok_and(|bytes| bytes > 0)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let _ = channel.close().await;
+    tokio::join!(
+        serve_connection(http_side, router, peer),
+        cairn_node_transport::splice(channel_side, channel)
+    );
 }

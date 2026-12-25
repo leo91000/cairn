@@ -34,10 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.maxLength
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -64,7 +61,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,9 +79,7 @@ import build.cairn.app.system.chatNoticeTitle
 import build.cairn.app.system.clearChatNotifications
 import build.cairn.app.system.followable
 import build.cairn.contracts.ChatInput
-import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
-import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
 import build.cairn.contracts.ForkChatInput
@@ -95,10 +89,8 @@ import build.cairn.contracts.ResolveChatDeliveryInput
 import build.cairn.contracts.ResumeChatInput
 import build.cairn.contracts.ResumeChatWaitInput
 import build.cairn.contracts.ResumeExecutionSelection
-import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
 import build.cairn.contracts.compactChat
-import build.cairn.contracts.createChat
 import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
@@ -108,11 +100,8 @@ import build.cairn.contracts.renameChat
 import build.cairn.contracts.resolveChatDelivery
 import build.cairn.contracts.resumeChat
 import build.cairn.contracts.resumeChatWait
-import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
-import java.io.File
-import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
@@ -177,12 +166,6 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
-    // If the stream wins the race against the POST, recheck after acknowledgement.
-    var acceptedMessage by remember(id) { mutableStateOf("") }
-    val synced = live.synced && !live.catchingUp
-    LaunchedEffect(synced, chat?.execution, acceptedMessage) {
-        if (synced) chat?.execution?.let { Analytics.client.observeTurn(it) }
-    }
     val savedResumeExecution = chat?.execution
     val savedResumeAgent = savedResumeExecution?.snapshot?.agent
     val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
@@ -210,50 +193,68 @@ internal fun ChatPage(
     )
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
     val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
-    var createdId by
-        rememberSaveable(id) { mutableStateOf(savedDraft.created.takeIf { savedTarget != null }) }
-    var agent by rememberSaveable(id) { mutableStateOf(savedTarget?.agent ?: initialAgent) }
-    var project by rememberSaveable(id) { mutableStateOf(savedTarget?.project ?: initialProject) }
-    var agentProposed by
-        rememberSaveable(id) {
-            mutableStateOf(if (savedTarget == null) proposeAgent else savedDraft.agentProposed)
+    // A conversation opened on the message just sent has nothing to show while it connects.
+    val firstMessage =
+        remember(id) {
+            id?.let { vm.firstMessages[it] }
+                ?.takeIf { System.currentTimeMillis() - it.openedAt < FIRST_MESSAGE_HANDOFF_MS }
         }
+    val composer =
+        rememberSaveable(id, saver = ComposerState.saver(firstMessage?.message)) {
+            ComposerState(
+                if (savedTarget != null) savedDraft
+                else
+                    savedDraft.copy(
+                        target = ConversationTarget(initialAgent, initialProject),
+                        created = null,
+                        agentProposed = proposeAgent,
+                    ),
+                firstMessage?.message,
+            )
+        }
+    val synced = live.synced && !live.catchingUp
+    // If the stream wins the race against the POST, recheck after acknowledgement.
+    LaunchedEffect(synced, chat?.execution, composer.acceptedMessage) {
+        if (synced) chat?.execution?.let { Analytics.client.observeTurn(it) }
+    }
     // The member's agents may load after the new conversation opened, and a kept message may be
     // meant for an agent deleted since.
     LaunchedEffect(state.usableAgents, state.agents, id) {
-        val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == agent }
-        if (id == null && (deleted || !canUseAgent(state.usableAgents, agent))) {
+        val deleted = state.agents.isNotEmpty() && state.agents.none { it.id == composer.agent }
+        if (id == null && (deleted || !canUseAgent(state.usableAgents, composer.agent))) {
             // One this page was opened for, as by its shortcut, is never replaced in silence.
-            if (savedTarget == null && agent.isNotEmpty() && agent == initialAgent)
+            if (
+                savedTarget == null && composer.agent.isNotEmpty() && composer.agent == initialAgent
+            )
                 vm.notify("Cet agent n’est plus accessible.")
-            agent = proposedAgent(state, project)
+            composer.agent = proposedAgent(state, composer.project)
             // The conversation already created belongs to the agent that is gone.
-            createdId = null
+            composer.createdId = null
         }
     }
     // The server refuses a project the chosen agent may not use.
-    LaunchedEffect(state.agents, state.knownProjects, agent, id) {
-        if (id == null && state.agents.any { it.id == agent } && state.knownProjects != null) {
+    LaunchedEffect(state.agents, state.knownProjects, composer.agent, id) {
+        if (
+            id == null &&
+                state.agents.any { it.id == composer.agent } &&
+                state.knownProjects != null
+        ) {
             val refused =
-                allowedProject(state.agents, state.knownProjects, agent, project) != project
+                allowedProject(
+                    state.agents,
+                    state.knownProjects,
+                    composer.agent,
+                    composer.project,
+                ) != composer.project
             // A conversation already created keeps its agent.
-            if (agentProposed && refused && createdId == null) agent = proposedAgent(state, project)
-            agentProposed = false
-            project = allowedProject(state.agents, state.knownProjects, agent, project)
+            if (composer.agentProposed && refused && composer.createdId == null)
+                composer.agent = proposedAgent(state, composer.project)
+            composer.agentProposed = false
+            composer.project =
+                allowedProject(state.agents, state.knownProjects, composer.agent, composer.project)
         }
     }
-    // Keeps the caret and IME composition; `draft` reads its text live.
-    val composer =
-        rememberSaveable(id, saver = TextFieldState.Saver) {
-            TextFieldState(savedDraft.text, TextRange(savedDraft.text.length))
-        }
-    val draft by remember(composer) { derivedStateOf { composer.text.toString() } }
     var dismissedMention by remember(id) { mutableStateOf<Int?>(null) }
-    var provider by rememberSaveable(id) { mutableStateOf(savedDraft.provider) }
-    var model by rememberSaveable(id) { mutableStateOf(savedDraft.model) }
-    var reasoning by rememberSaveable(id) { mutableStateOf(savedDraft.reasoning) }
-    var planning by rememberSaveable(id) { mutableStateOf(savedDraft.plan) }
-    var speed by rememberSaveable(id) { mutableStateOf(savedDraft.speed) }
     var reasoningIntentKind by
         rememberSaveable(id, resumeReasoningContext) { mutableStateOf("untouched") }
     var reasoningIntentValue by rememberSaveable(id, resumeReasoningContext) { mutableStateOf("") }
@@ -279,15 +280,7 @@ internal fun ChatPage(
             "effort" -> ResumeReasoningIntent.Effort(reasoningIntentValue)
             else -> ResumeReasoningIntent.Untouched
         }
-    var attachments by rememberForm(savedDraft.attachments)
-    // Per-file states of the composer: refused before upload, uploading, or failed to upload.
-    var rejected by rememberForm(savedDraft.rejected)
-    val uploadProgress = remember(id) { mutableStateMapOf<String, Float>() }
-    val uploadErrors = remember(id) { mutableStateMapOf<String, String>() }
     var attaching by rememberSaveable(id) { mutableStateOf(false) }
-    var editing by rememberSaveable(id) { mutableStateOf(savedDraft.editing) }
-    var submissionId by rememberSaveable(id) { mutableStateOf(savedDraft.submissionId) }
-    var submissionKey by rememberSaveable(id) { mutableStateOf(savedDraft.submissionKey) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
     var panelOpen by rememberSaveable(id) { mutableStateOf(false) }
@@ -310,17 +303,10 @@ internal fun ChatPage(
     }
     var details by rememberSaveable(id) { mutableStateOf(false) }
     var connection by rememberSaveable(id) { mutableStateOf(false) }
-    // A conversation opened on the message just sent has nothing to show while it connects.
-    val firstMessage =
-        remember(id) {
-            id?.let { vm.firstMessages[it] }
-                ?.takeIf { System.currentTimeMillis() - it.openedAt < FIRST_MESSAGE_HANDOFF_MS }
-        }
-    var outgoing by remember(id) { mutableStateOf(firstMessage?.message) }
     val handedOff = firstMessage != null
     // A new conversation's first message rises from the composer to the top, where the reply is
     // written, while the introduction gives way; the conversation then opens at the same place.
-    val launching = id == null && outgoing != null
+    val launching = id == null && composer.outgoing != null
     val rise = remember(id) { Animatable(0f) }
     // A later message flies from the composer to its place in the conversation.
     // Navigation already displays the saved page and collects its stream at STARTED.
@@ -349,35 +335,8 @@ internal fun ChatPage(
         } else rise.snapTo(0f)
     }
     val draftScope = remember { vm.draftScope }
-    fun persistDraft() {
-        val writer = vm.chatDrafts[draftKey]?.page
-        val replaced = id == null && writer != null && writer != page
-        if (!replaced && vm.canSaveChatDraft(draftKey, draftScope)) {
-            val previous = vm.chatDrafts[draftKey]
-            val next =
-                ChatDraft(
-                    draft,
-                    model,
-                    reasoning,
-                    attachments,
-                    editing,
-                    submissionId,
-                    submissionKey,
-                    provider,
-                    rejected,
-                    planning,
-                    speed,
-                    ConversationTarget(agent, project).takeIf { id == null },
-                    page.takeIf { id == null },
-                    createdId.takeIf { id == null },
-                    agentProposed && id == null,
-                )
-            // The last draft written comes last, so its place picks it up again.
-            if (previous?.text != next.text || previous.target != next.target)
-                vm.chatDrafts.remove(draftKey)
-            vm.chatDrafts[draftKey] = next
-        }
-    }
+    val draftPage = page.takeIf { id == null }
+    fun persistDraft() = composer.persist(vm, draftKey, draftScope, draftPage)
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
         persistDraft()
@@ -391,7 +350,7 @@ internal fun ChatPage(
         }
     }
     LaunchedEffect(chat?.messages, chat?.resolvedDeliveryIds, live.entries) {
-        outgoing = optimisticMessage(outgoing, chat, live.entries)
+        composer.outgoing = optimisticMessage(composer.outgoing, chat, live.entries)
     }
     val timelineKeys = remember(id) { TimelineKeys() }
     // A turn whose message went back to the composer is over: sending it again is the way on.
@@ -568,7 +527,7 @@ internal fun ChatPage(
         chatDelivery(
             chat,
             live.entries,
-            outgoing,
+            composer.outgoing,
             foregroundSubagent =
                 currentSubagents.any {
                     !it.background &&
@@ -596,7 +555,7 @@ internal fun ChatPage(
             waitingTasks,
             currentSubagents,
             chat?.agentName,
-            agent,
+            composer.agent,
             chat?.execution?.startedAt,
         ) {
             if (!running && awaitingSince == null) null
@@ -609,7 +568,8 @@ internal fun ChatPage(
                     }
                     ?: workingStep(
                         live.events,
-                        chat?.agentName ?: state.agents.find { it.id == agent }?.name.orEmpty(),
+                        chat?.agentName
+                            ?: state.agents.find { it.id == composer.agent }?.name.orEmpty(),
                         chat?.execution?.startedAt,
                         live.entries,
                         awaitingSince,
@@ -701,12 +661,12 @@ internal fun ChatPage(
     val errorShown = remember(chat, live.entries) { failureShown(chat, live.entries) }
     var errorDismissed by
         remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
-    val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: agent) }
+    val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: composer.agent) }
     val currentProvider =
         chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
-    val editedMessage = chat?.messages?.firstOrNull { it.id == editing }
+    val editedMessage = chat?.messages?.firstOrNull { it.id == composer.editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
-    val chosenProvider = provider.ifBlank { currentProvider }
+    val chosenProvider = composer.provider.ifBlank { currentProvider }
     val switchingProvider = chat?.execution != null && chosenProvider != currentProvider
     val conversationAssistant = chat?.execution?.snapshot?.agent
     val inheritConversation = chosenProvider == conversationAssistant?.provider
@@ -730,33 +690,40 @@ internal fun ChatPage(
     fun chooseProvider(value: String) {
         val saved = editedMessage?.takeIf { editedProvider == value }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
-        provider = value
-        model = saved?.model.orEmpty()
-        reasoning = saved?.reasoning.orEmpty()
-        speed = saved?.speed.orEmpty()
+        composer.provider = value
+        composer.model = saved?.model.orEmpty()
+        composer.reasoning = saved?.reasoning.orEmpty()
+        composer.speed = saved?.speed.orEmpty()
     }
     val planEnabled = live.state?.planTurnsEnabled == true
     // Editing an accepted queued Plan request preserves its existing boundary.
     val planAllowed =
         planEnabled ||
             chat?.messages.orEmpty().any {
-                it.id == editing && it.plan == true && it.status == "queued"
+                it.id == composer.editing && it.plan == true && it.status == "queued"
             }
     val planAvailable = codingAgent(chosenProvider).planTurns
     // Availability blocks submission; it never removes the requested boundary.
-    val planRequested = planning
+    val planRequested = composer.planning
     val planBlocked = planRequested && (!planAllowed || !planAvailable)
     // A plan request cannot join a turn that can already change files.
     val steerBlocked = planRequested && chat?.execution?.chatExecution?.plan != true
     val skillOptions =
-        remember(state.skills, selectedAgent, chat?.projectId, project, chat == null) {
-            chatSkills(state.skills, selectedAgent, if (chat != null) chat.projectId else project)
+        remember(state.skills, selectedAgent, chat?.projectId, composer.project, chat == null) {
+            chatSkills(
+                state.skills,
+                selectedAgent,
+                if (chat != null) chat.projectId else composer.project,
+            )
         }
     val skillNames = remember(skillOptions) { skillOptions.map { it.name }.toSet() }
     val mention =
-        if (!composer.selection.collapsed) null else mentionAt(draft, composer.selection.start)
+        if (!composer.field.selection.collapsed) null
+        else mentionAt(composer.text, composer.field.selection.start)
     // Moving to another `$` token forgets an earlier dismissal.
-    LaunchedEffect(mentionAt(draft, composer.selection.start)?.start) { dismissedMention = null }
+    LaunchedEffect(mentionAt(composer.text, composer.field.selection.start)?.start) {
+        dismissedMention = null
+    }
     val suggestions =
         if (mention == null || mention.start == dismissedMention) emptyList()
         else matchSkills(skillOptions, mention.query)
@@ -788,9 +755,10 @@ internal fun ChatPage(
     val changesRunningAgent =
         runningAgent != null &&
             (switchingProvider ||
-                (model.isNotEmpty() && model != runningAgent.model) ||
-                (reasoning.isNotEmpty() && reasoning != runningAgent.reasoning) ||
-                (speed.isNotEmpty() && speed != runningAgent.speed.ifEmpty { "standard" }))
+                (composer.model.isNotEmpty() && composer.model != runningAgent.model) ||
+                (composer.reasoning.isNotEmpty() && composer.reasoning != runningAgent.reasoning) ||
+                (composer.speed.isNotEmpty() &&
+                    composer.speed != runningAgent.speed.ifEmpty { "standard" }))
     // While the agent works, a message joins its turn unless it must wait for the next one.
     // A turn being stopped or compacting reads no steering: a message waits for the next turn.
     val steerable = chat?.execution?.cancelRequestedAt == null && chat?.execution?.compacts != true
@@ -804,274 +772,35 @@ internal fun ChatPage(
     // the next turn.
     val editedMode =
         if (changesRunningAgent || steerBlocked) "queue"
-        else pending.find { it.id == editing }?.mode ?: "queue"
+        else pending.find { it.id == composer.editing }?.mode ?: "queue"
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
-    // Files over the limits stay visible as refused cards; the others join the draft.
-    fun attach(
-        uris: List<android.net.Uri>,
-        mediaType: String? = null,
-        staged: () -> Unit = {},
-    ) {
-        if (uris.isNotEmpty())
-            vm.perform {
-                try {
-                    require(attachments.size + uris.size <= MAX_MESSAGE_ATTACHMENTS) {
-                        "Vous pouvez joindre jusqu’à 8 fichiers."
-                    }
-                    val (accepted, refused) = files.stageAll(attachments, uris, mediaType)
-                    attachments = attachments + accepted
-                    rejected = rejected + refused
-                } finally {
-                    staged()
-                }
-            }
-    }
-    fun removeAttachment(key: String) {
-        vm.files.discard(attachments.filter { it.attachment.id == key })
-        attachments = attachments.filter { it.attachment.id != key }
-        uploadErrors.remove(key)
-    }
     fun clearDraft() {
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
-        vm.files.discard(attachments)
-        attachments = emptyList()
-        rejected = emptyList()
-        uploadErrors.clear()
-        composer.clearText()
-        editing = null
-        submissionKey = ""
-        submissionId = ""
+        composer.clear(vm.files)
     }
     fun send(mode: String, plan: Boolean = planRequested, planApproval: PlanApproval? = null) {
         if (readOnly || noAgent) return
-        vm.perform {
-            try {
-                sendingDraft(draftKey) {
-                    require(!plan || (planAllowed && planAvailable)) {
-                        "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
-                    }
-                    val responding = active || delivery.sending.isNotEmpty()
-                    val direct =
-                        editing == null &&
-                            !held &&
-                            (mode == "steer" || (!responding && pending.isEmpty()))
-                    val chatId =
-                        id
-                            ?: createdId
-                            ?: api.createChat(
-                                    CreateChatInput(
-                                        agentId = agent,
-                                        projectId =
-                                            destination(state.knownProjects, project).ifEmpty {
-                                                null
-                                            },
-                                    )
-                                )
-                                .id
-                                .also {
-                                    createdId = it
-                                    if (id == null)
-                                        vm.draftProgress(draftKey, open.get()) { held ->
-                                            held.copy(created = it)
-                                        }
-                                    Analytics.track(
-                                        "conversation_created",
-                                        mapOf(
-                                            "coding_agent" to chosenProvider,
-                                            "has_model" to model.isNotEmpty(),
-                                            "has_reasoning" to reasoning.isNotEmpty(),
-                                            "has_speed" to speed.isNotEmpty(),
-                                            "plan_mode" to plan,
-                                            "attachment_count" to attachments.size,
-                                            "project_count" to if (project.isNotEmpty()) 1 else 0,
-                                            "source" to "composer",
-                                        ),
-                                    )
-                                }
-                    for (entry in attachments.toList()) if (
-                        entry.localPath != null && entry.attachment.chatId != chatId
-                    ) {
-                        val key = entry.attachment.id
-                        uploadErrors.remove(key)
-                        uploadProgress[key] = 0f
-                        val uploaded =
-                            try {
-                                api.upload(
-                                    "/chats/${segment(chatId)}/attachments/${segment(key)}?name=${segment(entry.attachment.name)}",
-                                    File(entry.localPath),
-                                ) {
-                                    uploadProgress[key] = it
-                                }
-                            } catch (e: Exception) {
-                                if (e !is kotlinx.coroutines.CancellationException)
-                                    uploadErrors[key] = e.message ?: "Réseau indisponible"
-                                throw e
-                            } finally {
-                                uploadProgress.remove(key)
-                            }
-                        attachments = attachments.map {
-                            if (it.attachment.id == uploaded.id) it.copy(attachment = uploaded)
-                            else it
-                        }
-                    }
-                    // Keep inheritance live; only explicit choices override the next turn.
-                    val selectedModel = model
-                    val selectedReasoning = reasoning
-                    val selectedSpeed = speed
-                    val content =
-                        EditChatMessage(
-                            text =
-                                if (planApproval != null) "Implémente le plan que tu as proposé."
-                                else draft.trim(),
-                            mode = mode,
-                            provider = chosenProvider,
-                            model = selectedModel,
-                            reasoning = selectedReasoning,
-                            plan = plan,
-                            speed = selectedSpeed,
-                            attachmentIds = attachments.map { it.attachment.id },
-                        )
-                    val key =
-                        "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval"
-                    if (key != submissionKey) {
-                        submissionKey = key
-                        submissionId = UUID.randomUUID().toString()
-                    }
-                    if (id == null)
-                        vm.draftProgress(draftKey, open.get()) {
-                            it.copy(submissionKey = submissionKey, submissionId = submissionId)
-                        }
-                    if (editing == null)
-                        outgoing =
-                            ChatMessage(
-                                id = submissionId,
-                                chatId = chatId,
-                                text = content.text,
-                                model = selectedModel,
-                                reasoning = selectedReasoning,
-                                mode = mode,
-                                status = "sending",
-                                createdAt = System.currentTimeMillis(),
-                                attachments = attachments.map { it.attachment },
-                                provider = chosenProvider,
-                                plan = plan,
-                                speed = selectedSpeed,
-                            )
-                    if (direct && id != null && isLive()) sendFlights.launch(submissionId)
-                    val resumes = editing == null && resumesOnSend
-                    try {
-                        val edited = editing
-                        if (edited == null) {
-                            val messageId = submissionId
-                            api.sendChatMessage(
-                                SendChatMessageInput(
-                                    chatId = chatId,
-                                    message =
-                                        ChatMessageInput(
-                                            id = messageId,
-                                            text = content.text,
-                                            mode = content.mode,
-                                            provider = content.provider,
-                                            model = content.model,
-                                            reasoning = content.reasoning,
-                                            plan = content.plan == true,
-                                            planApproval = planApproval,
-                                            speed = content.speed.orEmpty(),
-                                            attachmentIds = content.attachmentIds,
-                                        ),
-                                )
-                            )
-                            Analytics.client.turnSent(chatId, messageId)
-                            acceptedMessage = messageId
-                            Analytics.track(
-                                "conversation_message_sent",
-                                mapOf(
-                                    "coding_agent" to chosenProvider,
-                                    "mode" to if (direct && mode != "steer") "send" else mode,
-                                    "plan_mode" to plan,
-                                    "attachment_count" to attachments.size,
-                                    "plan_approval" to (planApproval != null),
-                                ),
-                            )
-                        } else
-                            api.editChatMessage(
-                                EditChatMessageInput(
-                                    chatId = chatId,
-                                    messageId = edited,
-                                    message = content,
-                                )
-                            )
-                        if (resumes)
-                            api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
-                    } catch (e: Exception) {
-                        outgoing = null
-                        if (planApproval != null && e is ApiException && e.status == 409) {
-                            submissionKey = ""
-                            submissionId = ""
-                            live.reconnect()
-                        }
-                        throw e
-                    }
-                    if (planApproval == null) vm.draftSent(draftKey, content.text, open.get())
-                    clearDraft()
-                    if (id == null) {
-                        // This page may come back from the back stack: it then starts another one.
-                        createdId = null
-                        // Plan mode follows the first message into the conversation it created.
-                        if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
-                        outgoing?.let {
-                            val now = System.currentTimeMillis()
-                            vm.firstMessages.values.removeAll {
-                                now - it.openedAt > FIRST_MESSAGE_HANDOFF_MS
-                            }
-                            vm.firstMessages[chatId] = FirstMessage(it, now)
-                        }
-                        // Closed meanwhile: the reader stays where they went.
-                        if (open.get()) openChat(chatId) else vm.draftSentTo(draftKey, chatId)
-                    }
-                }
-            } catch (e: ApiException) {
-                val created = createdId
-                if (id == null && created != null && e.status in setOf(404, 409)) {
-                    // Why it was refused: unknown when the conversation cannot be read.
-                    val found =
-                        if (e.status == 404) null
-                        else
-                            try {
-                                api.getChat(ChatInput(chatId = created))
-                            } catch (unread: ApiException) {
-                                if (unread.status != 404) throw e
-                                null
-                            } catch (_: IOException) {
-                                throw e
-                            }
-                    // Deleted since: sending again makes another conversation.
-                    val gone = found?.lifecycle != "active"
-                    // Only a message returned unsent may go out again under a new identifier: an
-                    // unconfirmed one may have been delivered.
-                    val returned =
-                        found?.messages.orEmpty().any {
-                            it.id == submissionId && it.returnedTo != null
-                        }
-                    if (gone) createdId = null
-                    if (gone || returned) {
-                        submissionKey = ""
-                        submissionId = ""
-                        vm.draftProgress(draftKey, open.get()) {
-                            it.copy(
-                                created = it.created.takeIf { !gone },
-                                submissionKey = "",
-                                submissionId = "",
-                            )
-                        }
-                    }
-                }
-                throw e
-            }
-        }
+        val context =
+            SendContext(
+                chatId = id,
+                draftKey = draftKey,
+                provider = chosenProvider,
+                knownProjects = state.knownProjects,
+                planAvailable = planAllowed && planAvailable,
+                responding = active || delivery.sending.isNotEmpty(),
+                queued = pending.isNotEmpty(),
+                held = held,
+                resumesOnSend = resumesOnSend,
+                open = open::get,
+                launch = { if (isLive()) sendFlights.launch(it) },
+                planOutdated = live.reconnect,
+                sent = { setResumeReasoningIntent(ResumeReasoningIntent.Untouched) },
+                openChat = openChat,
+            )
+        composer.send(vm, context, mode, plan, planApproval)
     }
     fun edit(message: ChatMessage) {
-        if (draft.isNotBlank() || attachments.isNotEmpty() || rejected.isNotEmpty()) {
+        if (!composer.isEmpty) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -1079,15 +808,8 @@ internal fun ChatPage(
             )
             return
         }
-        editing = message.id
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
-        composer.setTextAndPlaceCursorAtEnd(message.text)
-        provider = message.provider.ifBlank { currentProvider }
-        model = message.model
-        reasoning = message.reasoning
-        planning = message.plan == true
-        speed = message.speed
-        attachments = message.attachments.map { DraftAttachment(it) }
+        composer.edit(message, currentProvider)
     }
     // A turn that failed or stopped returns the messages it never delivered to the person who
     // wrote them: they come back to their composer, ahead of any draft, and leave the
@@ -1096,17 +818,17 @@ internal fun ChatPage(
     val restored = remember(id) { mutableSetOf<String>() }
     val me = state.session.account?.id
     val returned = returnedMessages(chat, me, restored)
-    LaunchedEffect(returned.map { it.id }, readOnly, editing, state.busy) {
+    LaunchedEffect(returned.map { it.id }, readOnly, composer.editing, state.busy) {
         val current = chat ?: return@LaunchedEffect
         if (returned.isEmpty() || readOnly || state.busy || current.lifecycle != "active")
             return@LaunchedEffect
         // The message being edited came back: the edit becomes an ordinary draft, which
         // already holds it, so only the returned copy is withdrawn.
         returned
-            .find { it.id == editing }
+            .find { it.id == composer.editing }
             ?.let { edited ->
                 restored += edited.id
-                editing = null
+                composer.editing = null
                 withContext(kotlinx.coroutines.NonCancellable) {
                     try {
                         vm.api.deleteChatMessage(
@@ -1120,30 +842,9 @@ internal fun ChatPage(
                 }
                 return@LaunchedEffect
             }
-        if (editing != null) return@LaunchedEffect
+        if (composer.editing != null) return@LaunchedEffect
         returned.forEach { restored += it.id }
-        // A send whose response was lost and whose message came back starts over with a new
-        // identifier.
-        if (returned.any { it.id == submissionId }) {
-            submissionKey = ""
-            submissionId = ""
-        }
-        // The message comes back as written: its plan request and agent choices included.
-        // A draft already written keeps its own agent choices; a plan request stays one.
-        val empty = draft.isBlank() && attachments.isEmpty()
-        val restoredDraft = restoredComposer(returned, draft)
-        composer.setTextAndPlaceCursorAtEnd(restoredDraft.text)
-        val kept = attachments.map { it.attachment.id }.toSet()
-        attachments =
-            attachments +
-                restoredDraft.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
-        if (empty) {
-            provider = restoredDraft.provider.ifBlank { currentProvider }
-            model = restoredDraft.model
-            reasoning = restoredDraft.reasoning
-            speed = restoredDraft.speed
-        }
-        planning = planning || restoredDraft.plan
+        composer.restore(returned, currentProvider)
         // Restoring recomposes this screen and restarts the effect: the withdrawal must finish.
         withContext(kotlinx.coroutines.NonCancellable) {
             try {
@@ -1166,10 +867,8 @@ internal fun ChatPage(
     // the agent's usual permissions.
     fun implementPlan(entry: TimelineEntry) {
         if (
-            draft.isNotBlank() ||
-                attachments.isNotEmpty() ||
-                rejected.isNotEmpty() ||
-                editing != null ||
+            !composer.isEmpty ||
+                composer.editing != null ||
                 active ||
                 pending.isNotEmpty() ||
                 delivery.sending.isNotEmpty()
@@ -1178,7 +877,7 @@ internal fun ChatPage(
         val sourceId = entry.proposalSourceId ?: return
         val revision = chat?.revision ?: return
         writing = true
-        planning = false
+        composer.planning = false
         send(
             "queue",
             plan = false,
@@ -1247,7 +946,7 @@ internal fun ChatPage(
             timeline.isNotEmpty() &&
             !readOnly &&
             !noAgent &&
-            editing == null &&
+            composer.editing == null &&
             !held &&
             pending.isEmpty() &&
             !active &&
@@ -1256,8 +955,8 @@ internal fun ChatPage(
             chat.wakeup == null &&
             chat.execution?.stoppable != true &&
             !planRequested &&
-            attachments.isEmpty() &&
-            rejected.isEmpty() &&
+            composer.attachments.isEmpty() &&
+            composer.rejected.isEmpty() &&
             chat.codingAgentSwitch == null &&
             !showSkills
     val compact = canFoldComposer && !writing
@@ -1271,7 +970,7 @@ internal fun ChatPage(
             state.agents.filter { canUseAgent(state.usableAgents, it.id) }
         }
     val recents =
-        remember(chats, usableAgents, state.projects, agent, project) {
+        remember(chats, usableAgents, state.projects, composer.agent, composer.project) {
             if (id != null) emptyList()
             else
                 recentTargets(
@@ -1279,7 +978,7 @@ internal fun ChatPage(
                     usableAgents,
                     state.projects,
                     state.usableAgents,
-                    ConversationTarget(agent, project),
+                    ConversationTarget(composer.agent, composer.project),
                 )
         }
     val otherDrafts =
@@ -1311,7 +1010,7 @@ internal fun ChatPage(
                     if (vm.state.value.busy) return@AttachmentReuse
 
                     try {
-                        attachments = reuseAttachment(attachments, attachment)
+                        composer.attachments = reuseAttachment(composer.attachments, attachment)
                     } catch (e: IllegalArgumentException) {
                         vm.report(e)
                     }
@@ -1355,7 +1054,7 @@ internal fun ChatPage(
                     .testTag("conversation-surface")
                     .then(navigationGesture)
             ) {
-                val panelProjectId = if (id == null) project else chat?.projectId
+                val panelProjectId = if (id == null) composer.project else chat?.projectId
                 val panelProject = state.projects.find { it.id == panelProjectId }
                 val headerProject = chat?.projectName ?: panelProject?.name
                 val conversationTitle =
@@ -1403,7 +1102,7 @@ internal fun ChatPage(
                     Box(Modifier.focusRequester(sideFocusFallback)) {
                         PanelAction(
                             agentName,
-                            chat?.agentId ?: agent,
+                            chat?.agentId ?: composer.agent,
                             working = conversation.working && pendingWakeup == null,
                             onClick = ::openPanel,
                         )
@@ -1456,7 +1155,8 @@ internal fun ChatPage(
                         conversation =
                             ConversationConnection(
                                 agentName,
-                                chat?.projectName ?: state.projects.find { it.id == project }?.name,
+                                chat?.projectName
+                                    ?: state.projects.find { it.id == composer.project }?.name,
                                 chat?.execution,
                             ),
                     )
@@ -1600,7 +1300,7 @@ internal fun ChatPage(
                                     )
                                     .joinToString(" · "),
                         agent = agentName,
-                        agentKey = chat?.agentId ?: agent,
+                        agentKey = chat?.agentId ?: composer.agent,
                         working = conversation.working && pendingWakeup == null,
                         failed = conversation.failed,
                         rename =
@@ -2050,36 +1750,36 @@ internal fun ChatPage(
                                                 // Members start conversations only with the
                                                 // agents the owner lets them use.
                                                 usableAgents,
-                                                agent,
+                                                composer.agent,
                                                 projects,
-                                                project,
+                                                composer.project,
                                                 state.projects,
                                                 recents,
                                                 otherDrafts,
                                                 choosing = choosingTarget,
-                                                enabled = createdId == null && !state.busy,
+                                                enabled = composer.createdId == null && !state.busy,
                                                 canOpenDraft = !state.busy,
                                                 chooseAgent = {
-                                                    agentProposed = false
-                                                    if (agent != it) {
-                                                        agent = it
-                                                        project =
+                                                    composer.agentProposed = false
+                                                    if (composer.agent != it) {
+                                                        composer.agent = it
+                                                        composer.project =
                                                             allowedProject(
                                                                 state.agents,
                                                                 state.knownProjects,
                                                                 it,
-                                                                project,
+                                                                composer.project,
                                                             )
                                                     }
                                                 },
                                                 chooseProject = {
-                                                    project = it
+                                                    composer.project = it
                                                     choosingTarget = false
                                                 },
                                                 chooseRecent = {
-                                                    agentProposed = false
-                                                    agent = it.agent
-                                                    project = it.project
+                                                    composer.agentProposed = false
+                                                    composer.agent = it.agent
+                                                    composer.project = it.project
                                                 },
                                                 openDraft = {
                                                     persistDraft()
@@ -2140,10 +1840,8 @@ internal fun ChatPage(
                                                             !active &&
                                                             pending.isEmpty() &&
                                                             delivery.sending.isEmpty() &&
-                                                            editing == null &&
-                                                            draft.isBlank() &&
-                                                            attachments.isEmpty() &&
-                                                            rejected.isEmpty(),
+                                                            composer.editing == null &&
+                                                            composer.isEmpty,
                                                 )
                                                 if (it.message && it.card != null && chat != null) {
                                                     MessageActions(
@@ -2210,21 +1908,23 @@ internal fun ChatPage(
                                                                             val selectedRow =
                                                                                 selectedModel(
                                                                                     catalog,
-                                                                                    model,
+                                                                                    composer.model,
                                                                                     savedAgent
                                                                                         .model,
                                                                                     chosenProvider,
                                                                                 )
                                                                             val selectedModelChanged =
-                                                                                model
+                                                                                composer.model
                                                                                     .isNotBlank() &&
-                                                                                    model !=
+                                                                                    composer
+                                                                                        .model !=
                                                                                         savedAgent
                                                                                             .model
                                                                             val selectedReasoning =
                                                                                 resumeSelectionReasoning(
                                                                                     currentResumeReasoningIntent,
-                                                                                    reasoning,
+                                                                                    composer
+                                                                                        .reasoning,
                                                                                     savedAgent
                                                                                         .reasoning,
                                                                                     selectedModelChanged,
@@ -2235,14 +1935,15 @@ internal fun ChatPage(
                                                                             val selectedModelName =
                                                                                 resumeSelectionModelId(
                                                                                     selectedRow,
-                                                                                    model,
+                                                                                    composer.model,
                                                                                     savedAgent
                                                                                         .model,
                                                                                 )
                                                                             val preserveModel =
                                                                                 savedAgent.model
                                                                                     .isEmpty() &&
-                                                                                    model.isBlank()
+                                                                                    composer.model
+                                                                                        .isBlank()
                                                                             val selectionModelName =
                                                                                 if (preserveModel)
                                                                                     savedAgent.model
@@ -2252,7 +1953,7 @@ internal fun ChatPage(
                                                                                 pickerAppliedSpeed(
                                                                                     chosenProvider,
                                                                                     selectedRow,
-                                                                                    speed,
+                                                                                    composer.speed,
                                                                                     savedAgent
                                                                                         .speed,
                                                                                 )
@@ -2260,7 +1961,7 @@ internal fun ChatPage(
                                                                                 resumeSelectionSpeed(
                                                                                     chosenProvider,
                                                                                     selectedRow,
-                                                                                    speed,
+                                                                                    composer.speed,
                                                                                     savedAgent
                                                                                         .speed,
                                                                                 )
@@ -2539,11 +2240,11 @@ internal fun ChatPage(
                                 if (id == null && !noAgent)
                                     ComposerTarget(
                                         agentName,
-                                        agent,
+                                        composer.agent,
                                         state.knownProjects,
-                                        project,
+                                        composer.project,
                                         open = choosingTarget,
-                                        enabled = createdId == null && !state.busy,
+                                        enabled = composer.createdId == null && !state.busy,
                                     ) {
                                         choosingTarget = !choosingTarget
                                     }
@@ -2558,19 +2259,23 @@ internal fun ChatPage(
                                         color = MaterialTheme.colorScheme.error,
                                         style = MaterialTheme.typography.bodySmall,
                                     )
-                                if (attachments.isNotEmpty() || rejected.isNotEmpty())
+                                if (
+                                    composer.attachments.isNotEmpty() ||
+                                        composer.rejected.isNotEmpty()
+                                )
                                     ComposerAttachments(
                                         vm,
-                                        attachments,
-                                        rejected,
-                                        uploadProgress,
-                                        uploadErrors,
-                                        remove = ::removeAttachment,
+                                        composer.attachments,
+                                        composer.rejected,
+                                        composer.uploadProgress,
+                                        composer.uploadErrors,
+                                        remove = { composer.removeAttachment(vm.files, it) },
                                         dismiss = { key ->
-                                            rejected = rejected.filter { it.id != key }
+                                            composer.rejected =
+                                                composer.rejected.filter { it.id != key }
                                         },
                                     )
-                                if (editing != null)
+                                if (composer.editing != null)
                                     Row {
                                         Text(
                                             "Modifier le message en attente",
@@ -2592,11 +2297,14 @@ internal fun ChatPage(
                                     ) { skill ->
                                         val inserted =
                                             insertSkill(
-                                                TextFieldValue(draft, composer.selection),
+                                                TextFieldValue(
+                                                    composer.text,
+                                                    composer.field.selection,
+                                                ),
                                                 mention,
                                                 skill.name,
                                             )
-                                        composer.edit {
+                                        composer.field.edit {
                                             replace(0, length, inserted.text)
                                             selection = inserted.selection
                                         }
@@ -2625,7 +2333,7 @@ internal fun ChatPage(
                                     )
                                 Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
                                     BasicTextField(
-                                        composer,
+                                        composer.field,
                                         Modifier.fillMaxWidth()
                                             .padding(horizontal = if (compact) 48.dp else 0.dp)
                                             .focusRequester(composerFocus)
@@ -2635,7 +2343,7 @@ internal fun ChatPage(
                                             // attachments.
                                             .contentReceiver { content ->
                                                 val images = pastedImages(content)
-                                                attach(images.uris, images.mediaType)
+                                                composer.attach(vm, images.uris, images.mediaType)
                                                 images.rest
                                             }
                                             .heightIn(min = 48.dp)
@@ -2670,7 +2378,7 @@ internal fun ChatPage(
                                         enabled = composerEnabled,
                                         decorator = { inner ->
                                             Box {
-                                                if (draft.isEmpty())
+                                                if (composer.text.isEmpty())
                                                     Text(
                                                         // Any message cancels a pending wait,
                                                         // paused or not.
@@ -2728,15 +2436,15 @@ internal fun ChatPage(
                                             !state.busy &&
                                                 !readOnly &&
                                                 !noAgent &&
-                                                attachments.size < 8,
+                                                composer.attachments.size < 8,
                                         ) {
                                             attaching = true
                                         }
                                         if (attaching)
                                             AttachSheet(
-                                                remaining = 8 - attachments.size,
+                                                remaining = 8 - composer.attachments.size,
                                                 attach = { uris, staged ->
-                                                    attach(uris, staged = staged)
+                                                    composer.attach(vm, uris, staged = staged)
                                                 },
                                             ) {
                                                 attaching = false
@@ -2746,8 +2454,8 @@ internal fun ChatPage(
                                             Box(Modifier.weight(1f).padding(end = 4.dp)) {
                                                 ModelPicker(
                                                     state.modelCatalog(chosenProvider),
-                                                    model,
-                                                    reasoning,
+                                                    composer.model,
+                                                    composer.reasoning,
                                                     defaultModel,
                                                     defaultReasoning,
                                                     inherit = inheritedAssistant != null,
@@ -2760,9 +2468,9 @@ internal fun ChatPage(
                                                     changeProvider = ::chooseProvider,
                                                     onOpen = { writing = true },
                                                     switching = switchingProvider,
-                                                    speed = speed,
+                                                    speed = composer.speed,
                                                     defaultSpeed = defaultSpeed,
-                                                    changeSpeed = { speed = it },
+                                                    changeSpeed = { composer.speed = it },
                                                     onReasoningIntent = ::setResumeReasoningIntent,
                                                     catalogs = state.modelCatalogs,
                                                     searchCatalog = { vm.refreshModels(it) },
@@ -2779,20 +2487,21 @@ internal fun ChatPage(
                                                             state.isOwner
                                                         },
                                                 ) { m, r ->
-                                                    model = m
-                                                    reasoning = r
+                                                    composer.model = m
+                                                    composer.reasoning = r
                                                 }
                                             }
                                         if (!compact && (planAllowed || planRequested))
                                             FilterChip(
                                                 planRequested,
-                                                { planning = !planning },
+                                                { composer.planning = !composer.planning },
                                                 label = { Text("Plan") },
                                                 modifier =
                                                     Modifier.padding(end = 4.dp)
                                                         .testTag("plan-toggle"),
                                                 enabled =
-                                                    !state.busy && (planAvailable || planning),
+                                                    !state.busy &&
+                                                        (planAvailable || composer.planning),
                                                 leadingIcon = {
                                                     Icon(
                                                         CairnIcons.Tasks,
@@ -2806,18 +2515,25 @@ internal fun ChatPage(
                                                 !state.busy &&
                                                 !readOnly &&
                                                 !noAgent &&
-                                                rejected.isEmpty() &&
-                                                uploadProgress.isEmpty() &&
-                                                (draft.isNotBlank() || attachments.isNotEmpty()) &&
+                                                composer.rejected.isEmpty() &&
+                                                composer.uploadProgress.isEmpty() &&
+                                                (composer.text.isNotBlank() ||
+                                                    composer.attachments.isNotEmpty()) &&
                                                 (id == null || chat != null) &&
                                                 live.error == null
                                         // Without access a leftover draft cannot be sent, so
                                         // stopping stays offered.
                                         val hasDraft =
-                                            draft.isNotBlank() || attachments.isNotEmpty()
+                                            composer.text.isNotBlank() ||
+                                                composer.attachments.isNotEmpty()
                                         // During a reply, sending joins the agent's turn; the
                                         // clock queues the message for the next one.
-                                        if (steers && editing == null && hasDraft && !readOnly)
+                                        if (
+                                            steers &&
+                                                composer.editing == null &&
+                                                hasDraft &&
+                                                !readOnly
+                                        )
                                             RoundAction(
                                                 "Envoyer après ce tour",
                                                 CairnIcons.Clock,
@@ -2866,7 +2582,7 @@ internal fun ChatPage(
                                             IconButton(
                                                 onClick = {
                                                     send(
-                                                        if (editing != null) editedMode
+                                                        if (composer.editing != null) editedMode
                                                         else if (steers) "steer" else "queue"
                                                     )
                                                 },
@@ -2904,11 +2620,12 @@ internal fun ChatPage(
                                                         contentAlignment = Alignment.Center,
                                                     ) {
                                                         Icon(
-                                                            if (editing != null) Icons.Default.Check
+                                                            if (composer.editing != null)
+                                                                Icons.Default.Check
                                                             else if (!steers && (active || held))
                                                                 Icons.Default.Add
                                                             else CairnIcons.Up,
-                                                            if (editing != null) "Modifier"
+                                                            if (composer.editing != null) "Modifier"
                                                             else if (steers) "Envoyer maintenant"
                                                             else if (active || held)
                                                                 "Ajouter à la file"
@@ -3170,8 +2887,6 @@ internal fun OpeningOutline(status: String, modifier: Modifier = Modifier) {
         )
     }
 }
-
-private const val FIRST_MESSAGE_HANDOFF_MS = 5000L
 
 /**
  * A new conversation rises as one, its first message and the agent thinking under it, from the

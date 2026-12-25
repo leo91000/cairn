@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import type { NativeModeChange } from '../../../../packages/contracts/generated/typescript/NativeModeChange'
-import type { NativeModeChangeOutput } from '../../../../packages/contracts/generated/typescript/NativeModeChangeOutput'
 import type { ExecutionNode, NativeModePreview } from '../../../../packages/contracts/nodes'
 import { computed, ref } from 'vue'
+import { changeNativeNodeMode } from '../../../../packages/contracts/generated/changeNativeNodeMode'
 import { nativeModeLabel } from '../../../../packages/contracts/nodes'
 import { api } from '../api'
 import Modal from './Modal.vue'
@@ -36,8 +35,7 @@ async function open(mode = target.value) {
   busy.value = true
   error.value = ''
   try {
-    const change: NativeModeChange = { mode, previewId: null, confirm: false }
-    const result = await api<NativeModeChangeOutput>(`/nodes/${props.node.id}/native-mode`, { method: 'POST', body: JSON.stringify(change) })
+    const result = await changeNativeNodeMode(api, { nodeId: props.node.id, change: { mode, previewId: null, confirm: false } })
     if (result.kind !== 'preview')
       throw new Error('The machine did not return a privilege preview.')
     preview.value = result
@@ -56,8 +54,8 @@ async function confirm() {
   busy.value = true
   error.value = ''
   try {
-    const change: NativeModeChange = { mode: preview.value.preview.mode, previewId: preview.value.previewId, confirm: true }
-    await api(`/nodes/${props.node.id}/native-mode`, { method: 'POST', body: JSON.stringify(change) })
+    const { previewId, preview: { mode } } = preview.value
+    await changeNativeNodeMode(api, { nodeId: props.node.id, change: { mode, previewId, confirm: true } })
     preview.value = null
     emit('changed')
   }

@@ -57,8 +57,12 @@ describe('parallel CI coverage', () => {
     const guard = image.steps.find(step => step.name === 'Require the VM storage opt-in to remain local')
     expect(guard.run).toContain('test "$VALIDATION_ONLY" = true')
     const destination = image.steps.find(step => step.name === 'Choose the image destination').run
-    expect(destination).toContain('if [[ "$PUBLISH" != true ]]; then')
-    expect(destination.indexOf('destination=type=docker,name=cairn:test')).toBeLessThan(destination.indexOf('push-by-digest=true'))
+    // Only the publishing branch pushes; everything else stays in the local store.
+    const [publishing, local] = destination.split('\nelse\n')
+    expect(publishing).toContain('if [[ "$PUBLISH" == true ]]; then')
+    expect(publishing).toContain('push-by-digest=true')
+    expect(local).toContain('destination=type=docker,name=cairn:test')
+    expect(local).not.toContain('push=true')
     expect(quality.jobs.publish.if).toContain('inputs.validation-only != true')
   })
 
@@ -105,7 +109,7 @@ describe('parallel CI coverage', () => {
     expect(backend['timeout-minutes']).toBe('${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
   })
 
-  it.each(['image', 'beacon-image'])('exports %s layers for main and version tags without giving PR refs a cache writer', (name) => {
+  it.each(['image', 'beacon-image'])('exports %s layers for main and version tags only', (name) => {
     const build = quality.jobs[name].steps.find(step => step.uses?.startsWith('docker/build-push-action@'))
     const expression = build.with['cache-to'].replace(/^\$\{\{\s*|\s*\}\}$/g, '')
     const image = name === 'image' ? 'cairn' : 'cairn-beacon'
@@ -183,22 +187,14 @@ describe('parallel CI coverage', () => {
 
     const rustCheck = quality.jobs['rust-check']
     expect(rustCheck.needs).toBe('resolve')
-    expect(rustCheck.if).toContain('inputs.backend-only == true')
-    const rustCondition = rustCheck.if
-      .replaceAll('inputs.backend-only', 'backendOnly')
-      .replaceAll('inputs.ci-diagnostic', 'diagnostic')
-      .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
-    const runsRustCheck = (backendOnly, resolveResult, reuse) => runInNewContext(rustCondition, {
-      backendOnly,
-      diagnostic: '',
-      needs: { resolve: { result: resolveResult, outputs: { reuse } } },
-      github: { ref: 'refs/heads/feature' },
+    const rustCondition = rustCheck.if.replaceAll('inputs.ci-diagnostic', 'diagnostic')
+    const runsRustCheck = diagnostic => runInNewContext(rustCondition, {
+      diagnostic,
       always: () => true,
       cancelled: () => false,
     }, { timeout: 1000 })
-    expect(runsRustCheck(true, 'skipped', '')).toBe(true)
-    expect(runsRustCheck(false, 'success', 'false')).toBe(true)
-    expect(runsRustCheck(false, 'success', 'true')).toBe(false)
+    // A backend-only run skips release resolution and still runs Clippy.
+    expect(['', 'none', 'backend', 'native', 'storage'].map(runsRustCheck)).toEqual([true, true, false, false, false])
 
     const selected = quality.jobs['backend-migration-qualification']
     expect(selected.needs).toEqual(['backend', 'cli-qualification'])
@@ -208,22 +204,16 @@ describe('parallel CI coverage', () => {
     const backendCondition = backend.if
       .replaceAll('inputs.backend-only', 'backendOnly')
       .replaceAll('inputs.ci-diagnostic', 'diagnostic')
-      .replaceAll('inputs.backend-qualification', 'selection')
-      .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
-    const runsBackend = (backendOnly, selection, resolveResult, reuse) => runInNewContext(backendCondition, {
+    const runsBackend = (backendOnly, resolveResult) => runInNewContext(backendCondition, {
       backendOnly,
       diagnostic: '',
-      selection,
-      needs: { resolve: { result: resolveResult, outputs: { reuse } } },
-      github: { ref: 'refs/heads/feature' },
+      needs: { resolve: { result: resolveResult } },
       always: () => true,
       cancelled: () => false,
     }, { timeout: 1000 })
-    expect(runsBackend(false, 'backend-migration', 'success', 'true')).toBe(true)
-    expect(runsBackend(false, 'none', 'success', 'true')).toBe(false)
-    expect(runsBackend(false, 'none', 'success', 'false')).toBe(true)
-    expect(runsBackend(true, 'none', 'skipped', '')).toBe(true)
-    expect(runsBackend(false, 'backend-migration', 'failure', 'true')).toBe(false)
+    expect(runsBackend(false, 'success')).toBe(true)
+    expect(runsBackend(true, 'skipped')).toBe(true)
+    expect(runsBackend(false, 'failure')).toBe(false)
     const enabled = selected.if
       .replaceAll('inputs.backend-qualification', 'selection')
       .replaceAll('inputs.backend-only', 'backendOnly')
@@ -321,13 +311,13 @@ describe('parallel CI coverage', () => {
     expect(quality.jobs.backend.steps.find(step => step.run?.includes('--nextest --test-threads')).run).toContain('--nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
-  it('preserves CLI selection and combined migration prerequisites across full, reuse and isolated modes', () => {
-    function runs(name, inputs, backendResult, cliResult, resolveResult = 'success', reuse = 'false', ref = 'refs/heads/feature', cancelled = false) {
+  it('preserves CLI selection and combined migration prerequisites across full and isolated modes', () => {
+    function runs(name, inputs, backendResult, cliResult, resolveResult = 'success', cancelled = false) {
       const job = quality.jobs[name]
       expect(job).toBeDefined()
       const expression = job.if.replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
       const needs = {
-        'resolve': { result: resolveResult, outputs: { reuse } },
+        'resolve': { result: resolveResult },
         'backend': { result: backendResult },
         'cli-qualification': { result: cliResult },
       }
@@ -338,7 +328,6 @@ describe('parallel CI coverage', () => {
       return Boolean(runInNewContext(expression, {
         inputs: { 'ci-diagnostic': '', ...inputs },
         needs,
-        github: { ref },
         always: () => true,
         cancelled: () => cancelled,
       }, { timeout: 1000 }))
@@ -346,20 +335,18 @@ describe('parallel CI coverage', () => {
 
     for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
       for (const backendResult of ['success', 'failure', 'cancelled', 'skipped']) {
-        for (const reuse of ['false', 'true']) {
-          for (const validationOnly of [false, true]) {
-            const full = {
-              'ci-diagnostic': 'none',
-              'backend-only': false,
-              'validation-only': validationOnly,
-              'backend-qualification': 'backend-migration',
-            }
-            expect(runs('cli-qualification', full, backendResult, cliResult, 'success', reuse)).toBe(backendResult === 'success')
-            expect(runs('backend-migration-qualification', full, backendResult, cliResult, 'success', reuse)).toBe(backendResult === 'success' && cliResult === 'success')
-            const backendOnly = { ...full, 'backend-only': true }
-            expect(runs('cli-qualification', backendOnly, backendResult, cliResult, 'skipped', reuse)).toBe(false)
-            expect(runs('backend-migration-qualification', backendOnly, backendResult, cliResult, 'skipped', reuse)).toBe(backendResult === 'success')
+        for (const validationOnly of [false, true]) {
+          const full = {
+            'ci-diagnostic': 'none',
+            'backend-only': false,
+            'validation-only': validationOnly,
+            'backend-qualification': 'backend-migration',
           }
+          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success')
+          expect(runs('backend-migration-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success' && cliResult === 'success')
+          const backendOnly = { ...full, 'backend-only': true }
+          expect(runs('cli-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(false)
+          expect(runs('backend-migration-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(backendResult === 'success')
         }
       }
     }
@@ -373,21 +360,16 @@ describe('parallel CI coverage', () => {
       }
     }
 
-    for (const diagnostic of ['', 'none']) {
-      for (const ref of ['refs/heads/main', 'refs/heads/feature', 'refs/tags/v0.75.0']) {
-        expect(runs('cli-qualification', { 'ci-diagnostic': diagnostic }, 'success', 'skipped', 'success', 'false', ref)).toBe(true)
-      }
-    }
+    for (const diagnostic of ['', 'none'])
+      expect(runs('cli-qualification', { 'ci-diagnostic': diagnostic }, 'success', 'skipped')).toBe(true)
 
-    for (const [diagnostic, backendOnly, selection, reuse, ref, expected] of [
-      ['none', false, 'none', 'false', 'refs/heads/feature', [true, true, false]],
-      ['none', false, 'backend-migration', 'false', 'refs/heads/feature', [true, true, true]],
-      ['', false, 'none', 'true', 'refs/heads/main', [true, true, false]],
-      ['none', false, 'none', 'true', 'refs/heads/feature', [false, false, false]],
-      ['none', false, 'backend-migration', 'true', 'refs/heads/feature', [true, true, true]],
-      ['none', true, 'backend-migration', '', 'refs/heads/feature', [true, false, true]],
-      ['backend', true, 'none', '', 'refs/heads/feature', [true, false, false]],
-      ['native', true, 'none', '', 'refs/heads/feature', [false, false, false]],
+    for (const [diagnostic, backendOnly, selection, expected] of [
+      ['none', false, 'none', [true, true, false]],
+      ['', false, 'none', [true, true, false]],
+      ['none', false, 'backend-migration', [true, true, true]],
+      ['none', true, 'backend-migration', [true, false, true]],
+      ['backend', true, 'none', [true, false, false]],
+      ['native', true, 'none', [false, false, false]],
     ]) {
       for (const validationOnly of [false, true]) {
         const inputs = {
@@ -397,20 +379,20 @@ describe('parallel CI coverage', () => {
           'validation-only': validationOnly,
         }
         const resolveResult = backendOnly ? 'skipped' : 'success'
-        const backend = runs('backend', inputs, 'skipped', 'skipped', resolveResult, reuse, ref)
+        const backend = runs('backend', inputs, 'skipped', 'skipped', resolveResult)
         const backendResult = backend ? 'success' : 'skipped'
-        const cli = runs('cli-qualification', inputs, backendResult, 'skipped', resolveResult, reuse, ref)
-        const migration = runs('backend-migration-qualification', inputs, backendResult, cli ? 'success' : 'skipped', resolveResult, reuse, ref)
+        const cli = runs('cli-qualification', inputs, backendResult, 'skipped', resolveResult)
+        const migration = runs('backend-migration-qualification', inputs, backendResult, cli ? 'success' : 'skipped', resolveResult)
         expect([backend, cli, migration]).toEqual(expected)
       }
     }
 
     for (const resolveResult of ['failure', 'cancelled', 'skipped'])
       expect(runs('cli-qualification', {}, 'success', 'success', resolveResult)).toBe(false)
-    expect(runs('cli-qualification', {}, 'success', 'success', 'success', 'false', undefined, true)).toBe(false)
+    expect(runs('cli-qualification', {}, 'success', 'success', 'success', true)).toBe(false)
     for (const selection of ['none', undefined])
       expect(runs('backend-migration-qualification', { 'backend-qualification': selection }, 'success', 'success')).toBe(false)
-    expect(runs('backend-migration-qualification', { 'backend-qualification': 'backend-migration' }, 'success', 'success', 'success', 'false', undefined, true)).toBe(false)
+    expect(runs('backend-migration-qualification', { 'backend-qualification': 'backend-migration' }, 'success', 'success', 'success', true)).toBe(false)
   })
 
   it('requires the selected physical qualification for image publication and bypasses it when unselected', () => {
@@ -423,7 +405,6 @@ describe('parallel CI coverage', () => {
       .replaceAll('inputs.validation-only', 'validationOnly')
       .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
     const baseNeeds = {
-      'resolve': { outputs: { reuse: 'false' } },
       'build': { result: 'success' },
       'quality': { result: 'success' },
       'rust-check': { result: 'success' },
@@ -438,12 +419,11 @@ describe('parallel CI coverage', () => {
       'image': { result: 'success', outputs: { published: 'true' } },
       'beacon-image': { result: 'success', outputs: { published: 'true' } },
     }
-    const canPublish = (selection, migrationResult, backendResult = 'success', reuse = 'false', validationOnly = false, cliResult = 'success') => runInNewContext(expression, {
+    const canPublish = (selection, migrationResult, backendResult = 'success', validationOnly = false, cliResult = 'success') => runInNewContext(expression, {
       selection,
       validationOnly,
       needs: {
         ...baseNeeds,
-        'resolve': { outputs: { reuse } },
         'backend': { result: backendResult },
         'cli-qualification': { result: cliResult },
         'backend-migration-qualification': { result: migrationResult },
@@ -458,64 +438,14 @@ describe('parallel CI coverage', () => {
     expect(canPublish('backend-migration', 'cancelled')).toBe(false)
     for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
       for (const selection of ['none', 'backend-migration']) {
-        expect(canPublish(selection, selection === 'none' ? 'skipped' : 'success', 'success', 'false', false, cliResult)).toBe(cliResult === 'success')
-        expect(canPublish(selection, 'success', 'success', 'true', false, cliResult)).toBe(false)
-        expect(canPublish(selection, 'success', 'success', 'false', true, cliResult)).toBe(false)
+        expect(canPublish(selection, selection === 'none' ? 'skipped' : 'success', 'success', false, cliResult)).toBe(cliResult === 'success')
+        expect(canPublish(selection, 'success', 'success', true, cliResult)).toBe(false)
       }
     }
 
     expect(canPublish('none', 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped')).toBe(true)
-    expect(canPublish(undefined, 'skipped', 'success', 'true')).toBe(false)
-    expect(canPublish(undefined, 'skipped', 'success', 'false', true)).toBe(false)
-  })
-
-  it('requires the selected physical qualification before re-promoting a reused image', () => {
-    const promote = quality.jobs.promote
-    expect(promote.needs).toContain('resolve')
-    expect(promote.needs).toContain('backend-migration-qualification')
-    expect(promote.if).toContain('needs.resolve.outputs.reuse == \'true\'')
-    expect(promote.if).toContain('inputs.backend-qualification != \'backend-migration\' || needs.backend-migration-qualification.result == \'success\'')
-
-    const expression = promote.if
-      .replaceAll('inputs.backend-qualification', 'selection')
-      .replaceAll('inputs.validation-only', 'validationOnly')
-      .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
-    const canPromote = (selection, migrationResult, reuse, validationOnly = false) => runInNewContext(expression, {
-      selection,
-      validationOnly,
-      needs: {
-        'resolve': { outputs: { reuse } },
-        'backend-migration-qualification': { result: migrationResult },
-      },
-      always: () => true,
-      cancelled: () => false,
-    }, { timeout: 1000 })
-
-    expect(canPromote('backend-migration', 'success', 'true')).toBe(true)
-    expect(canPromote('backend-migration', 'failure', 'true')).toBe(false)
-    expect(canPromote('backend-migration', 'skipped', 'true')).toBe(false)
-    expect(canPromote('backend-migration', 'cancelled', 'true')).toBe(false)
-    expect(canPromote('none', 'skipped', 'true')).toBe(true)
-    expect(canPromote(undefined, 'skipped', 'true')).toBe(true)
-    expect(canPromote('backend-migration', 'success', 'false')).toBe(false)
-    expect(canPromote(undefined, 'skipped', 'true', true)).toBe(false)
-
-    const migrationExpression = quality.jobs['backend-migration-qualification'].if
-      .replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
-    for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
-      const migrationRuns = runInNewContext(migrationExpression, {
-        inputs: { 'backend-qualification': 'backend-migration', 'backend-only': false },
-        needs: { 'backend': { result: 'success' }, 'cli-qualification': { result: cliResult } },
-        always: () => true,
-        cancelled: () => false,
-      }, { timeout: 1000 })
-      const migrationResult = migrationRuns ? 'success' : 'skipped'
-      expect(canPromote('backend-migration', migrationResult, 'true')).toBe(cliResult === 'success')
-      expect(canPromote('backend-migration', migrationResult, 'true', true)).toBe(false)
-      // Without selected migration, reuse retains the trusted prior exact-tree proof.
-      expect(canPromote('none', 'skipped', 'true')).toBe(true)
-    }
+    expect(canPublish(undefined, 'skipped', 'success', true)).toBe(false)
   })
 
   it('keeps every split validation in the image publication gate', () => {
@@ -530,8 +460,6 @@ describe('parallel CI coverage', () => {
     const reference = quality.jobs['native-runtime'].steps.find(step => step.id === 'native-reference-key')
     expect(reference.env.EVENT_REFERENCE_SHA).toContain('inputs.validation-only == true && inputs.native-reference')
     expect(reference.env.EVENT_REFERENCE_SHA).toContain('inputs.ci-diagnostic == \'native\' && inputs.diagnostic-reference')
-    expect(reference.env.EVENT_REFERENCE_SHA).toContain('github.event.pull_request.base.sha')
-    expect(reference.env.EVENT_REFERENCE_SHA).toContain('github.event.before')
     expect(reference.run).toContain('python3 scripts/ci/native_reference.py')
   })
 
@@ -561,15 +489,13 @@ describe('parallel CI coverage', () => {
       .replaceAll('inputs.native-reference', 'baseline')
       .replaceAll('inputs.ci-diagnostic', 'diagnostic')
       .replaceAll('inputs.diagnostic-reference', 'diagnosticBaseline')
-    const github = { event: { pull_request: { base: { sha: 'pr-base' } } }, ref: 'refs/heads/feature' }
     const context = {
-      github,
       baseline: 'explicit-base',
       diagnostic: 'none',
       diagnosticBaseline: '',
     }
     expect(runInNewContext(expression, { ...context, validationOnly: true })).toBe('explicit-base')
-    expect(runInNewContext(expression, { ...context, validationOnly: false })).toBe('pr-base')
+    expect(runInNewContext(expression, { ...context, validationOnly: false })).toBe('')
   })
 
   it('observes capacity around actual cold builds without introducing a cache or writer mode', () => {
@@ -637,7 +563,7 @@ describe('parallel CI coverage', () => {
   })
 
   it('isolates each diagnostic job even when legacy independent inputs are populated', () => {
-    function runsWith(inputs, event = 'workflow_dispatch') {
+    function runsWith(inputs, event = 'workflow_dispatch', ref = 'refs/heads/feature') {
       const results = {}
 
       function run(name) {
@@ -647,7 +573,7 @@ describe('parallel CI coverage', () => {
         const dependencies = Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []
         const needs = Object.fromEntries(dependencies.map(dependency => [dependency, {
           result: run(dependency) ? 'success' : 'skipped',
-          outputs: { reuse: results[dependency] ? 'false' : '' },
+          outputs: { published: String(inputs['validation-only'] !== true) },
         }]))
         const expression = (job.if ?? 'true')
           .replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
@@ -656,7 +582,7 @@ describe('parallel CI coverage', () => {
         results[name] = enabled && Boolean(runInNewContext(expression, {
           inputs,
           needs,
-          github: { event_name: event, ref: 'refs/heads/feature' },
+          github: { event_name: event, ref },
           always: () => true,
           cancelled: () => false,
           startsWith: (value, prefix) => value.startsWith(prefix),
@@ -683,6 +609,19 @@ describe('parallel CI coverage', () => {
     for (const mode of ['', 'none']) {
       expect(runsWith({ ...legacy, 'ci-diagnostic': mode })).toEqual(['backend', 'rust-check'])
     }
+
+    // A version tag has no dispatch inputs and runs the complete qualification through deployment.
+    const manualOnly = ['backend-migration-qualification', 'storage-development', 'vm-discard-qualification']
+    const release = Object.keys(quality.jobs).filter(name => !manualOnly.includes(name)).sort()
+    expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0')).toEqual(release)
+    const full = {
+      'ci-diagnostic': 'none',
+      'backend-only': false,
+      'validation-only': false,
+      'backend-qualification': 'none',
+    }
+    expect(runsWith(full)).toEqual(release.filter(name => name !== 'deploy'))
+    expect(runsWith({ ...full, 'validation-only': true })).toEqual(release.filter(name => !['image', 'beacon-image', 'publish', 'deploy'].includes(name)))
 
     expect(quality.on.pull_request).toBeUndefined()
     expect(quality.on.push.tags).toEqual(['v*'])
@@ -891,7 +830,7 @@ describe('parallel CI coverage', () => {
     expect(pullIndex).toBeLessThan(smokeIndex)
 
     const pull = steps[pullIndex]
-    // Locally built PR candidates already have the exact image and must not pull.
+    // Locally built candidates already have the exact image and must not pull.
     expect(pull.if).toBe('steps.target.outputs.local == \'\'')
     expect(Number.isInteger(pull['timeout-minutes'])).toBe(true)
     // Run 41110883520 spent the complete three-minute docker-run budget pulling.

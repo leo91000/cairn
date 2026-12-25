@@ -11,6 +11,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 // What people paste to add an MCP: a server URL, a command line, or a client configuration
 // (Claude, Cursor, VS Code…) listing several servers. The web parses the same way (mcp-input.ts).
+// tests/fixtures/mcp-input.json pins both implementations.
 
 @Serializable
 data class McpVariable(
@@ -23,39 +24,34 @@ data class McpVariable(
 )
 
 /**
- * The variables after the command line was pasted or edited again: its own variables, keeping
- * values already typed for the same names, and the rows added by hand whose names it does not set.
- * Variables of an earlier command line go away with it.
+ * The variables of a command line that replaces another one: its own, then the names added by hand
+ * that it does not set. Typed values belong to the earlier command and are entered again.
  */
-fun mergeCommandVariables(
+fun replaceCommandVariables(
     current: List<McpVariable>,
     parsed: List<McpVariable>,
     previous: List<McpVariable> = emptyList(),
 ): List<McpVariable> {
-    val typed = current.filter { it.pasted }.associateBy { it.key.trim() }
-    val manual = current.withIndex().filter { !it.value.pasted }
-    val manualByKey = manual.associateBy { it.value.key.trim() }
-    val pastedValues = previous.associateBy { it.key }
-    val borrowed = mutableSetOf<Int>()
-    return parsed.map { variable ->
-        val previousValue = pastedValues[variable.key]
-        val manualValue = manualByKey[variable.key]
-        if (variable.missing && manualValue != null) {
-            borrowed += manualValue.index
-            return@map manualValue.value.copy(key = variable.key)
-        }
-        val draft = typed[variable.key]
-        val keep =
-            previousValue != null &&
-                previousValue.value == variable.value &&
-                previousValue.missing == variable.missing
-        val value = if (keep) draft?.value ?: variable.value else variable.value
-        variable.copy(
-            value = value,
-            missing = variable.missing || (keep && draft?.missing == true),
+    val pastedKeys = parsed.map { it.key }.toSet()
+    val placeholders = previous.filter { it.missing }.map { it.key }.toSet()
+    // An empty assignment is a valid value, unless one typed for it was just dropped.
+    val dropped =
+        current
+            .filter {
+                it.pasted &&
+                    (it.value.isNotEmpty() || (it.missing && it.key.trim() !in placeholders))
+            }
+            .map { it.key.trim() }
+            .toSet()
+    return parsed.map {
+        it.copy(
+            missing = it.missing || (it.value.isEmpty() && it.key in dropped),
             pasted = true,
         )
-    } + manual.filter { it.index !in borrowed }.map { it.value }
+    } +
+        current
+            .filter { !it.pasted && it.key.trim() !in pastedKeys }
+            .map { it.copy(value = "", missing = it.missing || it.value.isNotEmpty()) }
 }
 
 @Serializable
@@ -218,479 +214,9 @@ private fun packageArgumentIndex(tokens: List<String>): Int =
             !confidentialNamePart(token)
     } ?: -1
 
-private val PROGRAM_LAUNCHERS =
-    setOf(
-        "npx",
-        "pnpx",
-        "bunx",
-        "uvx",
-        "ruby",
-        "perl",
-        "php",
-        "lua",
-        "tsx",
-        "ts-node",
-    )
-private val PROGRAM_SUBCOMMANDS =
-    mapOf(
-        "pnpm" to setOf("dlx", "exec"),
-        "yarn" to setOf("dlx", "exec"),
-        "bun" to setOf("x"),
-        "uv" to setOf("run"),
-        "pipx" to setOf("run"),
-        "deno" to setOf("run"),
-    )
-private val OPAQUE_LAUNCHERS =
-    setOf(
-        "bash",
-        "busybox",
-        "cmd",
-        "command",
-        "corepack",
-        "csh",
-        "dash",
-        "doas",
-        "dotnet",
-        "env",
-        "fish",
-        "go",
-        "java",
-        "ksh",
-        "mise",
-        "pwsh",
-        "sh",
-        "ssh",
-        "stdbuf",
-        "sudo",
-        "time",
-        "timeout",
-        "xargs",
-        "zsh",
-    )
-private val PYTHON_EXECUTABLE = Regex("python(?:\\d+(?:\\.\\d+)*)?")
-private val PYTHON_MODULE_LAUNCHERS =
-    setOf(
-        "runpy",
-        "pdb",
-        "trace",
-        "profile",
-        "cprofile",
-        "timeit",
-        "unittest",
-        "pip",
-        "pipx",
-        "poetry",
-        "uv",
-        "debugpy",
-        "pytest",
-        "uvicorn",
-        "gunicorn",
-        "coverage",
-    )
-private val TRAILING_SWITCH = Regex("--[a-z][a-z0-9-]*", RegexOption.IGNORE_CASE)
-private val PYTHON_SWITCHES = Regex("-[bBdEiIOPqRsSuvx]+")
-private val PYTHON_DIAGNOSTICS = Regex("-[quv]+")
-private val PYTHON_ARGUMENT_OPTION =
-    Regex("-([bBdEiIOPqRsSuvx]*)([cmWX])(.*)", RegexOption.DOT_MATCHES_ALL)
-
-private enum class InterpreterOption {
-    Program,
-    NextProgram,
-    Value,
-    Switch,
-    Diagnostic,
-    Separator,
-}
-
-private fun programArgumentIndex(
-    args: List<String>,
-    option: (String) -> InterpreterOption?,
-    onOption: ((String, Int, InterpreterOption) -> Unit)? = null,
-): Int {
-    var index = 0
-    while (index < args.size) {
-        val arg = args[index]
-        if (arg == "-" || !arg.startsWith('-')) return index
-        val kind = if (arg == "--") InterpreterOption.Separator else option(arg) ?: return -1
-        onOption?.invoke(arg, index, kind)
-        when (kind) {
-            InterpreterOption.Separator -> return index + 1
-            InterpreterOption.Program -> return index
-            InterpreterOption.NextProgram -> return if (index + 1 < args.size) index + 1 else -1
-            InterpreterOption.Value -> {
-                if (index + 1 >= args.size) return -1
-                index++
-            }
-            InterpreterOption.Switch,
-            InterpreterOption.Diagnostic -> Unit
-        }
-        index++
-    }
-    return args.size
-}
-
-private fun pythonOption(arg: String): InterpreterOption? {
-    // https://docs.python.org/3/using/cmdline.html
-    if (PYTHON_DIAGNOSTICS.matches(arg)) return InterpreterOption.Diagnostic
-    if (arg == "--check-hash-based-pycs") return InterpreterOption.Value
-    if (arg.startsWith("--check-hash-based-pycs=") || PYTHON_SWITCHES.matches(arg))
-        return InterpreterOption.Switch
-    val (_, option, value) = PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return null
-    if (option == "c") return null
-    if (option == "m")
-        return if (value.isEmpty()) InterpreterOption.NextProgram else InterpreterOption.Program
-    return if (value.isEmpty()) InterpreterOption.Value else InterpreterOption.Switch
-}
-
-private fun pythonLookupOption(
-    arg: String,
-    index: Int,
-    args: List<String>,
-    rewrites: MutableMap<Int, List<String>>,
-) {
-    fun switches(letters: String) = letters.filterNot { it in "quv" }.map { "-$it" }
-    if (PYTHON_SWITCHES.matches(arg)) {
-        rewrites[index] = switches(arg.drop(1))
-        return
-    }
-
-    val (flags, operation, attached) =
-        PYTHON_ARGUMENT_OPTION.matchEntire(arg)?.destructured ?: return
-    val value = attached.ifEmpty { args.getOrNull(index + 1) } ?: return
-    rewrites[index] = switches(flags) + listOf("-$operation", value)
-    if (attached.isEmpty()) rewrites[index + 1] = emptyList()
-}
-
-private fun pythonModuleDelegates(args: List<String>, target: Int): Boolean {
-    val attached = PYTHON_ARGUMENT_OPTION.matchEntire(args[target])?.groupValues
-    val preceding =
-        args.getOrNull(target - 1)?.let { PYTHON_ARGUMENT_OPTION.matchEntire(it)?.groupValues }
-    val module =
-        when {
-            attached?.get(2) == "m" && attached[3].isNotEmpty() -> attached[3]
-            preceding?.get(2) == "m" && preceding[3].isEmpty() -> args[target]
-            else -> return false
-        }
-    return module.substringBefore('.').lowercase() in PYTHON_MODULE_LAUNCHERS
-}
-
-private val NODE_VALUE_OPTIONS =
-    setOf(
-        "-r",
-        "--require",
-        "--import",
-        "--loader",
-        "--experimental-loader",
-        "--conditions",
-        "--input-type",
-        "--env-file",
-        "--env-file-if-exists",
-    )
-private val NODE_SWITCHES =
-    setOf(
-        "--enable-source-maps",
-        "--watch",
-        "--experimental-strip-types",
-        "--no-strip-types",
-    )
-private val NODE_DIAGNOSTICS =
-    setOf(
-        "--no-warnings",
-        "--no-deprecation",
-        "--trace-warnings",
-        "--trace-deprecation",
-        "--watch-preserve-output",
-    )
-
-private fun nodeOption(arg: String): InterpreterOption? {
-    // https://nodejs.org/api/cli.html
-    val name = arg.substringBefore('=')
-    if (name in NODE_VALUE_OPTIONS) {
-        if ('=' !in arg) return InterpreterOption.Value
-        return if (name.startsWith("--")) InterpreterOption.Switch else null
-    }
-    if (arg in NODE_DIAGNOSTICS) return InterpreterOption.Diagnostic
-    return if (arg in NODE_SWITCHES) InterpreterOption.Switch else null
-}
-
-private fun rewriteValueOption(
-    arg: String,
-    index: Int,
-    args: List<String>,
-    name: String,
-    rewrites: MutableMap<Int, List<String>>,
-) {
-    val equal = arg.indexOf('=')
-    val value = if (equal < 0) args.getOrNull(index + 1) ?: return else arg.substring(equal + 1)
-
-    rewrites[index] = listOf(name, value)
-    if (equal < 0) rewrites[index + 1] = emptyList()
-}
-
-private val PACKAGE_VALUE_OPTIONS =
-    setOf(
-        "-p",
-        "--package",
-        "--from",
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "--python",
-        "--project",
-        "--config",
-        "--registry",
-        "--cwd",
-        "--dir",
-        "-C",
-        "--filter",
-        "--prefix",
-        "-w",
-        "--workspace",
-        "--cache",
-        "--userconfig",
-        "--globalconfig",
-        "--allow-build",
-    )
-private val PACKAGE_SWITCHES =
-    setOf(
-        "-y",
-        "--yes",
-        "--silent",
-        "--ignore-scripts",
-        "--offline",
-        "--prefer-offline",
-        "--no-install",
-        "--no",
-        "--quiet",
-    )
-private val OPAQUE_PACKAGE_OPTIONS =
-    setOf(
-        "-c",
-        "--call",
-        "--shell-mode",
-        "--script-shell",
-        "--shell",
-        "--use-node-version",
-        "--node-options",
-    )
-
-private fun packageOption(arg: String): InterpreterOption? {
-    if (arg.substringBefore('=') in PACKAGE_VALUE_OPTIONS)
-        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
-    return if (arg in PACKAGE_SWITCHES) InterpreterOption.Switch else null
-}
-
-private fun pnpmOption(arg: String): InterpreterOption? {
-    if (arg == "-r" || arg == "--recursive") return InterpreterOption.Switch
-    return packageOption(arg)
-}
-
-private fun tsxOption(arg: String): InterpreterOption? {
-    if (arg == "--tsconfig") return InterpreterOption.Value
-    if (arg == "--no-cache" || arg.startsWith("--tsconfig=")) return InterpreterOption.Switch
-    return nodeOption(arg)
-}
-
-private val TSX_WATCH_VALUE_OPTIONS = setOf("--include", "--exclude", "--ignore")
-
-private fun tsxWatchOption(arg: String): InterpreterOption? {
-    // https://tsx.hirok.io/watch-mode
-    if (arg.substringBefore('=') in TSX_WATCH_VALUE_OPTIONS)
-        return if ('=' in arg) InterpreterOption.Switch else InterpreterOption.Value
-    if (arg == "--clear-screen" || arg.startsWith("--clear-screen="))
-        return InterpreterOption.Diagnostic
-    return tsxOption(arg) ?: packageOption(arg)
-}
-
-private val LAUNCHER_VERSION = Regex("@[^@]+$")
-
-private fun delegatesProgram(specifier: String): Boolean {
-    val executable = specifier.substringAfterLast('/').lowercase().replace(LAUNCHER_VERSION, "")
-    return executable in RUNNERS ||
-        executable in OPAQUE_LAUNCHERS ||
-        executable in PROGRAM_LAUNCHERS ||
-        executable == "nodejs" ||
-        executable.startsWith("ts-node-") ||
-        PYTHON_EXECUTABLE.matches(executable)
-}
-
-private fun npmExecSettings(args: List<String>): Pair<List<String>, String?>? {
-    val options = mutableListOf<String>()
-    var firstOperand: String? = null
-    var index = 0
-    while (index < args.size) {
-        val arg = args[index++]
-        if (arg == "-" || !arg.startsWith('-')) {
-            if (firstOperand == null) firstOperand = arg
-            continue
-        }
-
-        val kind = packageOption(arg) ?: return null
-        options.add(arg)
-        if (kind == InterpreterOption.Value) {
-            if (index >= args.size) return null
-            options.add(args[index++])
-        }
-    }
-    return options to firstOperand
-}
-
-private fun npmExecArguments(args: List<String>): List<String>? {
-    // npm exec parses package and workspace options until `--`, even after a command name.
-    // https://docs.npmjs.com/cli/v11/commands/npm-exec/#npx-vs-npm-exec
-    val subcommand = programArgumentIndex(args, ::packageOption)
-    if (args.getOrNull(subcommand) != "exec") return null
-    val separator = (subcommand + 1..args.lastIndex).firstOrNull { args[it] == "--" }
-    val before = args.subList(subcommand + 1, separator ?: args.size)
-    val index = programArgumentIndex(before, ::packageOption)
-    if (index < 0) return null
-    val after = if (separator == null) emptyList() else args.drop(separator + 1)
-    if (index == before.size) {
-        if (separator == null) return null
-        val program = after.firstOrNull() ?: return null
-        if (
-            program.isEmpty() ||
-                program.startsWith('-') ||
-                delegatesProgram(program) ||
-                delegatesProgram(after.getOrNull(1).orEmpty())
-        )
-            return null
-        if (NAMED_NPM_PACKAGE.matches(program)) return args.take(separator) + program
-        return args.take(separator + 2)
-    }
-
-    val program = before[index]
-    if (delegatesProgram(program)) return null
-    if (!NAMED_NPM_PACKAGE.matches(program))
-        return if (separator == null) null else args.take(separator + 1)
-
-    val (options, firstOperand) = npmExecSettings(before.drop(index + 1)) ?: return null
-    if (delegatesProgram(firstOperand ?: after.firstOrNull().orEmpty())) return null
-
-    return args.take(subcommand + 1) + before.take(index) + options + program
-}
-
-private val NAMED_NPM_PACKAGE =
-    Regex("""(?:@[A-Za-z\d][\w.-]*/[A-Za-z\d][\w.-]*(?:@[^@\s]+)?|[A-Za-z\d][\w.-]*@[^@\s]+)""")
-
-private fun commandArguments(server: McpDraft): List<String> {
-    val tokens = listOf(server.command) + server.args
-    val launcher = server.command.substringAfterLast('/').lowercase()
-    if (launcher == "npm") {
-        val launch = npmExecArguments(server.args)
-        return if (launch == null) tokens else listOf(server.command) + launch
-    }
-    val python = PYTHON_EXECUTABLE.matches(launcher)
-    val tsxWatch = launcher == "tsx" && server.args.firstOrNull() == "watch"
-    val interpreter =
-        when {
-            python -> ::pythonOption
-            launcher == "tsx" -> if (tsxWatch) ::tsxWatchOption else ::tsxOption
-            launcher == "node" || launcher == "nodejs" -> ::nodeOption
-            else -> null
-        }
-    if (interpreter != null) {
-        val leading = if (tsxWatch) server.args.take(1) else emptyList()
-        val remaining = server.args.drop(leading.size)
-        val rewrites = mutableMapOf<Int, List<String>>()
-        var separatedTarget = false
-        val target =
-            programArgumentIndex(remaining, interpreter) { arg, index, kind ->
-                when {
-                    kind == InterpreterOption.Separator -> {
-                        separatedTarget = true
-                        val script = remaining.getOrNull(index + 1)
-                        val subcommand =
-                            !python &&
-                                (script == "inspect" || (launcher == "tsx" && script == "watch"))
-                        if (!script.isNullOrEmpty() && !script.startsWith('-') && !subcommand)
-                            rewrites[index] = emptyList()
-                    }
-                    kind == InterpreterOption.Diagnostic -> rewrites[index] = emptyList()
-                    python -> pythonLookupOption(arg, index, remaining, rewrites)
-                    else -> {
-                        val name = arg.substringBefore('=')
-                        if (name in NODE_VALUE_OPTIONS)
-                            rewriteValueOption(
-                                arg,
-                                index,
-                                remaining,
-                                if (name == "-r") "--require" else name,
-                                rewrites,
-                            )
-                    }
-                }
-            }
-        val script = remaining.getOrNull(target)
-        if (
-            script.isNullOrEmpty() ||
-                script == "-" ||
-                (!python && script == "inspect" && !separatedTarget) ||
-                (python && pythonModuleDelegates(remaining, target))
-        )
-            return tokens
-        val optionsAndTarget =
-            remaining.take(target + 1).flatMapIndexed { index, arg ->
-                rewrites[index] ?: listOf(arg)
-            }
-        return listOf(server.command) + leading + optionsAndTarget
-    }
-    val subcommandIndex =
-        if (launcher == "pnpm") programArgumentIndex(server.args, ::pnpmOption) else 0
-    val subcommand = server.args.getOrNull(subcommandIndex).orEmpty()
-    val hasSubcommand = PROGRAM_SUBCOMMANDS[launcher]?.contains(subcommand) == true
-    if (hasSubcommand || launcher in PROGRAM_LAUNCHERS) {
-        val start = if (hasSubcommand) subcommandIndex + 1 else 0
-        val option = if (launcher == "pnpm") ::pnpmOption else ::packageOption
-        val remaining = server.args.drop(start)
-        val rewrites = mutableMapOf<Int, List<String>>()
-        val offset =
-            programArgumentIndex(remaining, option) { arg, index, kind ->
-                if (launcher == "npx") {
-                    if (kind == InterpreterOption.Switch && arg == "-y")
-                        rewrites[index] = listOf("--yes")
-                    else if (arg == "-p" || arg == "--package" || arg.startsWith("--package="))
-                        rewriteValueOption(arg, index, remaining, "--package", rewrites)
-                }
-            }
-        val target = start + offset
-        if (offset >= 0 && target < server.args.size && !delegatesProgram(server.args[target])) {
-            val tail = server.args.drop(target + 1)
-            if (tail.firstOrNull()?.let(::delegatesProgram) == true) return tokens
-            val optionsAndTarget =
-                remaining.take(offset + 1).flatMapIndexed { index, arg ->
-                    rewrites[index] ?: listOf(arg)
-                }
-            val prefix = listOf(server.command) + server.args.take(start) + optionsAndTarget
-            val pnpmExec = launcher == "pnpm" && subcommand == "exec"
-            val namedNpxPackage =
-                launcher == "npx" && NAMED_NPM_PACKAGE.matches(server.args[target])
-            if (pnpmExec || namedNpxPackage) return prefix
-
-            // npx passes later flags to the program. Other package runners may still use them.
-            val lateOptions = if (launcher == "npx") emptyList() else tail.takeWhile { it != "--" }
-            if (
-                lateOptions.none { arg ->
-                    val name = arg.substringBefore('=')
-                    name in PACKAGE_VALUE_OPTIONS || name in OPAQUE_PACKAGE_OPTIONS
-                }
-            ) {
-                val operands = tail.takeWhile { !it.startsWith('-') }
-                return prefix + operands
-            }
-        }
-        return tokens
-    }
-
-    if (launcher in RUNNERS || launcher in OPAQUE_LAUNCHERS) return tokens
-
-    // Keep operands and valued options in the identity of an unknown command.
-    val lastOperand = server.args.indexOfLast { !TRAILING_SWITCH.matches(it) }
-    return tokens.take(lastOperand + 2)
-}
-
 private val PROGRAM_ENVIRONMENT =
     setOf(
+        "PATH",
         "BASH_ENV",
         "ENV",
         "SHELL",
@@ -749,24 +275,13 @@ private val OUTPUT_ENVIRONMENT =
         "DOCKER_CLI_HINTS",
     )
 
+/** A variable that can change which program a command runs, or where it gets it from. */
 internal fun commandLookupVariable(key: String): Boolean {
     val name = key.trim().uppercase()
     return name !in OUTPUT_ENVIRONMENT &&
         !name.startsWith("RUBY_GC_") &&
         (name in PROGRAM_ENVIRONMENT || PROGRAM_ENVIRONMENT_PREFIXES.any { name.startsWith(it) })
 }
-
-/** Preserve pasted replacements when the program and its lookup environment are unchanged. */
-internal fun commandProgram(server: McpDraft) =
-    commandArguments(server) to commandLookupEnvironment(server.env, server.environmentPlaceholders)
-
-internal fun commandLookupEnvironment(
-    rows: List<McpVariable>,
-    placeholders: Map<String, String> = emptyMap(),
-) =
-    rows
-        .filter { commandLookupVariable(it.key) }
-        .associate { it.key.trim() to (it.value to placeholders[it.key]) }
 
 private fun packageName(command: String, args: List<String>): String {
     val tokens = listOf(command) + args

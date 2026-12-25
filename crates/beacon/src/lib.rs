@@ -124,125 +124,51 @@ impl From<sqlx_core::error::Error> for ApiError {
     }
 }
 
+/// Everything one Beacon needs. [`BeaconConfig::new`] starts without OAuth
+/// providers, trusted proxies, push delivery or product analytics.
+pub struct BeaconConfig {
+    pub pool: PgPool,
+    pub sender: Arc<dyn EmailSender>,
+    pub hosts: InstallationHosts,
+    pub oauth: OAuthProviders,
+    /// Keep a clone to revoke live readers and end tunnels on shutdown.
+    pub relay: Relay,
+    pub trusted_proxies: TrustedProxies,
+    pub push: Option<Arc<dyn PushSender>>,
+    pub posthog: PostHog,
+}
+
+impl BeaconConfig {
+    pub fn new(pool: PgPool, sender: Arc<dyn EmailSender>, hosts: InstallationHosts) -> Self {
+        Self {
+            pool,
+            sender,
+            hosts,
+            oauth: OAuthProviders::default(),
+            relay: Relay::default(),
+            trusted_proxies: TrustedProxies::default(),
+            push: None,
+            posthog: PostHog::disabled(),
+        }
+    }
+}
+
+/// Migrate the database and build the API. Also returns the dedicated delivery
+/// pool so callers can drain it before database teardown.
 pub async fn router(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    origin: String,
-) -> Result<Router, sqlx_core::migrate::MigrateError> {
-    router_with_relay(
+    config: BeaconConfig,
+) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
+    let BeaconConfig {
         pool,
         sender,
-        origin,
-        OAuthProviders::default(),
-        Relay::default(),
-    )
-    .await
-}
-
-/// Supply the relay handle used by installation-access changes to revoke live readers.
-pub async fn router_with_relay(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    origin: String,
-    oauth: OAuthProviders,
-    relay: Relay,
-) -> Result<Router, sqlx_core::migrate::MigrateError> {
-    let hosts = InstallationHosts::disabled(&origin);
-
-    router_with_installation_hosts(
-        pool,
-        sender,
-        hosts,
-        oauth,
-        relay,
-        TrustedProxies::default(),
-        None,
-    )
-    .await
-}
-
-pub async fn router_with_installation_hosts(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    hosts: InstallationHosts,
-    oauth: OAuthProviders,
-    relay: Relay,
-    trusted_proxies: TrustedProxies,
-    push: Option<Arc<dyn PushSender>>,
-) -> Result<Router, sqlx_core::migrate::MigrateError> {
-    router_with_posthog(
-        pool,
-        sender,
-        hosts,
-        oauth,
-        relay,
-        trusted_proxies,
-        push,
-        PostHog::disabled(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn router_with_posthog(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    hosts: InstallationHosts,
-    oauth: OAuthProviders,
-    relay: Relay,
-    trusted_proxies: TrustedProxies,
-    push: Option<Arc<dyn PushSender>>,
-    posthog: PostHog,
-) -> Result<Router, sqlx_core::migrate::MigrateError> {
-    let (router, _) = router_and_push_pool_with_posthog(
-        pool,
-        sender,
-        hosts,
+        mut hosts,
         oauth,
         relay,
         trusted_proxies,
         push,
         posthog,
-    )
-    .await?;
+    } = config;
 
-    Ok(router)
-}
-
-/// Return the dedicated delivery pool so callers can drain it before database teardown.
-pub async fn router_and_push_pool(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    hosts: InstallationHosts,
-    oauth: OAuthProviders,
-    relay: Relay,
-    trusted_proxies: TrustedProxies,
-    push: Option<Arc<dyn PushSender>>,
-) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
-    router_and_push_pool_with_posthog(
-        pool,
-        sender,
-        hosts,
-        oauth,
-        relay,
-        trusted_proxies,
-        push,
-        PostHog::disabled(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn router_and_push_pool_with_posthog(
-    pool: PgPool,
-    sender: Arc<dyn EmailSender>,
-    mut hosts: InstallationHosts,
-    oauth: OAuthProviders,
-    relay: Relay,
-    trusted_proxies: TrustedProxies,
-    push: Option<Arc<dyn PushSender>>,
-    posthog: PostHog,
-) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
     let origin = hosts.origin().to_owned();
     if hosts.enabled() {
         hosts.reserve_service_host(pool.connect_options().get_host());
@@ -978,6 +904,15 @@ async fn browser_security(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// The token of an `Authorization: Bearer` header; `None` when missing or malformed.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
 }
 
 fn session_token(headers: &HeaderMap) -> &str {

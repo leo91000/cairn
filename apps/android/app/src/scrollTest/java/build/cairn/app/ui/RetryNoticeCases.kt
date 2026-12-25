@@ -52,7 +52,6 @@ abstract class RetryNoticeCases {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.safeDrawingPadding()) {
                     ChatRunWaitingNotice(execution, {})
-                    RunWaitingReason(execution)
                 }
             }
         }
@@ -64,11 +63,11 @@ abstract class RetryNoticeCases {
             val current = remember { execution(System.currentTimeMillis() + 4000) }
             Notices(current)
         }
-        compose.onAllNodesWithTag("recovery-notice").assertCountEquals(2)
-        compose.onAllNodesWithText("Reprise 1/5").assertCountEquals(2)
+        compose.onAllNodesWithTag("recovery-notice").assertCountEquals(1)
+        compose.onAllNodesWithText("Reprise 1/5").assertCountEquals(1)
         capture("countdown")
         compose.waitUntil(6000) {
-            compose.onAllNodesWithText("Bientôt").fetchSemanticsNodes().size == 2
+            compose.onAllNodesWithText("Bientôt").fetchSemanticsNodes().size == 1
         }
         capture("now")
     }
@@ -77,7 +76,7 @@ abstract class RetryNoticeCases {
     fun noticesFollowRunUpdatesAndKeepOtherWaitReasons() {
         val current = mutableStateOf(execution(System.currentTimeMillis() + 60_000))
         compose.setContent { Notices(current.value) }
-        compose.onAllNodesWithText("Reprise 1/5", substring = true).assertCountEquals(2)
+        compose.onAllNodesWithText("Reprise 1/5", substring = true).assertCountEquals(1)
         compose.runOnIdle {
             current.value =
                 current.value.copy(
@@ -88,12 +87,12 @@ abstract class RetryNoticeCases {
                         )
                 )
         }
-        compose.onAllNodesWithText("Reprise 2/5", substring = true).assertCountEquals(2)
+        compose.onAllNodesWithText("Reprise 2/5", substring = true).assertCountEquals(1)
         capture("attempt")
         compose.runOnIdle {
             current.value = current.value.copy(accountWaitReason = "Waiting for capacity.")
         }
-        compose.onAllNodesWithText("Waiting for capacity.", substring = true).assertCountEquals(2)
+        compose.onAllNodesWithText("Waiting for capacity.", substring = true).assertCountEquals(1)
         compose.onAllNodesWithTag("recovery-notice").assertCountEquals(0)
         capture("priority")
 

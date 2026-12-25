@@ -19,6 +19,7 @@ import {
   Copy,
   LoaderCircle,
 } from '../icons'
+import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -186,23 +187,48 @@ async function copyCode() {
 async function submit() {
   if (!code.value.trim())
     return
-  const succeeded = await props.accounts.submitCode(code.value.trim())
+  // A code that did not reach the installation can be sent again.
+  if (!await props.accounts.submitCode(code.value.trim()))
+    return
   code.value = ''
-  submitted.value = !!succeeded
+  submitted.value = true
 }
+
+// Each step takes the controls of the previous one along: the window, which bears its title, holds the keyboard.
+const content = ref<HTMLElement>()
+const step = computed(() => {
+  if (!flow.value)
+    return 'choose'
+  if (flow.value.state === 'failed')
+    return 'failed'
+  return submitted.value || flow.value.phase === 'verifying' ? 'verify' : 'follow'
+})
+watch(step, () => {
+  if (focusIsUnclaimed(document) || document.activeElement?.matches(':disabled'))
+    focusAndReveal(content.value)
+}, { flush: 'post' })
 
 async function close() {
   // Leaving before the account is verified cancels the sign-in; an account that never
   // connected is removed.
-  if (flow.value)
-    await props.accounts.cancel()
+  if (flow.value) {
+    // A sign-in that still waits keeps its window, with the reason.
+    if (!await props.accounts.cancel())
+      return
+  }
+
   emit('close')
 }
 </script>
 
 <template>
   <Modal :title="title" sheet @close="close">
-    <section class="grid gap-5 p-6 phone:px-5" :aria-label="title">
+    <section
+      ref="content"
+      tabindex="-1"
+      class="grid gap-5 p-6 outline-none phone:px-5"
+      :aria-label="title"
+    >
       <UiAlert v-if="accounts.error.value">
         {{ accounts.error.value }}
       </UiAlert>
@@ -409,7 +435,7 @@ async function close() {
                     <code aria-label="Verification code" class="min-w-0 select-all font-mono text-2xl font-bold tracking-widest break-all phone:text-xl">{{ flow.code }}</code>
                     <button
                       type="button"
-                      class="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
+                      class="grid size-8 shrink-0 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink phone:size-11"
                       :aria-label="copied ? 'Code copied' : 'Copy verification code'"
                       @click="copyCode"
                     >

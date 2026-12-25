@@ -48,7 +48,7 @@ import {
 import { useLiveMoments, useRestoringMotion } from '../live-moments'
 import { DURATION } from '../motion'
 import { exclusiveSuspensionLabel } from '../run-status'
-import { liveElapsed } from '../signal'
+import { liveElapsed } from '../time'
 import { iconBase } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
 import Icon from './Icon.vue'

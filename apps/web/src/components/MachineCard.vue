@@ -1,11 +1,6 @@
 <script setup lang="ts">
 import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../../../../packages/contracts/nodes'
-import {
-  computed,
-  onBeforeUpdate,
-  onUpdated,
-  useTemplateRef,
-} from 'vue'
+import { computed, useTemplateRef } from 'vue'
 import {
   formatMiB,
   nodeAdministrator,
@@ -25,7 +20,7 @@ import {
   Server,
 } from '../icons'
 import { machineAlarm, machineWork } from '../machine-work'
-import { keepFocusOn } from '../navigation-focus'
+import { useSteadyFocus } from '../navigation-focus'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import NodeHealthBadge from './NodeHealthBadge.vue'
@@ -83,14 +78,7 @@ const card = useTemplateRef('card')
 const opener = useTemplateRef('opener')
 
 // A conversation that leaves its slot takes its link away, freed disks their button: the focus they held stays on this machine.
-let focused: Element | null = null
-onBeforeUpdate(() => {
-  focused = card.value?.contains(document.activeElement) ? document.activeElement : null
-})
-onUpdated(() => {
-  keepFocusOn(focused, opener.value)
-  focused = null
-})
+useSteadyFocus(held => card.value?.contains(held) ? () => opener.value : undefined)
 
 // Said in one breath by a screen reader: the card shows the same around the name.
 const label = computed(() => {

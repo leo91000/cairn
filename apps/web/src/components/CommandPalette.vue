@@ -43,8 +43,8 @@ import {
   responsiveNavKey,
 } from '../navigation-focus'
 import { modifier } from '../shortcuts'
-import { shortAge } from '../signal'
 import { setThemePreference, themePreference } from '../theme'
+import { shortAge } from '../time'
 import { chatPath } from '../workspace-links'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'

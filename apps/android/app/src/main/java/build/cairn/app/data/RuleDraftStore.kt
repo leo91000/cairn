@@ -2,20 +2,14 @@ package build.cairn.app.data
 
 import android.content.Context
 import android.os.StrictMode
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
+import build.cairn.app.system.DeviceCipher
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
-import java.security.KeyStore
 import java.security.MessageDigest
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.json.*
 
 /** Large editor text lives outside Binder; saved state contains only its scoped key. */
@@ -218,43 +212,11 @@ class RuleDraftStore(
             context: Context,
             directory: File = File(context.noBackupFilesDir, "rule-drafts-v1"),
         ): RuleDraftStore {
-            fun key(): SecretKey {
-                val alias = "cairn.rule-drafts.v1"
-                val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                return (store.getKey(alias, null) as? SecretKey)
-                    ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                        .apply {
-                            init(
-                                KeyGenParameterSpec.Builder(
-                                        alias,
-                                        KeyProperties.PURPOSE_ENCRYPT or
-                                            KeyProperties.PURPOSE_DECRYPT,
-                                    )
-                                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                    .build()
-                            )
-                        }
-                        .generateKey()
-            }
+            val cipher = DeviceCipher("cairn.rule-drafts.v1")
             return RuleDraftStore(
                 directory,
-                { scope, bytes ->
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.ENCRYPT_MODE, key())
-                    cipher.updateAAD(scope.toByteArray())
-                    cipher.iv + cipher.doFinal(bytes)
-                },
-                { scope, bytes ->
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(
-                        Cipher.DECRYPT_MODE,
-                        key(),
-                        GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
-                    )
-                    cipher.updateAAD(scope.toByteArray())
-                    cipher.doFinal(bytes.copyOfRange(12, bytes.size))
-                },
+                { scope, bytes -> cipher.seal(bytes, scope) },
+                { scope, bytes -> cipher.open(bytes, scope) },
             )
         }
     }

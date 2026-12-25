@@ -14,7 +14,7 @@ use axum::{
     Router,
     body::Body,
     extract::ConnectInfo,
-    http::{HeaderValue, Request, Response, StatusCode},
+    http::{Request, Response, StatusCode},
 };
 use cairn_protocol::MAX_NODE_CHANNEL_MESSAGE;
 use futures_util::{SinkExt, StreamExt};
@@ -28,7 +28,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tower::ServiceExt;
 
@@ -65,25 +65,11 @@ pub(super) async fn accept(
 ) -> Result<()> {
     let tls = certificate.tls()?;
     crate::validation::uuid(id)?;
-    let mut url = beacon
-        .join(&format!("api/relay/{installation}/nodes/{id}/accept"))
-        .map_err(Error::internal)?;
-    let scheme = if beacon.scheme() == "https" {
-        "wss"
-    } else {
-        "ws"
-    };
-    url.set_scheme(scheme)
-        .map_err(|()| Error::bad("Invalid relay origin."))?;
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(Error::internal)?;
-    request.headers_mut().insert(
-        "authorization",
-        HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| Error::bad("Invalid installation identity."))?,
-    );
+    let request = super::socket_request(
+        beacon,
+        &format!("api/relay/{installation}/nodes/{id}/accept"),
+        token,
+    )?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_NODE_CHANNEL_MESSAGE))
         .max_frame_size(Some(MAX_NODE_CHANNEL_MESSAGE));

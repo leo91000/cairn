@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Catalog, PluginEntry } from '../plugins'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { activatePluginPackage } from '../../../../packages/contracts/generated/activatePluginPackage'
 import { approvePluginPackage } from '../../../../packages/contracts/generated/approvePluginPackage'
 import { api, notify } from '../api'
@@ -12,6 +12,7 @@ import {
   Trash2,
   TriangleAlert,
 } from '../icons'
+import { keepFocusOn } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import { capabilityLabels } from '../plugins'
 import Icon from './Icon.vue'
@@ -40,6 +41,7 @@ const error = ref('')
 const removing = ref(false)
 
 async function act(operation: 'approve' | 'activate') {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -57,10 +59,21 @@ async function act(operation: 'approve' | 'activate') {
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 
+const confirmation = ref<InstanceType<typeof UiButton>>()
+
+async function askConfirmation() {
+  removing.value = true
+  await nextTick()
+  confirmation.value?.$el.focus()
+}
+
 async function uninstall() {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -71,16 +84,17 @@ async function uninstall() {
   }
   catch (e) {
     error.value = (e as Error).message
-    removing.value = false
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 </script>
 
 <template>
-  <Modal :title="`Review ${entry.manifest?.name ?? entry.id}`" wide @close="emit('close')">
+  <Modal :title="`Review ${entry.manifest?.name ?? entry.id}`" wide @close="!busy && emit('close')">
     <div class="grid gap-5 px-6.5 py-6 phone:p-5">
       <UiAlert v-if="error">
         {{ error }}
@@ -173,12 +187,13 @@ async function uninstall() {
           v-if="!removing"
           variant="danger-outline"
           :disabled="busy"
-          @click="removing = true"
+          @click="askConfirmation"
         >
           <Icon :name="Trash2" :size="15" />Uninstall
         </UiButton>
         <UiButton
           v-else
+          ref="confirmation"
           variant="danger"
           :disabled="busy"
           @click="uninstall"

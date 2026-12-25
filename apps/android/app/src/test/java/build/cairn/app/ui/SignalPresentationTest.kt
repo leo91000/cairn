@@ -395,19 +395,6 @@ class SignalPresentationTest {
     }
 
     @Test
-    fun `summary and greeting describe the feed`() {
-        assertEquals("Tout est calme.", feedSummary(Feed(emptyList(), emptyList(), emptyList())))
-        val item = FeedItem("k", FeedKind.CHAT, "t", "s", "a", "a")
-        assertEquals(
-            "1 agent au travail · 2 éléments pour vous",
-            feedSummary(Feed(listOf(item, item), listOf(item), emptyList())),
-        )
-        assertEquals("Bonjour.", greeting(9))
-        assertEquals("Bonsoir.", greeting(21))
-        assertEquals("Bonsoir.", greeting(3))
-    }
-
-    @Test
     fun `cron expressions are described in words or kept verbatim`() {
         assertEquals("Tous les jours · 09:00", describeCron("0 9 * * *"))
         assertEquals("Chaque lundi · 09:00", describeCron("0 9 * * 1"))

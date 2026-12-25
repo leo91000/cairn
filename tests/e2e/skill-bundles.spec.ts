@@ -395,8 +395,21 @@ test('a stale editor reports the conflict and reloads the latest revision', asyn
 
   // Closing with unsaved edits asks first.
   await page.getByLabel('Skill content').fill(manifest('conflict-demo', 'Unsaved'))
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+  for (let asked = 0; asked < 2; asked++) {
+    await page.keyboard.press('Escape')
+    await expect(discard).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(discard).toHaveCount(0)
+  }
+
+  // Asked again and again, the browser closes the editor whatever its page answers: it comes back under the question.
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog', { name: 'Discard unsaved changes?' })).toBeVisible()
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).click({ timeout: 5000 })
+  await expect(discard).toHaveCount(0)
+  await expect(page.getByLabel('Skill content')).toHaveValue(/Unsaved/)
+
+  await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })

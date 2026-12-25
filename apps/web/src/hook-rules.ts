@@ -120,14 +120,3 @@ export function sameRuleDefinition(left: HookRuleDefinition, right: HookRuleDefi
       : entry)
   return stable(left) === stable(right)
 }
-
-export function relativeTime(at: number, now = Date.now()) {
-  const seconds = Math.round((now - at) / 1000)
-  if (seconds < 45)
-    return 'just now'
-  if (seconds < 3600)
-    return `${Math.round(seconds / 60)} min ago`
-  if (seconds < 86400)
-    return `${Math.round(seconds / 3600)} h ago`
-  return new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
-}

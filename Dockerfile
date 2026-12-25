@@ -27,16 +27,18 @@ COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
 COPY crates/plugin-host/Cargo.toml ./crates/plugin-host/Cargo.toml
 COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
+COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 # A separate dependency layer survives application edits in remote BuildKit
 # caches. Cargo cache mounts alone do not persist on fresh GitHub runners.
 # Cargo's package lock lives outside this mount. Serialize registry writers
 # across build stages, including the independently pinned Firecracker toolchain.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
+    && printf '' > crates/node-transport/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
     && printf '' > crates/plugin-api/src/lib.rs \
     && printf '' > crates/plugin-host/src/lib.rs \
@@ -57,10 +59,11 @@ COPY crates/rules-eval ./crates/rules-eval
 COPY plugins ./plugins
 COPY crates/installation ./crates/installation
 COPY live/browser.py ./live/browser.py
+COPY crates/node-transport ./crates/node-transport
 COPY crates/protocol ./crates/protocol
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
+    touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
     cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn
 
@@ -86,12 +89,14 @@ COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
 COPY crates/plugin-host/Cargo.toml ./crates/plugin-host/Cargo.toml
 COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
+COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
+    && printf '' > crates/node-transport/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
     && printf '' > crates/plugin-api/src/lib.rs \
     && printf '' > crates/plugin-host/src/lib.rs \
@@ -110,12 +115,13 @@ COPY crates/plugin-api ./crates/plugin-api
 COPY crates/beacon ./crates/beacon
 COPY crates/protocol ./crates/protocol
 COPY crates/node-gateway ./crates/node-gateway
+COPY crates/node-transport ./crates/node-transport
 COPY deploy/installations ./deploy/installations
 COPY deploy/nodes ./deploy/nodes
 # Beacon serves the node gateway to machines added without a manager address.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/contracts/src/lib.rs crates/plugin-api/src/lib.rs crates/beacon/src/main.rs crates/beacon/src/lib.rs crates/protocol/src/lib.rs \
-    crates/node-gateway/src/main.rs crates/node-gateway/src/lib.rs \
+    crates/node-gateway/src/main.rs crates/node-gateway/src/lib.rs crates/node-transport/src/lib.rs \
     && cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway \
     && cp target/release/cairn-beacon /usr/local/bin/cairn-beacon \

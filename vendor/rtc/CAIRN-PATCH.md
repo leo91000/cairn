@@ -11,7 +11,9 @@ Compared with the archive, this directory patches only
 `src/peer_connection/handler/datachannel.rs`, `src/data_channel/mod.rs` and
 `src/data_channel/internal.rs`,
 adds this file, replaces the local `.gitignore`,
-and omits packaging metadata (`.cargo*`) and the archive's `Cargo.lock`.
+and omits packaging metadata (`.cargo*`), the archive's `Cargo.lock`, `examples/`
+and `tests/`. `Cargo.toml` drops the matching targets and the dev-dependencies
+that the library's unit tests do not use.
 The upstream MIT/Apache licenses are preserved. Every other file is
 byte-identical to the archive. Cairn's root lockfile pins dependencies.
 
@@ -69,21 +71,18 @@ The dependency's library tests include deterministic regressions at the RTC
 handler boundary for timeout-only notifications, reset while a response is
 parked by backpressure, and close/replacement ordering in one read batch. Seed
 its ignored standalone lockfile from the root to retain the pinned production
-protocol graph; its upstream-only signal dev dependency is pinned separately:
+protocol graph:
 
 ```sh
 cp Cargo.lock vendor/rtc/Cargo.lock
 cargo metadata --manifest-path vendor/rtc/Cargo.toml --format-version 1 \
   --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
   --config 'patch.crates-io.rtc-dtls.path="vendor/rtc-dtls"' >/dev/null
-cargo update --manifest-path vendor/rtc/Cargo.toml -p rtc-signal --precise 0.21.0 \
-  --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
-  --config 'patch.crates-io.rtc-dtls.path="vendor/rtc-dtls"'
 pnpm test:backend --manifest-path vendor/rtc/Cargo.toml -p rtc --lib \
   --config 'patch.crates-io.rtc-sctp.path="vendor/rtc-sctp"' \
   --config 'patch.crates-io.rtc-dtls.path="vendor/rtc-dtls"'
 ```
 
 Verify provenance by extracting the pinned `.crate` and comparing its tree with
-this directory; only the files listed above may differ. Remove this patch when an
+this directory; only the differences listed above may appear. Remove this patch when an
 approved pinned upstream release contains the fix, retaining the gateway test.

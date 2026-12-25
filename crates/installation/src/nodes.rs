@@ -1727,14 +1727,7 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
 
 /// Linux suspend time counts toward a remote execution lease.
 pub(crate) fn boot_ms() -> u64 {
-    let mut value = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut value) } != 0 {
-        return u64::MAX;
-    }
-    value.tv_sec as u64 * 1000 + value.tv_nsec as u64 / 1_000_000
+    crate::background_jobs::boot_ms().unwrap_or(u64::MAX)
 }
 
 pub async fn daemon(

@@ -3,6 +3,7 @@ import type { ProbeMcpOutput } from '../../../../packages/contracts/generated/ty
 import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
 import type { PendingMcpCreate } from '../mcp-actions'
 import type { McpDraft, McpVariable } from '../mcp-input'
+import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
@@ -51,9 +52,7 @@ import {
   useCurrentMcpPage,
 } from '../mcp-actions'
 import {
-  commandLookupEnvironment,
   commandLookupVariable,
-  commandProgram,
   editedMcpName,
   hasDuplicateEnvironment,
   hasEndpointPlaceholders,
@@ -63,6 +62,7 @@ import {
   scopeWords,
 } from '../mcp-input'
 import { isSlackMcpEndpoint } from '../mcp-tools'
+import { useBusyFocus } from '../navigation-focus'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import McpMark from './McpMark.vue'
@@ -73,6 +73,7 @@ import UiSwitch from './UiSwitch.vue'
 
 type Auth = McpInput['auth']
 
+defineProps<{ returnFocus?: DialogReturnFocus }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
 const stillOnAddPage = useCurrentMcpPage()
@@ -147,6 +148,8 @@ const checkPreviousSingle = computed(() => single.value !== null
   && (interruptedSingles.has(creationKey(single.value)) || hasUnconfirmedAlias(single.value)))
 
 const busy = ref('')
+const fields = ref<HTMLElement>()
+useBusyFocus(() => !!busy.value, () => fields.value?.querySelector<HTMLElement>('textarea:enabled, input:enabled, button:enabled'))
 const error = ref('')
 const recoveringCreation = mcpCreateNeedsCheck(createCheckKey)
 const needsListCheck = ref(recoveringCreation)
@@ -315,36 +318,22 @@ watch([() => JSON.stringify(single.value), () => parsed.value.kind], ([, kind], 
   if (!nameEdited.value)
     name.value = server.name
   if (server.transport === 'stdio') {
-    // Keep typed replacements for the same program and keep hand-added rows.
-    const manual = env.value.filter(variable => !variable.pasted)
-    const manualByKey = new Map(manual.map(variable => [variable.key.trim(), variable]))
-    const typed = new Map(env.value.filter(variable => variable.pasted).map(variable => [variable.key.trim(), variable]))
-    const lastValid = previousCommand
-    const sameProgram = lastValid && commandProgram(lastValid) === commandProgram(server)
-    const previousVariables = sameProgram
-      ? lastValid.env.filter(({ key }) => lastValid.environmentPlaceholders?.[key] === server.environmentPlaceholders?.[key])
-      : []
-    const pastedValues = new Map(previousVariables.map(variable => [variable.key, variable]))
-    const borrowed = new Set<McpVariable>()
-    const merged = [
-      ...server.env.map((variable) => {
-        const previousValue = pastedValues.get(variable.key)
-        const manualValue = manualByKey.get(variable.key)
-        if (variable.missing && manualValue) {
-          borrowed.add(manualValue)
-          return { ...manualValue, key: variable.key }
-        }
+    // Typed values belong to the exact command and its pasted variables: any other one starts empty.
+    if (JSON.stringify(previousCommand) !== JSON.stringify(server)) {
+      const pastedKeys = new Set(server.env.map(variable => variable.key))
+      const placeholders = new Set(previousCommand?.env.filter(variable => variable.missing).map(variable => variable.key))
+      // An empty assignment is a valid value, unless one typed for it was just dropped.
+      const dropped = new Set(env.value
+        .filter(variable => variable.pasted && (variable.value || (variable.missing && !placeholders.has(variable.key.trim()))))
+        .map(variable => variable.key.trim()))
+      env.value = [
+        ...server.env.map(variable => ({ ...variable, missing: variable.missing || (!variable.value && dropped.has(variable.key)), pasted: true })),
+        ...env.value
+          .filter(variable => !variable.pasted && !pastedKeys.has(variable.key.trim()))
+          .map(variable => ({ ...variable, value: '', missing: variable.missing || !!variable.value })),
+      ]
+    }
 
-        const keep = (previousValue?.value === variable.value && previousValue.missing === variable.missing)
-        const value = keep ? typed.get(variable.key)?.value ?? variable.value : variable.value
-        return { ...variable, value, pasted: true }
-      }),
-      ...manual.filter(variable => !borrowed.has(variable)),
-    ]
-    // Reconciliation can restore a removed lookup row even when the pasted assignment is unchanged.
-    env.value = sameProgram && commandLookupEnvironment(env.value) !== commandLookupEnvironment(merged)
-      ? resetPastedEnvironment(merged, server.env)
-      : merged
     previousCommand = server
   }
   else {
@@ -654,13 +643,13 @@ const missingSingle = computed(() => {
 })
 const duplicateSingle = computed(() => hasDuplicateEnvironment(env.value))
 
-function resetPastedEnvironment(rows: EditableEnvironmentVariable[], sourceRows: McpVariable[], keep?: EditableEnvironmentVariable) {
+function resetEnvironment(rows: EditableEnvironmentVariable[], sourceRows: McpVariable[], keep?: EditableEnvironmentVariable) {
   const raw = new Map(sourceRows.map(row => [row.key, row]))
   return rows.map((row) => {
-    if (row === keep || !row.pasted)
+    if (row === keep)
       return row
-    const source = raw.get(row.key.trim())
-    return { ...row, value: source?.value ?? '', missing: source?.missing ?? (row.missing || !!row.value) }
+    const value = (row.pasted && raw.get(row.key.trim())?.value) || ''
+    return { ...row, value, missing: row.missing || (!value && !!row.value) }
   })
 }
 
@@ -692,7 +681,7 @@ function editCommandEnvironment(index: number, patch?: Partial<McpVariable>, ini
     return
   }
 
-  env.value = resetPastedEnvironment(rows, single.value?.env ?? [], replacement)
+  env.value = resetEnvironment(rows, single.value?.env ?? [], replacement)
 }
 
 function editImportedEnvironment(server: McpDraft, variable: McpVariable, input: HTMLInputElement) {
@@ -1130,9 +1119,19 @@ function endpoint(server: McpDraft) {
 </script>
 
 <template>
-  <Modal title="Add MCP" wide @close="!busy && emit('close')">
+  <Modal
+    title="Add MCP"
+    wide
+    :return-focus="returnFocus"
+    @close="!busy && emit('close')"
+  >
     <form @submit.prevent="submit">
-      <fieldset :disabled="!!busy" aria-label="MCP connection" class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5">
+      <fieldset
+        ref="fields"
+        :disabled="!!busy"
+        aria-label="MCP connection"
+        class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5"
+      >
         <UiAlert v-if="error" class="my-0">
           {{ error }}
         </UiAlert>

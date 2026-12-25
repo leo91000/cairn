@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 import type { PluginEntry } from '../plugins'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { installPluginPackage } from '../../../../packages/contracts/generated/installPluginPackage'
 import { api, notify } from '../api'
 import Icon from '../components/Icon.vue'
@@ -20,7 +20,12 @@ import {
   Upload,
   Users,
 } from '../icons'
-import { useRecoveredFocus } from '../navigation-focus'
+import {
+  keepFocusOn,
+  restoreUnclaimedFocus,
+  useRecoveredFocus,
+  useSteadyFocus,
+} from '../navigation-focus'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -41,6 +46,7 @@ const {
 } = usePluginCatalog()
 const error = ref('')
 const failure = ref<HTMLElement>()
+const installedHeading = ref<HTMLElement>()
 useRecoveredFocus(failure, () => !!loadError.value)
 const reviewing = ref<PluginEntry>()
 const installing = ref(false)
@@ -117,6 +123,19 @@ const soon = [
   { id: 'linear', name: 'Linear', detail: 'Start agent conversations from issues' },
 ]
 
+/** The card just reviewed becomes a link, or leaves with its package: the keyboard stays there. */
+async function reviewed(id: string) {
+  await load().catch(() => {})
+  await nextTick()
+  restoreUnclaimedFocus(document, document.querySelector<HTMLElement>(`[data-plugin="${CSS.escape(id)}"]`) ?? installedHeading.value)
+}
+
+// An approved package opens its page instead of its review: its card is another element.
+useSteadyFocus((held) => {
+  const plugin = held.closest<HTMLElement>('[data-plugin]')?.dataset.plugin
+  return plugin ? () => document.querySelector<HTMLElement>(`[data-plugin="${CSS.escape(plugin)}"]`) ?? installedHeading.value : undefined
+})
+
 /** A chosen file's path inside the package: its folder's own name is dropped. */
 function packagePath(file: File) {
   const path = file.webkitRelativePath || file.name
@@ -125,6 +144,7 @@ function packagePath(file: File) {
 
 /** Reads a package (JSON/TOML manifest, main.luau and its modules) and installs it inactive. */
 async function install() {
+  const held = document.activeElement
   busy.value = true
   error.value = ''
   try {
@@ -150,7 +170,8 @@ async function install() {
     })
     installing.value = false
     files.value = []
-    await load()
+    // A list that cannot be read now has its own message: the package is installed all the same.
+    await load().catch(() => {})
     notify(`${installed.manifest!.name} installed · review it to activate`)
     reviewing.value = catalog.value.packages.find(entry => entry.id === installed.manifest!.id)
   }
@@ -159,6 +180,8 @@ async function install() {
   }
   finally {
     busy.value = false
+    await nextTick()
+    keepFocusOn(held, null)
   }
 }
 </script>
@@ -202,7 +225,12 @@ async function install() {
     </p>
 
     <section v-if="loaded" aria-labelledby="plugins-installed">
-      <h2 id="plugins-installed" class="mb-3 text-base! font-bold!">
+      <h2
+        id="plugins-installed"
+        ref="installedHeading"
+        tabindex="-1"
+        class="mb-3 outline-none text-base! font-bold!"
+      >
         Installed <span class="ml-1 text-[13px] font-medium text-muted">{{ cards.length }}</span>
       </h2>
       <div class="grid grid-cols-2 gap-3.5 tablet:grid-cols-1">
@@ -211,7 +239,9 @@ async function install() {
           v-for="item in cards"
           :key="item.entry.id"
           :to="item.to"
+          :data-plugin="item.entry.id"
           :aria-label="`${item.entry.manifest?.name ?? item.entry.id} · ${item.action}`"
+          :aria-describedby="`plugin-${item.entry.id}-about plugin-${item.entry.id}-status`"
           class="lift flex flex-col gap-4 rounded-[20px] border border-line bg-surface p-5 text-left text-ink"
           @click="item.to ? undefined : reviewing = item.entry"
         >
@@ -223,7 +253,7 @@ async function install() {
                 <span v-if="item.entry.builtin" class="rounded-full bg-soft px-2 py-0.5 text-2xs font-semibold text-accent">Built-in</span>
                 <span v-else class="rounded-full bg-hover px-2 py-0.5 text-2xs font-semibold text-muted">Installed</span>
               </span>
-              <span class="mt-1 block text-[13px] leading-normal text-muted">{{ item.entry.manifest?.description || 'No description.' }}</span>
+              <span :id="`plugin-${item.entry.id}-about`" class="mt-1 block text-[13px] leading-normal text-muted">{{ item.entry.manifest?.description || 'No description.' }}</span>
             </span>
           </span>
           <span class="flex flex-wrap gap-1.5">
@@ -232,7 +262,7 @@ async function install() {
             </span>
           </span>
           <span class="mt-auto flex items-center justify-between gap-3 border-t border-line pt-4">
-            <span class="flex min-w-0 flex-wrap items-center gap-2.5">
+            <span :id="`plugin-${item.entry.id}-status`" class="flex min-w-0 flex-wrap items-center gap-2.5">
               <span class="inline-flex h-5.5 items-center gap-1.5 rounded-full px-2.25 text-2xs font-semibold" :class="tones[item.status.tone]">
                 <span class="size-1.75 rounded-full bg-current" />{{ item.status.label }}
               </span>
@@ -289,10 +319,10 @@ async function install() {
       :entry="reviewing"
       :capabilities="catalog.capabilities"
       @close="reviewing = undefined"
-      @changed="load"
+      @changed="reviewed(reviewing.id)"
     />
 
-    <Modal v-if="installing" title="Install a plugin package" @close="installing = false">
+    <Modal v-if="installing" title="Install a plugin package" @close="!busy && (installing = false)">
       <form class="grid gap-5 px-6.5 py-6 phone:p-5" @submit.prevent="install">
         <UiAlert v-if="error">
           {{ error }}

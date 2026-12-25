@@ -191,10 +191,10 @@ describe('what each place of the space says', () => {
     expect(pluginNeedsOwner(entry, [connection()])).toBe(false)
     expect(pluginNeedsOwner({ ...entry, status: 'needs_approval' }, [])).toBe(true)
     expect(pluginNeedsOwner(entry, [connection({ requests: [{}] as PluginConnection['requests'] })])).toBe(true)
-    expect(pluginNeedsOwner(entry, [connection({ status: { state: 'offline' } as unknown as PluginConnection['status'] })])).toBe(true)
+    expect(pluginNeedsOwner(entry, [connection({ status: { state: 'disconnected', message: null } })])).toBe(true)
     // A connection its owner paused, and another plugin's problem, ask for nothing here.
-    expect(pluginNeedsOwner(entry, [connection({ enabled: false, status: { state: 'offline' } as unknown as PluginConnection['status'] })])).toBe(false)
-    expect(pluginNeedsOwner(entry, [connection({ pluginId: 'slack', status: { state: 'offline' } as unknown as PluginConnection['status'] })])).toBe(false)
+    expect(pluginNeedsOwner(entry, [connection({ enabled: false, status: { state: 'disconnected', message: null } })])).toBe(false)
+    expect(pluginNeedsOwner(entry, [connection({ pluginId: 'slack', status: { state: 'disconnected', message: null } })])).toBe(false)
   })
 
   it('says how full the machines are, and which need someone', () => {
@@ -310,6 +310,25 @@ describe('the notes beside a page', () => {
     expect(notes.value['/connections']).toBeUndefined()
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(api).not.toHaveBeenCalled()
+    effect.stop()
+  })
+
+  it('keeps the latest answer when an older one arrives after it', async () => {
+    const answers: ((nodes: ExecutionNode[]) => void)[] = []
+    vi.mocked(api).mockImplementation((path: string) => path.includes('nodes')
+      ? new Promise<ExecutionNode[]>(resolve => answers.push(resolve))
+      : Promise.reject(new Error('Offline')))
+    const effect = effectScope()
+    const notes = effect.run(() => useSpaceNotes(shallowRef(true), shallowRef(empty)))!
+    await vi.waitFor(() => expect(answers).toHaveLength(1))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[1]([])
+    await vi.waitFor(() => expect(notes.value['/nodes']?.text).toBe('None yet'))
+    answers[0]([node()])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(notes.value['/nodes']?.text).toBe('None yet')
     effect.stop()
   })
 

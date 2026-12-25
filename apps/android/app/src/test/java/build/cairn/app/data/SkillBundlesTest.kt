@@ -290,10 +290,8 @@ class SkillBundlesTest {
         assertEquals(listOf(DraftSkillChange.Delete("references/guide.md")), emptied.changes())
         assertFalse(emptied.restore("references/guide.md").dirty)
 
-        val withFolder = draft().addFolder("templates")
-        assertTrue("templates" in withFolder.folderPaths())
         // An empty folder alone does not need a save.
-        assertFalse(withFolder.dirty)
+        assertFalse(draft().addFolder("templates").dirty)
     }
 
     @Test

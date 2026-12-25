@@ -5,6 +5,7 @@ import type { McpView } from '../../../../packages/contracts/mcp'
 import type { PluginEntry } from '../plugins'
 import {
   computed,
+  nextTick,
   onMounted,
   ref,
   watch,
@@ -49,7 +50,7 @@ import {
   fixLabel,
   needsAttention,
 } from '../mcp-tools'
-import { useRecoveredFocus } from '../navigation-focus'
+import { focusAfterAsyncAction, useRecoveredFocus, useSteadyFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
 import {
   accountNeedsOwner,
@@ -64,8 +65,8 @@ import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 const router = useRouter()
 const accounts = useAccounts()
 const shareAccounts = shareSpaceRead('accounts')
-watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, accounts.error], () => {
-  shareAccounts(accounts.loaded.value && !accounts.error.value
+watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, accounts.readError], () => {
+  shareAccounts(accounts.loaded.value && !accounts.readError.value
     ? { accounts: accounts.accounts.value, signIn: accounts.signIn.value, required: accounts.required.value }
     : undefined)
 })
@@ -97,6 +98,8 @@ const missing = computed(() => awaited.value.filter(provider => !groups.value.so
 const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
 
 // The card of a coding agent without account leaves the page once its sign-in starts.
+// Each window starts and ends without the refusal of the previous one.
+watch([opened, adding], () => accounts.clearError())
 const heading = ref<HTMLElement>()
 let card: HTMLElement | undefined
 
@@ -122,11 +125,16 @@ async function reconnect(account: Account) {
 }
 
 // Auto tries ordered connections top to bottom.
-function move(items: Account[], index: number, offset: number) {
+async function move(items: Account[], index: number, offset: number, event: MouseEvent) {
+  const arrow = event.currentTarget as HTMLButtonElement
   const ids = items.map(a => a.id)
   const [id] = ids.splice(index, 1)
   ids.splice(index + offset, 0, id)
-  void accounts.reorder(items[0].provider, ids)
+  await accounts.reorder(items[0].provider, ids)
+  await nextTick()
+  // At either end of the list the arrow just used stays disabled: the other one goes on.
+  if (arrow.disabled)
+    focusAfterAsyncAction(document, arrow, arrow.parentElement?.querySelector<HTMLElement>('button:enabled') ?? undefined)
 }
 
 function addAccount() {
@@ -141,6 +149,11 @@ function connect(provider: Provider, event: MouseEvent) {
 
 function focusAfterSignIn() {
   return card && !card.isConnected ? heading.value : undefined
+}
+
+// A removed account takes its row along.
+function focusAfterDetail() {
+  return opened.value && !detail.value ? heading.value : undefined
 }
 
 function closeSignIn() {
@@ -169,11 +182,19 @@ function pluginTool(entry: PluginEntry): Tool {
   const failed = connections.map(connectionState).find(status => status.tone === 'coral')
   const agents = new Set(connections.flatMap(connection => connection.agentIds ?? [])).size
   const review = entry.status === 'needs_approval' || entry.status === 'invalid'
-  const problem = entry.status === 'invalid'
-    ? 'Invalid package'
-    : entry.status === 'needs_approval'
-      ? 'Needs approval'
-      : failed?.label ?? (requests ? `${requests} access ${requests === 1 ? 'request' : 'requests'}` : entry.status === 'update' ? 'Update to review' : undefined)
+  let issue: Pick<Tool, 'problem' | 'action' | 'tone'> = {}
+  // Files that changed stop the connections too: approving them comes first.
+  if (entry.status === 'invalid')
+    issue = { problem: 'Invalid package', action: 'Open', tone: 'danger' }
+  else if (entry.status === 'needs_approval')
+    issue = { problem: 'Needs approval', action: 'Review', tone: 'warning' }
+  else if (failed)
+    issue = { problem: failed.label, action: 'Open', tone: 'danger' }
+  else if (requests)
+    issue = { problem: `${requests} access ${requests === 1 ? 'request' : 'requests'}`, action: 'Review', tone: 'warning' }
+  else if (entry.status === 'update')
+    issue = { problem: 'Update to review', action: 'Review', tone: 'warning' }
+
   const paused = connections.length > 0 && connections.every(connection => !connection.enabled)
   return {
     key: `plugin:${entry.id}`,
@@ -181,9 +202,7 @@ function pluginTool(entry: PluginEntry): Tool {
     to: review ? '/plugins' : `/plugins/${entry.id}`,
     name: entry.manifest?.name ?? entry.id,
     detail: paused ? 'Plugin · Paused' : entry.manifest?.agentAccess ? `Plugin · ${agentCount(agents)}` : 'Plugin',
-    problem,
-    action: problem ? failed || entry.status === 'invalid' ? 'Open' : 'Review' : undefined,
-    tone: failed || entry.status === 'invalid' ? 'danger' : 'warning',
+    ...issue,
     muted: paused,
     plugin: entry,
   }
@@ -220,6 +239,14 @@ const tools = computed<Tool[]>(() => {
   ].sort((a, b) => Number(!!b.problem) - Number(!!a.problem) || Number(!!a.muted) - Number(!!b.muted))
 })
 const toolsRead = computed(() => plugins.loaded.value && listKnown('mcps'))
+const accountList = ref<HTMLElement>()
+const toolList = ref<HTMLElement>()
+const toolsHeading = ref<HTMLElement>()
+useSteadyFocus((held) => {
+  if (accountList.value?.contains(held))
+    return () => heading.value
+  return toolList.value?.contains(held) ? () => toolsHeading.value : undefined
+})
 const addingMcp = ref(false)
 const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>
@@ -299,10 +326,10 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         </UiButton>
       </span>
     </div>
-    <p v-if="!accounts.loaded.value && !accounts.error.value" class="py-6 text-muted" role="status">
+    <p v-if="!accounts.loaded.value && !accounts.readError.value" class="py-6 text-muted" role="status">
       Loading accounts…
     </p>
-    <template v-else-if="accounts.loaded.value">
+    <div v-else-if="accounts.loaded.value" ref="accountList">
       <section
         v-for="provider in missing"
         :key="provider"
@@ -350,19 +377,19 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
             <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 pr-3">
               <button
                 type="button"
-                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30 phone:size-11"
                 :aria-label="`Move ${account.name} up`"
                 :disabled="accounts.busy.value || index === 0"
-                @click="move(group.items, index, -1)"
+                @click="move(group.items, index, -1, $event)"
               >
                 <Icon :name="ArrowUp" :size="14" />
               </button>
               <button
                 type="button"
-                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30 phone:size-11"
                 :aria-label="`Move ${account.name} down`"
                 :disabled="accounts.busy.value || index === group.items.length - 1"
-                @click="move(group.items, index, 1)"
+                @click="move(group.items, index, 1, $event)"
               >
                 <Icon :name="ArrowDown" :size="14" />
               </button>
@@ -370,14 +397,19 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           </div>
         </section>
       </div>
-      <p v-else-if="!missing.length && !accounts.error.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
+      <p v-else-if="!missing.length && !accounts.readError.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
         No account yet. Your agents work with your own Claude, Codex, OpenCode or Antigravity accounts.
       </p>
-    </template>
+    </div>
   </section>
 
   <section class="mt-9" aria-labelledby="tools-title">
-    <h2 id="tools-title" class="mb-3 text-base! font-bold!">
+    <h2
+      id="tools-title"
+      ref="toolsHeading"
+      tabindex="-1"
+      class="mb-3 text-base! font-bold! outline-none"
+    >
       Tools
     </h2>
     <UiAlert v-if="plugins.error.value" class="mb-3">
@@ -402,7 +434,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
       No tool yet. A plugin such as GitHub, or an MCP server, gives your agents new abilities.
     </p>
     <div class="@container">
-      <ul class="grid grid-cols-3 gap-3 @max-[900px]:grid-cols-2 @max-[560px]:grid-cols-1">
+      <ul ref="toolList" class="grid grid-cols-3 gap-3 @max-[900px]:grid-cols-2 @max-[560px]:grid-cols-1">
         <li v-for="tool in tools" :key="tool.key" class="grid min-w-0 grid-cols-1">
           <ToolCard
             :to="tool.to"
@@ -443,6 +475,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     v-if="detail"
     :account="detail"
     :accounts="accounts"
+    :return-focus="focusAfterDetail"
     @close="opened = undefined"
     @reconnect="reconnect(detail)"
   />

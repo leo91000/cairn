@@ -19,6 +19,7 @@ name = "native_storage_qualifier"
 [dependencies]
 cairn-code-mode = { workspace = true }
 cairn-contracts = { workspace = true }
+cairn-node-transport = { workspace = true }
 cairn-protocol = { workspace = true }
 cairn-plugin-api = { workspace = true }
 cairn-plugin-host = { workspace = true }

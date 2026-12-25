@@ -467,11 +467,7 @@ pub(super) async fn rotate_token(
         30,
     )
     .await?;
-    let previous = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let previous = super::bearer_token(&headers).unwrap_or("");
     if input.token.len() != 64
         || !input.token.bytes().all(|byte| byte.is_ascii_hexdigit())
         || previous == input.token

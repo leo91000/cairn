@@ -19,7 +19,7 @@ import {
   usedPercent,
 } from '../../../../packages/contracts/nodes'
 import { nodeBackend } from '../agent-access'
-import { state } from '../api'
+import { listKnown, state } from '../api'
 import { chatList } from '../chat-list'
 import { Server, Settings2 } from '../icons'
 import { machineWork } from '../machine-work'
@@ -123,7 +123,7 @@ const banner = computed(() => ({
   attention: 'bg-coral-soft text-danger',
   offline: 'bg-coral-soft text-danger',
 })[health.value.state])
-const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? 'Removed agent'))
+const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? (listKnown('agents') ? 'Removed agent' : 'Agent not known yet')))
 // The larger of the two free-space reserves applies.
 const reserve = computed(() => {
   const storage = props.node.storage
@@ -189,12 +189,12 @@ const reserve = computed(() => {
             </div>
             <p v-if="native && node.nativeModeProposal" class="text-xs">
               An agent requested {{ nativeModeLabel(node.nativeModeProposal.mode) }}.
-              <button type="button" class="font-semibold text-accent hover:underline" @click="reviewRequest">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="reviewRequest">
                 Review the request
               </button>
             </p>
             <p v-else-if="native && ['pending', 'failed'].includes(node.nativeModeStatus ?? '')" class="text-xs">
-              <button type="button" class="font-semibold text-accent hover:underline" @click="reviewRequest">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="reviewRequest">
                 Open host privileges
               </button>
             </p>
@@ -211,7 +211,7 @@ const reserve = computed(() => {
             </p>
             <p v-if="node.staleDisks?.count" class="text-xs">
               {{ formatMiB(node.staleDisks.diskMiB) }} of old disks can be freed.
-              <button type="button" class="font-semibold text-accent hover:underline" @click="openStorage">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="openStorage">
                 Open storage
               </button>
             </p>
@@ -224,7 +224,7 @@ const reserve = computed(() => {
                 {{ node.exclusiveReservation.pausedChatIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
               </p>
               <div class="mt-1.5 flex flex-wrap items-center gap-3">
-                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline">
+                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                   View reservation owner
                 </RouterLink>
                 <UiButton size="small" :disabled="busy || node.exclusiveReservation.state === 'releasing'" @click="emit('release')">
@@ -393,7 +393,7 @@ const reserve = computed(() => {
               <h3 class="eyebrow">
                 Agents allowed
               </h3>
-              <RouterLink to="/agents" class="text-xs font-semibold text-accent hover:underline">
+              <RouterLink to="/agents" class="text-xs font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                 Manage access from the agents ›
               </RouterLink>
             </div>
@@ -434,7 +434,7 @@ const reserve = computed(() => {
             </h3>
             <p class="text-sm">
               {{ node.nativeEnabled ? 'Enabled' : 'Disabled' }} · {{ node.nativeAccounts?.length ?? 0 }} {{ node.nativeAccounts?.length === 1 ? 'trusted person' : 'trusted people' }}
-              <button type="button" class="ml-1 text-xs font-semibold text-accent hover:underline" @click="emit('configure')">
+              <button type="button" class="ml-1 text-xs font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="emit('configure')">
                 Change
               </button>
             </p>

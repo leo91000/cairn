@@ -135,9 +135,9 @@ class QuestionReplyTest {
             .filter { it.isFile }
             .forEach { assertFalse(it.readText(Charsets.ISO_8859_1).contains("Rouge vif")) }
 
-        val sealed = cipher.seal("Rouge vif", question)
-        assertEquals("Rouge vif", cipher.open(sealed, question))
-        assertThrows(Exception::class.java) { cipher.open(sealed, "b".repeat(64)) }
+        val sealed = cipher.sealText("Rouge vif", question)
+        assertEquals("Rouge vif", cipher.openText(sealed, question))
+        assertThrows(Exception::class.java) { cipher.openText(sealed, "b".repeat(64)) }
 
         cancelQuestionReplies(context)
         assertTrue(waiting().all { it.state.isFinished })

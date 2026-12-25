@@ -1415,13 +1415,14 @@ async fn beacon_restart_closes_old_leases_and_new_grants_remain_revocable() {
         .await
         .unwrap();
     relay.app.relay = cairn_beacon::Relay::default();
-    let app = cairn_beacon::router_with_relay(
-        relay.app.pool.clone(),
-        relay.app.mail.clone(),
-        relay.app.url.clone(),
-        cairn_beacon::OAuthProviders::default(),
-        relay.app.relay.clone(),
-    )
+    let (app, _) = cairn_beacon::router(cairn_beacon::BeaconConfig {
+        relay: relay.app.relay.clone(),
+        ..cairn_beacon::BeaconConfig::new(
+            relay.app.pool.clone(),
+            relay.app.mail.clone(),
+            cairn_beacon::InstallationHosts::new(&relay.app.url, false).unwrap(),
+        )
+    })
     .await
     .unwrap();
     relay.app.server = tokio::spawn(async move {

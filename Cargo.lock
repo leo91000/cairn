@@ -779,6 +779,7 @@ dependencies = [
  "bytes",
  "cairn-code-mode",
  "cairn-contracts",
+ "cairn-node-transport",
  "cairn-plugin-api",
  "cairn-plugin-host",
  "cairn-plugin-runtime",
@@ -840,13 +841,12 @@ name = "cairn-node-gateway"
 version = "0.52.3"
 dependencies = [
  "async-trait",
- "bytes",
+ "cairn-node-transport",
  "cairn-protocol",
  "futures-util",
  "hyper 1.11.1",
  "hyper-util",
  "reqwest",
- "rtc",
  "rustls",
  "serde",
  "serde_json",
@@ -858,6 +858,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webrtc",
+]
+
+[[package]]
+name = "cairn-node-transport"
+version = "0.52.3"
+dependencies = [
+ "bytes",
+ "cairn-protocol",
+ "rtc",
+ "tokio",
  "webrtc",
 ]
 

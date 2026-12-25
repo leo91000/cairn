@@ -36,6 +36,7 @@ import {
   RotateCcw,
 } from '../icons'
 import { modelCatalogs } from '../models'
+import { useSaveShortcut } from '../shortcuts'
 
 const route = useRoute()
 const provider = computed(() => route.params.provider as Provider)
@@ -294,25 +295,8 @@ function resetAll() {
   void preview([], true)
 }
 
-function shortcut(event: KeyboardEvent) {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-    event.preventDefault()
-    void save()
-  }
-}
-
-function beforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value) {
-    event.preventDefault()
-    event.returnValue = ''
-  }
-}
-
-function confirmNavigation() {
-  return dirty.value ? confirmLeave() : true
-}
-
-guardEditorNavigation(confirmNavigation, 'id', 'provider')
+useSaveShortcut(() => dirty.value, save)
+guardEditorNavigation(() => dirty.value, confirmLeave, 'id', 'provider')
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
 function focusActionGroup(event: MouseEvent) {
@@ -624,8 +608,6 @@ onMounted(() => {
     layoutObserver.observe(saveBar.value)
   updateActionsLayout()
   enoughRoom.addEventListener('change', updateActionsLayout)
-  window.addEventListener('keydown', shortcut)
-  window.addEventListener('beforeunload', beforeUnload)
 })
 onBeforeUnmount(() => {
   ++generation
@@ -635,8 +617,6 @@ onBeforeUnmount(() => {
   editor.value?.closest('.page')?.removeAttribute('data-configuration-visible-focus')
   layoutObserver?.disconnect()
   enoughRoom?.removeEventListener('change', updateActionsLayout)
-  window.removeEventListener('keydown', shortcut)
-  window.removeEventListener('beforeunload', beforeUnload)
 })
 </script>
 

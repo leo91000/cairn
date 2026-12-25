@@ -282,15 +282,6 @@ impl InstallationHosts {
         })
     }
 
-    pub(crate) fn disabled(origin: &str) -> Self {
-        Self {
-            origin: origin.into(),
-            root: Url::parse(origin).ok(),
-            enabled: false,
-            service_labels: Vec::new(),
-        }
-    }
-
     pub(crate) fn origin(&self) -> &str {
         &self.origin
     }
@@ -299,11 +290,7 @@ impl InstallationHosts {
         self.enabled
     }
 
-    pub fn shell(&self, html: &str) -> String {
-        self.shell_with_posthog(html, None)
-    }
-
-    pub fn shell_with_posthog(&self, html: &str, posthog_key: Option<&str>) -> String {
+    pub fn shell(&self, html: &str, posthog_key: Option<&str>) -> String {
         let posthog = posthog_key
             .filter(|value| !value.is_empty())
             .map(|value| format!(" data-posthog-key=\"{}\"", escape_html(value)))

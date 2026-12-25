@@ -120,13 +120,8 @@ describe('application image tool versions', () => {
   it('passes the resolved exact versions into the CI image that is smoke-tested', () => {
     const jobs = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8')).jobs
     const resolve = jobs.resolve.steps.find(step => step.id === 'tools')
-    const release = jobs.resolve.steps.find(step => step.id === 'resolve')
-    const record = jobs.publish.steps.find(step => step.name === 'Record the validated image')
-    const recordScript = readFileSync(new URL('../ci/record-release-evidence.mjs', import.meta.url), 'utf8')
-    const builds = [jobs.image.steps.find(step => step.id === 'build'), jobs['image-cache'].steps.find(step => step.with?.['build-args']?.includes('CODEX_VERSION'))]
+    const build = jobs.image.steps.find(step => step.id === 'build')
     expect(resolve.run).toBe('node scripts/release/cli-updates.mjs build-versions')
-    expect(jobs.resolve.steps.indexOf(resolve)).toBeLessThan(jobs.resolve.steps.indexOf(release))
-    expect(record.run).toBe('node scripts/ci/record-release-evidence.mjs')
     for (const [tool, name] of Object.entries({
       codex: 'CODEX_VERSION',
       gh: 'GH_VERSION',
@@ -138,18 +133,13 @@ describe('application image tool versions', () => {
     })) {
       const output = `\${{ needs.resolve.outputs.${tool} }}`
       expect(jobs.resolve.outputs[tool]).toBe(`\${{ steps.tools.outputs.${tool} }}`)
-      expect(release.env[name]).toBe(jobs.resolve.outputs[tool])
-      for (const build of builds)
-        expect(build.with['build-args']).toContain(`${name}=${output}\n`)
-      expect(record.env[name]).toBe(output)
-      expect(recordScript).toContain(`${tool}: process.env.${name}`)
+      expect(build.with['build-args']).toContain(`${name}=${output}\n`)
     }
 
     // The image downloads exactly the archive and digest the resolve job read.
     for (const [output, name] of [['antigravity-url', 'ANTIGRAVITY_URL'], ['antigravity-sha512', 'ANTIGRAVITY_SHA512'], ['chrome-url', 'CHROME_URL'], ['chrome-sha256', 'CHROME_SHA256']]) {
       expect(jobs.resolve.outputs[output]).toBe(`\${{ steps.tools.outputs.${output} }}`)
-      for (const build of builds)
-        expect(build.with['build-args']).toContain(`${name}=\${{ needs.resolve.outputs.${output} }}\n`)
+      expect(build.with['build-args']).toContain(`${name}=\${{ needs.resolve.outputs.${output} }}\n`)
     }
   })
 
@@ -159,16 +149,11 @@ describe('application image tool versions', () => {
     const served = jobs.resolve.steps.find(step => step.id === 'served')
     expect(served.run).toBe('node scripts/release/served-tools.mjs')
     expect(served.env.CAIRN_BEACON_ORIGIN).toBe(expression('vars.CAIRN_BEACON_ORIGIN'))
-    // Evidence records the served releases the rollback checks used, or null when
-    // production was unknown, which prevents its reuse.
-    const record = jobs.publish.steps.find(step => step.name === 'Record the validated image')
-    // Reuse compares recorded rollback targets with the release served now.
-    const reuse = jobs.resolve.steps.find(step => step.id === 'resolve')
-    expect(jobs.resolve.steps.indexOf(served)).toBeLessThan(jobs.resolve.steps.indexOf(reuse))
+    // The deploy job compares the rollback targets this run qualified with the release served then.
+    const verify = jobs.deploy.steps.find(step => step.run === 'node scripts/release/served-tools.mjs verify-served')
     for (const output of ['found', 'codex', 'claude', 'opencode']) {
       expect(jobs.resolve.outputs[`served-${output}`]).toBe(expression(`steps.served.outputs.${output}`))
-      expect(record.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`needs.resolve.outputs.served-${output}`))
-      expect(reuse.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`steps.served.outputs.${output}`))
+      expect(verify.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`needs.resolve.outputs.served-${output}`))
     }
 
     const qualification = jobs['cli-qualification']

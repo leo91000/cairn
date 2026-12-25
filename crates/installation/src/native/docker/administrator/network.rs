@@ -81,7 +81,7 @@ pub fn daemon(args: &[String]) -> Result<()> {
         "read its namespace plan",
         std::fs::read("/run/cairn-plan.json"),
     )?)?;
-    if plan["nativeMode"]["mode"] != "administrator" {
+    if !crate::native::administrator(&plan) {
         return Err(Error::forbidden("This is not an administrator attempt."));
     }
     super::parent(

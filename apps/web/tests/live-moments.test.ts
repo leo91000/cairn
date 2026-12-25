@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import {
   afterEach,
   beforeEach,
@@ -12,7 +11,6 @@ import {
   cascade,
   collapseOut,
   deliverableIdentity,
-  EASE_SPRING,
   expandIn,
   firstMark,
   joined,
@@ -20,8 +18,6 @@ import {
   OPENING_GRACE,
 } from '../src/live-moments'
 import { DURATION, EASE_SETTLE } from '../src/motion'
-
-const signal = readFileSync(new URL('../src/styles/signal.css', import.meta.url), 'utf8')
 
 let reduced = false
 
@@ -176,11 +172,6 @@ describe('live moments', () => {
 
     expect(joined(previous, current)).toEqual([deliverableIdentity(chart)])
     expect(joined(current, current)).toEqual([])
-  })
-
-  it('mirrors the spring token', () => {
-    const declaration = signal.split('\n').find(line => line.trim().startsWith('--ease-spring:'))
-    expect(declaration?.split(':')[1]?.replace(';', '').trim()).toBe(EASE_SPRING)
   })
 })
 

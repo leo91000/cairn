@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import type { Project } from '../../../../packages/contracts/contracts'
 import type { FilItem } from '../signal'
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { listKnown, relative, state } from '../api'
+import { listKnown, state } from '../api'
 import { chatListKnown } from '../chat-list'
 import {
   CircleAlert,
@@ -15,8 +15,10 @@ import {
   Pencil,
   Trash2,
 } from '../icons'
+import { useSteadyFocus } from '../navigation-focus'
 import { repositoryLabel } from '../repository-label'
 import { identityColor } from '../signal'
+import { relativeTime } from '../time'
 import { iconButton } from '../ui'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
@@ -31,14 +33,18 @@ const shell = inject(workspaceFilKey, undefined)
 const owner = computed(() => state.installationRole === 'owner')
 
 const latest = (items: readonly FilItem[]) => items.filter(item => item.projectId === props.project.id).toSorted((a, b) => b.at - a.at)[0]
-// As on Android, what waits for the person comes before what runs.
-const urgent = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind !== 'unread')))
+// As on Android: its questions, what else waits for the person, what runs, then what is to read.
+const urgent = computed(() => {
+  const waiting = shell?.fil.value.forYou.filter(item => item.kind !== 'unread') ?? []
+  return latest(waiting.filter(item => item.kind === 'question')) ?? latest(waiting)
+})
 const working = computed(() => shell && latest(shell.fil.value.live.filter(item => item.kind === 'running')))
+const unread = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind === 'unread')))
 // Queued or suspended: nothing runs yet, and its state says why.
 const held = computed(() => urgent.value ?? (shell && latest(shell.fil.value.live)))
 const last = computed(() => {
   const fil = shell?.fil.value
-  return fil && latest([...fil.forYou, ...fil.waiting, ...fil.recent])
+  return unread.value ?? (fil && latest([...fil.waiting, ...fil.recent]))
 })
 
 // Agents without a list of projects open them all.
@@ -50,6 +56,12 @@ const agentNames = computed(() => {
     return ''
   return agents.value.length === state.agents.length ? 'Every agent can work here' : `Open to ${agents.value.map(agent => agent.name).join(', ')}`
 })
+// The conversation shown changes with what happens in the project.
+const activity = ref<HTMLElement>()
+useSteadyFocus(held => activity.value?.contains(held)
+  ? () => activity.value?.querySelector('a') ?? activity.value?.closest('article')?.querySelector('a')
+  : undefined)
+
 const repository = computed(() => repositoryLabel(props.project.origin))
 </script>
 
@@ -66,7 +78,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           <button
             v-if="owner"
             type="button"
-            class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            class="block max-w-full truncate text-left hover:text-accent phone:-my-3.5 phone:py-3.5 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             :title="project.name"
             @click="$emit('edit')"
           >
@@ -110,7 +122,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
       </MenuButton>
     </div>
 
-    <p class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
+    <p ref="activity" class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
       <template v-if="working && !urgent">
         <AgentAvatar
           :name="working.agent"
@@ -118,7 +130,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           :size="24"
           working
         />
-        <RouterLink :to="working.to" class="min-w-0 truncate font-semibold text-ink hover:text-accent" :title="working.title">
+        <RouterLink :to="working.to" class="min-w-0 truncate font-semibold text-ink hover:text-accent phone:-my-3.5 phone:py-3.5" :title="working.title">
           <span class="sr-only">{{ working.agent }} is working on </span>{{ working.title }}
         </RouterLink>
       </template>
@@ -130,7 +142,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           :class="urgent ? 'text-danger' : 'text-subtle'"
         />
         <span class="min-w-0 leading-snug">
-          <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent" :title="held.title">
+          <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent phone:-my-3.5 phone:py-3.5" :title="held.title">
             {{ held.title }}
           </RouterLink>
           <span class="block truncate text-xs" :class="urgent ? 'font-semibold text-danger' : 'text-muted'" :title="held.subtitle">{{ held.subtitle }}</span>
@@ -138,10 +150,15 @@ const repository = computed(() => repositoryLabel(props.project.origin))
       </template>
       <template v-else-if="last">
         <Icon :name="MessageCircle" :size="16" class="shrink-0 text-subtle" />
-        <RouterLink :to="last.to" class="min-w-0 truncate text-muted hover:text-ink" :title="last.title">
+        <RouterLink
+          :to="last.to"
+          class="min-w-0 truncate phone:-my-3.5 phone:py-3.5"
+          :class="unread ? 'font-semibold text-ink hover:text-accent' : 'text-muted hover:text-ink'"
+          :title="last.title"
+        >
           {{ last.title }}
         </RouterLink>
-        <span class="ml-auto shrink-0 text-xs text-subtle">{{ relative(last.at) }}</span>
+        <span class="ml-auto shrink-0 text-xs text-subtle"><template v-if="unread"><span class="font-semibold text-accent">Unread</span> · </template>{{ relativeTime(last.at) }}</span>
       </template>
       <span v-else class="text-muted">{{ chatListKnown ? 'No recent conversation' : 'Reading its conversations…' }}</span>
     </p>
