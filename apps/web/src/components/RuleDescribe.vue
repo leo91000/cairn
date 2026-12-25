@@ -1,23 +1,45 @@
 <script setup lang="ts">
-import { inject, ref } from 'vue'
+import {
+  inject,
+  onBeforeUnmount,
+  ref,
+  watch,
+} from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { canStartChatAs, state } from '../api'
 import { Send } from '../icons'
+import { unsentWords } from '../unsent-words'
 import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
 // Words for the main agent, which writes rules: they open a conversation, ready to be sent.
-const props = defineProps<{ label: string, placeholder: string, prompt: (words: string) => string }>()
+const props = defineProps<{
+  label: string
+  placeholder: string
+  prompt: (words: string) => string
+  /** Where its unsent words are kept: another place has its own. */
+  place: string
+}>()
 const actions = inject(workspaceActionsKey, undefined)
-const words = ref('')
+const words = ref(unsentWords.get(props.place) ?? '')
+let given = ''
+watch(words, value => unsentWords.set(props.place, value), { flush: 'sync' })
+watch(() => props.place, place => words.value = unsentWords.get(place) ?? '', { flush: 'sync' })
+onBeforeUnmount(() => {
+  // The conversation holds them now.
+  if (given && given === words.value)
+    unsentWords.delete(props.place)
+})
 const field = ref<HTMLInputElement>()
 const agent = () => state.agents.find(entry => entry.id === MAIN_AGENT_ID)
 
 function submit() {
   const text = words.value.trim()
-  if (text)
-    actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID })
+  if (!text)
+    return
+  given = words.value
+  actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID })
 }
 </script>
 

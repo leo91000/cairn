@@ -583,6 +583,20 @@ test('slash finds a rule, then the arrows and Enter open it', async ({ page, wor
   await page.keyboard.press('Enter')
   await expect(page.getByRole('region', { name: 'Selected rule', exact: true }).getByRole('heading', { name: 'Weekly audit', exact: true })).toBeVisible()
   await expect(audit).toHaveAttribute('aria-current', 'page')
+
+  // Words for the main agent stay while a rule is read, and leave once they are given.
+  const wish = page.getByRole('textbox', { name: 'Describe a rule', exact: true })
+  await list.getByRole('link', { name: /^This week/ }).click()
+  await wish.fill('Every Friday, write the notes')
+  await list.getByRole('searchbox').fill('')
+  await audit.click()
+  await expect(wish).toHaveCount(0)
+  await list.getByRole('link', { name: /^This week/ }).click()
+  await expect(wish).toHaveValue('Every Friday, write the notes')
+  await wish.press('Enter')
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Create a rule: Every Friday, write the notes')
+  await page.goBack()
+  await expect(wish).toHaveValue('')
 })
 
 test('narrow windows keep the hours of the week and every section of a rule in sight', async ({ page, workspace }) => {

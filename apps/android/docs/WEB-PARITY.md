@@ -27,7 +27,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   `cairn_installation`. It is a presentation for wide windows: on a phone, the runs of a
   rule stay in its history, on Android as on the web.
 - **The list beside the page** groups the rules that are on and the stopped ones, marks a
-  failed latest run and finds a rule with `/`, then the arrows.
+  failed latest run and finds a rule with `/`, then the arrows. A rule is turned on or
+  off on its page; the agenda of phones keeps the switch on its rows.
 - **A rule's page** has four tabs: Overview, History, Code and Versions. Overview reads
   the code as steps and shows the last 30 days. Android keeps its own rule page.
 - **The editor** takes the whole window: the code with line numbers and the lines
@@ -1077,12 +1078,12 @@ in the device time zone. The week starts on Monday. Pick a day, page by week
 or return to all dates. Clocks without a date, event rules and stopped rules
 stay visible in their own groups, except that Android moves rules stopped by
 their switch to **Toutes** while others run. The agenda never projects future occurrences.
-Event and undated rows offer the creator switch when allowed. Only a sole
+Event and undated rows of the agenda offer the creator switch when allowed. Only a sole
 disabled block offers reactivation. Other blocks open the detail for resolution.
 Android searches rules from its global search and offers **Créer** beside its first
-section; web keeps a stopped filter where Android groups rules by state. Web retains direct
-schedule and new-rule shortcuts, shows two columns for a wide agenda and
-keeps automatic detail selection for event-only lists. Both retain technical
+section; the web agenda, on phones, keeps a stopped filter where Android groups rules by
+state. Web retains direct schedule and new-rule shortcuts; its wide windows show the
+[week and the list](#web-redesign-third-step-rules-2026-12-25) instead of the agenda. Both retain technical
 schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `list_hook_rules` fields (trigger, nextRun, blocks, allowed) and the existing
 `set_hook_rule_enabled` operation under their respective grants.

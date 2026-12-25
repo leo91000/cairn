@@ -512,6 +512,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="shrink-0 px-5 pb-4 phone:px-3 phone:pb-3">
           <RuleDescribe
+            :place="id ?? 'new'"
             :label="rule ? 'Ask for a change to this rule' : 'Describe the rule'"
             :placeholder="rule ? 'Ask Main to change this rule…' : 'Or describe the rule to Main…'"
             :prompt="words => rule ? `Change the rule “${rule.definition.name}”: ${words}` : `Create a rule: ${words}`"

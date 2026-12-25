@@ -177,7 +177,7 @@ watch(error, async (next) => {
           tabindex="-1"
           class="card outline-none focus-visible:outline-2 focus-visible:outline-accent"
           :class="{ 'has-branch': step.branch }"
-          :style="{ marginLeft: `${Math.min(step.depth, 3) * 22}px` }"
+          :style="{ marginLeft: `${Math.min(step.depth, 3) * 22 + Math.max(0, step.depth - 3) * 10}px` }"
         >
           <span v-if="step.branch" class="branch">{{ step.branch }}</span>
           <AgentAvatar

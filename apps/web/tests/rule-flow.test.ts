@@ -67,6 +67,44 @@ describe('what a rule does, in words', () => {
     }), names)).toMatchObject([{ title: 'Start a conversation, unless one of this rule is still working' }])
   })
 
+  it('keeps the logic of formulas and the names written in the rule', () => {
+    const say = (condition: object) => flowSteps(definition({
+      steps: [{
+        id: 'if',
+        type: 'if',
+        condition,
+        then: [],
+        otherwise: [],
+      }],
+    } as object), names)[0]!.title
+    const either = { type: 'formula', expression: 'a == 1 || b == 2' }
+    const draft = { type: 'formula', expression: 'payload.draft == false' }
+    expect(say(either)).toBe('a == 1 || b == 2')
+    expect(say({ type: 'all', conditions: [either] })).toBe('a == 1 || b == 2')
+    expect(say({ type: 'all', conditions: [either, draft] })).toBe('(a == 1 || b == 2) and payload.draft == false')
+    expect(say({ type: 'not', condition: either })).toBe('Not (a == 1 || b == 2)')
+  })
+
+  it('says that a step after a condition no longer depends on it', () => {
+    const wait = (id: string) => ({ id, type: 'action', action: { type: 'wait', seconds: { type: 'literal', value: 60 } } })
+    const steps = flowSteps(definition({
+      steps: [{
+        id: 'if',
+        type: 'if',
+        condition: { type: 'ruleConversationWorking' },
+        then: [wait('in'), wait('still')],
+        otherwise: [],
+      }, wait('after'), wait('last')],
+    } as object), names)
+    expect(steps.map(step => [step.key, step.depth, step.branch])).toEqual([
+      ['if', 0, undefined],
+      ['in', 1, 'Then'],
+      ['still', 1, undefined],
+      ['after', 0, 'Afterwards'],
+      ['last', 0, undefined],
+    ])
+  })
+
   it('keeps the name its author gave to a step', () => {
     expect(flowSteps(definition({
       steps: [{

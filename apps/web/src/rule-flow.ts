@@ -16,8 +16,8 @@ export interface FlowStep {
   agentId?: string
   /** How deep it sits below the conditions and repetitions that lead to it. */
   depth: number
-  /** The side of the condition above that it starts. */
-  branch?: 'Then' | 'Otherwise'
+  /** The side of the condition above that it starts, or that it comes once the steps above it, set further in, are over. */
+  branch?: 'Then' | 'Otherwise' | 'Afterwards'
 }
 
 interface Names {
@@ -39,9 +39,12 @@ const operators: Record<RuleOperator, string> = {
   lessThan: 'is less than',
 }
 
+/** A formula joined to other words keeps its own order of operations. */
+const grouped = (expression: string) => /[|&?]/.test(expression) ? `(${expression})` : expression
+
 function words(value: RuleValue): string {
   if (value.type === 'formula')
-    return value.expression
+    return grouped(value.expression)
   if (value.type === 'template')
     return `“${value.text}”`
   return typeof value.value === 'string' ? `“${value.value}”` : JSON.stringify(value.value)
@@ -51,7 +54,7 @@ export function conditionWords(condition: RuleCondition, nested = false): string
   switch (condition.type) {
     case 'all':
     case 'any': {
-      const joined = condition.conditions.map(entry => conditionWords(entry, true)).join(condition.type === 'all' ? ' and ' : ' or ')
+      const joined = condition.conditions.map(entry => conditionWords(entry, condition.conditions.length > 1)).join(condition.type === 'all' ? ' and ' : ' or ')
       return nested && condition.conditions.length > 1 ? `(${joined})` : joined
     }
 
@@ -62,7 +65,7 @@ export function conditionWords(condition: RuleCondition, nested = false): string
     case 'compare':
       return [words(condition.left), operators[condition.operator], condition.right && !['present', 'absent'].includes(condition.operator) ? words(condition.right) : ''].filter(Boolean).join(' ')
     case 'formula':
-      return condition.expression
+      return nested ? grouped(condition.expression) : condition.expression
     case 'authorIn':
       return `${words(condition.author)} is ${condition.people.length === 1 ? 'the person chosen' : `one of ${condition.people.length} people`}`
     case 'authorStartedConversation':
@@ -77,6 +80,19 @@ export function conditionWords(condition: RuleCondition, nested = false): string
 }
 
 export const sentence = (text: string) => text && text[0]!.toUpperCase() + text.slice(1)
+
+/** Starts with a capital, unless it starts with a name of the rule: that one stays as it is written. */
+function conditionTitle(condition: RuleCondition) {
+  let first = condition
+  while (first.type === 'all' || first.type === 'any') {
+    if (!first.conditions.length)
+      break
+    first = first.conditions[0]!
+  }
+
+  const own = ['not', 'conversationExists', 'ruleConversationWorking'].includes(first.type)
+  return own ? sentence(conditionWords(condition)) : conditionWords(condition)
+}
 
 function toolName(tool: string) {
   return sentence(tool.replace(/[_-]+/g, ' ').trim())
@@ -134,14 +150,15 @@ function waitWords(seconds: number) {
 
 function treeSteps(nodes: RuleNode[], names: Names, depth: number, branch?: FlowStep['branch']): FlowStep[] {
   return nodes.flatMap((node, index): FlowStep[] => {
-    const own = { key: node.id, depth, ...(index === 0 && branch ? { branch } : {}) }
+    const start = index === 0 ? branch : nodes[index - 1]!.type === 'action' ? undefined : 'Afterwards'
+    const own = { key: node.id, depth, ...(start ? { branch: start } : {}) }
     if (node.type === 'if') {
       return [
         {
           ...own,
           kind: 'condition',
           label: 'Only if',
-          title: sentence(conditionWords(node.condition)),
+          title: conditionTitle(node.condition),
           detail: node.otherwise.length ? undefined : 'Otherwise, nothing happens here',
         },
         ...treeSteps(node.then, names, depth + 1, 'Then'),

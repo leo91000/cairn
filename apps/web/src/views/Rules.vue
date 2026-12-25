@@ -582,6 +582,7 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
         <div class="pointer-events-none absolute inset-x-4 bottom-4.5 z-20">
           <RuleDescribe
             class="pointer-events-auto"
+            place="week"
             label="Describe a rule"
             placeholder="Describe a rule: “every Friday at five, write the release notes”"
             :prompt="words => `Create a rule: ${words}`"
