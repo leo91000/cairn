@@ -96,6 +96,10 @@ before. A person does not wait for a preparation that cannot use the reserve. If
 reserve first and only the reserve is left, that background turn returns to its place
 and tries again after 30 seconds.
 
+A background turn that goes before a person may find another background turn preparing.
+It keeps the slot that it would take now, so the person waits for that preparation if
+no other slot is free. Of several overdue turns, one per node does.
+
 ## Consequences
 
 - While people occupy no more than the reserve, a message starts without waiting for

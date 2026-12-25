@@ -3,7 +3,7 @@ pub(crate) mod headroom;
 
 use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
-    admission_priority::Claims,
+    admission_priority::{Before, Claims},
     config::now,
     error::{Error, Result},
     run_status::RunStatus,
@@ -419,6 +419,22 @@ pub(crate) fn destination(db: &Db<'_>, run: &str, configured: bool) -> Result<Op
         .select(db, &request, configured)
         .ok()
         .map(|chosen| text(&chosen.node, "id").to_owned()))
+}
+
+/// The queued `runs` that could start now, each with the node it would take.
+pub(crate) async fn destinations(s: &Service, runs: Vec<String>) -> Result<Vec<(String, String)>> {
+    let configured = !s.config.runner_url.is_empty();
+    s.store
+        .read(move |db| {
+            let mut found = Vec::new();
+            for run in runs {
+                if let Some(node) = destination(db, &run, configured)? {
+                    found.push((run, node));
+                }
+            }
+            Ok(found)
+        })
+        .await
 }
 
 /// The environment that `run` continues, without what no longer binds it.
@@ -2189,7 +2205,7 @@ fn check_in(
     excluded: &HashSet<String>,
     proof: PreparationProof,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
-    check_during(db, run, configured, excluded, proof, &[])
+    check_during(db, run, configured, excluded, proof, &Before::default())
 }
 
 fn check_during(
@@ -2198,7 +2214,7 @@ fn check_during(
     configured: bool,
     excluded: &HashSet<String>,
     proof: PreparationProof,
-    before: &[String],
+    before: &Before,
 ) -> Result<(Result<CandidateReports>, Option<Pressure>)> {
     let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
@@ -2269,11 +2285,11 @@ fn check_during(
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
 /// better-ranked node when its idle environments can cover the shortfall.
 pub async fn check(s: &Service, run: &Value) -> Result<()> {
-    check_after(s, run, Vec::new()).await
+    check_after(s, run, Before::default()).await
 }
 
 /// As [`check`], leaving a slot to each run of `before` that does not hold one yet.
-pub(crate) async fn check_after(s: &Service, run: &Value, before: Vec<String>) -> Result<()> {
+pub(crate) async fn check_after(s: &Service, run: &Value, before: Before) -> Result<()> {
     let _ = super::refresh_local(s).await;
     let configured = !s.config.runner_url.is_empty();
     let run = run.clone();
@@ -2305,8 +2321,7 @@ pub(crate) async fn first_ready(s: &Service, runs: Vec<String>) -> Result<Option
                     continue;
                 };
                 let proof = PreparationProof::PrepareLocally;
-                let checked =
-                    db.savepoint(|| check_during(db, &run, configured, &active, proof, &[]));
+                let checked = db.savepoint(|| check_in(db, &run, configured, &active, proof));
                 if checked
                     .and_then(|(ready, pressure)| admitted(ready, pressure))
                     .is_ok()

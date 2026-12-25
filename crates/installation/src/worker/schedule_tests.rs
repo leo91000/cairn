@@ -6974,6 +6974,39 @@ async fn two_preparations_never_count_on_the_same_last_slot() {
     assert!(reached_account(&service, &person).await);
 }
 
+/// A preparation for another node does not cost overdue work its turn on this one.
+#[tokio::test]
+async fn overdue_work_keeps_its_turn_while_its_lane_is_busy() {
+    for overdue in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, [task, person, elsewhere]) = background_and_people(root.path(), 1).await;
+        background_too(&service, &elsewhere).await;
+        let [waiting, pinned] = [&task, &elsewhere].map(Clone::clone);
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_placement(
+                    &pinned,
+                    crate::nodes::run_placement::PlacementChanges {
+                        pinned_node_id: Some(Some(crate::config::id())),
+                        ..Default::default()
+                    },
+                )?;
+                let waited = if overdue { 11 * 60_000 } else { 0 };
+                db.update_run_boundary(&waiting, &json!({ "queuedAt": now() - waited }))
+            })
+            .await
+            .unwrap();
+        let lane = prepare(&service, &elsewhere, false).await;
+        service.worker.tick(&service).await.unwrap();
+        assert_eq!(reached_account(&service, &person).await, !overdue);
+        give_up(&service, &elsewhere, lane).await;
+        service.worker.tick(&service).await.unwrap();
+        assert!(reached_account(&service, &task).await);
+        assert!(reached_account(&service, &person).await);
+    }
+}
+
 /// One step of a scheduling pass.
 async fn step(service: &Arc<Service>, run: &str, pass: &mut Pass) {
     let id = run.to_owned();

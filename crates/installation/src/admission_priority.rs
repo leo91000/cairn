@@ -217,6 +217,23 @@ struct Promise {
     nodes: Vec<String>,
 }
 
+/// The runs that go before another one, first come first served.
+#[derive(Clone, Default)]
+pub(crate) struct Before {
+    /// One that prepares, or people whose turn to prepare comes next. They may take a slot
+    /// wherever they can start.
+    pub preparing: Vec<String>,
+    /// Background turns ahead of people that wait for another preparation, each with the
+    /// node where it would start now.
+    pub deferred: Vec<(String, String)>,
+}
+
+impl Before {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.preparing.is_empty() && self.deferred.is_empty()
+    }
+}
+
 /// What a placement decision needs to share the slots of a node.
 #[derive(Clone)]
 pub(crate) struct Claims {
@@ -241,37 +258,51 @@ impl Claims {
         })
     }
 
-    /// Accounts for `others`, which go before this run on `nodes`: one that prepares, or
-    /// people whose turn to prepare comes next. A run that holds its slot already counts.
+    /// Accounts for the runs that go before this one on `nodes`. A run that holds its slot
+    /// already counts.
     pub(crate) fn give_way(
         &mut self,
         db: &Db<'_>,
-        others: &[String],
+        before: &Before,
         nodes: &[Value],
         attempts: &[Attempt],
         configured: bool,
     ) -> Result<()> {
-        for run in others {
-            let admitted = attempts
+        let admitted = |run: &str| {
+            attempts
                 .iter()
-                .any(|attempt| attempt.run_id == *run && crate::nodes::is_active_attempt(attempt));
-            if !admitted {
-                self.promises.push(Promise {
-                    claims: Self::load(db, run, attempts)?,
-                    nodes: placement::nodes_for(db, run, nodes, attempts, configured)?,
-                });
-            }
+                .any(|attempt| attempt.run_id == run && crate::nodes::is_active_attempt(attempt))
+        };
+        for run in before.preparing.iter().filter(|run| !admitted(run)) {
+            self.promises.push(Promise {
+                claims: Self::load(db, run, attempts)?,
+                nodes: placement::nodes_for(db, run, nodes, attempts, configured)?,
+            });
+        }
+        for (run, node) in before.deferred.iter().filter(|(run, _)| !admitted(run)) {
+            self.promises.push(Promise {
+                claims: Self::load(db, run, attempts)?,
+                nodes: vec![node.clone()],
+            });
         }
         Ok(())
     }
 
     /// How many of the `free` slots of a node this turn may take now.
     pub(crate) fn available(&self, node: &str, capacity: u64, free: u64) -> u64 {
-        let free = self.promises.iter().fold(free, |free, other| {
-            let promised = other.nodes.iter().any(|id| id == node)
-                && other.claims.available(node, capacity, free) > 0;
-            free - u64::from(promised)
-        });
+        let mut free = free;
+        let mut background_first = false;
+        for Promise { claims, nodes } in &self.promises {
+            // Overdue work takes turns with people: one goes first, not its whole backlog.
+            let behind = background_first && !claims.turn.person && !claims.turn.expiring();
+            if !behind
+                && nodes.iter().any(|id| id == node)
+                && claims.available(node, capacity, free) > 0
+            {
+                free -= 1;
+                background_first |= !claims.turn.person;
+            }
+        }
         let background = self.background.get(node).copied().unwrap_or(0);
         if self.turn.person
             || self.turn.expiring()
@@ -549,6 +580,18 @@ mod tests {
         ] {
             assert_eq!(claims.available("node", 8, free), available);
         }
+        // Of the overdue turns ahead of a person, only one goes first. Deadlines do not wait.
+        for (ahead, free, available) in [
+            ([&overdue, &overdue], 2, 1),
+            ([&overdue, &overdue], 1, 0),
+            ([&ordinary, &overdue], 2, 1),
+            ([&overdue, &expiring], 2, 0),
+            ([&expiring, &expiring], 3, 1),
+        ] {
+            let mut person = claims(true, 0, 0, None);
+            person.promises = ahead.map(Clone::clone).into();
+            assert_eq!(person.available("node", 8, free), available);
+        }
         // Without a reserve, both preparations could need the last slot, unless the
         // other one has to start elsewhere.
         assert_eq!(
@@ -593,7 +636,11 @@ mod tests {
                 });
                 let behind = |db: &Db<'_>, run: &str| {
                     let mut claims = claims(true, 0, 0, None);
-                    claims.give_way(db, &[run.into()], &nodes, &db.attempts()?, true)?;
+                    let before = Before {
+                        preparing: vec![run.into()],
+                        ..Default::default()
+                    };
+                    claims.give_way(db, &before, &nodes, &db.attempts()?, true)?;
                     Ok::<_, crate::error::Error>(
                         ids.each_ref().map(|node| claims.available(node, 1, 1)),
                     )

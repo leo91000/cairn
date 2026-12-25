@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     accounts::Lease,
-    admission_priority::Owed,
+    admission_priority::{Before, Owed},
     config::now,
     error::{Error, Result},
     execution,
@@ -119,6 +119,11 @@ struct Pass {
     refused: Vec<String>,
     /// People who prepare next: another person's turn prepares, or a slot was just freed.
     next: Vec<String>,
+    /// Background turns that found their lane busy. A person who comes later in the pass
+    /// is behind them.
+    deferred: Vec<String>,
+    /// Those that could start, with the node that each would take.
+    ahead: Vec<(String, String)>,
 }
 
 impl Worker {
@@ -352,7 +357,7 @@ impl Worker {
         // the node slot. Running VMs use node slots without a global ceiling.
         // A person never waits for a background run to prepare its workspace,
         // unless both would need the same last slot.
-        let mut before = Vec::new();
+        let mut before = Before::default();
         let preparation = if execution::uses_vm(&run, &s.config) {
             let (lane, other) = if turn.person() {
                 (&self.person_preparation, &self.preparation)
@@ -369,18 +374,30 @@ impl Worker {
                 );
                 if turn.person() {
                     pass.next.push(run_id);
+                } else {
+                    pass.deferred.push(run_id);
                 }
                 return Ok(());
             };
+            if turn.person() {
+                if !pass.deferred.is_empty() {
+                    let deferred = std::mem::take(&mut pass.deferred);
+                    let ahead = crate::nodes::placement::destinations(s, deferred).await?;
+                    pass.ahead.extend(ahead);
+                }
+                before.deferred.clone_from(&pass.ahead);
+            }
             // Only this pass starts preparations, so the other can only end from here.
             let mut preparing = self.preparing.lock().unwrap();
             preparing[usize::from(turn.person())].clone_from(&run_id);
             if other.try_lock().is_err() {
-                before.push(preparing[usize::from(!turn.person())].clone());
+                before
+                    .preparing
+                    .push(preparing[usize::from(!turn.person())].clone());
             }
             drop(preparing);
             if !turn.person() {
-                before.extend(pass.next.iter().cloned());
+                before.preparing.extend(pass.next.iter().cloned());
             }
             Some(guard)
         } else {
@@ -396,8 +413,8 @@ impl Worker {
             if promised && checked.as_ref().is_err_and(Error::is_unavailable) {
                 let alone = crate::nodes::placement::check(s, &current).await;
                 if alone.is_ok() && turn.person() {
-                    // Without the slot promised to a background preparation, this run
-                    // could start: that preparation wakes the scheduler when it ends.
+                    // Without the slot promised to a background turn, this run could start.
+                    // The preparation in the other lane wakes the scheduler when it ends.
                     pass.refused.push(run_id);
                     return Ok(());
                 }
