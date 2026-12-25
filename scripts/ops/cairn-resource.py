@@ -187,6 +187,11 @@ def release(permit, admitted):
 
 
 def supervise(args, service_command, test_command, policy, env):
+    # Check before creating any pipes that could reuse closed descriptors.
+    if args.interactive and (sys.stdin is None or sys.stderr is None):
+        log("No live control stream. Use ::: TEST for noninteractive jobs.")
+        return 1
+
     owner = os.getppid()
     interrupted = 0
 

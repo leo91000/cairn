@@ -188,6 +188,25 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
     expect(existsSync(join(root, 'started'))).toBe(false)
   })
 
+  it('refuses to reuse a missing stdin descriptor for a control pipe', () => {
+    const result = spawnSync('/bin/sh', [
+      '-c',
+      'exec /usr/bin/python3 -I "$@" 0<&-',
+      'sh',
+      shim,
+      'run',
+      '--memory-mib',
+      '3072',
+      '--interactive',
+      '--',
+      'touch',
+      'started',
+    ], { cwd: root, env, timeout: 5000 })
+    expect(result.status).toBe(1)
+    expect(result.stderr.toString()).toContain('Use ::: TEST')
+    expect(existsSync(join(root, 'started'))).toBe(false)
+  })
+
   it('reaps a queued scheduler group even when the leader exits first', async () => {
     scheduler('sleep 60 & kill -KILL $$')
     const job = start(interactive)
