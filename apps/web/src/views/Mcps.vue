@@ -211,6 +211,7 @@ function openFixSettings(item: McpView) {
         label="Show"
         :options="filters"
         compact
+        class="phone:[&>button]:min-h-11"
       />
     </div>
 

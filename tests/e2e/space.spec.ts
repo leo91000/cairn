@@ -211,6 +211,7 @@ test('a finished sign-in gives the focus back to Add account', async ({ page }) 
 test('a sign-in tried again, then being verified, keeps the keyboard in its window', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let step: 'failed' | 'code' | 'verifying' = 'failed'
+  let refusing = true
   const signingIn = () => ({
     accountId: 'fixture',
     provider: 'claude',
@@ -223,6 +224,8 @@ test('a sign-in tried again, then being verified, keeps the keyboard in its wind
   })
   await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
     const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/code') && refusing)
+      return route.fulfill({ status: 503, json: { error: 'The code could not be sent.' } })
     if (route.request().method() === 'POST')
       step = path.endsWith('/code') ? 'verifying' : 'code'
     const response = await route.fetch({ url: route.request().url().replace(/\/api\/accounts.*$/, '/api/accounts'), method: 'GET', postData: undefined })
@@ -234,7 +237,12 @@ test('a sign-in tried again, then being verified, keeps the keyboard in its wind
   const content = page.getByRole('dialog').getByRole('region', { name: 'Connect your Claude account' })
   await expect(content).toBeFocused()
   await page.getByLabel('Claude authorization code').fill('fixture-code')
-  await page.getByLabel('Claude authorization code').press('Enter')
+  const finish = page.getByRole('button', { name: 'Finish sign-in', exact: true })
+  await finish.press('Enter')
+  await expect(page.getByText('The code could not be sent.', { exact: true })).toBeVisible()
+  await expect(finish).toBeFocused()
+  refusing = false
+  await page.keyboard.press('Enter')
   await expect(page.getByText('Verifying your account…', { exact: true })).toBeVisible()
   await expect(content).toBeFocused()
 })
@@ -618,6 +626,63 @@ test('a refused change to an account stays readable while the accounts are read 
   await name.press('Enter')
   await expect(page.getByRole('dialog', { name: /^Atelier/ })).toBeVisible()
   expect(renamed).toBe(1)
+})
+
+test('a refused switch goes back, and one parallel run leaves the keyboard on the other button', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const account = await seedCodexAccount(workspace, 'Studio', limits(34, 39), { maxConcurrentRuns: 2 })
+  let refusing = true
+  await page.route(/\/api\/accounts\/[^/]+$/, route => refusing && route.request().method() === 'PUT'
+    ? route.fulfill({ status: 503, json: { error: 'The account could not be saved.' } })
+    : route.continue())
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: /^Studio,/ }).click()
+  const detail = page.getByRole('dialog', { name: /^Studio/ })
+  const enabled = detail.getByRole('switch', { name: 'Use for new runs', exact: true })
+  await enabled.press('Space')
+  await expect(detail.getByText('The account could not be saved.', { exact: true })).toBeVisible()
+  await expect(enabled).toBeChecked()
+  await expect(enabled).toBeFocused()
+
+  refusing = false
+  await detail.getByRole('button', { name: 'Fewer parallel runs', exact: true }).press('Enter')
+  await expect(detail.getByRole('button', { name: 'More parallel runs', exact: true })).toBeFocused()
+  expect((await workspace.api('/api/accounts')).accounts.find((item: { id: string }) => item.id === account.id)).toMatchObject({ enabled: true, maxConcurrentRuns: 1 })
+})
+
+test('a refused project keeps its form and the keyboard on Save', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'PUT'
+    ? route.fulfill({ status: 409, json: { error: 'This project changed elsewhere.' } })
+    : route.continue())
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Design system', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: 'Edit project' })
+  await editor.getByLabel('Name', { exact: true }).fill('Design tokens')
+  const save = editor.getByRole('button', { name: 'Save project', exact: true })
+  await save.press('Enter')
+  await expect(editor.getByText(/This project changed elsewhere\./)).toBeVisible()
+  await expect(save).toBeEnabled()
+  await expect(save).toBeFocused()
+})
+
+test('a refused server keeps its form and the keyboard on Add', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.route(/\/api\/mcps$/, route => route.request().method() === 'POST'
+    ? route.fulfill({ status: 422, json: { error: 'This command cannot be saved.' } })
+    : route.continue())
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add your first MCP', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add MCP' })
+  await dialog.getByRole('textbox').first().fill(JSON.stringify({ mcpServers: { tickets: { command: 'node', args: ['tickets.mjs'] }, wiki: { command: 'node', args: ['wiki.mjs'] } } }))
+  const add = dialog.getByRole('button', { name: /^Add 2/ })
+  await add.press('Enter')
+  await expect(dialog.getByText(/This command cannot be saved\./).first()).toBeVisible()
+  await expect(add).toBeEnabled()
+  await expect(add).toBeFocused()
 })
 
 test('a removal asked twice is done once, even when the list cannot be read right after', async ({ page }) => {
@@ -1011,6 +1076,10 @@ test('acting on a plugin keeps the keyboard in place, and a refusal is said wher
   await expect(active).toBeFocused()
 
   notes.refusal = 'A run still uses these notes.'
+  await active.press('Space')
+  await expect(page.getByText(notes.refusal, { exact: true })).toBeVisible()
+  await expect(active).not.toBeChecked()
+  await expect(active).toBeFocused()
   const remove = connection.getByRole('button', { name: 'Delete Notes', exact: true })
   await remove.press('Enter')
   const removal = page.getByRole('dialog', { name: /^Delete/ })
@@ -1069,6 +1138,13 @@ test('a plugin that could not be read says so until it is, and its card describe
   await signIn(page)
   const card = page.getByRole('link', { name: /^Team notes/ })
   await expect(card).toHaveAccessibleDescription(/^Answers from the notes of the team\. .*1 request/)
+
+  // Beside the agents, the card of a connection is narrower than its columns.
+  await page.setViewportSize({ width: 905, height: 900 })
+  await card.click()
+  const connection = page.getByRole('article', { name: 'Notes', exact: true })
+  await expect(connection).toBeVisible()
+  expect(await connection.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0)
 
   notes.down = true
   await page.goto(workspacePath('/plugins/notes'))

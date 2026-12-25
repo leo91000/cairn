@@ -3,7 +3,12 @@ import type { Account } from '../../../../packages/contracts/accounts'
 import type { Chat } from '../../../../packages/contracts/chats'
 import type { AccountsState } from '../accounts'
 import type { DialogReturnFocus } from '../navigation-focus'
-import { computed, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  ref,
+  watch,
+} from 'vue'
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
 import { reconnectLabel, resetLabel } from '../accounts'
 import { api } from '../api'
@@ -14,6 +19,7 @@ import {
   RotateCcw,
   Trash2,
 } from '../icons'
+import { focusAfterAsyncAction } from '../navigation-focus'
 import AccountBadge from './AccountBadge.vue'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -21,6 +27,7 @@ import Modal from './Modal.vue'
 import ProviderMark from './ProviderMark.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiSwitch from './UiSwitch.vue'
 import UsageBar from './UsageBar.vue'
 import UsageRing from './UsageRing.vue'
 
@@ -64,6 +71,15 @@ watch(() => running.value.join(), async () => {
   const chats = await api<Chat[]>('/chats').catch(() => [])
   activeChats.value = chats.filter(chat => running.value.includes(chat.id))
 }, { immediate: true })
+
+async function changeRuns(offset: number, event: MouseEvent) {
+  const button = event.currentTarget as HTMLButtonElement
+  await props.accounts.update(props.account.id, { maxConcurrentRuns: props.account.maxConcurrentRuns + offset })
+  await nextTick()
+  // At one run the button just used stays disabled: the other one goes on.
+  if (button.disabled)
+    focusAfterAsyncAction(document, button, button.parentElement?.querySelector<HTMLElement>('button:enabled') ?? undefined)
+}
 
 function renameWithEnter(event: KeyboardEvent) {
   // This Enter confirms the word being composed.
@@ -249,7 +265,7 @@ const note = computed(() => {
               class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="Fewer parallel runs"
               :disabled="busy || account.maxConcurrentRuns <= 1"
-              @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns - 1 })"
+              @click="changeRuns(-1, $event)"
             >
               <Icon :name="Minus" :size="14" />
             </button>
@@ -259,23 +275,21 @@ const note = computed(() => {
               class="grid size-9 phone:size-11 place-items-center rounded-full text-muted hover:text-ink disabled:opacity-40"
               aria-label="More parallel runs"
               :disabled="busy"
-              @click="accounts.update(account.id, { maxConcurrentRuns: account.maxConcurrentRuns + 1 })"
+              @click="changeRuns(1, $event)"
             >
               <Icon :name="Plus" :size="14" />
             </button>
           </span>
         </div>
-        <label class="flex-row items-center justify-between gap-4 text-sm text-ink">
+        <div class="flex items-center justify-between gap-4 text-sm">
           <span>Use for new runs<small class="block text-2xs text-muted">Turn off to pause this account</small></span>
-          <input
-            type="checkbox"
-            role="switch"
-            class="account-switch"
-            :checked="account.enabled"
+          <UiSwitch
+            :model-value="account.enabled"
+            label="Use for new runs"
             :disabled="busy || account.state === 'pending'"
-            @change="accounts.update(account.id, { enabled: !account.enabled })"
-          >
-        </label>
+            @update:model-value="accounts.update(account.id, { enabled: $event })"
+          />
+        </div>
       </section>
 
       <footer class="mt-auto flex flex-wrap items-center gap-2 border-t border-line px-6.5 py-4 phone:px-5">
@@ -315,36 +329,3 @@ const note = computed(() => {
     </footer>
   </Modal>
 </template>
-
-<style scoped>
-.account-switch {
-  appearance: none;
-  position: relative;
-  width: 38px;
-  height: 22px;
-  flex-shrink: 0;
-  border-radius: 999px;
-  background: var(--color-control);
-  transition: background-color 0.18s;
-  cursor: pointer;
-}
-.account-switch::after {
-  content: '';
-  position: absolute;
-  top: 3px;
-  left: 3px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px #0003;
-  transition: transform 0.2s var(--ease-signal);
-}
-.account-switch:checked { background: var(--color-accent); }
-.account-switch:checked::after { transform: translateX(16px); }
-.account-switch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; }
-.account-switch:disabled { opacity: 0.5; cursor: not-allowed; }
-@media (prefers-reduced-motion: reduce) {
-  .account-switch, .account-switch::after { transition: none; }
-}
-</style>

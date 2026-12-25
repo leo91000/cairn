@@ -38,6 +38,7 @@ import PluginReview from '../components/PluginReview.vue'
 import PluginView from '../components/PluginView.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiSwitch from '../components/UiSwitch.vue'
 import {
   credentialInput,
   signInProblem,
@@ -625,7 +626,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="mx-auto w-full max-w-310">
     <nav class="flex items-center gap-1.5 text-xs font-medium text-muted" aria-label="Breadcrumb">
-      <RouterLink to="/plugins" class="hover:text-ink">
+      <RouterLink to="/plugins" class="inline-flex items-center hover:text-ink phone:min-h-11">
         Plugins
       </RouterLink><Icon :name="ChevronRight" :size="12" /><span class="text-ink">{{ manifest?.name ?? id }}</span>
     </nav>
@@ -687,258 +688,259 @@ onBeforeUnmount(() => {
         </UiButton>
       </div>
 
-      <div class="mt-1 grid items-start gap-5" :class="manifest.agentAccess ? 'grid-cols-[minmax(0,1fr)_300px] tablet:grid-cols-1' : ''">
-        <div class="min-w-0">
-          <section v-if="loaded && !connections.length && entry.active" class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5" aria-labelledby="plugin-first">
-            <header class="flex items-start justify-between gap-3 phone:flex-wrap">
-              <div class="min-w-0">
-                <h2 id="plugin-first" class="text-[15px]! font-bold">
-                  Set up your first {{ singular.toLowerCase() }}
+      <div class="@container mt-1">
+        <div class="grid items-start gap-5" :class="manifest.agentAccess ? 'grid-cols-1 @min-[720px]:grid-cols-[minmax(0,1fr)_300px]' : ''">
+          <div class="min-w-0">
+            <section v-if="loaded && !connections.length && entry.active" class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5" aria-labelledby="plugin-first">
+              <header class="flex items-start justify-between gap-3 phone:flex-wrap">
+                <div class="min-w-0">
+                  <h2 id="plugin-first" class="text-[15px]! font-bold">
+                    Set up your first {{ singular.toLowerCase() }}
+                  </h2>
+                  <p class="mt-1 max-w-130 text-xs leading-relaxed text-muted">
+                    {{ setup.summary || `No ${plural.toLowerCase()} yet. Add one to start using this plugin.` }}
+                  </p>
+                </div>
+                <span v-if="setup.effort" class="inline-flex h-5.5 shrink-0 items-center rounded-full px-2.25 text-2xs font-semibold" :class="setup.effort === 'app' ? 'bg-warning-surface text-warning' : 'bg-soft text-accent'">{{ effortLabels[setup.effort] }}</span>
+              </header>
+              <ol class="grid" aria-label="Setup steps">
+                <li v-for="(item, index) in steps" :key="item.id" class="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3 border-t border-line py-2.5 first:border-0">
+                  <span class="grid size-6 place-items-center rounded-full border border-control text-2xs font-bold text-muted">{{ index + 1 }}</span>
+                  <span class="min-w-0">
+                    <span class="flex flex-wrap items-center gap-1.5 text-xs font-semibold">{{ item.title }}<span v-if="item.shared" class="rounded-full bg-hover px-1.75 py-px text-3xs font-semibold text-muted">Once</span></span>
+                    <span v-if="item.description" class="mt-0.5 block text-2xs leading-relaxed text-muted">{{ item.description }}</span>
+                  </span>
+                </li>
+              </ol>
+              <UiButton variant="primary" class="justify-self-start" @click="edit(null)">
+                Start setup<Icon :name="ChevronRight" :size="15" />
+              </UiButton>
+            </section>
+            <article
+              v-for="connection in connections"
+              :key="connection.id"
+              :data-connection="connection.id"
+              class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5"
+              :aria-label="connection.name"
+            >
+              <header class="flex items-center justify-between gap-3">
+                <h2 tabindex="-1" class="truncate text-[15px]! font-bold outline-none">
+                  {{ connection.name }}
                 </h2>
-                <p class="mt-1 max-w-130 text-xs leading-relaxed text-muted">
-                  {{ setup.summary || `No ${plural.toLowerCase()} yet. Add one to start using this plugin.` }}
-                </p>
-              </div>
-              <span v-if="setup.effort" class="inline-flex h-5.5 shrink-0 items-center rounded-full px-2.25 text-2xs font-semibold" :class="setup.effort === 'app' ? 'bg-warning-surface text-warning' : 'bg-soft text-accent'">{{ effortLabels[setup.effort] }}</span>
-            </header>
-            <ol class="grid" aria-label="Setup steps">
-              <li v-for="(item, index) in steps" :key="item.id" class="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3 border-t border-line py-2.5 first:border-0">
-                <span class="grid size-6 place-items-center rounded-full border border-control text-2xs font-bold text-muted">{{ index + 1 }}</span>
-                <span class="min-w-0">
-                  <span class="flex flex-wrap items-center gap-1.5 text-xs font-semibold">{{ item.title }}<span v-if="item.shared" class="rounded-full bg-hover px-1.75 py-px text-3xs font-semibold text-muted">Once</span></span>
-                  <span v-if="item.description" class="mt-0.5 block text-2xs leading-relaxed text-muted">{{ item.description }}</span>
+                <span class="inline-flex h-5.5 items-center gap-1.5 rounded-full px-2.25 text-2xs font-semibold" :class="tones[connectionState(connection).tone]" role="status">
+                  <span class="size-1.75 rounded-full bg-current" />{{ connectionState(connection).label }}
                 </span>
-              </li>
-            </ol>
-            <UiButton variant="primary" class="justify-self-start" @click="edit(null)">
-              Start setup<Icon :name="ChevronRight" :size="15" />
-            </UiButton>
-          </section>
-          <article
-            v-for="connection in connections"
-            :key="connection.id"
-            :data-connection="connection.id"
-            class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5"
-            :aria-label="connection.name"
-          >
-            <header class="flex items-center justify-between gap-3">
-              <h2 tabindex="-1" class="truncate text-[15px]! font-bold outline-none">
-                {{ connection.name }}
-              </h2>
-              <span class="inline-flex h-5.5 items-center gap-1.5 rounded-full px-2.25 text-2xs font-semibold" :class="tones[connectionState(connection).tone]" role="status">
-                <span class="size-1.75 rounded-full bg-current" />{{ connectionState(connection).label }}
-              </span>
-            </header>
-            <p v-if="connection.status.message" class="-mt-2 text-xs" :class="connection.status.state === 'needs_review' ? 'text-coral' : 'text-muted'">
-              {{ connection.status.message }}
-            </p>
-            <dl v-if="shownFields.length || secretFields.length || delegates" class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
-              <div v-for="field in shownFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-xs font-semibold text-subtle">
-                  {{ field.title }}
-                </dt>
-                <dd class="mt-1 truncate text-xs font-semibold">
-                  {{ display(connection.settings[field.key]) }}
-                </dd>
-              </div>
-              <div v-for="field in secretFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-xs font-semibold text-subtle">
-                  {{ field.title }}
-                </dt>
-                <dd class="mt-1 flex items-center gap-1.5 text-xs font-semibold" :class="connection.secretKeys?.includes(field.key) ? '' : 'text-coral'">
-                  <Icon :name="KeyRound" :size="12" />{{ connection.secretKeys?.includes(field.key) ? 'Saved' : 'Not set' }}
-                </dd>
-              </div>
-              <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-xs font-semibold text-subtle">
-                  Answers as
-                </dt>
-                <dd class="mt-1 truncate text-xs font-semibold">
-                  {{ state.agents.find(agent => agent.id === connection.agentId)?.name ?? 'Missing agent' }}<template v-if="connection.projectId">
-                    · {{ state.projects.find(project => project.id === connection.projectId)?.name ?? 'Missing project' }}
-                  </template>
-                </dd>
-              </div>
-              <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-xs font-semibold text-subtle">
-                  This hour
-                </dt>
-                <dd class="mt-1 text-xs font-semibold">
-                  {{ connection.usage.hour }} / {{ connection.maxMessagesPerHour }} messages
-                  <span
-                    class="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-hover"
-                    role="meter"
-                    aria-label="Messages this hour"
-                    :aria-valuenow="connection.usage.hour"
-                    aria-valuemin="0"
-                    :aria-valuemax="connection.maxMessagesPerHour"
-                  ><span class="block h-full rounded-full bg-accent" :style="{ width: `${Math.min(100, connection.usage.hour / connection.maxMessagesPerHour * 100)}%` }" /></span>
-                </dd>
-              </div>
-            </dl>
-            <p v-if="manifest.agentAccess" class="text-xs text-muted">
-              <RouterLink :to="{ path: '/rules', query: { instance: connection.id } }" class="inline-flex items-center rounded-full border border-line px-3 py-1.5 text-xs font-semibold hover:bg-hover">
-                Rules for this instance
-              </RouterLink>
-              <template v-if="agentNames(connection).length">
-                Authorized agents: <b class="text-ink">{{ agentNames(connection).join(', ') }}</b>
-              </template>
-              <template v-else>
-                No agent can use it yet.
-              </template>
-              <RouterLink to="/agents" class="ml-1 text-accent hover:underline">
-                Manage on agent pages ›
-              </RouterLink>
-            </p>
-            <section v-if="delegates">
-              <h3 class="text-xs! font-semibold">
-                <template v-if="connection.accessMode === 'everyone'">
-                  Anyone · {{ connection.maxPerPersonPerHour ?? 5 }}/hour each
+              </header>
+              <p v-if="connection.status.message" class="-mt-2 text-xs" :class="connection.status.state === 'needs_review' ? 'text-coral' : 'text-muted'">
+                {{ connection.status.message }}
+              </p>
+              <dl v-if="shownFields.length || secretFields.length || delegates" class="grid grid-cols-[repeat(auto-fill,minmax(min(180px,100%),1fr))] gap-3">
+                <div v-for="field in shownFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
+                  <dt class="text-xs font-semibold text-subtle">
+                    {{ field.title }}
+                  </dt>
+                  <dd class="mt-1 truncate text-xs font-semibold">
+                    {{ display(connection.settings[field.key]) }}
+                  </dd>
+                </div>
+                <div v-for="field in secretFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
+                  <dt class="text-xs font-semibold text-subtle">
+                    {{ field.title }}
+                  </dt>
+                  <dd class="mt-1 flex items-center gap-1.5 text-xs font-semibold" :class="connection.secretKeys?.includes(field.key) ? '' : 'text-coral'">
+                    <Icon :name="KeyRound" :size="12" />{{ connection.secretKeys?.includes(field.key) ? 'Saved' : 'Not set' }}
+                  </dd>
+                </div>
+                <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
+                  <dt class="text-xs font-semibold text-subtle">
+                    Answers as
+                  </dt>
+                  <dd class="mt-1 truncate text-xs font-semibold">
+                    {{ state.agents.find(agent => agent.id === connection.agentId)?.name ?? 'Missing agent' }}<template v-if="connection.projectId">
+                      · {{ state.projects.find(project => project.id === connection.projectId)?.name ?? 'Missing project' }}
+                    </template>
+                  </dd>
+                </div>
+                <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
+                  <dt class="text-xs font-semibold text-subtle">
+                    This hour
+                  </dt>
+                  <dd class="mt-1 text-xs font-semibold">
+                    {{ connection.usage.hour }} / {{ connection.maxMessagesPerHour }} messages
+                    <span
+                      class="mt-1.5 block h-1.5 overflow-hidden rounded-full bg-hover"
+                      role="meter"
+                      aria-label="Messages this hour"
+                      :aria-valuenow="connection.usage.hour"
+                      aria-valuemin="0"
+                      :aria-valuemax="connection.maxMessagesPerHour"
+                    ><span class="block h-full rounded-full bg-accent" :style="{ width: `${Math.min(100, connection.usage.hour / connection.maxMessagesPerHour * 100)}%` }" /></span>
+                  </dd>
+                </div>
+              </dl>
+              <p v-if="manifest.agentAccess" class="text-xs text-muted">
+                <RouterLink :to="{ path: '/rules', query: { instance: connection.id } }" class="inline-flex items-center rounded-full border border-line px-3 py-1.5 text-xs font-semibold hover:bg-hover phone:min-h-11">
+                  Rules for this instance
+                </RouterLink>
+                <template v-if="agentNames(connection).length">
+                  Authorized agents: <b class="text-ink">{{ agentNames(connection).join(', ') }}</b>
                 </template>
                 <template v-else>
-                  {{ connection.userIds.length }} {{ connection.userIds.length === 1 ? 'person' : 'people' }} · {{ connection.accessMode === 'requests' ? 'approve as they ask' : 'only listed people' }}
+                  No agent can use it yet.
                 </template>
-              </h3>
-              <ul class="mt-2 grid gap-1.5">
-                <li v-for="request in connection.requests" :key="request.id" class="flex items-center gap-3 rounded-xl bg-coral-soft px-3 py-2">
-                  <PersonAvatar :name="request.name || request.userId" :identity="request.userId" :size="26" />
-                  <span class="flex-1 truncate text-xs"><b>{{ request.name || request.userId }}</b> asked to use it</span>
-                  <UiButton size="small" :disabled="busy" @click="personAction(connection, request.userId, 'deny')">
-                    Deny
-                  </UiButton>
-                  <UiButton
-                    size="small"
-                    variant="primary"
-                    :disabled="busy"
-                    @click="personAction(connection, request.userId, 'approve')"
-                  >
-                    Approve
-                  </UiButton>
-                </li>
-                <li v-for="user in connection.userIds" :key="user" class="flex items-center gap-3 px-1 py-1">
-                  <PersonAvatar :name="personName(connection, user)" :identity="user" :size="26" />
-                  <span class="flex-1 truncate text-xs">{{ personName(connection, user) }} <span class="font-mono text-3xs text-muted">{{ user }}</span></span>
-                  <UiButton
-                    size="small"
-                    :disabled="busy"
-                    :aria-label="`Remove ${personName(connection, user)}`"
-                    @click="personAction(connection, user, 'remove')"
-                  >
-                    Remove
-                  </UiButton>
-                </li>
-              </ul>
-            </section>
-            <section v-if="delegates" :aria-label="`Recent activity of ${connection.name}`">
-              <h3 class="text-xs! font-semibold">
-                Recent activity
-              </h3>
-              <p v-if="!connection.activity.length" class="mt-2 text-xs text-muted">
-                Nothing yet.
+                <RouterLink to="/agents" class="ml-1 text-accent hover:underline">
+                  Manage on agent pages ›
+                </RouterLink>
               </p>
-              <ul v-else class="mt-2 overflow-hidden rounded-xl border border-line">
-                <li v-for="item in connection.activity" :key="item.id" class="border-t border-line first:border-0">
-                  <RouterLink :to="`/chats/${item.chatId}`" class="flex items-center gap-3 px-3.5 py-2.5 hover:bg-hover/40">
-                    <PersonAvatar :name="item.name || item.userId" :identity="item.userId" :size="26" />
-                    <span class="min-w-0 flex-1">
-                      <span class="block truncate text-xs font-semibold">{{ item.name || item.userId }} <span class="font-normal text-muted">· {{ relative(item.createdAt) }}</span></span>
-                      <span class="block truncate text-2xs text-muted">“{{ item.preview }}”</span>
-                    </span>
-                    <span class="inline-flex h-5.5 items-center rounded-full px-2.25 text-2xs font-semibold" :class="activityTones[item.status][0]">{{ activityTones[item.status][1] }}</span>
-                  </RouterLink>
-                </li>
-              </ul>
-            </section>
-            <PluginInstancePanel
-              v-if="manifest.instanceView"
-              :plugin="id"
-              :instance="connection.id"
-              :name="connection.name"
-            />
-            <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-              <label class="flex flex-row! items-center gap-2! text-xs text-ink! font-normal!">
-                <input
-                  type="checkbox"
-                  role="switch"
-                  :checked="connection.enabled"
-                  :disabled="busy"
-                  @change="setEnabled(connection, !connection.enabled)"
-                >
-                Active
-              </label>
-              <span class="flex flex-wrap gap-2">
-                <UiButton
-                  v-if="manifest.credential?.oauth"
-                  size="small"
-                  :disabled="busy"
-                  @click="disconnect(connection)"
-                >
-                  Disconnect
-                </UiButton>
-                <UiButton
-                  v-if="manifest.instanceTest"
-                  size="small"
-                  :disabled="busy"
-                  :aria-label="`Test ${connection.name}`"
-                  @click="test(connection)"
-                >
-                  <Icon :name="Zap" :size="13" />Test
-                </UiButton>
-                <UiButton size="small" :aria-label="`Edit ${connection.name}`" @click="edit(connection)">
-                  <Icon :name="Pencil" :size="13" />Edit
-                </UiButton>
-                <UiButton
-                  size="small"
-                  variant="danger-outline"
-                  :aria-label="`Delete ${connection.name}`"
-                  @click="askRemoval(connection)"
-                >
-                  <Icon :name="Trash2" :size="13" />Delete
-                </UiButton>
-              </span>
-            </footer>
-          </article>
-        </div>
+              <section v-if="delegates">
+                <h3 class="text-xs! font-semibold">
+                  <template v-if="connection.accessMode === 'everyone'">
+                    Anyone · {{ connection.maxPerPersonPerHour ?? 5 }}/hour each
+                  </template>
+                  <template v-else>
+                    {{ connection.userIds.length }} {{ connection.userIds.length === 1 ? 'person' : 'people' }} · {{ connection.accessMode === 'requests' ? 'approve as they ask' : 'only listed people' }}
+                  </template>
+                </h3>
+                <ul class="mt-2 grid gap-1.5">
+                  <li v-for="request in connection.requests" :key="request.id" class="flex items-center gap-3 rounded-xl bg-coral-soft px-3 py-2">
+                    <PersonAvatar :name="request.name || request.userId" :identity="request.userId" :size="26" />
+                    <span class="flex-1 truncate text-xs"><b>{{ request.name || request.userId }}</b> asked to use it</span>
+                    <UiButton size="small" :disabled="busy" @click="personAction(connection, request.userId, 'deny')">
+                      Deny
+                    </UiButton>
+                    <UiButton
+                      size="small"
+                      variant="primary"
+                      :disabled="busy"
+                      @click="personAction(connection, request.userId, 'approve')"
+                    >
+                      Approve
+                    </UiButton>
+                  </li>
+                  <li v-for="user in connection.userIds" :key="user" class="flex items-center gap-3 px-1 py-1">
+                    <PersonAvatar :name="personName(connection, user)" :identity="user" :size="26" />
+                    <span class="flex-1 truncate text-xs">{{ personName(connection, user) }} <span class="font-mono text-3xs text-muted">{{ user }}</span></span>
+                    <UiButton
+                      size="small"
+                      :disabled="busy"
+                      :aria-label="`Remove ${personName(connection, user)}`"
+                      @click="personAction(connection, user, 'remove')"
+                    >
+                      Remove
+                    </UiButton>
+                  </li>
+                </ul>
+              </section>
+              <section v-if="delegates" :aria-label="`Recent activity of ${connection.name}`">
+                <h3 class="text-xs! font-semibold">
+                  Recent activity
+                </h3>
+                <p v-if="!connection.activity.length" class="mt-2 text-xs text-muted">
+                  Nothing yet.
+                </p>
+                <ul v-else class="mt-2 overflow-hidden rounded-xl border border-line">
+                  <li v-for="item in connection.activity" :key="item.id" class="border-t border-line first:border-0">
+                    <RouterLink :to="`/chats/${item.chatId}`" class="flex items-center gap-3 px-3.5 py-2.5 hover:bg-hover/40">
+                      <PersonAvatar :name="item.name || item.userId" :identity="item.userId" :size="26" />
+                      <span class="min-w-0 flex-1">
+                        <span class="block truncate text-xs font-semibold">{{ item.name || item.userId }} <span class="font-normal text-muted">· {{ relative(item.createdAt) }}</span></span>
+                        <span class="block truncate text-2xs text-muted">“{{ item.preview }}”</span>
+                      </span>
+                      <span class="inline-flex h-5.5 items-center rounded-full px-2.25 text-2xs font-semibold" :class="activityTones[item.status][0]">{{ activityTones[item.status][1] }}</span>
+                    </RouterLink>
+                  </li>
+                </ul>
+              </section>
+              <PluginInstancePanel
+                v-if="manifest.instanceView"
+                :plugin="id"
+                :instance="connection.id"
+                :name="connection.name"
+              />
+              <footer class="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                <span class="inline-flex items-center gap-1 text-xs">
+                  <UiSwitch
+                    :model-value="connection.enabled"
+                    label="Active"
+                    :disabled="busy"
+                    @update:model-value="setEnabled(connection, $event)"
+                  />
+                  <span aria-hidden="true">Active</span>
+                </span>
+                <span class="flex flex-wrap gap-2">
+                  <UiButton
+                    v-if="manifest.credential?.oauth"
+                    size="small"
+                    :disabled="busy"
+                    @click="disconnect(connection)"
+                  >
+                    Disconnect
+                  </UiButton>
+                  <UiButton
+                    v-if="manifest.instanceTest"
+                    size="small"
+                    :disabled="busy"
+                    :aria-label="`Test ${connection.name}`"
+                    @click="test(connection)"
+                  >
+                    <Icon :name="Zap" :size="13" />Test
+                  </UiButton>
+                  <UiButton size="small" :aria-label="`Edit ${connection.name}`" @click="edit(connection)">
+                    <Icon :name="Pencil" :size="13" />Edit
+                  </UiButton>
+                  <UiButton
+                    size="small"
+                    variant="danger-outline"
+                    :aria-label="`Delete ${connection.name}`"
+                    @click="askRemoval(connection)"
+                  >
+                    <Icon :name="Trash2" :size="13" />Delete
+                  </UiButton>
+                </span>
+              </footer>
+            </article>
+          </div>
 
-        <aside v-if="manifest.agentAccess" class="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-[20px] border border-line bg-surface p-4.5" aria-labelledby="plugin-agents">
-          <h2 id="plugin-agents" class="flex items-center gap-2 text-[13px]! font-semibold">
-            <Icon :name="Terminal" :size="16" class="text-accent" />How agents use it
-          </h2>
-          <p class="text-xs leading-relaxed text-muted">
-            Only agents granted an active {{ singular.toLowerCase() }} on their page get these, in their conversations.
-          </p>
-          <div v-if="manifest.commands?.length" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
-            <h3 class="text-xs! font-semibold text-subtle">
-              Commands
-            </h3>
-            <div v-for="command in manifest.commands" :key="command.name">
-              <pre class="whitespace-pre-wrap break-words rounded-lg border border-line bg-inset px-2.5 py-2 font-mono text-3xs"><code>{{ commandUsage(manifest.id, command) }}</code></pre>
-              <p v-if="command.description" class="mt-1 text-2xs text-muted">
-                {{ command.description }}<template v-if="command.output === 'secret'">
-                  The value goes to the command's output only, never to the conversation.
+          <aside v-if="manifest.agentAccess" class="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-[20px] border border-line bg-surface p-4.5" aria-labelledby="plugin-agents">
+            <h2 id="plugin-agents" class="flex items-center gap-2 text-[13px]! font-semibold">
+              <Icon :name="Terminal" :size="16" class="text-accent" />How agents use it
+            </h2>
+            <p class="text-xs leading-relaxed text-muted">
+              Only agents granted an active {{ singular.toLowerCase() }} on their page get these, in their conversations.
+            </p>
+            <div v-if="manifest.commands?.length" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
+              <h3 class="text-xs! font-semibold text-subtle">
+                Commands
+              </h3>
+              <div v-for="command in manifest.commands" :key="command.name">
+                <pre class="whitespace-pre-wrap break-words rounded-lg border border-line bg-inset px-2.5 py-2 font-mono text-3xs"><code>{{ commandUsage(manifest.id, command) }}</code></pre>
+                <p v-if="command.description" class="mt-1 text-2xs text-muted">
+                  {{ command.description }}<template v-if="command.output === 'secret'">
+                    The value goes to the command's output only, never to the conversation.
+                  </template>
+                </p>
+              </div>
+            </div>
+            <div v-if="manifest.tools?.length" class="grid min-w-0 gap-1.5">
+              <h3 class="text-xs! font-semibold text-subtle">
+                Tools
+              </h3>
+              <p v-for="tool in manifest.tools" :key="tool.name" class="flex items-start gap-2 text-2xs text-muted">
+                <Icon :name="Wrench" :size="12" class="mt-px shrink-0" /><span><b class="font-mono text-ink">{{ tool.name }}</b></span>
+              </p>
+            </div>
+            <div v-if="manifest.programs?.length" class="grid min-w-0 gap-1.5 break-words">
+              <h3 class="text-xs! font-semibold text-subtle">
+                Programs
+              </h3>
+              <p v-for="program in manifest.programs" :key="program.name" class="text-2xs text-muted">
+                <b class="font-mono text-ink">{{ program.path || program.name }}</b><template v-if="program.description">
+                  · {{ program.description }}
                 </template>
               </p>
             </div>
-          </div>
-          <div v-if="manifest.tools?.length" class="grid min-w-0 gap-1.5">
-            <h3 class="text-xs! font-semibold text-subtle">
-              Tools
-            </h3>
-            <p v-for="tool in manifest.tools" :key="tool.name" class="flex items-start gap-2 text-2xs text-muted">
-              <Icon :name="Wrench" :size="12" class="mt-px shrink-0" /><span><b class="font-mono text-ink">{{ tool.name }}</b></span>
-            </p>
-          </div>
-          <div v-if="manifest.programs?.length" class="grid min-w-0 gap-1.5 break-words">
-            <h3 class="text-xs! font-semibold text-subtle">
-              Programs
-            </h3>
-            <p v-for="program in manifest.programs" :key="program.name" class="text-2xs text-muted">
-              <b class="font-mono text-ink">{{ program.path || program.name }}</b><template v-if="program.description">
-                · {{ program.description }}
-              </template>
-            </p>
-          </div>
-        </aside>
+          </aside>
+        </div>
       </div>
     </template>
 

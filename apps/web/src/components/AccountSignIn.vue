@@ -187,9 +187,11 @@ async function copyCode() {
 async function submit() {
   if (!code.value.trim())
     return
-  const succeeded = await props.accounts.submitCode(code.value.trim())
+  // A code that did not reach the installation can be sent again.
+  if (!await props.accounts.submitCode(code.value.trim()))
+    return
   code.value = ''
-  submitted.value = !!succeeded
+  submitted.value = true
 }
 
 // Each step takes the controls of the previous one along: the window, which bears its title, holds the keyboard.

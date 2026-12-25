@@ -64,6 +64,7 @@ import {
   scopeWords,
 } from '../mcp-input'
 import { isSlackMcpEndpoint } from '../mcp-tools'
+import { useBusyFocus } from '../navigation-focus'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import McpMark from './McpMark.vue'
@@ -149,6 +150,8 @@ const checkPreviousSingle = computed(() => single.value !== null
   && (interruptedSingles.has(creationKey(single.value)) || hasUnconfirmedAlias(single.value)))
 
 const busy = ref('')
+const fields = ref<HTMLElement>()
+useBusyFocus(() => !!busy.value, () => fields.value?.querySelector<HTMLElement>('textarea:enabled, input:enabled, button:enabled'))
 const error = ref('')
 const recoveringCreation = mcpCreateNeedsCheck(createCheckKey)
 const needsListCheck = ref(recoveringCreation)
@@ -1139,7 +1142,12 @@ function endpoint(server: McpDraft) {
     @close="!busy && emit('close')"
   >
     <form @submit.prevent="submit">
-      <fieldset :disabled="!!busy" aria-label="MCP connection" class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5">
+      <fieldset
+        ref="fields"
+        :disabled="!!busy"
+        aria-label="MCP connection"
+        class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5"
+      >
         <UiAlert v-if="error" class="my-0">
           {{ error }}
         </UiAlert>

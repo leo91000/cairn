@@ -55,6 +55,8 @@ const reads = shallowReactive<SpaceReads>({})
 const owned = reactive<Record<SpaceRead, number>>({ accounts: 0, plugins: 0, nodes: 0 })
 const readKinds: SpaceRead[] = ['accounts', 'plugins', 'nodes']
 let scope = 0
+// Only the latest read of each kind counts.
+const latest: Record<SpaceRead, number> = { accounts: 0, plugins: 0, nodes: 0 }
 const refreshEvery = 60_000
 // Listing the machines is what refreshes the built-in runner's contact: read as often as the machines page, or
 // one missed answer reads as a runner lost for a minute.
@@ -72,8 +74,10 @@ export function shareSpaceRead<K extends SpaceRead>(kind: K) {
   })
   return (value: SpaceReads[K]) => {
     // An answer that arrives after the page closed can be another installation's.
-    if (open)
-      reads[kind] = value
+    if (!open)
+      return
+    latest[kind]++
+    reads[kind] = value
   }
 }
 
@@ -243,14 +247,16 @@ export function useSpaceNotes(active: Ref<boolean>, fil: Ref<Fil>) {
     if (owned[kind])
       return
     const started = scope
+    const request = ++latest[kind]
+    const current = () => started === scope && request === latest[kind] && !owned[kind]
     try {
       const value = await load()
-      if (started === scope && !owned[kind])
+      if (current())
         reads[kind] = value
     }
     catch {
       // The page of each place reports its own failure. An old figure would hide one.
-      if (started === scope && !owned[kind])
+      if (current())
         delete reads[kind]
     }
   }

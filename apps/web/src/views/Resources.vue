@@ -53,6 +53,7 @@ import {
   Plus,
   Trash2,
 } from '../icons'
+import { useBusyFocus } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
@@ -247,6 +248,8 @@ async function projectRequest<T>(path: string, options: RequestInit): Promise<T>
   revision.value = saved.revision
   return saved as T
 }
+
+useBusyFocus(() => busy.value)
 
 async function save() {
   if (busy.value || (importSource.value && !picked.value))

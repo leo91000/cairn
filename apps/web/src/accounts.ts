@@ -219,20 +219,27 @@ export function useAccounts() {
     }
   }
 
-  async function load() {
+  let started = 0
+
+  /** Only the latest read counts, and plans the next one: an older answer would bring back what an action changed. */
+  async function poll() {
+    clearTimeout(timer)
+    const request = ++started
+    const latest = () => request === started && !disposed
     try {
-      apply(await listCodingAgentAccounts(api, {}))
+      const value = await listCodingAgentAccounts(api, {})
+      if (!latest())
+        return
+      apply(value)
       readError.value = ''
     }
     catch (e) {
+      if (!latest())
+        return
       readError.value = (e as Error).message
     }
-  }
 
-  async function poll() {
-    clearTimeout(timer)
-    await load()
-    if (!disposed)
+    if (latest())
       timer = setTimeout(poll, signIn.value?.state === 'pending' ? 1500 : 5000)
   }
 

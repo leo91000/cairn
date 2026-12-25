@@ -313,6 +313,25 @@ describe('the notes beside a page', () => {
     effect.stop()
   })
 
+  it('keeps the latest answer when an older one arrives after it', async () => {
+    const answers: ((nodes: ExecutionNode[]) => void)[] = []
+    vi.mocked(api).mockImplementation((path: string) => path.includes('nodes')
+      ? new Promise<ExecutionNode[]>(resolve => answers.push(resolve))
+      : Promise.reject(new Error('Offline')))
+    const effect = effectScope()
+    const notes = effect.run(() => useSpaceNotes(shallowRef(true), shallowRef(empty)))!
+    await vi.waitFor(() => expect(answers).toHaveLength(1))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(answers).toHaveLength(2))
+
+    answers[1]([])
+    await vi.waitFor(() => expect(notes.value['/nodes']?.text).toBe('None yet'))
+    answers[0]([node()])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(notes.value['/nodes']?.text).toBe('None yet')
+    effect.stop()
+  })
+
   it('drops an answer that arrives after the installation changed', async () => {
     let answer: (nodes: ExecutionNode[]) => void = () => {}
     vi.mocked(api).mockImplementation((path: string) => path.includes('nodes')

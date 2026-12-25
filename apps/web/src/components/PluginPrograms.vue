@@ -4,6 +4,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { listPluginPrograms } from '../../../../packages/contracts/generated/listPluginPrograms'
 import { preparePluginProgram } from '../../../../packages/contracts/generated/preparePluginProgram'
 import { api } from '../api'
+import { useBusyFocus } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
@@ -15,6 +16,8 @@ const error = ref('')
 const refreshError = ref('')
 let timer: ReturnType<typeof setTimeout> | undefined
 let stopped = false
+const heading = ref<HTMLElement>()
+useBusyFocus(() => busy.value, () => heading.value)
 let requested = 0
 
 async function load() {
@@ -71,7 +74,7 @@ async function act(program: ProgramState, action: 'check' | 'install' | 'rollbac
 
 <template>
   <section class="grid gap-3 rounded-[20px] border border-line bg-surface p-4" aria-label="Installed programs">
-    <h2 class="text-sm! font-semibold">
+    <h2 ref="heading" tabindex="-1" class="text-sm! font-semibold outline-none">
       Installed programs
     </h2>
     <p v-if="busy" role="status" class="text-xs text-muted">

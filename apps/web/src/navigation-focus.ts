@@ -118,6 +118,23 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
 }
 
 /**
+ * Controls disabled while a dialog acts lose the keyboard: the one just used gets it back,
+ * or `fallback` when it stays disabled or left.
+ */
+export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined) {
+  let held: Element | null = null
+  // Read before the page updates and drops the focus.
+  watch(busy, (acting) => {
+    if (acting)
+      held = document.activeElement
+  })
+  watch(busy, (acting) => {
+    if (!acting && held !== document.body)
+      keepFocusOn(held, fallback())
+  }, { flush: 'post' })
+}
+
+/**
  * A read can put a list in another order, or take a row out: the browser drops the focus of what moves.
  * A control disabled by its own action is left to that action.
  */
