@@ -8,6 +8,7 @@ import type { ProjectSettings } from '../../../../packages/contracts/generated/t
 import type { Catalog } from '../plugins'
 import {
   computed,
+  inject,
   nextTick,
   onMounted,
   ref,
@@ -35,6 +36,7 @@ import {
 import AgentAvatar from '../components/AgentAvatar.vue'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
+import MenuButton from '../components/MenuButton.vue'
 import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
@@ -42,32 +44,43 @@ import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
+import { agentStatuses, agentStatusTones } from '../fil-home'
 import {
   FolderGit2,
   GitBranch,
   MessageCircle,
+  MoreHorizontal,
   Pencil,
   Plus,
-  ShieldCheck,
   Trash2,
 } from '../icons'
 import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
 import { useResourceSave } from '../resourceSave'
+import { identityColor } from '../signal'
 import {
   buttonBase,
   buttonSizes,
   buttonVariants,
   iconButton,
 } from '../ui'
+import { workspaceFilKey } from '../workspace-actions'
 
 // Agents open their own page; projects are edited in a dialog.
 const props = defineProps<{
   kind: 'agents' | 'projects'
 }>()
 const isAgent = computed(() => props.kind === 'agents')
-const items = computed(() => [...state[props.kind]].sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID)))
+const items = computed(() => state[props.kind])
+const shell = inject(workspaceFilKey, undefined)
+// The main agent first, each with what it is doing now.
+const agentCards = computed(() => {
+  const statuses = shell ? agentStatuses(shell.fil.value) : undefined
+  return [...state.agents]
+    .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID))
+    .map(agent => ({ ...agent, status: statuses?.get(agent.id) }))
+})
 const pluginGrantSummaries = ref<Record<string, 'loading' | 'selected' | 'none' | 'unavailable'>>({})
 let pluginGrantSummaryGeneration = 0
 
@@ -340,77 +353,123 @@ async function remove() {
     {{ error }}
   </UiAlert>
   <ResourceListStatus :kind="props.kind" />
-  <div v-if="items.length" class="@container">
-    <div class="resource-grid grid" :class="isAgent ? 'grid-cols-2 gap-4 @max-[680px]:grid-cols-1' : 'grid-cols-1 border-t border-line'">
-      <article
-        v-for="item in items"
-        :key="item.id"
-        class="resource-card grid min-w-0 gap-x-3"
-        :class="isAgent ? 'grid-cols-[36px_minmax(0,1fr)] grid-rows-[1fr_auto] gap-y-4 rounded-xl border border-line/70 bg-surface/50 p-5 phone:p-4' : 'grid-cols-[36px_minmax(0,1fr)_auto] items-center border-b border-line py-4 @max-[540px]:grid-cols-[36px_minmax(0,1fr)] @max-[540px]:items-start @max-[540px]:gap-y-2'"
+  <div v-if="isAgent && items.length" class="@container">
+    <ul class="grid grid-cols-2 gap-3 @max-[680px]:grid-cols-1">
+      <li
+        v-for="agent in agentCards"
+        :key="agent.id"
+        class="agent-card relative flex min-w-0 flex-col gap-4 overflow-hidden rounded-[18px] border border-line bg-surface p-5 phone:p-4"
+        :style="{ '--agent-color': identityColor(agent.id) }"
+        data-agent-card
       >
-        <AgentAvatar v-if="isAgent" :name="item.name" :identity="item.id" />
-        <span v-else class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
-        <div class="min-w-0" :class="!isAgent ? 'flex items-center gap-5 @max-[540px]:block' : ''">
+        <div class="flex min-w-0 items-start gap-3.5">
+          <AgentAvatar
+            :name="agent.name"
+            :identity="agent.id"
+            :size="52"
+            :working="agent.status?.kind === 'working'"
+          />
+          <div class="min-w-0 flex-1">
+            <h2 class="text-[15px]! leading-snug! font-bold!">
+              <!-- The whole card opens the agent; its own controls stay above. -->
+              <RouterLink
+                v-if="state.installationRole === 'owner'"
+                :to="`/agents/${agent.id}`"
+                class="block max-w-full truncate after:absolute after:inset-0 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
+                :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
+              >
+                {{ agent.name }}
+              </RouterLink>
+              <span v-else class="block truncate">{{ agent.name }}</span>
+            </h2>
+            <p v-if="agent.description" class="mt-0.5 line-clamp-2 text-[13px] leading-snug text-muted" :title="agent.description">
+              {{ agent.description }}
+            </p>
+            <p v-if="agent.status" class="mt-0.5 truncate text-[13px] font-semibold" :class="agentStatusTones[agent.status.kind]">
+              {{ agent.status.label }}
+            </p>
+          </div>
+          <MenuButton
+            v-if="state.installationRole === 'owner' && agent.id !== MAIN_AGENT_ID"
+            :label="`More for ${agent.name}`"
+            :trigger-class="[iconButton, 'relative -mt-1 -mr-1.5']"
+            :width="220"
+          >
+            <template #trigger>
+              <Icon :name="MoreHorizontal" :size="17" />
+            </template>
+            <template #default="{ select }">
+              <button
+                type="button"
+                role="menuitem"
+                tabindex="-1"
+                class="menu-item text-danger"
+                @click="select(() => deleting = agent)"
+              >
+                <Icon :name="Trash2" :size="16" />Delete {{ agent.name }}
+              </button>
+            </template>
+          </MenuButton>
+        </div>
+        <div class="mt-auto flex min-w-0 items-end gap-3">
+          <p class="grid min-w-0 flex-1 gap-0.5 text-xs text-muted">
+            <span class="truncate" :title="agent.model || 'Provider default'">{{ `${codingAgents[agent.provider || 'codex'].label} · ${agent.model || 'Provider default'}` }}</span>
+            <span>{{ agentAccessText(agent) }}</span>
+          </p>
+          <NewConversationLink
+            v-if="canStartChatAs(agent.id)"
+            :query="{ agent: agent.id }"
+            class="press relative inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
+          >
+            <Icon :name="MessageCircle" :size="15" />New task<span class="sr-only"> for {{ agent.name }}</span>
+          </NewConversationLink>
+        </div>
+      </li>
+    </ul>
+  </div>
+  <div v-else-if="items.length" class="@container">
+    <div class="resource-grid grid grid-cols-1 border-t border-line">
+      <article
+        v-for="item in state.projects"
+        :key="item.id"
+        class="resource-card grid min-w-0 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-3 border-b border-line py-4 @max-[540px]:grid-cols-[36px_minmax(0,1fr)] @max-[540px]:items-start @max-[540px]:gap-y-2"
+      >
+        <span class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
+        <div class="flex min-w-0 items-center gap-5 @max-[540px]:block">
           <div class="min-w-0 flex-1">
             <h2 class="text-sm font-semibold">
-              <RouterLink
-                v-if="state.installationRole === 'owner' && isAgent"
-                :to="`/agents/${item.id}`"
-                class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded"
-                :title="item.name"
-              >
-                {{ item.name }}
-              </RouterLink>
               <button
-                v-else-if="state.installationRole === 'owner'"
+                v-if="state.installationRole === 'owner'"
                 class="max-w-full truncate text-left hover:text-accent focus-visible:rounded"
                 :title="item.name"
-                @click="edit(item as Project)"
+                @click="edit(item)"
               >
                 {{ item.name }}
               </button>
               <span v-else>{{ item.name }}</span>
             </h2>
-            <p v-if="isAgent && item.description" class="mt-1 line-clamp-2 text-xs text-muted" :title="item.description">
-              {{ item.description }}
-            </p>
-            <p v-if="'path' in item" class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
+            <p class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
               {{ repositoryLabel(item.origin) }}
             </p>
           </div>
-          <div v-if="'reasoning' in item" class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted">
-            <span class="max-w-full truncate" :title="item.model || 'Provider default'">{{ `${codingAgents[item.provider || 'codex'].label} · ${item.model || 'Provider default'}` }}</span>
-            <span class="inline-flex min-w-0 items-center gap-1.5"><Icon :name="ShieldCheck" :size="13" class="shrink-0" /><span class="min-w-0">{{ agentAccessText(item as Agent) }}</span></span>
-          </div>
-          <div v-else-if="'path' in item" class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted @max-[540px]:mt-2 @max-[540px]:gap-4 @max-[540px]:pr-0">
+          <div class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted @max-[540px]:mt-2 @max-[540px]:gap-4 @max-[540px]:pr-0">
             <span class="inline-flex max-w-36 items-center gap-1.5" :title="item.baseBranch"><Icon :name="GitBranch" :size="13" /><span class="truncate">{{ item.baseBranch }}</span></span>
           </div>
         </div>
-        <div class="flex items-center justify-between gap-4" :class="isAgent ? 'col-span-2 border-t border-line/60 pt-3' : 'col-start-3 row-start-1 @max-[540px]:col-start-2 @max-[540px]:row-start-2'">
-          <NewConversationLink v-if="!isAgent || canStartChatAs(item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
+        <div class="col-start-3 row-start-1 flex items-center justify-between gap-4 @max-[540px]:col-start-2 @max-[540px]:row-start-2">
+          <NewConversationLink :query="{ project: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
             <Icon :name="MessageCircle" :size="15" />Start chat
           </NewConversationLink>
           <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
-            <RouterLink
-              v-if="isAgent"
-              :to="`/agents/${item.id}`"
-              :class="iconButton"
-              :aria-label="`Edit ${item.name}`"
-              :title="`Edit ${item.name}`"
-            >
-              <Icon :name="Pencil" :size="15" />
-            </RouterLink>
             <button
-              v-else
               :class="iconButton"
               :aria-label="`Edit ${item.name}`"
               :title="`Edit ${item.name}`"
-              @click="edit(item as Project)"
+              @click="edit(item)"
             >
               <Icon :name="Pencil" :size="15" />
             </button>
             <button
-              v-if="item.id !== MAIN_AGENT_ID"
               :class="iconButton"
               :aria-label="`Delete ${item.name}`"
               :title="`Delete ${item.name}`"
@@ -530,3 +589,7 @@ async function remove() {
     </footer>
   </Modal>
 </template>
+
+<style scoped>
+.agent-card { background-image: radial-gradient(70% 90% at 0 0, color-mix(in srgb, var(--agent-color) 11%, transparent), transparent); }
+</style>

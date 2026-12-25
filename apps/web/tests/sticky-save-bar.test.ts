@@ -18,6 +18,8 @@ it('scrolls only enough to clear the save bar or the top of the editor', () => {
 it('reveals the start of a field taller than the available editing space', () => {
   expect(editorFocusScroll(120, 420, 8, 262)).toBe(112)
   expect(editorFocusScroll(8, 320, 8, 262)).toBe(0)
+  // Typing at its end keeps the place it was scrolled to.
+  expect(editorFocusScroll(-200, 300, 8, 262)).toBe(0)
 })
 
 it('reveals existing focus when the scroll pane resizes and removes the viewport listener on unmount', async () => {

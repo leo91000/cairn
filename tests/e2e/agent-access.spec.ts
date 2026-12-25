@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { ListProjectsOutput } from '../../packages/contracts/generated/typescript/ListProjectsOutput'
 import type { Workspace } from './fixtures'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import {
@@ -16,8 +17,13 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { expectNewConversationFocusHandoff } from './navigation'
+import {
+  expectNewConversationFocusHandoff,
+  expectTarget,
+  openAllAgents,
+} from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
+import { scheduleDefinition } from './schedule-fixture'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -129,9 +135,9 @@ isolatedWorkspaceTest('browser history between Agent profiles asks before discar
   await page.goto(workspacePath(`/agents/${first.id}`))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeVisible()
-  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await openAllAgents(page)
   await page.getByRole('main').getByRole('link', { name: second.name, exact: true }).click()
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   const name = page.getByLabel('Name', { exact: true })
   await name.fill('Unsaved history draft')
   const secondUrl = page.url()
@@ -152,40 +158,91 @@ isolatedWorkspaceTest('browser history between Agent profiles asks before discar
   await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeFocused()
 })
 
-isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 768, height: 440 })
-  const agent = workspace.service.agent({ name: 'Keyboard focus agent' })
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+isolatedWorkspaceTest('the list beside an agent finds another, and its page shows its work and starts a conversation', async ({ page, workspace }) => {
+  const reviewer = workspace.service.agent({ name: 'Reviewer', description: 'Reads every change' })
+  workspace.service.agent({ name: 'Writer', description: 'Release notes' })
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: reviewer.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the new sidebar' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status, { timeout: 30000 }).toBe('succeeded')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/agents'))
   await authenticateWorkspace(page)
+  const list = page.getByRole('navigation', { name: 'Agents list' })
+  const find = list.getByRole('searchbox', { name: 'Find an agent' })
+  await expect(list.getByRole('link').first()).toContainText('Main agent')
 
-  const control = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Nodes/ })
-  await control.press('Enter')
-  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
-  await page.getByRole('link', { name: 'All settings', exact: true }).press('Enter')
-  await expect(control).toBeFocused()
-  await expect(control).toBeInViewport({ ratio: 1 })
+  await page.keyboard.press('/')
+  await expect(find).toBeFocused()
+  await page.keyboard.type('release')
+  await expect(list.getByRole('link', { name: /Writer/ })).toBeVisible()
+  await expect(list.getByRole('link', { name: /Reviewer/ })).toHaveCount(0)
+  await find.fill('nobody')
+  await expect(list.getByRole('status')).toContainText('No agent matches “nobody”.')
+  await page.keyboard.press('Escape')
+  await expect(find).toHaveValue('')
+  await page.keyboard.type('reviewer')
+  // Keys that serve a word being composed neither leave the field nor empty it.
+  for (const key of ['ArrowDown', 'Escape']) {
+    await find.dispatchEvent('keydown', {
+      key,
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    })
+  }
+
+  await expect(find).toBeFocused()
+  await expect(find).toHaveValue('reviewer')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+
+  await expect(page.getByRole('heading', { name: 'Reviewer', level: 1 })).toBeVisible()
+  const recent = page.getByRole('region', { name: 'Recent work' })
+  await expect(recent.getByRole('link', { name: /Review the new sidebar/ })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'At a glance' }).getByRole('button', { name: /^Projects/ })).toContainText('Every project')
+  await expectSingleScroll(page)
+  await page.getByRole('heading', { name: 'Reviewer', level: 1 }).focus()
+  await page.keyboard.press('c')
+  await expect(page).toHaveURL(new RegExp(`/chats\\?agent=${reviewer.id}$`))
+  await expectTarget(page, 'Agent', 'Reviewer')
 })
 
-isolatedWorkspaceTest('browser Back from compact Agent identity restores its control and keeps the draft', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 920, height: 844 })
-  const agent = workspace.service.agent({ name: 'Browser Back agent' })
-  const overview = workspacePath(`/agents/${agent.id}`)
-  await page.goto(overview)
+isolatedWorkspaceTest('Back to access returns keyboard focus to the card that opened the section', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 768, height: 440 })
+  const agent = workspace.service.agent({ name: 'Keyboard focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
 
-  const identity = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ })
-  await identity.press('Enter')
-  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeVisible()
+  const change = page.getByRole('button', { name: 'Change Nodes', exact: true })
+  await change.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
+  const back = page.getByRole('link', { name: 'Back to access', exact: true })
+  await expect(back).not.toHaveAttribute('aria-current')
+  await back.press('Enter')
+  await expect(change).toBeFocused()
+  await expect(change).toBeInViewport({ ratio: 1 })
+})
+
+isolatedWorkspaceTest('browser Back from an Agent tab focuses the tab shown and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const agent = workspace.service.agent({ name: 'Browser Back agent' })
+  const activity = workspacePath(`/agents/${agent.id}`)
+  await page.goto(activity)
+  await authenticateWorkspace(page)
+
+  const tabs = page.getByRole('navigation', { name: 'Agent sections' })
+  const settings = tabs.getByRole('link', { name: 'Settings' })
+  await settings.press('Enter')
   const name = page.getByRole('textbox', { name: 'Name', exact: true })
   await name.fill('Unsaved agent name')
   await expect(name).toBeFocused()
 
   await page.goBack()
-  await expect(page).toHaveURL(overview)
-  await expect(identity).toBeFocused()
-  await expect(identity).toBeInViewport({ ratio: 1 })
+  await expect(page).toHaveURL(activity)
+  await expect(tabs.getByRole('link', { name: 'Activity' })).toBeFocused()
+  await expect(settings.getByRole('img', { name: 'Changed' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
-  await identity.press('Enter')
+  await settings.press('Enter')
   await expect(name).toHaveValue('Unsaved agent name')
 })
 
@@ -203,29 +260,52 @@ async function expectFieldAboveSaveBar(page: Page, field: string) {
 
 isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Short window agent' })
-  for (const { width, height, field } of [
-    { width: 1024, height: 520, field: 'Description' },
-    { width: 720, height: 320, field: 'Additional instructions' },
-    { width: 390, height: 420, field: 'Additional instructions' },
-  ]) {
+  for (const { width, height } of [{ width: 1024, height: 520 }, { width: 720, height: 320 }, { width: 390, height: 420 }]) {
     await page.setViewportSize({ width, height })
     await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
     await authenticateWorkspace(page)
-    const name = page.getByLabel('Name', { exact: true })
-    await name.focus()
+    await page.getByLabel('Instructions', { exact: true }).focus()
     await page.keyboard.type('X')
-    const saveBar = page.getByRole('region', { name: 'Unsaved changes' })
-    await expect(saveBar).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
 
-    await page.keyboard.press('Tab')
-    if (field === 'Additional instructions')
+    for (const field of ['Name', 'Description']) {
       await page.keyboard.press('Tab')
-    await expectFieldAboveSaveBar(page, field)
+      await expectFieldAboveSaveBar(page, field)
+    }
   }
 })
 
+isolatedWorkspaceTest('long instructions keep the caret in view and a refused save goes to the field to fix', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Long instructions', instructions: Array.from({ length: 80 }, (_, line) => `Rule ${line + 1}`).join('\n') })
+  await page.setViewportSize({ width: 1024, height: 620 })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.focus()
+  await page.keyboard.press('Control+End')
+  for (const line of ['One more', 'And another', 'The last one']) {
+    await page.keyboard.press('Enter')
+    await page.keyboard.type(line)
+  }
+
+  // The field scrolls inside itself, and its end stays above the save bar.
+  await expect.poll(() => instructions.evaluate((field: HTMLTextAreaElement) => field.scrollHeight - field.clientHeight - field.scrollTop)).toBeLessThan(30)
+  await expectFieldAboveSaveBar(page, 'Instructions')
+
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('')
+  await page.getByRole('heading', { name: 'Limits', level: 2 }).scrollIntoViewIfNeeded()
+  await bar.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(name).toBeFocused()
+  await expect(name).toBeInViewport({ ratio: 1 })
+  await page.getByLabel('Description', { exact: true }).focus()
+  await bar.getByRole('button', { name: 'Name', exact: true }).click()
+  await expect(name).toBeFocused()
+})
+
 isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait hint arrives late', async ({ page, workspace }) => {
-  const agent = workspace.service.agent({ name: 'Late portrait configuration' })
+  const agent = workspace.service.agent({ name: 'Late portrait configuration', timeoutMinutes: 45 })
   await page.setViewportSize({ width: 720, height: 320 })
   await useRelayForHttpMocks(page)
   const configuration = Promise.withResolvers<void>()
@@ -239,62 +319,349 @@ isolatedWorkspaceTest('the Agent save bar keeps focus visible when the portrait 
     await authenticateWorkspace(page)
     await page.getByLabel('Name', { exact: true }).fill('Edited agent')
     await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
-    await page.keyboard.press('Tab')
-    await page.keyboard.press('Tab')
-    await expectFieldAboveSaveBar(page, 'Additional instructions')
+    // In one column the limits follow the portrait, which a late hint makes taller.
+    await page.getByLabel('Time limit (minutes)').focus()
+    await expectFieldAboveSaveBar(page, 'Time limit (minutes)')
   }
   finally {
     configuration.resolve()
   }
 
   await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
-  await expectFieldAboveSaveBar(page, 'Additional instructions')
+  await expectFieldAboveSaveBar(page, 'Time limit (minutes)')
 })
 
-isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+isolatedWorkspaceTest('the save bar never runs its count under its buttons, and the page row clears a phone notch', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Narrow bar' })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  await page.getByLabel('Description', { exact: true }).fill('Changed')
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  const count = bar.getByText('1 change not saved', { exact: true })
+  const discard = bar.getByRole('button', { name: 'Discard', exact: true })
+  for (const width of [320, 390, 641, 670, 760, 1000, 1440]) {
+    await page.setViewportSize({ width, height: 800 })
+    const text = await count.evaluate((element) => {
+      const range = document.createRange()
+      range.selectNodeContents(element)
+      return range.getBoundingClientRect().toJSON()
+    })
+    const button = (await discard.boundingBox())!
+    expect(text.right <= button.x || text.bottom <= button.y, `count and buttons at ${width}px`).toBe(true)
+    if (width >= 760)
+      expect((await bar.boundingBox())!.height, `one line at ${width}px`).toBeLessThan(60)
+  }
+
+  // The pane's padding stands for the notch: the row stays below it, at rest and scrolled.
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.locator('.page').evaluate((pane: HTMLElement) => pane.style.setProperty('padding-top', '47px', 'important'))
+  const back = page.getByRole('link', { name: 'Back to agents', exact: true })
+  for (const scroll of [0, 200]) {
+    await page.locator('.page').evaluate((pane, top) => pane.scrollTop = top, scroll)
+    await expect.poll(async () => (await back.boundingBox())!.y).toBeGreaterThanOrEqual(47)
+  }
+})
+
+isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its floating controls', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Uncovered agent' })
+  for (const { width, height } of [{ width: 1000, height: 700 }, { width: 390, height: 700 }]) {
+    await page.setViewportSize({ width, height })
+    await page.goto(workspacePath(`/agents/${agent.id}?section=model`))
+    await authenticateWorkspace(page)
+    await expect(page.getByRole('heading', { name: 'Model', level: 2 })).toBeInViewport({ ratio: 1 })
+    await expectUncovered(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }))
+
+    await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+    const last = page.getByRole('button', { name: 'Set per node', exact: true })
+    await last.focus()
+    for (const name of ['Execution mode', 'Who can use it', 'Nodes', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
+      const change = page.getByRole('button', { name: `Change ${name}`, exact: true })
+      await change.focus()
+      await expectUncovered(change)
+    }
+
+    // The section's own way back is not under the page's.
+    await last.click()
+    await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeFocused()
+    await expectUncovered(page.getByRole('link', { name: 'Back to access', exact: true }))
+  }
+})
+
+isolatedWorkspaceTest('a rule switch on an agent page tells the truth after a refusal', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Scheduled agent' })
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', agent.id, 'Go'), enabled: true })
+  for (let index = 1; index < 7; index++)
+    await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(`Nightly step ${index}`, agent.id, 'Go'), enabled: true })
+  await useRelayForHttpMocks(page)
+  let refuse = true
+  await page.route('**/hook-rules/*/enabled', route => refuse
+    ? route.fulfill({ status: 503, json: { error: 'The installation is busy' } })
+    : route.continue())
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const toggle = page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch', { name: 'Enable Morning triage', exact: true })
+  await expect(toggle).toBeChecked()
+  await toggle.press('Space')
+  await expect(page.getByText('The installation is busy', { exact: true })).toBeVisible()
+  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeChecked()
+  await expect(toggle).toBeFocused()
+
+  refuse = false
+  await page.keyboard.press('Space')
+  await expect(page.getByText('Rule disabled', { exact: true })).toBeVisible()
+  // Among more rules than the page lists, it stays there to be switched back.
+  await expect(toggle).not.toBeChecked()
+  await expect(toggle).toBeFocused()
+  await expect(page.getByRole('region', { name: 'Rules it follows' }).getByRole('switch')).toHaveCount(6)
+  expect((await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: { kind: string }) => block.kind)).toEqual(['disabled'])
+})
+
+isolatedWorkspaceTest('fields on an agent page are large enough for a phone not to zoom', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Readable fields' })
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  for (const field of ['Instructions', 'Name', 'Description'])
+    await expect(page.getByLabel(field, { exact: true })).toHaveCSS('font-size', '16px')
+})
+
+isolatedWorkspaceTest('an agent page leads to its older work in the Fil and keeps hidden controls out of reach', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Busy archivist' })
+  for (let index = 0; index < 8; index++)
+    await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('region', { name: 'Recent work' }).getByText('Not started')).toHaveCount(6)
+  await page.getByRole('button', { name: 'Find in the Fil the conversations of Busy archivist', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/'))
+  const filter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
+  await expect(filter).toHaveValue('Busy archivist')
+  await expect(filter).toBeFocused()
+
+  // The foot of the dock is opaque: nothing behind it answers a press.
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+  const power = page.getByRole('switch', { name: 'Manage this installation', exact: true })
+  await power.evaluate((element) => {
+    const pane = element.closest<HTMLElement>('.page')!
+    pane.scrollTop += element.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom + 4
+  })
+  const bounds = (await power.boundingBox())!
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+  await expect(power).not.toBeChecked()
+})
+
+isolatedWorkspaceTest('an access card says why a machine takes no work', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const node = await enroll(page, workspace, 'gpu-box')
+  const agent = workspace.service.agent({ name: 'Placed agent' })
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { access: { nodes: [node] } })
+  let change: Record<string, unknown> = { accepting: false }
+  await page.route('**/api/nodes', async (route) => {
+    const response = await route.fetch()
+    const nodes = await response.json()
+    await route.fulfill({ response, json: nodes.map((item: { id: string }) => item.id === node ? { ...item, status: 'online', ...change } : item) })
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
+  await authenticateWorkspace(page)
+  const card = page.getByRole('main').locator('[data-agent-card="nodes"]')
+  await expect(card).toContainText('gpu-box')
+  await expect(card.getByText('Not accepting work', { exact: true })).toBeVisible()
+
+  // Ready, but of the other execution backend: the agent cannot run there.
+  change = { accepting: true, capabilities: { backend: 'native' } }
+  await page.reload()
+  await expect(card.getByText('Other execution backend', { exact: true })).toBeVisible()
+
+  // Nothing is said of a machine without a known problem.
+  change = { accepting: true, executionReady: true }
+  await page.reload()
+  await expect(card.getByText(/^gpu-box$/)).toBeVisible()
+  await expect(card.getByText(/backend|Not accepting|Offline/)).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('a failed task stands out on its agent page', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Failing agent' })
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Audit. fixture:fail' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).status, { timeout: 30000 }).toBe('failed')
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const detail = page.getByRole('region', { name: 'Now' }).getByRole('link').locator('.text-danger')
+  await expect(detail).toBeVisible()
+  await expect(detail).not.toHaveClass(/text-muted/)
+})
+
+isolatedWorkspaceTest('the menu of an agent page answers the pointer', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Menu agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const more = page.getByRole('button', { name: 'More for Menu agent', exact: true })
+  for (const { width, height } of [{ width: 390, height: 700 }, { width: 1280, height: 800 }]) {
+    await page.setViewportSize({ width, height })
+    await more.click()
+    await page.getByRole('menuitem', { name: 'Rules for this agent', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/rules\\?agent=${agent.id}$`))
+    await page.goBack()
+  }
+
+  // Staying to keep an edit gives the keyboard its place back.
+  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
+  await page.getByLabel('Description', { exact: true }).fill('Edited')
+  await more.press('Enter')
+  await page.getByRole('menuitem', { name: 'Rules for this agent', exact: true }).press('Enter')
+  await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(more).toBeFocused()
+  await page.getByRole('button', { name: 'Discard', exact: true }).click()
+
+  await more.click()
+  await page.getByRole('menuitem', { name: 'Delete Menu agent', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Delete Menu agent?' }).getByRole('button', { name: 'Delete agent', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath('/agents'))
+  await expect(page.getByRole('main').getByRole('link', { name: 'Menu agent', exact: true })).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('a refused deletion is said once and gives the task field back', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Referenced agent' })
+  await useRelayForHttpMocks(page)
+  await page.route(`**/api/agents/${agent.id}`, route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 409, json: { error: 'A rule still uses this agent.' } })
+    : route.continue())
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: 'More for Referenced agent', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete Referenced agent', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Delete Referenced agent?' }).getByRole('button', { name: 'Delete agent', exact: true }).click()
+  const message = page.getByRole('region', { name: 'Agent message' })
+  await expect(message.getByRole('alert')).toHaveText('A rule still uses this agent.')
+  await message.getByRole('button', { name: 'Dismiss', exact: true }).click()
+  await expect(message).toHaveCount(0)
+  await expect(page.getByRole('link', { name: /^Give a task to Referenced agent/ })).toBeVisible()
+})
+
+isolatedWorkspaceTest('words typed while an agent is being saved stay in its draft', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Fast typist' })
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  const saving = Promise.withResolvers<void>()
+  await page.route(`**/api/agents/${agent.id}`, async (route) => {
+    if (route.request().method() === 'PUT') {
+      saving.resolve()
+      await release.promise
+    }
+
+    await route.continue()
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=settings`))
+  await authenticateWorkspace(page)
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.click()
+  await page.keyboard.type('First line.')
+  await page.keyboard.press('Control+s')
+  await saving.promise
+  await page.keyboard.type(' Second line.')
+  release.resolve()
+
+  const bar = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(page.getByText('Agent saved', { exact: true })).toBeVisible()
+  await expect(instructions).toHaveValue('First line. Second line.')
+  await expect(bar).toContainText('1 change not saved')
+  await page.keyboard.press('Control+s')
+  await expect(bar).toHaveCount(0)
+  expect((await workspace.api(`/api/agents/${agent.id}`)).instructions).toBe('First line. Second line.')
+})
+
+isolatedWorkspaceTest('a link to a section shows it below the floating controls, and a tab chosen from it keeps the focus', async ({ page, workspace }) => {
+  // A list taller than a phone, whose choices come below its title.
+  for (let index = 0; index < 12; index++)
+    await workspace.api(`/api/skills/global/linked-${index}`, 'PUT', { content: `---\nname: linked-${index}\ndescription: Step ${index}\n---\nDo step ${index}.\n` })
+
+  const agent = workspace.service.agent({ name: 'Linked agent', access: { projects: [], skills: ['global/linked-1'], mcps: null } })
+  await page.setViewportSize({ width: 1366, height: 650 })
+  await page.goto(workspacePath(`/agents/${agent.id}?section=model`))
+  await authenticateWorkspace(page)
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await expect(page.getByRole('heading', { name: 'Model', level: 2 })).toBeInViewport({ ratio: 1 })
+  await expectUncovered(picker)
+
+  await page.setViewportSize({ width: 390, height: 700 })
+  await page.goto(workspacePath(`/agents/${agent.id}?section=skills`))
+  const back = page.getByRole('link', { name: 'Back to access', exact: true })
+  await expect(back).toBeInViewport({ ratio: 1 })
+  await expectUncovered(back)
+
+  const settings = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' })
+  await settings.press('Enter')
+  await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
+  await expect(settings).toBeFocused()
+
+  // An agent not created yet reopens on the tab its address names too.
+  await page.goto(workspacePath('/agents/new?tab=access'))
+  await expect(page.getByRole('button', { name: 'Change Projects', exact: true })).toBeVisible()
+  await expect(page).toHaveURL(workspacePath('/agents/new?tab=access'))
+})
+
+isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scrolled', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Scrolled agent' })
+  await page.setViewportSize({ width: 720, height: 420 })
+  await useRelayForHttpMocks(page)
+  const configuration = Promise.withResolvers<void>()
+  await page.route('**/api/agent-avatars', async (route) => {
+    await configuration.promise
+    await route.fulfill({ json: { configured: false } })
+  })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Settings' }).click()
+  await expect(page.getByLabel('Instructions', { exact: true })).toBeVisible()
+  const pane = page.locator('.page')
+  await pane.hover()
+  await page.mouse.wheel(0, 700)
+  await expect.poll(() => pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+
+  configuration.resolve()
+  await expect(page.getByText('Connect and enable a Codex account in Connections')).toBeVisible()
+  await page.setViewportSize({ width: 740, height: 440 })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await pane.evaluate(element => element.scrollTop)).toBeGreaterThan(300)
+
+  // Even while the end of the field they were in still shows.
+  await page.setViewportSize({ width: 1100, height: 800 })
+  const instructions = page.getByLabel('Instructions', { exact: true })
+  await instructions.click()
+  await pane.evaluate((element) => {
+    const field = element.querySelector('textarea')!
+    element.scrollTop += field.getBoundingClientRect().bottom - element.getBoundingClientRect().top - 130
+  })
+  const place = await pane.evaluate(element => element.scrollTop)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await page.setViewportSize({ width: 1100, height: 780 })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(Math.abs(await pane.evaluate(element => element.scrollTop) - place)).toBeLessThanOrEqual(21)
+})
+
+isolatedWorkspaceTest('Agent tabs and access cards keep keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const agent = workspace.service.agent({ name: 'Resize focus agent' })
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
-  const sections = page.getByRole('navigation', { name: 'Agent sections' })
-  const activeSection = sections.getByRole('link', { name: /^Identity & instructions/ })
-  const overview = sections.getByRole('link', { name: 'Overview', exact: true })
-  await overview.focus()
-  await expect(overview).toBeFocused()
-  await page.setViewportSize({ width: 920, height: 800 })
-  await expect(overview).toBeHidden()
-  await expect(page.getByRole('heading', { name: agent.name, level: 1, exact: true })).toBeFocused()
-
+  const access = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Access' })
+  const change = page.getByRole('button', { name: 'Change Projects', exact: true })
+  // The page's own way back is only on phones; the rail takes its focus.
+  await page.setViewportSize({ width: 390, height: 800 })
+  await page.getByRole('link', { name: 'Back to agents', exact: true }).focus()
   await page.setViewportSize({ width: 1440, height: 800 })
-  await activeSection.click()
-  await overview.focus()
-  await page.keyboard.press('Tab')
-  await expect(activeSection).toBeFocused()
+  await expect(page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true })).toBeFocused()
 
-  await page.setViewportSize({ width: 920, height: 800 })
-  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeFocused()
-  await page.setViewportSize({ width: 1440, height: 800 })
-  await expect(activeSection).toBeFocused()
-})
-
-isolatedWorkspaceTest('Agent Overview card focus moves to its section when the editor becomes compact', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 1440, height: 800 })
-  const agent = workspace.service.agent({ name: 'Overview card focus agent' })
-  await page.goto(workspacePath(`/agents/${agent.id}`))
-  await authenticateWorkspace(page)
-
-  const card = page.getByRole('button', { name: /^Projects\b/ })
-  const section = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Projects\b/ })
-  await card.focus()
-  await expect(card).toBeFocused()
-  await page.setViewportSize({ width: 920, height: 800 })
-  await expect(card).toBeHidden()
-  await expect(section).toBeFocused()
-  await expect(section).toBeInViewport({ ratio: 1 })
-
-  await page.setViewportSize({ width: 1440, height: 800 })
-  await expect(card).toBeVisible()
-  await expect(section).toBeFocused()
+  for (const control of [access, change]) {
+    await control.focus()
+    for (const width of [920, 390, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      await expect(control).toBeFocused()
+      await expect(control).toBeInViewport({ ratio: 1 })
+    }
+  }
 })
 
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
@@ -465,8 +832,8 @@ test('an agent is created on its page and its access is inherited by a scheduled
   await page.setViewportSize({ width: 390, height: 844 })
   const id = await createAgent(page)
   await expect(page.getByRole('heading', { name: 'Scoped reviewer', level: 1 })).toBeVisible()
-  await page.getByRole('link', { name: 'Back to agents' }).click()
-  await expect(page.locator('article').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 node')
+  await openAllAgents(page)
+  await expect(page.locator('li[data-agent-card]').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 node')
   await expect(page.getByRole('main').locator(`a[href$="/agents/${id}"]`).first()).toBeVisible()
   await page.goto(workspacePath(`/rules?agent=${id}`))
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
@@ -658,7 +1025,7 @@ test('agents start unlimited and retain an optional limit after saving', async (
   await openAgentSection(page, 'Limits')
   await page.getByLabel('No time limit', { exact: true }).uncheck()
   await page.getByLabel('Time limit (minutes)').fill('45')
-  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 unsaved change')
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 change not saved')
   await saveAgent(page)
   await page.reload()
   await openAgentSection(page, 'Limits')
@@ -690,7 +1057,7 @@ test('the privilege review names every account that can use the agent', async ({
   }))
   await page.goto(workspacePath(`/agents/${agent.id}`))
   await openAgentSection(page, 'Elevated rights')
-  await page.getByRole('switch', { name: 'Installation management', exact: true }).check()
+  await page.getByRole('switch', { name: 'Manage this installation', exact: true }).check()
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
 
   const review = page.getByRole('dialog', { name: 'Review before saving' })
@@ -734,9 +1101,9 @@ for (const keepAdministration of [true, false]) {
     await page.goto(workspacePath('/agents/new'))
     await page.getByLabel('Name', { exact: true }).fill('Recovered administrator')
     await openAgentSection(page, 'Elevated rights')
-    await page.getByRole('switch', { name: 'Installation management', exact: true }).check()
+    await page.getByRole('switch', { name: 'Manage this installation', exact: true }).check()
     await page.getByRole('switch', { name: 'Create and administer agents' }).check()
-    await page.getByRole('switch', { name: 'Browser (Patchright)', exact: true }).check()
+    await page.getByRole('switch', { name: 'Use a browser', exact: true }).check()
     let createdId = ''
     await page.route('**/api/agents', async (route) => {
       if (createdId || route.request().method() !== 'POST')
@@ -781,7 +1148,7 @@ for (const keepAdministration of [true, false]) {
       json: { runs: { queued: 0, running: 0 }, delegations: [], hookRules: ['Weekly'] },
     }))
     await bar.getByRole('button', { name: 'Reload', exact: true }).click()
-    const browser = page.getByRole('switch', { name: 'Browser (Patchright)', exact: true })
+    const browser = page.getByRole('switch', { name: 'Use a browser', exact: true })
     await expect(browser).not.toBeChecked()
     await browser.check()
     await bar.getByRole('button', { name: 'Create agent', exact: true }).click()
@@ -796,7 +1163,7 @@ isolatedWorkspaceTest('a committed creation with a lost reply preserves the owne
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Revoked manager')
   await openAgentSection(page, 'Elevated rights')
-  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const installation = page.getByRole('switch', { name: 'Manage this installation', exact: true })
   const administration = page.getByRole('switch', { name: 'Create and administer agents' })
   let createdId = ''
   const sent: boolean[] = []
@@ -843,7 +1210,7 @@ isolatedWorkspaceTest('a failed creation cannot replay a superseded administrati
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Corrected worker')
   await openAgentSection(page, 'Elevated rights')
-  const installation = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const installation = page.getByRole('switch', { name: 'Manage this installation', exact: true })
   const administration = page.getByRole('switch', { name: 'Create and administer agents' })
   await installation.check()
   await administration.check()
@@ -875,7 +1242,9 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Ordinary worker')
-  await openAgentSection(page, 'Elevated rights')
+  await openAgentSection(page, 'Nodes')
+  const reserve = page.getByRole('switch', { name: 'Can reserve Current runner exclusively', exact: true })
+  await reserve.focus()
   const release = Promise.withResolvers<void>()
   await page.route('**/codex/model-availability', async (route) => {
     await release.promise
@@ -883,9 +1252,15 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   })
   const checking = page.waitForRequest('**/codex/model-availability')
   try {
-    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.keyboard.press('Control+s')
     await checking
-    await expect(page.getByRole('switch', { name: 'Installation management', exact: true })).toBeDisabled()
+    // Neither a press nor the keyboard reaches a right while the agent is being created.
+    const place = (await reserve.boundingBox())!
+    await page.mouse.click(place.x + place.width / 2, place.y + place.height / 2)
+    await page.keyboard.press('Space')
+    await expect(reserve).not.toBeChecked()
+    await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Access' }).click()
+    await expect(page.getByRole('switch', { name: 'Manage this installation', exact: true })).toBeDisabled()
     await expect(page.getByRole('switch', { name: 'Create and administer agents' })).toBeDisabled()
   }
   finally {
@@ -896,6 +1271,39 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   const agent = (await workspace.api('/api/agents')).find((item: { name: string }) => item.name === 'Ordinary worker')
   expect(agent.access.installation).toBe(false)
   expect(agent.access.agentAdministration).toBeFalsy()
+  expect(agent.exclusiveNodes).toEqual([])
+})
+
+isolatedWorkspaceTest('a right changed while its review is prepared is neither shown as reviewed nor sent', async ({ page, workspace }) => {
+  const first = await enroll(page, workspace, 'first-box')
+  const second = await enroll(page, workspace, 'second-box')
+  const agent = workspace.service.agent({ name: 'Careful agent' })
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { access: { nodes: [first, second] } })
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route(`**/api/agents/${agent.id}/preview`, async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  await signIn(page)
+  await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
+  const reserve = (name: string) => page.getByRole('switch', { name: `Can reserve ${name} exclusively`, exact: true })
+  await reserve('first-box').check()
+  const previewing = page.waitForRequest(`**/api/agents/${agent.id}/preview`)
+  await page.keyboard.press('Control+s')
+  await previewing
+  await reserve('second-box').check()
+  release.resolve()
+
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await expect(review).toContainText('first-box')
+  await expect(review).not.toContainText('second-box')
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  // The later change waits for its own review.
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 change not saved')
+  await expect(reserve('second-box')).toBeChecked()
+  expect((await workspace.api(`/api/agents/${agent.id}`)).exclusiveNodes).toEqual([first])
 })
 
 test('installation management is a reviewed power, and the main agent keeps its fixed access', async ({ page, workspace }, testInfo) => {
@@ -903,7 +1311,7 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Installation helper')
   await openAgentSection(page, 'Elevated rights')
-  const power = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const power = page.getByRole('switch', { name: 'Manage this installation', exact: true })
   const administration = page.getByRole('switch', { name: 'Create and administer agents' })
   await expect(power).not.toBeChecked()
   await expect(administration).toBeDisabled()
@@ -932,10 +1340,19 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await saveAgent(page)
   expect((await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id).access.installation).toBe(false)
 
-  await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}`))
+  // Reloading re-reads the workspace: start with a fresh request budget, keeping the data.
+  await workspace.restart()
+  await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}?tab=access`))
   await expect(page.getByText('The main agent always has access to every project, skill and MCP connection').filter({ visible: true })).toBeVisible()
-  for (const section of ['Projects', 'Skills', 'MCP & tools']) {
-    await openAgentSection(page, section)
+  const fixed = [['projects', 'Projects'], ['skills', 'Skills'], ['mcps', 'MCP & tools']] as const
+  for (const [section, title] of fixed) {
+    await expect(page.getByRole('main').locator(`[data-agent-card="${section}"]`)).toContainText('Fixed')
+    await expect(page.getByRole('button', { name: `Change ${title}`, exact: true })).toHaveCount(0)
+  }
+
+  // A link to the section itself says the same.
+  for (const [section] of fixed) {
+    await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}?section=${section}`))
     await expect(page.getByText('Fixed', { exact: true }).last()).toBeVisible()
     await expect(page.getByRole('button', { name: 'Choose', exact: true })).toHaveCount(0)
     await expect(page.getByRole('radio')).toHaveCount(0)
@@ -991,7 +1408,7 @@ isolatedWorkspaceTest('Patchright browser is a reviewed power and manages encryp
 
   await page.goto(workspacePath(`/agents/${agent.id}`))
   await openAgentSection(page, 'Elevated rights')
-  const browserSwitch = page.getByRole('switch', { name: 'Browser (Patchright)', exact: true })
+  const browserSwitch = page.getByRole('switch', { name: 'Use a browser', exact: true })
   await expect(browserSwitch).not.toBeChecked()
   await expect(page.getByText('Encrypted archive: 4.0 KiB')).toBeVisible()
   await expect(page.getByText('currently in use by an active conversation')).toBeVisible()
@@ -1070,8 +1487,8 @@ test('exclusive reservation is granted per node from the agent page once the age
   expect(saved.access.nodes).toContain(gpu)
   expect((await workspace.api('/api/nodes')).find((node: { id: string }) => node.id === gpu).exclusiveAgents).toEqual([agent.id])
 
-  await page.getByRole('link', { name: 'Overview', exact: true }).click()
-  await expect(page.getByRole('button', { name: /^Exclusive reservation gpu-box/ })).toBeVisible()
+  await openAgentSection(page, 'Elevated rights')
+  await expect(page.getByRole('listitem').filter({ has: page.getByRole('heading', { name: 'Exclusive reservation' }) })).toContainText('gpu-box')
   // The node only shows who holds the grant.
   await page.goto(workspacePath('/nodes'))
   await page.getByRole('list', { name: 'Machines' }).getByRole('button', { name: /^gpu-box,/ }).click()
@@ -1089,8 +1506,8 @@ test('leaving with unsaved changes asks first, and a concurrent change is merged
   await signIn(page)
   await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
   await page.getByLabel('Description', { exact: true }).fill('Keeps the documentation current')
-  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 unsaved change')
-  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 change not saved')
+  await openAllAgents(page)
   const guard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
   await guard.getByRole('button', { name: 'Keep editing' }).click()
   await expect(page.getByLabel('Description', { exact: true })).toHaveValue('Keeps the documentation current')
@@ -1105,7 +1522,7 @@ test('leaving with unsaved changes asks first, and a concurrent change is merged
   await bar.getByRole('button', { name: 'Reload', exact: true }).click()
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Documentation writer')
   await expect(page.getByLabel('Description', { exact: true })).toHaveValue('Keeps the documentation current')
-  await expect(bar).toContainText('1 unsaved change')
+  await expect(bar).toContainText('1 change not saved')
   await saveAgent(page)
   expect((await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)).toMatchObject({
     name: 'Documentation writer',
@@ -1113,7 +1530,7 @@ test('leaving with unsaved changes asks first, and a concurrent change is merged
   })
 
   await page.getByLabel('Description', { exact: true }).fill('Something else')
-  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await openAllAgents(page)
   await guard.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page).toHaveURL(/\/agents$/)
   expect((await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id).description).toBe('Keeps the documentation current')
@@ -1205,7 +1622,7 @@ test('tool choices stay visible and editable when every MCP connection is grante
     await connection.locator('summary').click()
     await expect(connection.getByLabel('echo', { exact: true })).toBeChecked()
     await connection.getByLabel('search', { exact: true }).check()
-    await expect(bar).toContainText('1 unsaved change')
+    await expect(bar).toContainText('1 change not saved')
     await saveAgent(page)
     const saved = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)
     expect(saved.access.mcps).toBeNull()
@@ -1231,8 +1648,8 @@ test('tool choices stay visible and editable when every MCP connection is grante
     await connection.getByLabel('echo', { exact: true }).check()
     await connection.getByLabel('search', { exact: true }).check()
     await expect(bar).toHaveCount(0)
-    await page.getByRole('link', { name: 'Overview', exact: true }).click()
-    await expect(page.getByRole('button', { name: /^MCP & tools/ })).toContainText('Tools limited on Design tools')
+    await page.getByRole('link', { name: 'Back to access', exact: true }).click()
+    await expect(page.getByRole('main').locator('[data-agent-card="mcps"]')).toContainText('Tools limited on Design tools')
 
     // Unticking a connection keeps its tool choices until saving: ticking it again restores them.
     await openAgentSection(page, 'MCP & tools')
@@ -1363,9 +1780,9 @@ test('when plugins cannot be loaded, plugin access is read-only and no grant loo
   await page.route('**/api/plugins', route => catalogFails
     ? route.fulfill({ status: 500, json: { error: 'Plugin host unavailable' } })
     : route.fulfill({ json: { packages: [], capabilities: [], connections: [] } }))
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
-  await expect(page.getByRole('button', { name: /^Secrets & plugins/ })).toContainText('Not loaded')
+  await expect(page.getByRole('main').locator('[data-agent-card="plugins"]')).toContainText('Not loaded')
   await expect(page.getByText('to check')).toHaveCount(0)
 
   await openAgentSection(page, 'Secrets & plugins')
@@ -1391,13 +1808,13 @@ test('when nodes cannot be loaded, the page stays usable and node access is read
   await page.route('**/api/nodes', route => nodesFail
     ? route.fulfill({ status: 500, json: { error: 'Node registry unavailable' } })
     : route.continue())
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
-  await expect(page.getByRole('button', { name: /^Execution Not loaded/ })).toBeVisible()
+  await expect(page.getByRole('main').locator('[data-agent-card="nodes"]')).toContainText('Not loaded')
   await expect(page.getByText('to check')).toHaveCount(0)
 
   // Other sections still save.
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   await page.getByLabel('Description', { exact: true }).fill('Reads the node registry')
   await saveAgent(page)
   const saved = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)
@@ -1490,8 +1907,8 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
   await expect(review).toHaveCount(0)
   await expect.poll(async () => (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id).access.nodes).toBeNull()
-  await page.getByRole('link', { name: 'Overview', exact: true }).click()
-  await expect(page.getByRole('button', { name: /^Execution Native process/ })).toContainText('Native process')
+  await page.getByRole('link', { name: 'Back to access', exact: true }).click()
+  await expect(page.getByRole('main').locator('[data-agent-card="nodes"]')).toContainText('Native process')
 })
 
 test('a rejected first creation says the agent was not saved', async ({ page, workspace }) => {
@@ -1575,8 +1992,8 @@ test('while the workspace lists cannot load, MCP access is read-only and not rep
   await expect(failure).toContainText('1 selected')
   await expect(page.getByRole('group', { name: 'MCP connections access' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Remove missing/ })).toHaveCount(0)
-  await page.getByRole('link', { name: 'Overview', exact: true }).click()
-  await expect(page.getByRole('button', { name: /^MCP & tools Not loaded/ })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to access', exact: true }).click()
+  await expect(page.getByRole('main').locator('[data-agent-card="mcps"]')).toContainText('Not loaded')
   await expect(page.getByText('to check')).toHaveCount(0)
 
   mcpsFail = false
@@ -1592,7 +2009,7 @@ test('a missing agent preview keeps edits unsaved and reports the error', async 
   await page.route(`**/api/agents/${agent.id}/preview`, route => route.fulfill({ status: 404, json: { error: 'Preview unavailable' } }))
   await page.goto(workspacePath(`/agents/${agent.id}`))
   await authenticateWorkspace(page)
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   await page.getByLabel('Description', { exact: true }).fill('Unsaved edits')
   const bar = page.getByRole('region', { name: 'Unsaved changes' })
   await bar.getByRole('button', { name: 'Save', exact: true }).click()

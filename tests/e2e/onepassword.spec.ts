@@ -122,7 +122,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   // The agent keeps the grant while the account is disabled; fully revoking it needs review.
   await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}?section=plugins`))
   await expect(accounts1Password.getByText('Account disabled', { exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'Overview', exact: true }).click()
+  await page.getByRole('link', { name: 'Back to access', exact: true }).click()
   await expect(page.getByRole('status').filter({ hasText: '1 thing to check' })).toContainText('1Password “Production secrets” is disabled')
   await openAgentSection(page, 'Secrets & plugins')
   await accounts1Password.getByRole('switch', { name: 'Access to 1Password Production secrets' }).uncheck()

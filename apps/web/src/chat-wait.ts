@@ -430,6 +430,13 @@ export function waitLeft(wakeup: { wakeAt: number, condition?: boolean, resolved
   return wakeup.condition ? `≤ ${timeLeft(left)}` : timeLeft(left)
 }
 
+/** When a listed conversation moves again. Only a timer resumes at its time: a condition may end the wait long before. */
+export function waitUntil(item: Parameters<typeof waitLeft>[0] & { kind: string }, now: number, moment: (at: number) => string) {
+  if (item.kind === 'snoozed')
+    return `Until ${moment(item.wakeAt)}`
+  return item.condition || item.resolved || item.wakeAt <= now ? waitLeft(item, now) : `Resumes ${moment(item.wakeAt)}`
+}
+
 /** A plugin's words for a result, when it gave them. */
 function resultDisplay(observation: NonNullable<Observation>) {
   const display = observation.display as Partial<WaitOutcome> | null | undefined

@@ -131,7 +131,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
   await createdSupport.getByRole('button', { name: 'Full access', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Unsaved changes' })).toHaveCount(0)
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   await page.getByLabel('Description', { exact: true }).fill('A local profile edit preserves the concurrent grant reduction.')
   await workspace.api(`/api/agents/${createdId}/plugin-grants`, 'PUT', {
     agentId: createdId,
@@ -252,7 +252,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
       profileSaveBodies.push(request.postDataJSON() as { settings?: { plugins?: string[] } })
     }
   })
-  await openAgentSection(page, 'Identity & instructions')
+  await openAgentSection(page, 'Instructions')
   await page.getByLabel('Description', { exact: true }).fill('Only selected resources are allowed.')
   await openAgentSection(page, 'Secrets & plugins')
   await page.setViewportSize({ width: 390, height: 844 })
@@ -357,7 +357,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   expect(persistedSupplierRemoval.runCredentialInstances).toEqual([])
   await page.goto(workspacePath('/agents'))
   const agentLink = page.getByRole('link').and(page.locator(`a[href$="/agents/${agent.id}"]`))
-  const agentCard = page.getByRole('article').filter({ has: agentLink })
+  const agentCard = page.locator('li[data-agent-card]').filter({ has: agentLink })
   await expect(agentCard.getByText('Selected plugin access', { exact: false })).toBeVisible()
 
   const initialGrantRead = page.waitForResponse(response =>
@@ -396,8 +396,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { description: 'Second remote description' })
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Reload', exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'All settings', exact: true }).click()
-  await page.getByRole('link', { name: /Secrets & plugins/ }).click()
+  await openAgentSection(page, 'Secrets & plugins')
   let releaseGrantRead!: () => void
   let grantReadStarted = false
   const grantReadGate = new Promise<void>((resolve) => {
@@ -508,8 +507,7 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
       await route.fulfill({ response, json: catalog })
     })
     await page.goto(workspacePath(`/agents/${agent.id}`))
-    await expect(page.getByRole('navigation', { name: 'Agent sections' }).getByRole('button', { name: /^\d+ things? to check$/ })).toBeVisible()
-    // The detailed overview is desktop-only; the earlier phone review must not hide this assertion.
+    await expect(page.getByRole('status').filter({ hasText: /\d+ things? to check/ })).toBeVisible()
     await page.setViewportSize({ width: 1440, height: 1000 })
     const warning = page.getByRole('status').getByRole('button', { name: new RegExp(`Grant UI “Support” is ${condition}`) })
     await expect(warning).toBeVisible()
@@ -548,7 +546,8 @@ test('contribution grants use resource ancestry, review, conflicts and explicit 
     grants: [],
     runCredentialInstances: [],
   })
-  await page.getByRole('button', { name: `Delete ${summaryRefreshTrigger.name}` }).click()
+  await page.getByRole('button', { name: `More for ${summaryRefreshTrigger.name}` }).click()
+  await page.getByRole('menuitem', { name: `Delete ${summaryRefreshTrigger.name}` }).click()
   await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove' }).click()
   await expect(agentCard).not.toContainText('Selected plugin access')
 })
@@ -561,11 +560,11 @@ test('agent overview shows plugin access as unavailable when the grant read fail
     contentType: 'application/json',
     body: JSON.stringify({ error: 'Plugin grant state unavailable' }),
   }))
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
 
-  const plugins = page.getByRole('button', { name: /Secrets & plugins/ })
+  const plugins = page.getByRole('main').locator('[data-agent-card="plugins"]')
   await expect(plugins).toContainText('Plugin access could not be loaded')
   await expect(plugins).toContainText('Unavailable')
-  await expect(plugins).not.toContainText('No plugin access by default')
+  await expect(plugins.getByText('None', { exact: true })).toHaveCount(0)
 })

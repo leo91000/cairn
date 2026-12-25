@@ -411,7 +411,7 @@ test('agent switches keep their styles when idle route stylesheets are unavailab
   await preloaded
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await openAgentSection(page, 'Elevated rights')
-  const power = page.getByRole('switch', { name: 'Installation management', exact: true })
+  const power = page.getByRole('switch', { name: 'Manage this installation', exact: true })
   await expect(power).toHaveCSS('width', '38px')
 })
 
