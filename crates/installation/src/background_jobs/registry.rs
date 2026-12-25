@@ -110,7 +110,6 @@ struct Job {
     name: String,
     command: String,
     result: watch::Receiver<Outcome>,
-    stop: CancellationToken,
 }
 
 /// Owned by one admitted environment, never shared between run generations.
@@ -242,7 +241,6 @@ impl Registry {
                 name: name.into(),
                 command: command.into(),
                 result,
-                stop: stop.clone(),
             },
         );
         // Register before delivery. An ambiguous write failure must not allow a
@@ -342,9 +340,6 @@ impl Registry {
 
     pub fn stop(&self) {
         self.stopped.cancel();
-        for job in self.jobs.values() {
-            job.stop.cancel();
-        }
     }
 }
 
@@ -364,16 +359,7 @@ async fn observe(
     if stop.is_cancelled() {
         control.shutdown().await?;
         let _ = child.wait().await;
-        return Ok(Receipt {
-            exit_code: None,
-            signal: None,
-            elapsed_ms: 0,
-            stopped: true,
-            timed_out: false,
-            log_tail: String::new(),
-            log_truncated: false,
-        }
-        .into());
+        return Ok(super::process::stopped_startup(false));
     }
     let delivery = async {
         control.write_all(request).await?;

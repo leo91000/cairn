@@ -2262,10 +2262,12 @@ async fn interrupted_workspace_seed_preserves_the_existing_tree_until_a_complete
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             workspace::seed(
-                &reqwest::Client::new(),
-                &format!("http://{address}/").parse().unwrap(),
-                "synthetic-secret-token",
-                &id(),
+                &executor::Session {
+                    client: reqwest::Client::new(),
+                    master: format!("http://{address}/").parse().unwrap(),
+                    token: "synthetic-secret-token".into(),
+                    attempt: id(),
+                },
                 json!({ "kind": kind }),
                 &target,
             ),
@@ -2673,10 +2675,12 @@ async fn native_auth_relays_refresh_all_providers_and_stop_after_grant_revocatio
         let socket = owner.root().join("remote.sock");
         let relay = tokio::spawn(workspace::auth_listener(
             socket.clone(),
-            reqwest::Client::new(),
-            format!("http://{address}").parse().unwrap(),
-            token,
-            attempt,
+            executor::Session {
+                client: reqwest::Client::new(),
+                master: format!("http://{address}").parse().unwrap(),
+                token,
+                attempt,
+            },
             stop.clone(),
         ));
         wait_for_path(&socket).await;

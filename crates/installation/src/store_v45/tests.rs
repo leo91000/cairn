@@ -420,7 +420,7 @@ async fn capacity_records_follow_conversations_without_crediting_a_new_disk() {
             let key = format!("{deletion}:{NODE}:{RETAINED}:purge");
             assert_eq!(db.get(deletion, &key)?.unwrap()["id"], key);
             assert_eq!(
-                environment_expiration::pending_purge_nodes(db, RETAINED)?,
+                crate::nodes::capacity_release::pending_purge_nodes(db, RETAINED)?,
                 [NODE]
             );
             assert_eq!(
@@ -618,7 +618,7 @@ async fn a_background_retirement_remains_the_only_owner_while_a_native_start_is_
                     environment_expiration::retiring_nodes(db, RETAINED)?,
                     [NODE]
                 );
-                let deferred = environment_expiration::begin_disk_deletion(
+                let deferred = crate::nodes::capacity_release::begin_disk_deletion(
                     db,
                     RETAINED,
                     NODE,

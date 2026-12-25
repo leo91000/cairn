@@ -919,15 +919,27 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
     {
         return Ok(());
     }
-    let mut quota = Quota {
+    let limits = Quota {
         block_hard: blocks,
         block_soft,
         inode_hard,
         inode_soft,
+        ..Default::default()
+    };
+    set_limits(&root, project, &limits)
+}
+
+/// Replaces both limits of a project, and no other field.
+fn set_limits(pool: &std::fs::File, project: u32, limits: &Quota) -> Result<()> {
+    let mut quota = Quota {
+        block_hard: limits.block_hard,
+        block_soft: limits.block_soft,
+        inode_hard: limits.inode_hard,
+        inode_soft: limits.inode_soft,
         valid: 1 | 4,
         ..Default::default()
     };
-    operation(&root, 0x800008, project, &mut quota)
+    operation(pool, 0x800008, project, &mut quota)
 }
 
 pub(super) fn usage(root_path: &Path) -> Result<u64> {
@@ -1355,11 +1367,7 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
             "Native quota still has open or retained consumers; retirement will retry.",
         ));
     }
-    let mut cleared = Quota {
-        valid: 1 | 4,
-        ..Default::default()
-    };
-    operation(&pool, 0x800008, retirement.project, &mut cleared)?;
+    set_limits(&pool, retirement.project, &Quota::default())?;
     match tokio::fs::remove_dir(&workload).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

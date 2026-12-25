@@ -57,14 +57,10 @@ impl Preparation {
             ));
         }
         let state = self.state();
-        let policy =
-            match std::fs::read(state.unwrap_or(&self.directory).join("storage-policy.json")) {
-                Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    super::policy::for_node(&self.context["policy"])?
-                }
-                Err(error) => return Err(error.into()),
-            };
+        let policy = match super::policy::read_saved(state.unwrap_or(&self.directory))? {
+            Some(policy) => policy,
+            None => super::policy::for_node(&self.context["policy"])?,
+        };
         let margin = 1_048_576_u64.saturating_add(incoming);
         let (total, free) = super::policy::physical_space(&self.directory)?;
         if free <= policy.reserve(total).saturating_add(margin) {
@@ -74,14 +70,7 @@ impl Preparation {
             ));
         }
         if let Some(state) = state {
-            let configured = match std::fs::read(state.join(crate::microvm::budget::FILE)) {
-                Ok(bytes) => serde_json::from_slice::<crate::microvm::budget::Budget>(&bytes)?
-                    .limits
-                    .disk_mi_b
-                    .saturating_mul(1_048_576),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => u64::MAX,
-                Err(error) => return Err(error.into()),
-            };
+            let configured = crate::microvm::budget::configured_disk_bytes(state)?;
             // A live reservation already charges all future writable bytes;
             // only unreserved callers need to debit the next export chunk.
             let charged = if super::reservation::reserved(&self.directory)? {
@@ -441,11 +430,7 @@ pub(crate) async fn prepare_locked(
     }
     preparation.check(0).await?;
     persist(directory, &record).await?;
-    match tokio::fs::remove_file(directory.join("image.pending.json")).await {
-        Ok(()) => tokio::fs::File::open(directory).await?.sync_all().await?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    remove_partial(directory, &directory.join("image.pending.json")).await?;
     Ok(image)
 }
 
@@ -570,22 +555,9 @@ pub async fn enforce_limits(state: &Path, attempt: &str, stop: &CancellationToke
 pub(crate) async fn capacity_blocked(state: &Path) -> Result<bool> {
     let observing = state.to_owned();
     let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let policy = match std::fs::read(observing.join("storage-policy.json")) {
-            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                super::policy::Policy::default()
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let policy = super::policy::read_saved(&observing)?.unwrap_or_default();
         let (total, free) = super::policy::physical_space(&observing)?;
-        let configured = match std::fs::read(observing.join(crate::microvm::budget::FILE)) {
-            Ok(bytes) => serde_json::from_slice::<crate::microvm::budget::Budget>(&bytes)?
-                .limits
-                .disk_mi_b
-                .saturating_mul(1_048_576),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => u64::MAX,
-            Err(error) => return Err(error.into()),
-        };
+        let configured = crate::microvm::budget::configured_disk_bytes(&observing)?;
         let limit = configured.min(super::reservation::epoch_capacity(&observing)?);
         Ok(free <= policy.reserve(total)
             || crate::microvm::budget::disk_bytes(&observing)? >= limit)

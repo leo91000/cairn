@@ -116,10 +116,6 @@ impl PostHog {
         })
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.inner.is_some()
-    }
-
     pub fn host(&self) -> Option<&str> {
         self.inner.as_deref().map(|inner| inner.host.as_str())
     }
