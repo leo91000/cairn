@@ -12,6 +12,8 @@ crate::capabilities::operations! {
         "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority. Pass nextCursor as cursor to read older versions. For a very large single version, return nextCursor and just the fields you need from execute.";
     "list_hook_rule_triggerings", "read", ListHookRuleTriggeringsInput => ListHookRuleTriggeringsOutput,
         "List a rule's triggerings, newest first, with a daily count of quiet events without actions or recorded overlaps. The overlap field marks a skipped launch or a working check followed by no action. Its conversationId requires access to both history details and the conversation. Every member sees their state; the event, actions and errors only its creator, the owner and members with access to its execution agent.";
+    "list_hook_rule_runs", "read", ListHookRuleRunsInput => ListHookRuleRunsOutput,
+        "List what the rules ran and still have to run between two times (Unix milliseconds, at most 42 days apart), optionally for one rule: the state of every retained triggering, then the coming occurrences of the active clock rules. Every member sees them. truncated says that the period had more: Cairn keeps the 200 newest triggerings of each rule. Read an event, its actions and its error with get_hook_rule_triggering.";
     "get_hook_rule_triggering", "read", HookRuleTriggeringInput => HookRuleTriggering,
         "Read one triggering including its overlap with a working conversation and, for those who may see them, its event payload, each action's input, result and error.";
     "get_hook_rule_catalog", "read", GetHookRuleCatalogInput => HookRuleCatalog,
@@ -91,6 +93,7 @@ impl RuleOperation {
             "list_hook_rule_triggerings" => {
                 serde_json::to_value(triggerings(s, decode(input)?, actor).await?)?
             }
+            "list_hook_rule_runs" => serde_json::to_value(runs(s, decode(input)?, actor).await?)?,
             "get_hook_rule_triggering" => {
                 serde_json::to_value(triggering(s, decode(input)?, actor).await?)?
             }

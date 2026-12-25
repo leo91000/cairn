@@ -240,6 +240,13 @@ ran with. Cairn keeps the 200 newest triggerings of each rule, and every one sti
 running, waiting or retrying. Hourly accounting is retained independently of this
 history, and lifting an exhausted budget gives subsequent triggerings a fresh window.
 
+`list_hook_rule_runs` answers for a period instead of a rule: the retained
+triggerings created between `from` and `to` (Unix milliseconds, at most 42 days
+apart), with only their rule, state and times, and the next runs of the enabled Clock
+rules, at most 200 for each. `ruleId` narrows both to one rule, and `truncated` says
+that some of the period is missing. Every member may read it, like the states above. The web week
+calendar and the 30 days shown on a rule come from it.
+
 Both history operations include `overlap` for the last launch skipped by
 `unlessRuleWorking` or when a positive working check ends without any action.
 The check alone cannot tell why arbitrary JavaScript returned. Only viewers who
@@ -436,6 +443,7 @@ and `cairn_installation`:
 | `get_hook_rule_catalog` | `GET /hook-rules/catalog?agentId` | read |
 | `list_hook_rule_triggerings` | `GET /hook-rules/{ruleId}/triggerings?cursor` | read |
 | `get_hook_rule_triggering` | `GET /hook-rule-triggerings/{triggeringId}` | read |
+| `list_hook_rule_runs` | `GET /hook-rules/runs?from&to&ruleId` | read |
 | `validate_hook_rule` | `POST /hook-rules/validate` | read |
 | `create_hook_rule` | `POST /hook-rules` | manage |
 | `replace_hook_rule` | `PUT /hook-rules/{ruleId}` | manage |

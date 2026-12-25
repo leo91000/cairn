@@ -10,122 +10,114 @@ import {
 import { rulesFixture } from './rules-fixture'
 import { runSchedule, scheduleDefinition } from './schedule-fixture'
 
-for (const selection of ['manual', 'automatic'] as const) {
-  test(`the ${selection} rule selection preserves an expanded version and its disclosure focus across layouts`, async ({ page, workspace }) => {
-    await page.setViewportSize({ width: 1181, height: 900 })
-    const fixture = await rulesFixture(workspace)
-    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-    await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', {
-      ruleId: rule.id,
-      revision: rule.revision,
-      definition: { ...rule.definition, description: 'A new version with the same steps' },
-    })
-    const url = workspacePath(selection === 'manual' ? `/rules?rule=${rule.id}` : '/rules')
-    await page.goto(url)
-    await signIn(page)
-
-    const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
-    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
-    const versions = (detail: typeof inline, number: number) => detail.getByRole('region', { name: 'Versions', exact: true })
-      .locator(':scope > article')
-      .filter({ hasText: `Version ${number} ·` })
-    await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
-    await versions(inline, 1).getByText('View this version’s code', { exact: true }).press('Enter')
-    await expect(versions(inline, 1).getByText(/Use the structured API to preserve numeric types/)).toBeVisible()
-    await expect(versions(inline, 1).getByText('Acknowledge the message', { exact: false })).toBeVisible()
-
-    for (const [width, detail] of [[1180, sheet], [1181, inline]] as const) {
-      await page.setViewportSize({ width, height: 900 })
-      const original = versions(detail, 1)
-      await expect(original.getByText('Acknowledge the message', { exact: false })).toBeVisible()
-      await expect(original.getByText('Hide this version’s code', { exact: true })).toBeFocused()
-      await expect(versions(detail, 2).getByText('View this version’s code', { exact: true })).toBeVisible()
-      await expect(page).toHaveURL(url)
-    }
-  })
-
-  test(`the ${selection} rule selection keeps an open confirmation focused across layouts`, async ({ page, workspace }) => {
-    await page.setViewportSize({ width: 1181, height: 900 })
-    const fixture = await rulesFixture(workspace)
-    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-    await page.goto(workspacePath(selection === 'manual' ? `/rules?rule=${rule.id}` : '/rules'))
-    await signIn(page)
-
-    const pane = page.locator('section[aria-label="Selected rule"]')
-    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
-    const confirmation = page.getByRole('dialog', { name: 'Delete this rule?', exact: true })
-    const cancel = confirmation.getByRole('button', { name: 'Keep the rule', exact: true })
-    await pane.getByRole('button', { name: 'Delete', exact: true }).press('Enter')
-    await cancel.focus()
-
-    for (const width of [1180, 1181, 1180]) {
-      await page.setViewportSize({ width, height: 900 })
-      if (width === 1181)
-        await expect(pane).toBeVisible()
-      else
-        await expect(pane).toBeHidden()
-      await expect(cancel).toBeFocused()
-    }
-
-    await cancel.press('Enter')
-    await expect(sheet.getByRole('button', { name: 'Delete', exact: true })).toBeFocused()
-  })
-
-  test(`the ${selection} rule selection keeps keyboard focus across both detail layouts`, async ({ page, workspace }) => {
-    await page.setViewportSize({ width: 1440, height: 900 })
-    const fixture = await rulesFixture(workspace)
-    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-    const rulesUrl = workspacePath('/rules')
-    await page.goto(rulesUrl)
-    await signIn(page)
-    if (selection === 'manual') {
-      await page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
-      await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
-    }
-    else {
-      await expect(page).toHaveURL(rulesUrl)
-    }
-
-    const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
-    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
-    const inlineVersions = inline.getByRole('button', { name: 'Versions', exact: true })
-    const sheetVersions = sheet.getByRole('button', { name: 'Versions', exact: true })
-    await inlineVersions.press('Enter')
-    await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
-    await expect(inlineVersions).toBeFocused()
-
-    await page.setViewportSize({ width: 1180, height: 900 })
-    await expect(sheet).toBeVisible()
-    await expect(sheetVersions).toHaveAttribute('aria-pressed', 'true')
-    await expect(sheetVersions).toBeFocused()
-
-    await page.setViewportSize({ width: 1181, height: 900 })
-    await expect(sheet).toHaveCount(0)
-    await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
-    await expect(inlineVersions).toBeFocused()
-
-    if (selection === 'automatic') {
-      await expect(page).toHaveURL(rulesUrl)
-      await page.setViewportSize({ width: 1440, height: 900 })
-      const search = page.getByRole('textbox', { name: 'Search rules' })
-      await search.focus()
-      await page.setViewportSize({ width: 1180, height: 900 })
-      await expect(inline).toHaveCount(0)
-      await expect(sheet).toHaveCount(0)
-      await expect(search).toBeFocused()
-
-      await page.setViewportSize({ width: 1181, height: 900 })
-      await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
-      await expect(search).toBeFocused()
-    }
-  })
-}
-
-test('dismissing a compact rule sheet returns focus to the list', async ({ page, workspace }) => {
-  await page.setViewportSize({ width: 1181, height: 900 })
+test('the selected rule preserves an expanded version and its disclosure focus across layouts', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 641, height: 900 })
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-  await page.goto(workspacePath('/rules'))
+  await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', {
+    ruleId: rule.id,
+    revision: rule.revision,
+    definition: { ...rule.definition, description: 'A new version with the same steps' },
+  })
+  const url = workspacePath(`/rules?rule=${rule.id}`)
+  await page.goto(url)
+  await signIn(page)
+
+  const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+  const versions = (detail: typeof inline, number: number) => detail.getByRole('region', { name: 'Versions', exact: true })
+    .locator(':scope > article')
+    .filter({ hasText: `Version ${number} ·` })
+  await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
+  await versions(inline, 1).getByText('View this version’s code', { exact: true }).press('Enter')
+  await expect(versions(inline, 1).getByText(/Use the structured API to preserve numeric types/)).toBeVisible()
+  await expect(versions(inline, 1).getByText('Acknowledge the message', { exact: false })).toBeVisible()
+
+  for (const [width, detail] of [[640, sheet], [641, inline]] as const) {
+    await page.setViewportSize({ width, height: 900 })
+    const original = versions(detail, 1)
+    await expect(original.getByText('Acknowledge the message', { exact: false })).toBeVisible()
+    await expect(original.getByText('Hide this version’s code', { exact: true })).toBeFocused()
+    await expect(versions(detail, 2).getByText('View this version’s code', { exact: true })).toBeVisible()
+    await expect(page).toHaveURL(url)
+  }
+})
+
+test('the selected rule keeps an open confirmation focused across layouts', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 641, height: 900 })
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await signIn(page)
+
+  const pane = page.locator('section[aria-label="Selected rule"]')
+  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+  const confirmation = page.getByRole('dialog', { name: 'Delete this rule?', exact: true })
+  const cancel = confirmation.getByRole('button', { name: 'Keep the rule', exact: true })
+  const more = (detail: typeof pane) => detail.getByRole('button', { name: `More for ${rule.definition.name}`, exact: true })
+  await more(pane).press('Enter')
+  await page.getByRole('menuitem', { name: 'Delete', exact: true }).press('Enter')
+  await cancel.focus()
+
+  for (const width of [640, 641, 640]) {
+    await page.setViewportSize({ width, height: 900 })
+    if (width === 641)
+      await expect(pane).toBeVisible()
+    else
+      await expect(pane).toBeHidden()
+    await expect(cancel).toBeFocused()
+  }
+
+  await cancel.press('Enter')
+  await expect(more(sheet)).toBeFocused()
+})
+
+test('the selected rule keeps keyboard focus across both detail layouts', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  const rulesUrl = workspacePath('/rules')
+  await page.goto(rulesUrl)
+  await signIn(page)
+  await page.getByRole('link', { name: rule.definition.name, exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/rules?rule=${rule.id}`))
+
+  const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+  const inlineVersions = inline.getByRole('button', { name: 'Versions', exact: true })
+  const sheetVersions = sheet.getByRole('button', { name: 'Versions', exact: true })
+  await inlineVersions.press('Enter')
+  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(inlineVersions).toBeFocused()
+
+  await page.setViewportSize({ width: 640, height: 900 })
+  await expect(sheet).toBeVisible()
+  await expect(sheetVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(sheetVersions).toBeFocused()
+
+  await page.setViewportSize({ width: 641, height: 900 })
+  await expect(sheet).toHaveCount(0)
+  await expect(inlineVersions).toHaveAttribute('aria-pressed', 'true')
+  await expect(inlineVersions).toBeFocused()
+
+  // Without a rule, the same words keep looking the list up in both layouts.
+  await page.goto(rulesUrl)
+  const search = page.getByRole('searchbox', { name: 'Find a rule', exact: true })
+  await search.fill('support')
+  await page.setViewportSize({ width: 640, height: 900 })
+  await expect(sheet).toHaveCount(0)
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue('support')
+  await page.setViewportSize({ width: 641, height: 900 })
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue('support')
+})
+
+test('dismissing a compact rule sheet returns focus to the list', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 641, height: 900 })
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await signIn(page)
 
   const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
@@ -133,7 +125,7 @@ test('dismissing a compact rule sheet returns focus to the list', async ({ page,
   const row = page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true })
 
   await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
-  await page.setViewportSize({ width: 1180, height: 900 })
+  await page.setViewportSize({ width: 640, height: 900 })
   await expect(sheet.getByRole('button', { name: 'Versions', exact: true })).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(sheet).toBeHidden()
@@ -145,7 +137,8 @@ test('dismissing a compact rule sheet returns focus to the list', async ({ page,
   await expect(row).toBeFocused()
 
   await row.press('Enter')
-  await sheet.getByRole('button', { name: 'Delete', exact: true }).press('Enter')
+  await sheet.getByRole('button', { name: `More for ${rule.definition.name}`, exact: true }).press('Enter')
+  await page.getByRole('menuitem', { name: 'Delete', exact: true }).press('Enter')
   await page.getByRole('dialog', { name: 'Delete this rule?', exact: true })
     .getByRole('button', { name: 'Delete the rule', exact: true })
     .press('Enter')
@@ -164,13 +157,17 @@ test('active and stopped rule labels meet AA contrast in both themes', async ({ 
   const list = page.getByRole('region', { name: 'Rule list', exact: true })
 
   for (const [rule, label] of [[disabled, 'Disabled'], [active, 'Active'], [active, 'Paused by the owner']] as const) {
-    await list.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true }).press('Enter')
-    if (label === 'Paused by the owner')
-      await page.getByRole('button', { name: 'Emergency pause', exact: true }).press('Enter')
+    await list.getByRole('link', { name: rule.definition.name, exact: true }).press('Enter')
+    await expect(detail.getByRole('heading', { name: rule.definition.name, exact: true })).toBeVisible()
+    if (label === 'Paused by the owner') {
+      await page.getByRole('button', { name: `More for ${rule.definition.name}`, exact: true }).press('Enter')
+      await page.getByRole('menuitem', { name: 'Emergency pause', exact: true }).press('Enter')
+    }
 
     for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme })
-      for (const container of [detail, list]) {
+      // The list says when a running rule runs rather than that it is active.
+      for (const container of label === 'Active' ? [detail] : [detail, list]) {
         const status = container.getByText(label, { exact: true })
         await expect(status).toBeVisible()
         await expect.poll(() => renderedTextContrast(status), { message: `${label} in ${colorScheme} appearance` }).toBeGreaterThanOrEqual(4.5)
@@ -194,7 +191,7 @@ test('a clock overlap links the working conversation in history and warns after 
 
   await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await signIn(page)
-  await expect(page.getByText('Repeated overlaps')).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Rule list' }).getByText('Repeated overlaps')).toBeVisible()
   await expect(page.locator(`[data-rule-row="${rule.id}"]`)).toHaveAccessibleDescription(/Repeated overlaps/)
   await expect(page.getByText(/same conversation is still working/)).toBeVisible()
   await page.getByRole('button', { name: 'History', exact: true }).click()
@@ -235,7 +232,7 @@ test('rules show the actual saved code, creator controls and real triggering his
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveValue(/Support messages/)
   await expect(generated).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('rules-editor-page.png'), animations: 'disabled' })
   expect(pageErrors).toEqual([])
   await expectSingleScroll(page)
@@ -272,7 +269,8 @@ test('polling responses begun before a confirmed pause cannot restore the old st
   await page.clock.install()
   await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await signIn(page)
-  await expect(page.getByRole('button', { name: 'Emergency pause', exact: true })).toBeVisible()
+  const more = page.getByRole('button', { name: 'More for Ordered pause', exact: true })
+  await expect(more).toBeVisible()
   let release!: () => void
   const held = new Promise<void>((resolve) => {
     release = resolve
@@ -301,7 +299,8 @@ test('polling responses begun before a confirmed pause cannot restore the old st
   try {
     await page.clock.fastForward(10001)
     await expect.poll(() => detailHeld && listHeld).toBe(true)
-    await page.getByRole('button', { name: 'Emergency pause', exact: true }).click()
+    await more.click()
+    await page.getByRole('menuitem', { name: 'Emergency pause', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible()
     release()
     await expect.poll(() => completed).toBe(2)
@@ -318,15 +317,18 @@ test('creator controls persist pauses, versions and disabled duplicates', async 
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'Control checks' }, enabled: true })
   await page.goto(workspacePath(`/rules?rule=${rule.id}`))
   await signIn(page)
-  await page.getByRole('button', { name: 'Emergency pause', exact: true }).click()
+  const more = page.getByRole('button', { name: 'More for Control checks', exact: true })
+  await more.click()
+  await page.getByRole('menuitem', { name: 'Emergency pause', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('emergencyPaused')
   await page.getByRole('button', { name: 'Resume', exact: true }).click()
-  await page.getByRole('button', { name: 'Disable', exact: true }).click()
+  await page.getByRole('switch', { name: 'Enable Control checks', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).blocks.map((block: any) => block.kind)).toContain('disabled')
   await page.getByRole('button', { name: 'Versions', exact: true }).click()
   await page.getByText('View this version’s code', { exact: true }).click()
   await expect(page.getByText('Acknowledge the message', { exact: false }).first()).toBeVisible()
-  await page.getByRole('button', { name: 'Duplicate', exact: true }).click()
+  await more.click()
+  await page.getByRole('menuitem', { name: 'Duplicate', exact: true }).click()
   await expect.poll(async () => (await workspace.api('/api/hook-rules')).rules.filter((entry: any) => entry.name.startsWith('Control checks')).length).toBe(2)
   const copies = (await workspace.api('/api/hook-rules')).rules.filter((entry: any) => entry.name.startsWith('Control checks') && entry.id !== rule.id)
   expect(copies[0].blocks.map((block: any) => block.kind)).toContain('disabled')
@@ -370,13 +372,13 @@ test('a state-only revision change preserves the draft and a newer version requi
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill((await editor.inputValue()).replace('Concurrent editing', 'My preserved draft'))
   await workspace.api(`/api/hook-rules/${rule.id}/emergency-pause`, 'POST', { ruleId: rule.id, paused: true })
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.name).toBe('My preserved draft')
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await editor.fill((await editor.inputValue()).replace('My preserved draft', 'Keep my newer draft'))
   const current = await workspace.api(`/api/hook-rules/${rule.id}`)
   await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', { ruleId: rule.id, revision: current.revision, definition: { ...fixture.definition, name: 'A concurrently saved version' } })
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   await expect(page.getByText('Your draft is preserved.', { exact: false })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveValue(/Keep my newer draft/)
   await page.getByRole('button', { name: 'Save my draft as the next version', exact: true }).click()
@@ -417,8 +419,8 @@ test('a member sees shared rule metadata and locked history, with only permitted
     await member.goto(workspacePath(`/rules?rule=${rule.id}`))
     await expect(member.getByRole('heading', { name: 'Shared private history', exact: true })).toBeVisible()
     await expect(member.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
-    await expect(member.getByRole('button', { name: 'Disable', exact: true })).toHaveCount(0)
-    await expect(member.getByRole('button', { name: 'Emergency pause', exact: true })).toHaveCount(0)
+    await expect(member.getByRole('switch')).toHaveCount(0)
+    await expect(member.getByRole('button', { name: /^More for/ })).toHaveCount(0)
     await member.getByRole('button', { name: 'History', exact: true }).click()
     await member.getByRole('button', { name: /^Completed/ }).click()
     await expect(member.getByText('Its event and actions are visible', { exact: false })).toBeVisible()
@@ -437,6 +439,7 @@ test('a member sees shared rule metadata and locked history, with only permitted
     await member.getByRole('textbox', { name: 'Rule code' }).fill(source)
     await member.getByRole('button', { name: 'Create rule', exact: true }).click()
     await expect(member.getByRole('heading', { name: 'Member code', exact: true })).toBeVisible()
+    await member.getByRole('button', { name: 'Code', exact: true }).click()
     await expect(member.locator('pre').filter({ hasText: 'Member code' }).first()).toBeVisible()
   }
   finally {
@@ -461,13 +464,13 @@ test('failed validation is explicit and can be retried without losing the draft'
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await signIn(page)
   await expect(page.getByText('Validation temporarily unavailable', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code', exact: true })).toHaveValue(/Recover validation/)
   await page.getByRole('button', { name: 'Check', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeEnabled()
 })
 
-test('agenda separates upcoming, event and stopped rules, filters dates and toggles an event', async ({ page, workspace }, testInfo) => {
+test('the phone agenda separates upcoming, event and stopped rules, filters dates and toggles an event', async ({ page, workspace }, testInfo) => {
   const fixture = await rulesFixture(workspace)
   const create = (name: string, trigger: object, enabled = true) => workspace.api('/api/hook-rules', 'POST', {
     definition: { ...scheduleDefinition(name, fixture.agent.id, 'Review work.'), trigger },
@@ -482,7 +485,7 @@ test('agenda separates upcoming, event and stopped rules, filters dates and togg
   await create('Later review', { ...clock, at: next.setDate(next.getDate() + 7) })
   await create('Paused review', clock, false)
   const active = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
-  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/rules'))
   await signIn(page)
 
@@ -510,4 +513,73 @@ test('agenda separates upcoming, event and stopped rules, filters dates and togg
   await expectSingleScroll(page)
   await agenda.getByRole('button', { name: 'Open Next review' }).click()
   await expect(page.getByRole('dialog', { name: 'Next review' })).toBeVisible()
+})
+
+test('the week calendar shows real and planned runs, opens a rule and recovers from a failed read', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const next = new Date()
+  next.setHours(12, 0, 0, 0)
+  next.setDate(next.getDate() + 7)
+  const definition = {
+    ...scheduleDefinition('Next week review', fixture.agent.id, 'Review work.'),
+    trigger: { type: 'clock', at: next.getTime(), timezone: 'UTC' },
+  }
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: true })
+  await runSchedule(workspace, rule)
+
+  await useRelayForHttpMocks(page)
+  let refused = false
+  await page.route(/\/api\/hook-rules\/runs\?/, route => refused
+    ? route.fulfill({ status: 503, json: { error: 'Runs are unavailable.' } })
+    : route.fallback())
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const week = page.getByRole('region', { name: 'Week', exact: true })
+  const entry = week.getByRole('link', { name: /Next week review/ })
+  await expect(entry).toHaveCount(1)
+  await week.getByRole('button', { name: 'Next week', exact: true }).click()
+  await expect(entry).toHaveCount(1)
+  await expect(entry.locator('time')).toHaveAttribute('datetime', next.toISOString())
+
+  await entry.press('Enter')
+  const detail = page.getByRole('region', { name: 'Selected rule', exact: true })
+  await expect(detail.getByRole('heading', { name: 'Next week review', exact: true })).toBeVisible()
+  await page.goBack()
+  await expect(week).toBeVisible()
+  await expect(week.locator(`[data-rule-entry="${rule.id}"]`)).toBeFocused()
+
+  refused = true
+  await week.getByRole('button', { name: 'Next week', exact: true }).click()
+  await expect(week.getByRole('alert')).toContainText('The runs could not be loaded.')
+  refused = false
+  await week.getByRole('button', { name: 'Try again', exact: true }).click()
+  await expect(week.getByRole('alert')).toHaveCount(0)
+  await expect(week.getByRole('status')).toHaveText('Nothing ran and nothing is planned this week.')
+  await week.getByRole('button', { name: 'Today', exact: true }).click()
+  await expect(entry).toHaveCount(1)
+})
+
+test('slash finds a rule, then the arrows and Enter open it', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  for (const name of ['Morning triage', 'Weekly audit'])
+    await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition(name, fixture.agent.id, 'Work.'), enabled: true })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const list = page.getByRole('region', { name: 'Rule list', exact: true })
+  await expect(list.getByRole('link', { name: 'Morning triage', exact: true })).toBeVisible()
+  await page.keyboard.press('/')
+  await expect(list.getByRole('searchbox')).toBeFocused()
+  await page.keyboard.type('audit')
+  await expect(list.getByRole('link', { name: 'Morning triage', exact: true })).toHaveCount(0)
+  const audit = list.getByRole('link', { name: 'Weekly audit', exact: true })
+  for (let step = 0; step < 2 && !(await audit.evaluate(link => link === document.activeElement)); step++)
+    await page.keyboard.press('ArrowDown')
+  await expect(audit).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('region', { name: 'Selected rule', exact: true }).getByRole('heading', { name: 'Weekly audit', exact: true })).toBeVisible()
+  await expect(audit).toHaveAttribute('aria-current', 'page')
 })

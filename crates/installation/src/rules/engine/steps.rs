@@ -1470,6 +1470,48 @@ pub(crate) fn list(
     })
 }
 
+/// Adds a rule's triggerings of a period. True when older ones of that period may
+/// already have been forgotten.
+pub(crate) fn runs(
+    db: &Db<'_>,
+    rule: &str,
+    from: i64,
+    to: i64,
+    found: &mut Vec<cairn_contracts::HookRuleRun>,
+) -> Result<bool> {
+    let mut statement = db.0.prepare_cached(
+        "SELECT id,rule_id,status,created_at,finished_at FROM hook_rule_triggerings \
+         WHERE rule_id=?1 AND created_at>=?2 AND created_at<?3",
+    )?;
+    let mut rows = statement.query(params![rule, from, to])?;
+    while let Some(row) = rows.next()? {
+        let run = || -> rusqlite::Result<_> {
+            Ok(cairn_contracts::HookRuleRun {
+                id: columns::uuid(row, 0)?,
+                rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
+                status: columns::tag(row, 2)?,
+                created_at: row.get(3)?,
+                finished_at: row.get(4)?,
+            })
+        };
+        match run() {
+            Ok(run) => found.push(run),
+            Err(error) if unreadable_field(&error) => {
+                tracing::warn!(%rule, "Skipping unreadable rule history entry");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    // A full history whose oldest entry is inside the period can have lost some of it.
+    let (kept, oldest): (i64, Option<i64>) =
+        db.0.prepare_cached(
+            "SELECT count(*),min(created_at) FROM hook_rule_triggerings WHERE rule_id=?",
+        )?
+        .query_row([rule], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(kept >= super::KEPT && oldest.is_some_and(|oldest| oldest > from))
+}
+
 pub(crate) fn get(
     db: &Db<'_>,
     id: &str,

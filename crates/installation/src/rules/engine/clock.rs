@@ -195,6 +195,48 @@ pub(crate) fn scheduled_event_id(rule: &str, scheduled_for: i64) -> String {
     format!("clock:{rule}:{scheduled_for}")
 }
 
+/// The runs a schedule still has in a period, from its next one, and whether more were
+/// left out.
+pub(crate) fn upcoming(
+    trigger: &HookRuleTrigger,
+    next: i64,
+    from: i64,
+    to: i64,
+) -> Result<(Vec<i64>, bool)> {
+    const MOST: usize = 200;
+
+    let mut times = Vec::new();
+    if (from..to).contains(&next) {
+        times.push(next);
+    }
+
+    let HookRuleTrigger::Clock {
+        cron: Some(pattern),
+        timezone,
+        ..
+    } = trigger
+    else {
+        return Ok((times, false));
+    };
+
+    let mut more = false;
+    if next < to {
+        // An overdue run catches up once: the slots missed since then never run.
+        let after = next.max(from - 1).max(now());
+        crate::service::walk_occurrences(pattern, timezone, after, |at| {
+            if at >= to {
+                return false;
+            }
+            more = times.len() == MOST;
+            if !more {
+                times.push(at);
+            }
+            !more
+        })?;
+    }
+    Ok((times, more))
+}
+
 fn advance_schedule(
     db: &Db<'_>,
     mut schedule: ScheduleRow,

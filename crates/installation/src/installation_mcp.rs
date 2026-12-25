@@ -65,6 +65,7 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
     "list_hook_rules",
     "get_hook_rule",
     "list_hook_rule_versions",
+    "list_hook_rule_runs",
     "get_hook_rule_catalog",
     "list_hook_rule_templates",
     "validate_hook_rule",

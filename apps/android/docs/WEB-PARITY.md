@@ -18,6 +18,24 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, third step: rules (2026-12-25)
+
+- **The week**: on wide windows, Rules opens on a calendar of the week with the runs
+  that took place, their result and the next planned ones. Rules that run many times a
+  day are gathered above the hours. Phones on the web keep the agenda, as Android does.
+  The calendar reads the new `list_hook_rule_runs` operation, also in the public MCP and
+  `cairn_installation`; Android does not use it yet.
+- **The list beside the page** groups the rules that are on and the stopped ones, marks a
+  failed latest run and finds a rule with `/`, then the arrows.
+- **A rule's page** has four tabs: Overview, History, Code and Versions. Overview reads
+  the code as steps and shows the last 30 days. Android keeps its own rule page.
+- **The editor** takes the whole window: the code with line numbers and the lines
+  changed since the saved version, and beside it the name, the trigger, the schedule, the
+  execution agent and the hourly limits as fields. The JSON of the trigger and settings
+  stays under Advanced. Phones stack the same parts.
+- A sentence given to the main agent, from the week or the editor, opens a conversation
+  that starts with it. Nothing is saved until the agent does it there.
+
 ## Web redesign, second step: agents (2026-12-24)
 
 - **An agent's page** has the same three tabs as Android: Activity, Access and

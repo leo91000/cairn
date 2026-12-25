@@ -5794,6 +5794,39 @@
       ],
       "type": "object"
     },
+    "ListHookRuleRunsInput": {
+      "additionalProperties": false,
+      "description": "The runs of one period, for a calendar. It spans at most 42 days.",
+      "properties": {
+        "from": {
+          "description": "Start of the period, in epoch milliseconds.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ruleId": {
+          "description": "Only the runs of this rule.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "End of the period, which is not part of it.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
     "ListHookRuleTemplatesInput": {
       "additionalProperties": false,
       "properties": {
@@ -12463,7 +12496,9 @@
     "HookRule": "serialize",
     "HookRuleCatalog": "serialize",
     "HookRuleInput": "deserialize",
+    "HookRuleOccurrence": "serialize",
     "HookRuleOverlap": "serialize",
+    "HookRuleRun": "serialize",
     "HookRuleSummary": "serialize",
     "HookRuleTriggering": "serialize",
     "HookRuleTriggeringInput": "deserialize",
@@ -12490,6 +12525,8 @@
     "ListChatSideQuestionsOutput": "deserialize",
     "ListChatsInput": "deserialize",
     "ListChatsOutput": "deserialize",
+    "ListHookRuleRunsInput": "deserialize",
+    "ListHookRuleRunsOutput": "serialize",
     "ListHookRuleTemplatesInput": "deserialize",
     "ListHookRuleTemplatesOutput": "serialize",
     "ListHookRuleTriggeringsInput": "deserialize",
@@ -15679,6 +15716,27 @@
       ],
       "type": "object"
     },
+    "HookRuleOccurrence": {
+      "additionalProperties": false,
+      "description": "A scheduled run still to come.",
+      "properties": {
+        "at": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ruleId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ruleId",
+        "at"
+      ],
+      "type": "object"
+    },
     "HookRuleOverlap": {
       "additionalProperties": false,
       "description": "A conversation started by this rule was working. The reference is present\nonly for viewers who can read the triggering details and the conversation.",
@@ -15707,6 +15765,46 @@
       "required": [
         "path",
         "message"
+      ],
+      "type": "object"
+    },
+    "HookRuleRun": {
+      "additionalProperties": false,
+      "description": "The state of one triggering, without its event, actions or error.",
+      "properties": {
+        "createdAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finishedAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "ruleId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "status": {
+          "pattern": "^(running|waiting|retrying|completed|failed|stopped)$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "ruleId",
+        "status",
+        "createdAt"
       ],
       "type": "object"
     },
@@ -16385,6 +16483,35 @@
       },
       "required": [
         "entries"
+      ],
+      "type": "object"
+    },
+    "ListHookRuleRunsOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "runs": {
+          "description": "Oldest first.",
+          "items": {
+            "$ref": "#/definitions/HookRuleRun"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "The period had more: Cairn keeps the 200 newest triggerings of each rule, and\nreturns at most 200 upcoming runs per rule.",
+          "type": "boolean"
+        },
+        "upcoming": {
+          "description": "What the active clock rules still have to run in the period, soonest first.",
+          "items": {
+            "$ref": "#/definitions/HookRuleOccurrence"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "runs",
+        "upcoming",
+        "truncated"
       ],
       "type": "object"
     },

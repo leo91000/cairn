@@ -136,6 +136,50 @@ export function handlerFields({
   }
 }
 
+/** The hourly limits written in the settings, or nothing while these cannot be read. */
+export function optionLimits(options: string): Partial<HookRuleDefinition['limits']> | undefined {
+  try {
+    const { limits } = JSON.parse(options)
+    return limits && typeof limits === 'object' && !Array.isArray(limits) ? limits : {}
+  }
+  catch {
+    return undefined
+  }
+}
+
+/** The description written in the settings, or nothing while these cannot be read. */
+export function optionDescription(options: string): string | undefined {
+  try {
+    const { description } = JSON.parse(options)
+    return typeof description === 'string' ? description : ''
+  }
+  catch {
+    return undefined
+  }
+}
+
+/** The settings with some of their fields replaced; settings that cannot be read stay as written. */
+export function withOptions(options: string, change: Pick<Partial<HookRuleDefinition>, 'description'> & { limits?: Partial<HookRuleDefinition['limits']> }) {
+  try {
+    const current = JSON.parse(options)
+    return JSON.stringify({ ...current, ...change, ...(change.limits ? { limits: { ...current.limits, ...change.limits } } : {}) }, null, 2)
+  }
+  catch {
+    return options
+  }
+}
+
+/** The trigger written as JSON, or nothing while it cannot be read. */
+export function readTrigger(trigger: string): HookRuleDefinition['trigger'] | undefined {
+  try {
+    const value = JSON.parse(trigger)
+    return value?.type === 'clock' || value?.type === 'plugin' || value?.type === 'cairn' ? value : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
 export function handlerDraft(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {
   const selected = catalog.agents.find(entry => entry.agentId === agent)?.agentId
   const hook = catalog.hooks.find(({ trigger, agentIds }) =>

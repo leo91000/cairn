@@ -1,0 +1,106 @@
+import type { HookRuleRun } from '../../../packages/contracts/generated/typescript/HookRuleRun'
+import { describe, expect, it } from 'vitest'
+import {
+  calendarOffset,
+  calendarWeek,
+  dailyRuns,
+  duration,
+  ENTRY_HEIGHT,
+  HOUR_HEIGHT,
+  missesRuns,
+  nextDay,
+  startOfWeek,
+} from '../src/rule-calendar'
+
+const monday = new Date(2026, 11, 21)
+const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()
+let count = 0
+
+function run(ruleId: string, createdAt: number, status: HookRuleRun['status'] = 'completed'): HookRuleRun {
+  return {
+    id: `run-${count++}`,
+    ruleId,
+    status,
+    createdAt,
+    finishedAt: createdAt + 1000,
+  }
+}
+
+describe('rule calendar', () => {
+  it('starts a week on Monday at local midnight, whatever the day', () => {
+    expect(startOfWeek(new Date(2026, 11, 27, 23, 59))).toEqual(monday)
+    expect(startOfWeek(monday)).toEqual(monday)
+    expect(startOfWeek(new Date(2026, 11, 27), 1)).toEqual(new Date(2026, 11, 28))
+    expect(nextDay(monday, 7)).toEqual(startOfWeek(monday, 1))
+  })
+
+  it('places runs and coming occurrences on their day and hour', () => {
+    const { days, first } = calendarWeek(monday, [run('audit', at(21, 9)), run('backup', at(27, 22))], [{ ruleId: 'triage', at: at(25, 8) }])
+    expect(days).toHaveLength(7)
+    expect(days[0]!.entries).toMatchObject([{
+      ruleId: 'audit',
+      state: 'done',
+      count: 1,
+      top: (9 - first) * HOUR_HEIGHT,
+      shifted: false,
+    }])
+    expect(days[4]!.entries).toMatchObject([{ ruleId: 'triage', state: 'next' }])
+    expect(days[6]!.entries).toMatchObject([{ ruleId: 'backup' }])
+    expect(days[1]!.entries).toEqual([])
+  })
+
+  it('gathers the runs of a rule in one hour and shows the state that needs a look', () => {
+    const { days } = calendarWeek(monday, [run('review', at(21, 10)), run('review', at(21, 10, 20), 'failed'), run('review', at(21, 10, 40))], [])
+    expect(days[0]!.entries).toMatchObject([{
+      ruleId: 'review',
+      count: 3,
+      state: 'failed',
+      at: at(21, 10),
+    }])
+  })
+
+  it('keeps what ran apart from what is planned in the same hour', () => {
+    const { days } = calendarWeek(monday, [run('queue', at(21, 10))], [{ ruleId: 'queue', at: at(21, 10, 45) }])
+    expect(days[0]!.entries.map(entry => entry.state)).toEqual(['done', 'next'])
+  })
+
+  it('moves a rule that runs all day long to its own line', () => {
+    const runs = Array.from({ length: 24 }, (_, hour) => run('queue', at(22, hour)))
+    const { days } = calendarWeek(monday, runs, [])
+    expect(days[1]!.entries).toEqual([])
+    expect(days[1]!.often).toMatchObject([{ ruleId: 'queue', count: 24, state: 'done' }])
+  })
+
+  it('stacks entries of one moment without covering any, and says when the place no longer tells the time', () => {
+    const { days, height } = calendarWeek(monday, ['a', 'b', 'c'].map(rule => run(rule, at(21, 20, 50))), [])
+    const [a, b, c] = days[0]!.entries
+    expect(b!.top - a!.top).toBeGreaterThanOrEqual(ENTRY_HEIGHT)
+    expect(c!.top - b!.top).toBeGreaterThanOrEqual(ENTRY_HEIGHT)
+    expect([a!.shifted, b!.shifted, c!.shifted]).toEqual([false, true, true])
+    expect(height).toBeGreaterThanOrEqual(c!.top + ENTRY_HEIGHT)
+  })
+
+  it('shows early and late hours only when something runs then', () => {
+    expect(calendarWeek(monday, [], [])).toMatchObject({ first: 7, last: 21 })
+    expect(calendarWeek(monday, [run('a', at(21, 2)), run('b', at(21, 23, 30))], [])).toMatchObject({ first: 2, last: 24 })
+    expect(calendarOffset(at(21, 3), 7, 21)).toBeUndefined()
+    expect(calendarOffset(at(21, 8, 30), 7, 21)).toBe(1.5 * HOUR_HEIGHT)
+  })
+
+  it('counts runs a day, today included', () => {
+    const days = dailyRuns([run('a', at(23, 1)), run('a', at(23, 2), 'failed'), run('a', at(20, 2))], at(23, 12), 3)
+    expect(days.map(day => [day.total, day.failed])).toEqual([[0, 0], [0, 0], [2, 1]])
+  })
+
+  it('only says runs are missing for the rule and the period that lost some', () => {
+    const many = Array.from({ length: 200 }, (_, index) => run('queue', at(23, 0, index)))
+    expect(missesRuns({ runs: many, truncated: true }, at(21, 0))).toBe(true)
+    expect(missesRuns({ runs: many, truncated: false }, at(21, 0))).toBe(false)
+    expect(missesRuns({ runs: many, truncated: true }, at(23, 1))).toBe(false)
+    expect(missesRuns({ runs: many.slice(1), truncated: true }, at(21, 0))).toBe(false)
+  })
+
+  it('says a duration in the unit that fits', () => {
+    expect([10, 40_000, 360_000, 3_580_000, 9_000_000].map(duration)).toEqual(['1 s', '40 s', '6 min', '1 h', '2.5 h'])
+  })
+})

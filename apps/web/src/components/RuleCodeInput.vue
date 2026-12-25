@@ -7,12 +7,18 @@ import {
 } from 'vue'
 import { highlight, highlightLimit } from '../highlight-core'
 import { handlerSignatures } from '../rule-code'
+import { changedLines } from '../rule-diff'
 
-const props = defineProps<{ handler: boolean }>()
+const props = defineProps<{
+  handler: boolean
+  /** The code being edited, to mark the lines that differ from it. */
+  original?: string
+}>()
 const emit = defineEmits<{ check: [] }>()
 const code = defineModel<string>({ required: true })
 const input = ref<HTMLTextAreaElement>()
 const mirror = ref<HTMLElement>()
+const margin = ref<HTMLElement>()
 const composing = ref(false)
 
 const caret = ref(-1)
@@ -65,9 +71,16 @@ const html = computed(() => {
   return markup
 })
 
+const numbers = computed(() => Array.from({ length: code.value.split('\n').length }, (_, index) => index + 1).join('\n'))
+const changed = computed(() => props.original === undefined || composing.value ? [] : changedLines(props.original, code.value))
+
 function syncScroll() {
-  if (input.value && mirror.value)
+  if (!input.value)
+    return
+  if (mirror.value)
     mirror.value.style.transform = `translate(${-input.value.scrollLeft}px, ${-input.value.scrollTop}px)`
+  if (margin.value)
+    margin.value.style.transform = `translateY(${-input.value.scrollTop}px)`
 }
 
 onUpdated(syncScroll)
@@ -85,44 +98,59 @@ onUpdated(syncScroll)
       {{ name }}()
     </button>
   </div>
-  <div class="relative min-h-56 flex-1 overflow-clip">
-    <pre
-      v-if="html"
-      ref="mirror"
-      aria-hidden="true"
-      class="pointer-events-none absolute inset-0 m-0 select-none whitespace-pre text-ink forced-colors:hidden [&_.hljs-comment]:not-italic!"
-      v-html="html"
-    />
-    <textarea
-      ref="input"
-      v-model="code"
-      aria-label="Rule code"
-      wrap="off"
-      autocomplete="off"
-      autocapitalize="off"
-      spellcheck="false"
-      class="absolute inset-0 size-full resize-none rounded-none! border-0! bg-transparent! caret-ink focus-visible:inset-focus-ring"
-      :class="html ? 'text-transparent selection:text-ink forced-colors:text-ink' : 'text-ink'"
-      @input="updateCaret"
-      @click="updateCaret"
-      @keyup="updateCaret"
-      @select="updateCaret"
-      @scroll="syncScroll"
-      @compositionstart="composing = true"
-      @compositionend="composing = false"
-      @change="composing = false"
-      @keydown.ctrl.enter.prevent="emit('check')"
-      @keydown.meta.enter.prevent="emit('check')"
-    />
+  <div class="relative min-h-80 flex-1 @min-[820px]/editor:min-h-28 overflow-clip">
+    <div ref="margin" aria-hidden="true" class="pointer-events-none absolute inset-x-0 top-0 select-none">
+      <span
+        v-for="{ line, count } in changed"
+        :key="line"
+        data-changed-lines
+        class="absolute inset-x-0 border-l-3 border-success bg-success-surface"
+        :style="{ top: `calc(1rem + ${line} * 1.5rem)`, height: `${count * 1.5}rem` }"
+      />
+      <div class="numbers relative w-14 pr-3.5 text-right whitespace-pre text-muted phone:w-10 phone:pr-2">
+        {{ numbers }}
+      </div>
+    </div>
+    <div class="absolute inset-y-0 right-0 left-14 overflow-clip phone:left-10">
+      <pre
+        v-if="html"
+        ref="mirror"
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 m-0 select-none whitespace-pre text-ink forced-colors:hidden [&_.hljs-comment]:not-italic!"
+        v-html="html"
+      />
+      <textarea
+        ref="input"
+        v-model="code"
+        aria-label="Rule code"
+        wrap="off"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        class="absolute inset-0 size-full resize-none rounded-none! border-0! bg-transparent! caret-ink focus-visible:inset-focus-ring"
+        :class="html ? 'text-transparent selection:text-ink forced-colors:text-ink' : 'text-ink'"
+        @input="updateCaret"
+        @click="updateCaret"
+        @keyup="updateCaret"
+        @select="updateCaret"
+        @scroll="syncScroll"
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
+        @change="composing = false"
+        @keydown.ctrl.enter.prevent="emit('check')"
+        @keydown.meta.enter.prevent="emit('check')"
+      />
+    </div>
   </div>
 </template>
 
 <style scoped>
 /* Keep glyphs and tabs on the same grid as the native caret at every breakpoint. */
-pre, textarea {
-  padding: 1rem;
+pre, textarea, .numbers {
+  padding-block: 1rem;
   font: 0.875rem/1.5rem var(--font-mono);
   font-variant-ligatures: none;
   tab-size: 2;
 }
+pre, textarea { padding-inline: 0.25rem 1rem; }
 </style>

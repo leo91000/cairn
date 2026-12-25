@@ -128,7 +128,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await navigateFromChat(chat.slug, () => page.reload())
   await expect(page.getByText('Ready for the next step.', { exact: true })).toBeVisible()
   await navigateFromChat(chat.slug, () => page.goto(workspacePath(`/rules?rule=${rule.id}`)))
-  await page.getByRole('button', { name: 'Disable', exact: true }).click()
+  await page.getByRole('switch', { name: `Enable ${rule.name}`, exact: true }).click()
   await expect(page.getByText('Disabled', { exact: true }).first()).toBeVisible()
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.mouse.move(0, 0)

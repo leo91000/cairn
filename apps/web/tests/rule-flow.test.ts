@@ -1,0 +1,83 @@
+import type { HookRuleDefinition } from '../../../packages/contracts/generated/typescript/HookRuleDefinition'
+import { describe, expect, it } from 'vitest'
+import { flowSteps } from '../src/rule-flow'
+
+const names = { agent: (id: string) => id === 'reviewer' ? 'Reviewer' : 'Agent', catalog: null }
+
+function definition(part: Partial<HookRuleDefinition>): HookRuleDefinition {
+  return {
+    name: 'Rule',
+    description: '',
+    executionAgentId: 'reviewer',
+    trigger: { type: 'clock', cron: '0 9 * * *', timezone: 'UTC' },
+    limits: { triggeringsPerHour: 20, conversationsPerHour: 10 },
+    steps: [],
+    ...part,
+  }
+}
+
+describe('what a rule does, in words', () => {
+  it('tells a condition, both of its sides and how deep they sit', () => {
+    const steps = flowSteps(definition({
+      steps: [{
+        id: 'check',
+        type: 'if',
+        condition: { type: 'not', condition: { type: 'ruleConversationWorking' } },
+        then: [{ id: 'start', type: 'action', action: { type: 'startAgent', agentId: 'reviewer', prompt: { type: 'literal', value: 'Read it' } } }],
+        otherwise: [{ id: 'pause', type: 'action', action: { type: 'wait', seconds: { type: 'literal', value: 7200 } } }],
+      }],
+    }), names)
+    expect(steps).toMatchObject([
+      {
+        kind: 'condition',
+        title: 'No conversation of this rule is still working',
+        detail: undefined,
+        depth: 0,
+      },
+      {
+        kind: 'agent',
+        branch: 'Then',
+        label: 'Reviewer does',
+        title: 'Start a conversation',
+        detail: '“Read it”',
+        agentId: 'reviewer',
+        depth: 1,
+      },
+      {
+        kind: 'wait',
+        branch: 'Otherwise',
+        title: '2 hours',
+        depth: 1,
+      },
+    ])
+  })
+
+  it('keeps the name its author gave to a step', () => {
+    expect(flowSteps(definition({
+      steps: [{
+        id: 'note',
+        type: 'action',
+        label: 'Remember the sender',
+        action: {
+          type: 'storeValue',
+          scope: 'rule',
+          name: 'sender',
+          value: { type: 'formula', expression: 'payload.author' },
+        },
+      }],
+    }), names)).toMatchObject([{ title: 'Remember the sender', detail: 'payload.author' }])
+  })
+
+  it('reads what JavaScript may do from the calls it names, and says its conditions are in the code', () => {
+    const steps = flowSteps(definition({
+      handler: { tools: [{ instanceId: 'mail', tool: 'send_reply' }] },
+      code: 'if (payload.draft) return\nawait cairn.storeValue("seen", now)\nawait cairn.startAgent({ prompt: "Go" })',
+    }), names)
+    expect(steps).toMatchObject([
+      { kind: 'code', title: 'Its JavaScript decides', detail: 'It may also remember a value' },
+      { kind: 'agent', label: 'Reviewer may', title: 'Start a conversation' },
+    ])
+    // A tool the rule is allowed to call is not a step while the code never calls one.
+    expect(steps).toHaveLength(2)
+  })
+})

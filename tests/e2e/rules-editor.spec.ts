@@ -56,6 +56,7 @@ return rule({
   await page.screenshot({ path: info.outputPath('javascript-editor.png') })
   await create.click()
   await expect(page.getByRole('heading', { name: 'Support reminders', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Code', exact: true }).click()
   const entry = (await workspace.api('/api/hook-rules')).rules.find((r: any) => r.name === 'Support reminders')
   const path = `/api/hook-rules/${entry.id}`
   const { code: saved, ...compiled } = (await workspace.api(path)).definition
@@ -76,7 +77,7 @@ return rule({
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(editor).toHaveValue(code)
   await editor.fill(code.replace('cel("payload.author")', 'template("From {{payload.author}}")'))
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   await expect.poll(async () => (await workspace.api(path)).version).toBe(2)
   expect((await workspace.api(`${path}/versions`)).versions[1].definition.code).toBe(code)
   await page.getByRole('button', { name: 'Versions', exact: true }).click()
@@ -242,7 +243,7 @@ test('legacy rules remain editable without losing nested typed values', async ({
   await signIn(page)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/^return rule\(/)
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   const path = `/api/hook-rules/${original.id}`
   await expect.poll(async () => (await workspace.api(path)).version).toBe(2)
   const saved = (await workspace.api(path)).definition
@@ -268,7 +269,7 @@ test('large legacy lists compile and save without changing their values', async 
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/^return rule\(/)
   expect(await editor.inputValue()).toContain('["__proto__"]')
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   const path = `/api/hook-rules/${original.id}`
   await expect.poll(async () => (await workspace.api(path)).version).toBe(2)
   expect((await workspace.api(path)).definition.steps).toEqual(steps)
@@ -311,7 +312,7 @@ test('the editor prevents lossy legacy integer conversions', async ({ page, work
   await page.goto(workspacePath(`/rules/${original.id}/edit`))
   await signIn(page)
   await expect(page.getByText(/outside JavaScript’s safe range/)).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Save version' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Back to the rules', exact: true }).click()
   await expect(page).toHaveURL(workspacePath(`/rules?rule=${original.id}`))
@@ -357,19 +358,19 @@ test('browser history between Rule editors keeps the draft or focuses the earlie
   const back = page.getByRole('link', { name: 'Back to the rules', exact: true })
   await back.click()
 
-  await page.getByRole('button', { name: 'Open Later rule', exact: true }).click()
+  await page.getByRole('link', { name: 'Later rule', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Selected rule' }).getByRole('heading', { name: 'Later rule', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(name).toHaveValue(/Later rule/)
   await name.fill('Unsaved version')
   const dialog = page.getByRole('dialog', { name: 'Discard your unsaved changes?' })
 
-  await page.evaluate(() => history.go(-2))
+  await page.evaluate(() => history.go(-3))
   await dialog.getByRole('button', { name: 'Keep editing' }).press('Enter')
   await expect(name).toHaveValue('Unsaved version')
   await expect(name).toBeFocused()
 
-  await page.evaluate(() => history.go(-2))
+  await page.evaluate(() => history.go(-3))
   await dialog.getByRole('button', { name: 'Discard changes' }).press('Enter')
   await expect(page).toHaveURL(firstUrl)
   await expect(page.getByRole('heading', { name: 'Earlier rule', exact: true })).toBeFocused()
@@ -479,11 +480,11 @@ test('retrying a committed replacement recovers its version without a duplicate 
   await signIn(page)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill((await editor.inputValue()).replace('Support messages', 'Recovered replacement'))
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Replacement response unavailable' })).toBeVisible()
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   unavailable = false
-  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  await page.getByRole('button', { name: /^Save version \d+$/ }).click()
   await expect(page.getByRole('heading', { name: 'Recovered replacement', exact: true })).toBeVisible()
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
 })
@@ -510,4 +511,42 @@ test('the default handler uses real event data and saves its settings separately
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(editor).toHaveValue(code)
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Event handler')
+})
+
+test('the settings fields save with the code and Discard returns to the saved version', async ({ page, workspace }) => {
+  const { agent, instanceId } = await rulesFixture(workspace)
+  const code = 'await cairn.storeValue("sender", payload.author)'
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await expect(editor).toHaveValue(/await cairn.storeValue/)
+  await expect.poll(async () => (await editor.boundingBox())?.height).toBeGreaterThan(200)
+  await editor.fill(code)
+  await page.getByLabel('Name', { exact: true }).fill('Field settings')
+  await page.getByRole('button', { name: 'Create rule', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Field settings', exact: true })).toBeVisible()
+  const rule = (await workspace.api('/api/hook-rules')).rules.find((r: any) => r.name === 'Field settings')
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  await expect(editor).toHaveValue(code)
+  await expect(page.locator('[data-changed-lines]')).toHaveCount(0)
+  await editor.fill(`// Keep the sender.\n${code}`)
+  await expect(page.locator('[data-changed-lines]')).toHaveCount(1)
+  await page.getByLabel('Runs an hour', { exact: true }).fill('7')
+  await page.getByRole('button', { name: 'Discard', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Discard your unsaved changes?' }).getByRole('button', { name: 'Discard changes', exact: true }).click()
+  await expect(editor).toHaveValue(code)
+  await expect(page.getByLabel('Runs an hour', { exact: true })).not.toHaveValue('7')
+  await expect(page.locator('[data-changed-lines]')).toHaveCount(0)
+
+  await page.getByLabel('Runs an hour', { exact: true }).fill('7')
+  await page.getByRole('combobox', { name: 'When', exact: true }).selectOption('clock')
+  await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
+  await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).definition).toMatchObject({
+    code,
+    trigger: { type: 'clock' },
+    limits: { triggeringsPerHour: 7 },
+  })
 })

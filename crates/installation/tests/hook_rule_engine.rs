@@ -733,6 +733,15 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
             .await
             .unwrap();
     assert_eq!(retained, (200, 250, 0));
+    // The calendar shows what remains and admits that this period had more.
+    let start = cairn_installation::config::now() - 86_400_000;
+    for (from, truncated) in [(start, true), (start + 90_000_000, false)] {
+        let path = format!("/api/hook-rules/runs?from={from}&to={}", from + 90_000_000);
+        let (_, listed) = f.get(OWNER, &path).await;
+        let kept = if truncated { 200 } else { 0 };
+        assert_eq!(listed["runs"].as_array().unwrap().len(), kept);
+        assert_eq!(listed["truncated"], truncated);
+    }
     support_message(&f, "over-cap", "alice").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);

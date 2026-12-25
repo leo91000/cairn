@@ -84,17 +84,17 @@ it.each(['light', 'dark'] as const)('keeps the conversation composer focus borde
 })
 
 it.each(['light', 'dark'] as const)('keeps stopped rule labels readable on the badge and list backgrounds in %s mode', (scheme) => {
-  const detail = /active \? 'bg-success\/12 text-success' : 'bg-([\w-]+) text-([\w-]+)'/.exec(ruleDetail)
+  const detail = /active \? 'bg-([\w-]+) text-([\w-]+)' : rule\.blocks\[0\]\.kind === 'disabled' \? 'bg-([\w-]+) text-([\w-]+)' : 'bg-([\w-]+) text-([\w-]+)'/.exec(ruleDetail)
   const list = /'font-semibold text-([\w-]+)': rule\.blocks\[0\]\.kind !== 'disabled'/.exec(ruleList)
   const metadata = /\.meta\s*\{[^}]*color: var\(--color-([\w-]+)\)/.exec(ruleList)
   expect(detail).not.toBeNull()
   expect(list).not.toBeNull()
   expect(metadata).not.toBeNull()
-  const [, fill, detailText] = detail!
   const [, listText] = list!
   const [, disabledText] = metadata!
 
-  expect(textContrast(color(`color-${detailText}`, scheme), color(`color-${fill}`, scheme))).toBeGreaterThanOrEqual(4.5)
+  for (let index = 1; index < detail!.length; index += 2)
+    expect(textContrast(color(`color-${detail![index + 1]}`, scheme), color(`color-${detail![index]}`, scheme)), detail![index]).toBeGreaterThanOrEqual(4.5)
   for (const surface of ['canvas', 'surface', 'soft', 'hover']) {
     for (const label of [listText, disabledText])
       expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
