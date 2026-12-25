@@ -7,7 +7,11 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { openSettings, signOutFromMenu } from './navigation'
+import {
+  openAllAgents,
+  openSettings,
+  signOutFromMenu,
+} from './navigation'
 import { runSchedule, startConversation } from './schedule-fixture'
 
 test.describe.configure({ mode: 'serial' })
@@ -74,7 +78,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
   await page.getByLabel('Name', { exact: true }).fill('Release engineer')
   await createAgent(page)
-  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await openAllAgents(page)
   await openSettings(page, 'Projects')
   await page.getByRole('button', { name: 'Add project', exact: true }).click()
   await page

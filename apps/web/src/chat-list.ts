@@ -24,7 +24,8 @@ export const chatList = shallowRef<ChatView[]>([])
 // tab keeps one live stream within its account's stream capacity.
 export const chatListCarried = ref(false)
 export const chatPlanEnabled = ref(false)
-let known = false
+// Whether a list has been published for this account: until then, an empty one says nothing.
+export const chatListKnown = ref(false)
 // The list shown came from a server stream, not from storage.
 let served = false
 
@@ -207,17 +208,17 @@ async function checkConversationDrafts(chats: ChatView[]) {
 
 /** Shows a list from a stream; a saved one only until the server's list arrives. */
 export function publishChats(chats: ChatView[], options: { saved?: boolean, planTurnsEnabled?: boolean } = {}) {
-  if (options.saved && known)
+  if (options.saved && chatListKnown.value)
     return
   // Compact conversation batches reuse the same list. Only a new snapshot
   // can remove a conversation or change which drafts need confirmation.
   const changed = !served || chatList.value !== chats
-  if (changed && !options.saved && known)
+  if (changed && !options.saved && chatListKnown.value)
     forgetRemoved(chatList.value, chats, !served)
   served ||= !options.saved
   chatList.value = chats
   chatPlanEnabled.value = options.planTurnsEnabled === true
-  known = true
+  chatListKnown.value = true
   if (changed && !options.saved)
     void checkConversationDrafts(chats)
   // A snapshot that keeps the same list and Plan setting saves nothing again.
@@ -232,7 +233,7 @@ export function publishChats(chats: ChatView[], options: { saved?: boolean, plan
 function reset() {
   chatList.value = []
   chatPlanEnabled.value = false
-  known = false
+  chatListKnown.value = false
   served = false
   clearDraftCheckTimer(draftCheck)
   draftCheck = undefined

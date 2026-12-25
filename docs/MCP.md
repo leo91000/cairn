@@ -161,7 +161,7 @@ access is restricted. It requires no external OAuth connection or personal token
 Disabling the option, ending or cancelling the execution, or changing its chat
 turn invalidates the access. See [the installation-access decision](adr/0064-opt-in-installation-tools-for-agents.md).
 
-An agent with **Task delegation** also finds `task_models`, `delegate_task`, `task_status` and
+An agent allowed to **Give work to other agents** also finds `task_models`, `delegate_task`, `task_status` and
 `task_cancel` on `cairn_workspace` at any depth. Only the original conversation may set
 `maxConcurrentTasks` (1–32, default 5) on its first delegation. Each agent
 manages only its direct children. Give each a distinct subtask, then use

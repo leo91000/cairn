@@ -494,18 +494,28 @@ export async function expectChatReady(page: Page) {
   await closeChatDetails(page)
 }
 
-// The agent page: sections open from its navigation, on phones through the section list.
+// Settings and rights are written on their tab; what an agent can reach opens from its card.
+const agentSettings: Record<string, string> = { Instructions: 'identity', Model: 'model', Limits: 'advanced' }
+
+/** Shows a section of an agent's page, from wherever that page is. */
 export async function openAgentSection(page: Page, name: string) {
-  const heading = page.getByRole('heading', { name, exact: true, level: 2 })
-  // Phones hide the section list while a section is open.
-  await expect(page.locator('nav[aria-label="Agent sections"]')).toBeAttached()
-  if (await heading.isVisible())
+  const tabs = page.getByRole('navigation', { name: 'Agent sections' })
+  await expect(tabs).toBeAttached()
+  const inline = agentSettings[name] ?? (name === 'Elevated rights' ? 'powers' : undefined)
+  if (inline) {
+    const section = page.locator(`#agent-section-${inline}`)
+    if (!await section.isVisible())
+      await tabs.getByRole('link', { name: agentSettings[name] ? 'Settings' : 'Access' }).click()
+    await expect(section).toBeVisible()
     return
-  const list = page.getByRole('link', { name: 'All settings', exact: true })
-  if (await list.isVisible())
-    await list.click()
-  const pattern = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`)
-  await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: pattern }).click()
+  }
+
+  const heading = page.getByRole('heading', { name, exact: true, level: 2 })
+  if (await page.getByRole('link', { name: 'Back to access', exact: true }).isVisible() && await heading.isVisible())
+    return
+
+  await tabs.getByRole('link', { name: 'Access' }).click()
+  await page.getByRole('button', { name: `Change ${name}`, exact: true }).click()
   await expect(heading).toBeFocused()
 }
 

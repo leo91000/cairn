@@ -819,7 +819,9 @@ function key(event: KeyboardEvent) {
   }
   else if (letter === 'c') {
     event.preventDefault()
-    void openNewConversation('', true, document.activeElement as HTMLElement | null)
+    // On an agent's page a new conversation is with that agent.
+    const agent = route.path.startsWith('/agents/') && route.params.id !== 'new' ? { agent: route.params.id } : undefined
+    void openNewConversation('', true, document.activeElement as HTMLElement | null, agent)
   }
   else if (letter === 'r') {
     // An open question has the composer's place.
@@ -973,6 +975,17 @@ function submitSnooze() {
             <p class="font-heading text-[21px] font-bold tracking-tight text-ink">
               {{ { agents: 'Agents', space: 'Space', settings: 'Settings' }[settingsScope] }}
             </p>
+            <RouterLink
+              v-if="settingsScope === 'agents' && state.installationRole === 'owner'"
+              to="/agents/new"
+              class="list-back ml-auto"
+              :class="{ 'pointer-events-none opacity-50': navigationDisabled }"
+              aria-label="Create an agent"
+              title="Create an agent"
+              :tabindex="navigationDisabled ? -1 : undefined"
+            >
+              <Icon :name="Plus" :size="19" />
+            </RouterLink>
           </div>
           <AgentsColumn
             v-if="settingsScope === 'agents'"
@@ -1004,7 +1017,7 @@ function submitSnooze() {
       <div
         ref="mainScroller"
         tabindex="-1"
-        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-top:var(--editor-top-clearance,0px)] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
           'page-tasks': route.path === '/rules',

@@ -89,7 +89,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
 
   await page.getByLabel('Name', { exact: true }).fill('Antigravity workspace helper')
   await grantFullAccess(page)
-  await openAgentSection(page, 'Coding agent & model')
+  await openAgentSection(page, 'Model')
   await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })
   await menu.getByRole('radio', { name: 'Antigravity', exact: true }).click()
@@ -111,7 +111,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await createAgent(page)
   const agent = (await workspace.api('/api/agents')).find((a: { name: string }) => a.name === 'Antigravity workspace helper')!
   expect(agent).toMatchObject({ provider: 'antigravity', model: 'gemini-4-neon', reasoning: 'xhigh' })
-  await page.getByRole('link', { name: 'Chat with this agent' }).click()
+  await page.getByRole('link', { name: /^New task for/ }).click()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Prepare a compact workspace status panel.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
