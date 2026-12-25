@@ -1387,6 +1387,11 @@ async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
     for lease in &reply.leases {
         record_lease(s, &lease.id, lease.grant.remaining_ms).await?;
     }
+    if disk_capacity::refused_shared_growth(&reply.disk_growth) {
+        s.worker
+            .release_idle_nodes(std::slice::from_ref(&reply.node_id))
+            .await;
+    }
     Ok(serde_json::to_value(&reply)?)
 }
 

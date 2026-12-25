@@ -706,7 +706,15 @@ async fn reserve_with_preparation(
     let configured = !s.config.runner_url.is_empty();
     let mut excluded = HashSet::new();
     let mut invalid_seed = None;
+    let mut closed_idle = false;
     loop {
+        // Once is enough: an environment that becomes idle meanwhile cannot
+        // keep this start waiting.
+        let idle = if closed_idle {
+            HashSet::new()
+        } else {
+            s.worker.idle_runs().await
+        };
         let request = run.clone();
         let attempt_id = attempt.clone();
         let mut skipped = excluded.clone();
@@ -719,6 +727,9 @@ async fn reserve_with_preparation(
                 let (selection, pressure) = check_in(db, &request, configured, &skipped, proof)?;
                 if let Some(pressure) = pressure {
                     return Ok(Reservation::Pressure(pressure, selection));
+                }
+                if let Some(node) = idle_ahead(db, &request, configured, proof, &idle)? {
+                    return Ok(Reservation::Idle(node));
                 }
                 match reserve_in(db, &request, &attempt_id, configured, proof) {
                     Ok(placement) => Ok(Reservation::Ready(Ok(placement))),
@@ -740,6 +751,11 @@ async fn reserve_with_preparation(
                     })
                     .map_err(|error| invalid_seed.unwrap_or(error));
             }
+            Reservation::Idle(node) => {
+                s.worker.close_idle_on(&node).await;
+                closed_idle = true;
+                continue;
+            }
             Reservation::Pressure(Pressure::InspectPreparation, _) => {
                 let Some((directory, workspace)) = prepared_paths else {
                     return Ok(None);
@@ -758,6 +774,9 @@ async fn reserve_with_preparation(
         let Pressure::Reclaim { node, victim, .. } = &pressure else {
             return Err(pressure.wait(selection));
         };
+        // An idle environment gives way before anyone loses files. The claim
+        // below runs only if its allowance did not cover the shortfall.
+        s.worker.close_idle_on(node).await;
         let victim_lock = s.worker.run_preparation_lock(victim).await;
         let Ok(_preparation) = victim_lock.try_lock_owned() else {
             excluded.insert(victim.clone());
@@ -1516,6 +1535,8 @@ fn reserve_in(
 enum Reservation {
     Ready(Result<Value>),
     Pressure(Pressure, Result<CandidateReports>),
+    /// This node would be chosen without its idle environments.
+    Idle(String),
 }
 
 struct PreparationCapacity {
@@ -2280,6 +2301,69 @@ fn check_during(
             None
         };
     Ok((selection.map(|candidate| candidate.rejected), pressure))
+}
+
+/// The node that would be chosen instead of a lower-ranked one, or of none, if
+/// the environments of the `idle` runs were already closed (ADR-0105).
+fn idle_ahead(
+    db: &Db<'_>,
+    run: &Value,
+    configured: bool,
+    proof: PreparationProof,
+    idle: &HashSet<String>,
+) -> Result<Option<String>> {
+    if idle.is_empty() {
+        return Ok(None);
+    }
+    let current = db.run(text(run, "chatId"))?;
+    let run = persisted_placement_request(run, current.as_ref()).unwrap_or(run);
+    let automatic = without_stale_target(db, run)?;
+    let run = automatic.as_ref().unwrap_or(run);
+    let mut snapshot = Snapshot::load(db, run, configured)?;
+    let (access, checkpoint) = (snapshot.access.clone(), snapshot.checkpoint.clone());
+    let mut request = Request::new(run, &access, &checkpoint);
+    request.preparation = proof;
+    let chosen = match snapshot.select(db, &request, configured) {
+        Ok(chosen) => Some((chosen.preference(), text(&chosen.node, "id").to_owned())),
+        Err(error) if is_no_capacity(&error) => None,
+        Err(error) => return Err(error),
+    };
+    snapshot
+        .attempts
+        .retain(|attempt| !idle.contains(&attempt.run_id));
+    Ok(snapshot
+        .select(db, &request, configured)
+        .ok()
+        .filter(|better| {
+            chosen.is_none_or(|(preference, node)| {
+                better.preference() > preference && better.node["id"] != node
+            })
+        })
+        .map(|better| text(&better.node, "id").to_owned()))
+}
+
+/// Whether `node` takes work from any conversation, with nothing asking for
+/// its resources. An environment without a turn may only stay on such a node.
+pub(crate) fn unrestricted(db: &Db<'_>, node: &Value) -> Result<bool> {
+    Ok(node["revoked"] != true
+        && node["accepting"] == true
+        && !node["maintenance"].is_string()
+        && !node["pressure"].is_string()
+        && db
+            .pending_exclusive_reservations_on(text(node, "id"))?
+            .is_empty())
+}
+
+/// Whether the environments on `node`, idle ones included, leave a slot free,
+/// and all those kept for people (ADR-0104).
+pub(crate) fn has_spare_slot(db: &Db<'_>, node: &Value) -> Result<bool> {
+    let attempts = db.attempts()?;
+    let fleet = Fleet {
+        attempts: &attempts,
+        volumes: &[],
+    };
+    let kept = crate::admission_priority::reserve(slot_capacity(node));
+    Ok(fleet.free_slots(node) >= kept.max(1))
 }
 
 /// Checks placement before acquiring a coding account. Prefer reclaiming a
@@ -3750,20 +3834,68 @@ mod tests {
 
     #[tokio::test]
     async fn reservation_reclaims_idle_space_for_a_queued_conversation_at_the_pool_limit() {
-        check_pool_limit_reclamation(0, false).await;
+        check_pool_limit_reclamation(0, false, Neighbor::Running).await;
     }
 
     #[tokio::test]
     async fn titan_reclaims_when_quota_usage_exceeds_verified_reflink_backing() {
-        check_pool_limit_reclamation(20, false).await;
+        check_pool_limit_reclamation(20, false, Neighbor::Running).await;
     }
 
     #[tokio::test]
     async fn titan_expired_resume_scan_does_not_block_independent_pressure() {
-        check_pool_limit_reclamation(20, true).await;
+        check_pool_limit_reclamation(20, true, Neighbor::Running).await;
     }
 
-    async fn check_pool_limit_reclamation(owned_gib: u64, expired_scan: bool) {
+    #[tokio::test]
+    async fn an_idle_environment_gives_way_before_an_inactive_conversation_loses_its_files() {
+        check_pool_limit_reclamation(0, false, Neighbor::Idle).await;
+    }
+
+    #[tokio::test]
+    async fn a_shortfall_left_by_closed_idle_environments_still_reclaims_inactive_files() {
+        check_pool_limit_reclamation(0, false, Neighbor::IdleKeepingDisk).await;
+    }
+
+    /// What keeps the first node of the agent from taking the queued work.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum FirstNode {
+        LacksSlot,
+        LacksDisk,
+        /// As above, and the agent may use no other node.
+        Alone,
+        /// Closing the idle environment does not return its allowance.
+        KeepsDisk,
+        /// The idle environment is not what the node lacks.
+        TooSmall,
+        /// The agent ranks no node, so either serves equally.
+        Unranked,
+        /// Its free slot is kept for people, and this is background work.
+        LacksUnreservedSlot,
+        /// A person can take that slot, and the agent may use no other node.
+        KeepsSlotForPerson,
+    }
+
+    #[tokio::test]
+    async fn an_idle_environment_does_not_take_a_node_from_other_work() {
+        for (first, closes, chosen) in [
+            (FirstNode::LacksSlot, true, 0),
+            (FirstNode::LacksDisk, true, 0),
+            (FirstNode::Alone, true, 0),
+            (FirstNode::KeepsDisk, true, 1),
+            (FirstNode::TooSmall, false, 1),
+            (FirstNode::Unranked, false, 1),
+            (FirstNode::LacksUnreservedSlot, true, 0),
+            (FirstNode::KeepsSlotForPerson, false, 0),
+        ] {
+            let (closed, node) = place_beside_idle(first).await;
+            assert_eq!((closed, node), (closes, chosen), "{first:?}");
+        }
+    }
+
+    /// Place work on two nodes while an idle environment uses the first one.
+    /// Returns whether that environment closed, and the index of the chosen node.
+    async fn place_beside_idle(first: FirstNode) -> (bool, usize) {
         use super::super::disk_capacity::{MIB, report};
         use crate::config::id;
 
@@ -3771,10 +3903,164 @@ mod tests {
         let service = Service::new(crate::common::config(directory.path()))
             .await
             .unwrap();
+        let nodes = [id(), id()];
+        let (idle, resting) = (id(), id());
+        let (owner, attempt, ids) = (idle.clone(), resting.clone(), nodes.clone());
+        let incoming = service
+            .store
+            .transaction(move |db| {
+                let at = now();
+                let gib = 1024 * MIB;
+                let principal = id();
+                let alone = matches!(first, FirstNode::Alone | FirstNode::KeepsSlotForPerson);
+                let reserved = matches!(
+                    first,
+                    FirstNode::LacksUnreservedSlot | FirstNode::KeepsSlotForPerson
+                );
+                let allowed = if alone { &ids[..1] } else { &ids[..] };
+                let agent = crate::agent_fixture::profile(json!({
+                    "id": id(),
+                    "access": { "backend": "native", "nodes": allowed },
+                    "nodePriorities": if first == FirstNode::Unranked { json!([]) } else { json!(ids) },
+                }))?;
+                db.save_agent(&agent)?;
+                db.set("native-authority", &json!({
+                    "observedAt": at,
+                    "accounts": { (&principal): { "accessId": "one" } },
+                }), None)?;
+                // Two 32 GiB allowances fit beside 64 GiB of use, but not in 116 GiB.
+                let limits = match first {
+                    FirstNode::LacksSlot => (180, 2),
+                    FirstNode::TooSmall => (80, 4),
+                    _ if reserved => (180, 4),
+                    _ => (116, 4),
+                };
+                for (node, (disk, slots)) in ids.iter().zip([limits, (180, 4)]) {
+                    let mut record = json!({
+                        "id": node, "name": node, "accepting": true, "lastSeen": at,
+                        "executionReady": true, "runtimeId": super::super::component_runtime(),
+                        "nativeEnabled": true, "nativeAccounts": [principal],
+                        "nativeModeObserved": { "mode": "protected", "status": "applied" },
+                        "capabilities": { "backend": "native" },
+                        "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": disk * 1024 },
+                        "slots": slots,
+                    });
+                    report(db, &mut record, &json!({
+                        "capturedAt": at, "stamp": { "bootId": "test", "bootMs": 10 },
+                        "usedBytes": 64 * gib, "freeBytes": 100 * gib,
+                        "observedFreeBytes": 100 * gib,
+                        "independentStorageGeneration": "", "requests": [],
+                        "ownedBytes": {}, "retainedBytes": {}, "reclaimable": {},
+                        "staging": {
+                            "storagePolicyGeneration": 0, "headroomBytes": 64 * gib,
+                            "allocationUnit": 4096, "freeInodes": 2_000_000,
+                            "workPoolFreeInodes": 2_000_000, "sharesPool": false,
+                            "workQuota": {
+                                "totalBytes": 164 * gib, "workloadInodes": 2_000_000,
+                                "allocationUnit": 4096,
+                            },
+                        },
+                    }))?;
+                    db.put_node_fixture(&record)?;
+                }
+                let mut live = vec![(attempt, owner, 32)];
+                if first == FirstNode::LacksSlot {
+                    live.push((id(), id(), 32));
+                }
+                if reserved {
+                    live.extend([(id(), id(), 1), (id(), id(), 1)]);
+                }
+                for (attempt, run, disk) in live {
+                    db.put_attempt_fixture(&json!({
+                        "id": attempt, "runId": run, "nodeId": ids[0], "createdAt": at - 1,
+                        "resources": { "diskMiB": disk * 1024 },
+                    }))?;
+                }
+                let (chat, message) = (id(), id());
+                if first == FirstNode::KeepsSlotForPerson {
+                    use crate::conversation_writers::{EntryWriter, record_message};
+                    db.save_conversation_boundary(&json!({ "id": chat, "agentId": agent.id }))?;
+                    db.put_message(&json!({
+                        "id": message, "chatId": chat, "text": "Hello", "status": "sending",
+                        "createdAt": at,
+                    }))?;
+                    record_message(db, &chat, &message, &EntryWriter::Person("person".into()))?;
+                }
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "queued", "createdAt": at,
+                    "chatExecution": { "messageId": message, "text": "Hello" },
+                    "resources": { "diskMiB": 32 * 1024 },
+                    "snapshot": { "agent": agent },
+                    "nativeProvenanceUnknown": false,
+                    "nativePrincipals": [principal], "nativeAuthorityNodes": ids,
+                }))
+            })
+            .await
+            .unwrap();
+        let store = service.store.clone();
+        service
+            .worker
+            .hold_idle_fixture(&idle, &nodes[0], async move {
+                if first != FirstNode::KeepsDisk {
+                    store
+                        .transaction(move |db| release_in(db, &resting))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        // Without another node, the first check already refuses this size.
+        let checked = check(&service, &incoming).await;
+        assert_eq!(checked.is_err(), first == FirstNode::Alone);
+        assert!(service.worker.active.lock().await.contains_key(&idle));
+
+        let seed = tempfile::tempdir().unwrap();
+        let project = seed.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let authorization = crate::plugins::run_credentials::Authorization::new(
+            &service,
+            crate::capabilities::plugin_packages::Authority::default(),
+            &crate::plugins::run_credentials::RunCredentials::default(),
+        );
+        let placed = reserve_prepared(
+            &service,
+            &incoming,
+            &id(),
+            seed.path(),
+            &json!({ "projectRoot": project }),
+            &authorization,
+        )
+        .await
+        .unwrap();
+        let closed = !service.worker.active.lock().await.contains_key(&idle);
+        service.shutdown.cancel();
+        let index = nodes.iter().position(|node| placed["nodeId"] == *node);
+        (closed, index.unwrap())
+    }
+
+    /// Who uses the other allowance on the full node.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Neighbor {
+        Running,
+        Idle,
+        /// Closing it does not return its allowance.
+        IdleKeepingDisk,
+    }
+
+    async fn check_pool_limit_reclamation(owned_gib: u64, expired_scan: bool, neighbor: Neighbor) {
+        use super::super::disk_capacity::{MIB, report};
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let (active, live) = (id(), id());
+        let (owner, attempt) = (active.clone(), live.clone());
         let (node, victim, incoming) = service.store.transaction(move |db| {
             let at = now();
             let gib = 1024 * MIB;
-            let (node, principal, victim, previous, live) = (id(), id(), id(), id(), id());
+            let (node, principal, victim, previous) = (id(), id(), id(), id());
             let agent = crate::agent_fixture::profile(json!({
                 "id": id(),
                 "access": { "backend": "native", "nodes": [node] },
@@ -3839,7 +4125,7 @@ mod tests {
             report(db, &mut record, &sample)?;
             db.put_node_fixture(&record)?;
             db.put_attempt_fixture(&json!({
-                "id": live, "runId": id(), "nodeId": node, "createdAt": at - 1,
+                "id": live, "runId": active, "nodeId": node, "createdAt": at - 1,
                 "resources": { "diskMiB": 32 * 1024 },
             }))?;
 
@@ -4086,6 +4372,20 @@ mod tests {
             Ok((node, victim, incoming))
         }).await.unwrap();
 
+        if neighbor != Neighbor::Running {
+            let store = service.store.clone();
+            service
+                .worker
+                .hold_idle_fixture(&owner, &node, async move {
+                    if neighbor == Neighbor::Idle {
+                        store
+                            .transaction(move |db| release_in(db, &attempt))
+                            .await
+                            .unwrap();
+                    }
+                })
+                .await;
+        }
         let seed = tempfile::tempdir().unwrap();
         let project = seed.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -4094,7 +4394,7 @@ mod tests {
             crate::capabilities::plugin_packages::Authority::default(),
             &crate::plugins::run_credentials::RunCredentials::default(),
         );
-        let error = reserve_prepared(
+        let reserved = reserve_prepared(
             &service,
             &incoming,
             &id(),
@@ -4102,8 +4402,15 @@ mod tests {
             &json!({ "projectRoot": project }),
             &authorization,
         )
-        .await
-        .unwrap_err();
+        .await;
+        assert!(!service.worker.active.lock().await.contains_key(&owner));
+        if neighbor == Neighbor::Idle {
+            assert_eq!(reserved.unwrap()["nodeId"], node);
+            assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
+            service.shutdown.cancel();
+            return;
+        }
+        let error = reserved.unwrap_err();
         assert!(is_no_capacity(&error), "{error}");
         assert_eq!(
             service.store.run(&victim).await.unwrap()["environmentExpired"],

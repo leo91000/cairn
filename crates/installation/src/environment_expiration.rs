@@ -1236,7 +1236,15 @@ pub(crate) fn request_in(
     }
     let completing_chat =
         RunStatus::of(&run) == Some(RunStatus::Succeeded) && run["recoveryPending"] == true;
-    let finishing_native = RunCheckpoint::finishing_native_turn_in(db, run_id, completing_chat)?;
+    // An idle environment only waits for a message. Its owner sees this request
+    // and closes it, so the finished turn keeps its result.
+    let resting = RunStatus::of(&run) == Some(RunStatus::Succeeded)
+        && match RunCheckpoint::load_in(db, run_id)? {
+            Some(saved) => crate::worker::idle::resting(db, run_id, &saved)?,
+            None => false,
+        };
+    let finishing_native =
+        resting || RunCheckpoint::finishing_native_turn_in(db, run_id, completing_chat)?;
     if !stopped && !finishing_native {
         db.change_run(
             run_id,
@@ -1691,6 +1699,7 @@ impl Service {
         }
         drop(active);
         drop(idle);
+        self.worker.wake_held(run).await;
         self.worker.notify_retirement();
         self.worker.notify();
         Ok(())

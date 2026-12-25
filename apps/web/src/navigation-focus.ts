@@ -45,12 +45,23 @@ export function focusAndReveal(target: HTMLElement | null | undefined) {
   return true
 }
 
-export function revealClippedFocus(target: Element) {
-  if (focusIsClipped(target))
+export function revealClippedFocus(target: Element, options?: FocusClipOptions) {
+  if (focusIsClipped(target, options))
     target.scrollIntoView({ block: 'nearest' })
 }
 
-export function focusIsClipped(target: Element) {
+interface FocusClipOptions {
+  /** Also treat a scroll container's scroll padding, which reserves room under a floating bar or dock, as hidden. */
+  scrollPadding?: boolean
+}
+
+function scrollPaddingOf(style: CSSStyleDeclaration, side: 'Top' | 'Bottom' | 'Left' | 'Right') {
+  // Computed lengths are pixels; `auto` and percentages are not used by the app's scrollers.
+  const value = style[`scrollPadding${side}`]
+  return value.endsWith('px') ? Number.parseFloat(value) : 0
+}
+
+export function focusIsClipped(target: Element, { scrollPadding = false }: FocusClipOptions = {}) {
   const { defaultView: view, documentElement } = target.ownerDocument
   if (!view)
     return false
@@ -61,19 +72,21 @@ export function focusIsClipped(target: Element) {
   let right = documentElement.clientWidth
   let bottom = documentElement.clientHeight
   for (let parent = target.parentElement; parent && parent !== documentElement; parent = parent.parentElement) {
-    const { overflowX, overflowY } = view.getComputedStyle(parent)
+    const style = view.getComputedStyle(parent)
+    const { overflowX, overflowY } = style
     if (overflowX === 'visible' && overflowY === 'visible')
       continue
 
     const clip = parent.getBoundingClientRect()
+    const padding = (side: 'Top' | 'Bottom' | 'Left' | 'Right') => scrollPadding ? scrollPaddingOf(style, side) : 0
     if (overflowX !== 'visible') {
-      left = Math.max(left, clip.left + parent.clientLeft)
-      right = Math.min(right, clip.left + parent.clientLeft + parent.clientWidth)
+      left = Math.max(left, clip.left + parent.clientLeft + padding('Left'))
+      right = Math.min(right, clip.left + parent.clientLeft + parent.clientWidth - padding('Right'))
     }
 
     if (overflowY !== 'visible') {
-      top = Math.max(top, clip.top + parent.clientTop)
-      bottom = Math.min(bottom, clip.top + parent.clientTop + parent.clientHeight)
+      top = Math.max(top, clip.top + parent.clientTop + padding('Top'))
+      bottom = Math.min(bottom, clip.top + parent.clientTop + parent.clientHeight - padding('Bottom'))
     }
   }
 
@@ -247,6 +260,31 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
     fallback()
 }
 
+const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '])
+// Fields that take typing or arrow keys themselves.
+const editable = 'textarea, select, input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="range"], [type="color"], [type="file"])'
+// Arrow keys change these instead of scrolling.
+const arrowControlled = 'input[type="range"], input[type="radio"]'
+// Space activates these instead of scrolling.
+const spaceActivated = 'button, summary, input[type="checkbox"], input[type="radio"], input[type="button"], input[type="submit"], input[type="reset"], [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="option"]'
+
+function isEditable(target: Partial<HTMLElement> | null) {
+  return !!(target?.isContentEditable || target?.matches?.(editable))
+}
+
+function scrollsPage(event: Event) {
+  if (event.type !== 'keydown')
+    return true
+
+  const { key } = event as KeyboardEvent
+  const target = event.target as Partial<HTMLElement> | null
+  if (!scrollKeys.has(key) || isEditable(target))
+    return false
+  if (key === ' ')
+    return !target?.matches?.(spaceActivated)
+  return !(key.startsWith('Arrow') && target?.matches?.(arrowControlled))
+}
+
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
   const editorRoot = ref<HTMLElement>()
   const sectionList = ref<HTMLElement>()
@@ -272,6 +310,46 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     const id = section.value
     const focus = trackLayoutFocus(document)
 
+    // A person who scrolls the page, or presses in it, leaves the focused control where they
+    // put it until they focus a control again.
+    let scrolledAway = false
+    let focusedElement = document.activeElement
+    let windowLeft = false
+    const noticeWindowBlur = (event: Event) => {
+      if (event.target === document.defaultView)
+        windowLeft = true
+    }
+
+    // Returning to the window refocuses the same element: that keeps the person's scroll.
+    const noticeFocus = (event: Event) => {
+      const returning = windowLeft && event.target === focusedElement
+      windowLeft = false
+      focusedElement = event.target as Element
+      if (!returning)
+        scrolledAway = false
+    }
+
+    const noticeScrollIntent = (event: Event) => {
+      // Input after a return to the window means the next refocus is the person's own.
+      windowLeft = false
+      const scroller = editor.closest('.page') ?? document.documentElement
+      if (!scroller.contains(event.target as Node))
+        return
+      if (scrollsPage(event))
+        scrolledAway = true
+    }
+
+    // Content that arrives later, such as the agents listed in the Overview or an alert above
+    // the editor, can push the focused control out of view without resizing the list or the
+    // window. Input events rather than scroll positions tell a person's scroll apart: the
+    // scroll offset clamped by that same layout change arrives before the resize callback.
+    // Fields keep their caret in view themselves.
+    const onContentResize = () => {
+      const active = document.activeElement
+      if (!scrolledAway && active && editor.contains(active) && !isEditable(active as HTMLElement))
+        revealClippedFocus(active, { scrollPadding: true })
+    }
+
     const onResize = () => {
       const focused = focus.current()
       if (!focused)
@@ -281,7 +359,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
 
       if (focused.getClientRects().length) {
         if (document.activeElement === focused && editor.contains(focused))
-          revealClippedFocus(focused)
+          revealClippedFocus(focused, { scrollPadding: true })
         return
       }
 
@@ -307,9 +385,23 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
       observer.observe(overview)
     if (back)
       observer.observe(back)
+    // The editor and the page content around it, up to the scroll container's content.
+    const contentObserver = new ResizeObserver(onContentResize)
+    for (let content: HTMLElement | null | undefined = editor; content && content !== document.body; content = content.parentElement)
+      contentObserver.observe(content)
+    const intents = ['wheel', 'touchmove', 'pointerdown', 'keydown'] as const
+    for (const intent of intents)
+      document.addEventListener(intent, noticeScrollIntent, { capture: true, passive: true })
+    document.addEventListener('focusin', noticeFocus)
+    document.defaultView?.addEventListener('blur', noticeWindowBlur)
     document.defaultView?.addEventListener('resize', onResize)
     onCleanup(() => {
       document.defaultView?.removeEventListener('resize', onResize)
+      document.defaultView?.removeEventListener('blur', noticeWindowBlur)
+      document.removeEventListener('focusin', noticeFocus)
+      for (const intent of intents)
+        document.removeEventListener(intent, noticeScrollIntent, { capture: true })
+      contentObserver.disconnect()
       observer.disconnect()
       focus.stop()
     })

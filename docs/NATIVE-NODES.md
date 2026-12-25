@@ -138,6 +138,26 @@ MCP access use the usual scoped brokers. Credentials provided to an engine are
 available to that engine. Do not assume the checkpoint exclusions detect secrets
 written into arbitrary project files.
 
+### Between two messages
+
+After a successful Claude Code or Codex turn, the conversation keeps its
+environment for 120 seconds. A message sent in that time starts the engine there
+instead of building the environment again. No engine runs meanwhile. The account
+and the turn's MCP access are released. Git and plugin credential files stay in
+the environment until it closes. Removing or changing a connection that supplied
+them closes it.
+
+The environment occupies a slot but never the last free one of the node. It
+closes early when other work needs its place, when the node drains, updates or
+comes under pressure, and when the conversation pauses, waits or moves. Changed
+instructions, access, projects or preferred placement are compared when the next
+message arrives. If they differ, the environment closes and that message starts
+normally. Agents with a time limit and delegated tasks always start normally.
+A changed node resource limit also applies from the next normal start.
+
+Set `CAIRN_ENVIRONMENT_IDLE_SECONDS` on the manager to a value from 0 to 300 to
+change this time. Zero disables it. See [the decision](adr/0105-idle-native-environments.md).
+
 ## Storage and recovery
 
 Expiration retirement uses a durable `retirementId`, shared by all retries for

@@ -271,6 +271,8 @@ pub(crate) async fn maintain(s: &Service) -> Result<bool> {
     let Some((node, run)) = selected else {
         return Ok(false);
     };
+    // The claim below checks the reserve again without their allowances.
+    s.worker.close_idle_on(&node).await;
 
     let preparation = s.worker.run_preparation_lock(&run).await;
     let Ok(_preparation) = preparation.try_lock_owned() else {
@@ -323,11 +325,20 @@ mod tests {
 
     #[tokio::test]
     async fn reserve_measures_then_expires_idle_work_before_admission() {
+        check_reserve(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_environment_covers_the_reserve_before_inactive_files_expire() {
+        check_reserve(true).await;
+    }
+
+    async fn check_reserve(idle: bool) {
         let directory = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(directory.path()))
             .await
             .unwrap();
-        let (node_id, victim, busy, due) = service.store.transaction(|db| {
+        let (node_id, victim, busy, due) = service.store.transaction(move |db| {
             let gib = 1024 * disk_capacity::MIB;
             let at = now();
             let node_id = id();
@@ -552,6 +563,14 @@ mod tests {
                 Some(Plan::Expire(victim.clone())),
                 "measured ext4 ownership leaves a 24 GiB margin after expiration",
             );
+            if idle {
+                db.put_node_fixture(&distinct)?;
+                db.save_conversation_retention(&cairn_contracts::ConversationRetention {
+                    native_reserve_gi_b: Some(24),
+                    ..Default::default()
+                })?;
+                return Ok((node_id, victim, busy, active));
+            }
             // The active project is charged its entire grant, but XFS can
             // only prove ~7.5 GiB of independent backing for a 32 GiB target.
             distinct["limits"]["diskMiB"] = (128 * 1024).into();
@@ -594,6 +613,22 @@ mod tests {
             Ok((node_id, victim, busy, due))
         }).await.unwrap();
 
+        if idle {
+            let (store, attempt) = (service.store.clone(), due);
+            service
+                .worker
+                .hold_idle_fixture(&busy, &node_id, async move {
+                    store
+                        .transaction(move |db| super::super::release_in(db, &attempt))
+                        .await
+                        .unwrap();
+                })
+                .await;
+            assert!(!maintain(&service).await.unwrap());
+            assert!(service.worker.active.lock().await.is_empty());
+            assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
+            return;
+        }
         service.cleanup_conversations().await.unwrap();
         assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
 

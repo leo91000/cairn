@@ -362,6 +362,20 @@ existing bounded diagnostic recording path. Logs never include prompts, tool
 commands, arguments, outputs, paths, URLs, credentials, arbitrary item types or
 error text.
 
+`environment_idle` measures how long a native environment waited for its next
+message. Compare `reused` with the other outcomes before changing the window.
+
+| Outcome | Reason |
+| --- | --- |
+| `reused` | The next message started in the environment. |
+| `expired` | No message came in time. |
+| `pressure` | A refused start or an operation asked for the place. |
+| `yielded` | The conversation or node stopped allowing the hold. |
+| `incompatible` | The message needs another environment. |
+| `working` | A job or container started there after the turn. |
+| `unavailable` | The environment, account or preparation failed. |
+| `closed` | The owner stopped, or the environment reached its deadline. |
+
 ## Engine startup
 
 `engine_startup` splits the time between the adapter's start inside the environment

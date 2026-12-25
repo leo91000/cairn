@@ -238,6 +238,8 @@ impl Worker {
         // Preparation can leave the durable status queued until the launch completes.
         // Its existing reservation must keep owning the execution and its stop token.
         if self.active.lock().await.contains_key(&run_id) {
+            // A held environment can take this turn now instead of at its next poll.
+            self.wake_held(&run_id).await;
             return Ok(());
         }
 
@@ -414,7 +416,12 @@ impl Worker {
                 let alone = crate::nodes::placement::check(s, &current).await;
                 if alone.is_ok() && turn.person() {
                     // Without the slot promised to a background turn, this run could start.
-                    // The preparation in the other lane wakes the scheduler when it ends.
+                    // The preparation in the other lane wakes the scheduler when it ends,
+                    // and so does an idle environment that gives way.
+                    if let Err(error) = checked {
+                        let nodes = error.capacity_nodes.map(Vec::from).unwrap_or_default();
+                        self.release_idle_nodes(&nodes).await;
+                    }
                     pass.refused.push(run_id);
                     return Ok(());
                 }
@@ -430,11 +437,14 @@ impl Worker {
                     pass.refused.push(run_id.clone());
                 }
                 // A full, offline or maintained node keeps its environment: it waits.
+                // One kept only for a possible next message on it gives way.
+                let nodes = error.capacity_nodes.map(Vec::from).unwrap_or_default();
+                self.release_idle_nodes(&nodes).await;
                 return report_capacity_wait(
                     s,
                     &s.store.run_state(&run_id).await?,
                     &error.message,
-                    error.capacity_nodes.map(Vec::from).unwrap_or_default(),
+                    nodes,
                 )
                 .await;
             }
@@ -501,9 +511,8 @@ impl Worker {
                     .live_handoffs
                     .remove(&run_id);
                 worker.resuming.lock().await.remove(&run_id);
-                active.remove(&run_id);
+                worker.owner_left(&mut active, &run_id).await;
             }
-            worker.held.lock().await.remove(&run_id);
             worker.job_contexts.lock().await.remove(&run_id);
             worker.notify();
             worker.notify_retirement();
@@ -1874,9 +1883,16 @@ fn finish_recovery_in(
             },
         )?;
     }
-    let expiring_native = record.native_cleanup_pending
+    let expiring_native = super::control::native_cleanup_pending_in(db, current)?
         && (detaching || crate::environment_expiration::pending(db, id)?);
     let has_native_fence = checkpoint.is_some_and(|saved| saved.pending_native_cleanup().is_some());
+    // Expiration discards the files of an idle environment with it. Whether its
+    // disk was flushed first says nothing about the turn that finished before.
+    let discards_idle = expiring_native
+        && match checkpoint {
+            Some(saved) => super::idle::resting(db, id, saved)?,
+            None => false,
+        };
     let observed_control_failure = if let Some(saved) = checkpoint {
         super::held::take_observed_control_failure(db, id, saved)?
     } else {
@@ -1929,6 +1945,7 @@ fn finish_recovery_in(
         {
             match pending.state {
                 DeferredCleanupState::Observing if !expiring_native => return Ok(false),
+                _ if discards_idle => {}
                 DeferredCleanupState::Observing | DeferredCleanupState::Unconfirmed => saved
                     .record_controller_result(
                         db,
@@ -2081,7 +2098,11 @@ fn finish_recovery_in(
             db.change_run(id, cleanup_failure(&message))?;
             return Ok(false);
         }
-        if expiring_native && !has_native_fence && !checkpoint.native_flush_confirmed() {
+        if expiring_native
+            && !discards_idle
+            && !has_native_fence
+            && !checkpoint.native_flush_confirmed()
+        {
             crate::chats::continuation::cancel_for_run(db, id)?;
             db.change_run(
                 id,

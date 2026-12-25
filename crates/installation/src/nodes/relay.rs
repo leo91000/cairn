@@ -425,6 +425,7 @@ async fn forward(
                         Some(
                             crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE
                                 | crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE
+                                | crate::background_jobs::protocol::RESUME_STAGING_FAILED
                         )
                     ) =>
             {
