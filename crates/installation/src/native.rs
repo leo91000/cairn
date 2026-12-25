@@ -34,6 +34,7 @@ mod systemd;
 mod watchdog;
 mod workspace;
 
+pub use mode::administrator;
 pub(crate) use mode::matches as mode_matches;
 pub use quota::migration::command as pool_migration;
 pub(crate) use service::native_budget;

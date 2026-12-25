@@ -1273,7 +1273,7 @@ impl Controller {
                         let mut identity =
                             super::super::identity::provision(&controller.state, &run, &stop)
                                 .await?;
-                        if plan["nativeMode"]["mode"] == "administrator" {
+                        if mode::administrator(&plan) {
                             identity.host_engine =
                                 Some((controller.identity.uid, controller.identity.gid));
                         }

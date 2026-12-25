@@ -2279,7 +2279,7 @@ impl Controller {
             )
             .await?;
             let view = directory::view(&controller.state, text(&plan, "runId"))?;
-            let administrator = plan["nativeMode"]["mode"] == "administrator";
+            let administrator = mode::administrator(&plan);
             let docker_data = if administrator {
                 view.docker_data().with_file_name("docker-administrator")
             } else {
@@ -2361,7 +2361,7 @@ impl Controller {
         if stop.is_cancelled() {
             return Ok(143);
         }
-        let administrator = plan["nativeMode"]["mode"] == "administrator";
+        let administrator = mode::administrator(plan);
         trace.phase(Phase::IdentityProvision);
         let identity = super::identity::provision(&self.state, text(plan, "runId"), &stop).await;
         if stop.is_cancelled() {

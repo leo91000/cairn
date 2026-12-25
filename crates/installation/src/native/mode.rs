@@ -74,6 +74,12 @@ pub fn check_plan(state: &Value, plan: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The single reader of a plan's privilege mode: a mistyped key elsewhere would
+/// silently select protected execution.
+pub fn administrator(plan: &Value) -> bool {
+    plan["nativeMode"]["mode"] == "administrator"
+}
+
 pub fn available() -> bool {
     Path::new("/usr/bin/sudo").is_file()
         && Path::new("/usr/sbin/visudo").is_file()
