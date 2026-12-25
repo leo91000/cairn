@@ -104,3 +104,59 @@ holds that lock during its own API exchange, bounded by its request timeouts.
 Locking the directory itself creates no entry inside it that could otherwise
 prevent its removal on teardown. The 3 s acknowledgement timeout and the
 pressure thresholds are unchanged.
+
+## Addendum (2026-12-25): native workloads may swap
+
+Native execution applied the same `memory.high` threshold to its shared
+workload slice, but also set `MemorySwapMax=0` on the slice and on every
+attempt's unit. On 2026-12-25 a native node with 132 GB of host swap (zram and a
+swap file) reached the slice's threshold with 54.5 GB of anonymous memory:
+about 2 billion `high` events, memory PSI `full` around 74%, no OOM. The six
+conversations running there stalled for 1.5 to 2.5 hours, including provider
+processes that had just started. Reclaim could only drop file cache, exactly
+the state this decision describes for hosts without swap.
+
+The shared slice now allows swap up to one and a half times its RAM budget
+(`MemorySwapMax` = 1.5 × `MemoryMax`): a 64 GiB budget allows up to 96 GiB of
+swap. The value is only a ceiling. A host with less swap provides less, a host
+without swap keeps the previous behavior, and swap added later takes effect at
+once. Each attempt's unit likewise allows one and a half times its own
+`MemoryMax` instead of zero, so its ceiling stays an OOM boundary: an attempt is
+killed past its RAM plus that swap rather than swapping without limit. Placement
+gives an attempt the node's whole RAM budget, so the two bounds usually match;
+they differ for smaller plans and for attempts admitted before a budget change.
+
+Consequences:
+
+- Peaks above `memory.high` move to swap and slow down instead of freezing
+  every attempt. Host-wide memory pressure can also move workload memory to
+  swap while the slice is below `memory.high`. Once the slice has used its
+  whole swap allowance, or the host has no free swap left, reclaim is again
+  limited to file cache and the stall described above can return. One runaway
+  attempt can use the whole allowance; sustained pressure at that point needs a
+  larger budget or fewer slots.
+- The allowance is relative to the RAM budget, not reserved. The host's swap is
+  shared with the owner's other processes, and workloads can exhaust it on a
+  host whose swap is smaller than the allowance.
+- The RAM budget bounds the slice's resident memory, not all host RAM it can
+  cause to be used: compressed swap (zram) stores swapped pages in host RAM that
+  is not charged to the slice, as it already is not for VMs.
+- Confidentiality: native attempts' memory, including credentials of the
+  trusted people who run them, can now be written to the host's swap, both by
+  the slice's own reclaim above `memory.high` and by host-wide reclaim when the
+  owner's other processes need memory. With a plain swap file or partition it
+  can persist on disk after the attempt ends. The same applies to peers frozen
+  by a native exclusive reservation: Cairn still does not reclaim their memory
+  itself, but the kernel can move it to unqualified host swap. This follows the
+  trust model of [ADR-0050](0050-trusted-native-execution.md): native nodes are
+  hosts their owner trusts with that work, and the owner's choice of swap
+  applies to it as it does to the owner's own processes. Owners who need memory
+  to stay off persistent storage should use compressed swap without writeback
+  or encrypted swap, as already required for VM pageout in
+  [ADR-0040](0040-exclusive-node-reservations.md), or no swap, which restores
+  the previous behavior. The native node installer does not configure swap;
+  [DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap) describes compressed
+  swap.
+- Hosts running systemd-oomd with swap-based killing (the default on some
+  desktop distributions) may now pick a native attempt that uses much swap
+  once host swap is nearly full. Such a kill is an ordinary attempt failure.
