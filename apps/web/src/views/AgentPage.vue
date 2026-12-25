@@ -34,6 +34,7 @@ import { getAgent } from '../../../../packages/contracts/generated/getAgent'
 import { getAgentBrowserProfile } from '../../../../packages/contracts/generated/getAgentBrowserProfile'
 import { getAgentPluginGrants } from '../../../../packages/contracts/generated/getAgentPluginGrants'
 import { listAgents } from '../../../../packages/contracts/generated/listAgents'
+import { listNodes } from '../../../../packages/contracts/generated/listNodes'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { previewAgent } from '../../../../packages/contracts/generated/previewAgent'
 import { replaceAgent } from '../../../../packages/contracts/generated/replaceAgent'
@@ -525,7 +526,7 @@ async function retryCatalog() {
 // Like plugins, nodes that cannot be loaded leave the rest of the page usable.
 async function loadNodes() {
   try {
-    const nodeList = await api<ExecutionNode[]>('/nodes')
+    const nodeList = await listNodes(api, {})
     nodesError.value = ''
     return nodeList
   }

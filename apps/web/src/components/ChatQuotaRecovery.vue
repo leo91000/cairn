@@ -9,6 +9,8 @@ import {
   watch,
 } from 'vue'
 import { providers } from '../../../../packages/contracts/accounts'
+import { getChatCodingAgentOptions } from '../../../../packages/contracts/generated/getChatCodingAgentOptions'
+import { switchChatCodingAgent } from '../../../../packages/contracts/generated/switchChatCodingAgent'
 import { api } from '../api'
 import ChatQuotaCard from './ChatQuotaCard.vue'
 
@@ -51,7 +53,7 @@ async function load(epoch: number) {
   loading.value = !options.value
   let delay = 5000
   try {
-    const result = await api<CodingAgentOptions>(`/chats/${props.chatId}/coding-agent`, { signal: request.signal })
+    const result = await getChatCodingAgentOptions((path, options) => api(path, { ...options, signal: request.signal }), { chatId: props.chatId })
     if (epoch !== generation || request.signal.aborted)
       return
     options.value = result
@@ -118,13 +120,11 @@ async function choose(provider: Provider) {
   error.value = ''
   pending.value = provider
   try {
-    await api(`/chats/${chatId}/coding-agent`, {
-      method: 'POST',
-      body: JSON.stringify({
-        requestId: crypto.randomUUID(),
-        turnId: selected.turnId,
-        provider,
-      }),
+    await switchChatCodingAgent(api, {
+      chatId,
+      requestId: crypto.randomUUID(),
+      turnId: selected.turnId,
+      provider,
     })
     if (operation !== lifetime)
       return
