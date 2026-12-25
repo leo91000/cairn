@@ -200,8 +200,8 @@ Primary references: [Docker rootless requirements](https://docs.docker.com/engin
 The `native-runtime` CI job uses a disposable Linux host and synthetic credentials.
 It executes the shipped native controller and entrypoint, the real
 systemd and project-quota storage stack and the managed Docker tools. Reference binaries
-use the PR base or main push's previous commit; manual runs and tags use the
-checked-out candidate's first parent, fetching shallow history when needed. They
+use the checked-out candidate's first parent, fetching shallow history when needed,
+unless a manual run sets an [explicit reference](agents/pr-validation.md). They
 may be reused only for the same exact base, pinned Rust toolchain and build profile and runner
 image, with recorded binary checksums and original build run. Verified reference binaries
 are also uploaded before qualification, so another attempt of the same workflow

@@ -83,10 +83,10 @@ the immutable native comparison. Without it a manual run compares its first
 parent. Record both exact SHAs.
 The reference selector validates a nonzero full SHA and archives that revision's
 fixture, without modifying its lifecycle assertions. A manual run can
-provide test evidence for the PR; it cannot supply reusable release provenance.
+provide test evidence for the PR; every release runs its own qualification.
 For `validation-only` runs on a multi-commit branch, set `native-reference` to
 the full reviewed PR base SHA when its first parent contains an intermediate
-failure. The default remains the event base or first parent. The override is
+failure. The default is the first parent. The override is
 ignored by publication runs and still passes the immutable-SHA selector checks.
 
 For direct-storage development, `ci-diagnostic=storage`, `validation-only=true`
@@ -184,10 +184,8 @@ because release resolution is skipped in that mode. Keep the all-target Clippy
 build separate from the backend test build so their Cargo artifacts do not
 compete for one runner's disk budget.
 
-For a full dispatch that resolves to a reusable image, explicitly selecting
-`backend-migration` also runs the backend job and holds reuse promotion until
-the selected qualification succeeds. Leaving the choice at `none` preserves
-the existing reuse and tag paths.
+For a full publishing dispatch, explicitly selecting `backend-migration` holds
+publication until the selected qualification succeeds.
 
 For a full branch qualification without writing container images or release
 tags, dispatch `ci.yaml` with `validation-only=true`. This still runs the
@@ -249,8 +247,8 @@ When a backend/native job reaches its deadline before preserving evidence,
 `ci-diagnostic=backend` or `native`, and a full `diagnostic-candidate` commit SHA.
 Native diagnostics additionally require the full `diagnostic-reference` SHA.
 Only the selected job runs; release resolution, builds for the normal matrix,
-publication and deployment are excluded. This is evidence acquisition and never
-reusable release provenance or a substitute for the complete qualification.
+publication and deployment are excluded. This is evidence acquisition, never release
+provenance or a substitute for the complete qualification.
 
 For one targeted Avatar/accepted-authority observation, keep the same diagnostic
 inputs above and additionally select `backend-diagnostic-selector=avatar-authority`
@@ -291,7 +289,7 @@ No raw agent/run snapshots, prompts, credentials or RPC frames are projected.
 Start with one execution and preserve its result. There is no retry/iteration
 input or automatic rerun; at most three separate, explicit bounded observations
 may be chosen later. Preserve each failure independently. A targeted pass is not
-full backend qualification, a causal fix, or reusable release evidence. Run the
+full backend qualification, a causal fix, or release evidence. Run the
 normal full eight-thread qualification separately before release/merge; do not
 skip or weaken it because the diagnostic passed.
 
@@ -429,9 +427,8 @@ PRs, branch pushes and nightly schedules run no validation. Keep required
 status checks off for `main`. Run `pnpm exec vitest run scripts/tests/ci-coverage.test.mjs`
 locally for workflow changes to verify the trigger policy and publication gates.
 
-Version tags (`v*`) start `Quality and container` and `Android`. They run full
-qualification unless compatible historical evidence covers the release.
-Manual qualifications cannot supply reusable release provenance. Apply the
+Version tags (`v*`) start `Quality and container` and `Android`. Each runs
+full qualification; no earlier or manual run can replace it. Apply the
 same failure ownership to release and manually requested checks.
 
 The [engine watch](../CLI-WATCH.md), Firecracker discard, WebKit dependency

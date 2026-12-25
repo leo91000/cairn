@@ -56,7 +56,7 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'push' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+  cancel-in-progress: false
 jobs:
   storage-development:
     name: Direct storage kernel development checks
@@ -71,24 +71,15 @@ jobs:
   vm-discard-qualification:
     name: Direct VM discard implementation qualification
     needs: resolve
-    if: inputs.validation-only == true && inputs.vm-storage-qualification == true && needs.resolve.outputs.reuse != 'true'
+    if: inputs.validation-only == true && inputs.vm-storage-qualification == true
     uses: ./.github/workflows/ci-storage.yaml
     with:
       mode: vm-discard-qualification
   resolve:
     if: inputs.backend-only != true && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '')
     runs-on: ubuntu-24.04
-    timeout-minutes: 42
-    permissions:
-      contents: read
-      actions: read
+    timeout-minutes: 10
     outputs:
-      reuse: ${{ steps.resolve.outputs.reuse }}
-      digest: ${{ steps.resolve.outputs.digest }}
-      beacon-digest: ${{ steps.resolve.outputs.beacon-digest }}
-      commit: ${{ steps.resolve.outputs.commit }}
-      tree: ${{ steps.resolve.outputs.tree }}
-      artifact: ${{ steps.resolve.outputs.artifact }}
       codex: ${{ steps.tools.outputs.codex }}
       gh: ${{ steps.tools.outputs.gh }}
       claude: ${{ steps.tools.outputs.claude }}
@@ -119,25 +110,9 @@ jobs:
         env:
           CAIRN_BEACON_ORIGIN: ${{ vars.CAIRN_BEACON_ORIGIN }}
         run: node scripts/release/served-tools.mjs
-      - id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CODEX_VERSION: ${{ steps.tools.outputs.codex }}
-          GH_VERSION: ${{ steps.tools.outputs.gh }}
-          CLAUDE_VERSION: ${{ steps.tools.outputs.claude }}
-          OPENCODE_VERSION: ${{ steps.tools.outputs.opencode }}
-          ANTIGRAVITY_VERSION: ${{ steps.tools.outputs.antigravity }}
-          PATCHRIGHT_VERSION: ${{ steps.tools.outputs.patchright }}
-          CHROME_VERSION: ${{ steps.tools.outputs.chrome }}
-          SERVED_FOUND: ${{ steps.served.outputs.found }}
-          SERVED_CODEX: ${{ steps.served.outputs.codex }}
-          SERVED_CLAUDE: ${{ steps.served.outputs.claude }}
-          SERVED_OPENCODE: ${{ steps.served.outputs.opencode }}
-        run: GIT_TREE="$(git rev-parse 'HEAD^{tree}')" node scripts/release/resolve-release.mjs
   build:
     # Browser tests need only these binaries and the frontend, not the whole quality job.
     needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -189,7 +164,6 @@ jobs:
           phase: after-build
   quality:
     needs: resolve
-    if: needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -209,7 +183,7 @@ jobs:
         run: pnpm validate:pr contracts
   rust-check:
     needs: resolve
-    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && (inputs.backend-only == true || needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main')
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -250,7 +224,7 @@ jobs:
           --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     needs: resolve
-    if: always() && !cancelled() && inputs.ci-diagnostic != 'native' && (inputs.ci-diagnostic == 'backend' || inputs.backend-only == true || (needs.resolve.result == 'success' && (inputs.backend-qualification == 'backend-migration' || needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main')))
+    if: always() && !cancelled() && inputs.ci-diagnostic != 'native' && (inputs.ci-diagnostic == 'backend' || inputs.backend-only == true || needs.resolve.result == 'success')
     runs-on: ubuntu-24.04
     # Keep time for the post-test namespace qualification and doctests after a cold build.
     timeout-minutes: ${{ inputs.ci-diagnostic == 'backend' && 30 || 40 }}
@@ -574,7 +548,6 @@ jobs:
           --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
     needs: resolve
-    if: needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     # Hosted Ubuntu package downloads can consume over 20 minutes before fixtures run.
     timeout-minutes: 45
@@ -618,7 +591,7 @@ jobs:
   native-runtime:
     name: Native Linux directory storage and process ownership (CPU workload)
     needs: [resolve, build]
-    if: always() && !cancelled() && (inputs.ci-diagnostic == 'native' || (inputs.ci-diagnostic != 'backend' && needs.resolve.result == 'success' && needs.build.result == 'success' && needs.resolve.outputs.reuse != 'true'))
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'native' || (inputs.ci-diagnostic != 'backend' && needs.resolve.result == 'success' && needs.build.result == 'success'))
     runs-on: ubuntu-24.04
     # Allow slow kernel-module installation and the complete native qualification.
     timeout-minutes: 90
@@ -655,7 +628,7 @@ jobs:
       - name: Identify the exact reference build
         id: native-reference-key
         env:
-          EVENT_REFERENCE_SHA: ${{ (inputs.ci-diagnostic == 'native' && inputs.diagnostic-reference) || (inputs.validation-only == true && inputs.native-reference) || github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.event.before) || '' }}
+          EVENT_REFERENCE_SHA: ${{ (inputs.ci-diagnostic == 'native' && inputs.diagnostic-reference) || (inputs.validation-only == true && inputs.native-reference) || '' }}
         run: |
           native_reference_sha="$(python3 scripts/ci/native_reference.py)"
           echo "sha=$native_reference_sha" >> "$GITHUB_OUTPUT"
@@ -814,7 +787,6 @@ jobs:
       CAIRN_BEACON_TEST_DATABASE_URL: postgres://cairn:test-only@postgres:5432/cairn_beacon_test
     name: browser (${{ matrix.group }})
     needs: [resolve, build]
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     # Preparation and evidence upload must not consume the shard's test budget.
     timeout-minutes: 25
@@ -902,7 +874,6 @@ jobs:
   network-bench:
     name: direct-relay network bench (${{ matrix.group }})
     needs: [resolve, build]
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -970,7 +941,6 @@ jobs:
           retention-days: 14
   android-direct-build:
     needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -993,7 +963,6 @@ jobs:
   android-direct:
     name: Android direct-relay device bench (${{ matrix.scenario }})
     needs: [resolve, build, android-direct-build]
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -1066,7 +1035,7 @@ jobs:
   image:
     # Compile the release image immediately; wait for fixtures only before smoke tests.
     needs: resolve
-    if: (inputs.validation-only != true || inputs.vm-storage-qualification == true) && needs.resolve.outputs.reuse != 'true'
+    if: inputs.validation-only != true || inputs.vm-storage-qualification == true
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       published: ${{ env.PUBLISH }}
@@ -1077,9 +1046,7 @@ jobs:
       packages: write
       actions: read
     env:
-      # A pull request from this repository can become the release, so its image
-      # is published like main's. Fork images stay local.
-      PUBLISH: ${{ inputs.validation-only != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      PUBLISH: ${{ inputs.validation-only != true }}
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Require the VM storage opt-in to remain local
@@ -1089,12 +1056,8 @@ jobs:
         run: test "$VM_STORAGE_QUALIFICATION" != true || test "$VALIDATION_ONLY" = true
       - name: Prepare KVM build host
         run: bash scripts/ci/prepare-kvm-build-host.sh
-      - name: Use Docker's containerd image store
-        if: github.event_name == 'pull_request'
-        run: bash scripts/ci/enable-containerd-store.sh
       - uses: docker/setup-buildx-action@v4.3.0
         id: vm-builder
-        if: github.event_name != 'pull_request'
       - uses: docker/login-action@v4.6.0
         if: env.PUBLISH == 'true'
         with:
@@ -1113,18 +1076,9 @@ jobs:
         id: target
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/cairn"
-          if [[ "$PUBLISH" != true ]]; then
-            echo "destination=type=docker,name=cairn:test" >> "$GITHUB_OUTPUT"
-            echo "local=cairn:test" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+          if [[ "$PUBLISH" == true ]]; then
             # Publish only an untagged digest. Release/latest tags wait for all checks.
             echo "destination=type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$PUBLISH" == true ]]; then
-            # Pull requests build into the local containerd store, so smoke tests never
-            # pull. That driver cannot push by digest: one candidate tag moves with each
-            # run, and only digests are ever promoted.
-            echo "destination=type=image,name=$image:pull-request,push=true" >> "$GITHUB_OUTPUT"
-            echo "local=$image:pull-request" >> "$GITHUB_OUTPUT"
           else
             echo "destination=type=docker,name=cairn:test" >> "$GITHUB_OUTPUT"
             echo "local=cairn:test" >> "$GITHUB_OUTPUT"
@@ -1132,7 +1086,6 @@ jobs:
       - uses: docker/build-push-action@v7.3.0
         id: build
         with:
-          builder: ${{ github.event_name == 'pull_request' && 'default' || '' }}
           context: .
           outputs: ${{ steps.target.outputs.destination }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -1150,7 +1103,7 @@ jobs:
             CHROME_URL=${{ needs.resolve.outputs.chrome-url }}
             CHROME_SHA256=${{ needs.resolve.outputs.chrome-sha256 }}
           # Main and version tags preserve compiler layers for later qualifications.
-          # Pull request refs restore this cache without uploading to it.
+          # Other branch refs restore this cache without uploading to it.
           cache-from: |
             type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn:buildcache
             type=gha
@@ -1166,13 +1119,6 @@ jobs:
           if [[ -z "$LOCAL_IMAGE" ]]; then
             echo "SMOKE_IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER}/cairn@${IMAGE_DIGEST}" >> "$GITHUB_ENV"
             exit 0
-          fi
-          if [[ "$PUBLISH" == true ]]; then
-            # The local candidate must be exactly the digest a later release may promote.
-            id=$(docker image inspect -f '{{.Id}}' "$LOCAL_IMAGE")
-            repo_digests=$(docker image inspect -f '{{json .RepoDigests}}' "$LOCAL_IMAGE")
-            echo "Local $LOCAL_IMAGE: $id $repo_digests; published $IMAGE_DIGEST"
-            [[ "$id" == "$IMAGE_DIGEST" || "$repo_digests" == *"@$IMAGE_DIGEST"* ]]
           fi
           echo "SMOKE_IMAGE=$LOCAL_IMAGE" >> "$GITHUB_ENV"
       - name: Pull the published image before runtime qualification
@@ -1198,8 +1144,6 @@ jobs:
           path: dist/
       - run: chmod +x beacon-smoke-bin/cairn-beacon
       - name: Start the disposable beacon database
-        # The PR job changes Docker's image store above. Start this database
-        # afterwards so restarting Docker cannot discard a service container.
         # TCP health waits for the final server, beyond socket-only initialization.
         run: bash scripts/ci/start-smoke-postgres.sh
       - name: Prepare capacity for full writable VM image promises
@@ -1267,7 +1211,7 @@ jobs:
         run: df -h /
   beacon-image:
     needs: resolve
-    if: inputs.validation-only != true && needs.resolve.outputs.reuse != 'true'
+    if: inputs.validation-only != true
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       published: ${{ env.PUBLISH }}
@@ -1277,7 +1221,7 @@ jobs:
       contents: read
       packages: write
     env:
-      PUBLISH: ${{ inputs.validation-only != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      PUBLISH: ${{ inputs.validation-only != true }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: docker/setup-buildx-action@v4.3.0
@@ -1330,63 +1274,11 @@ jobs:
             image=cairn-beacon:test
           fi
           node tests/beacon-container-smoke.mjs "$image"
-  image-cache:
-    # Main reuses a pull request image without building it; refresh the shared
-    # layer cache for later pull requests. This never gates a release.
-    needs: resolve
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.resolve.outputs.reuse == 'true'
-    continue-on-error: true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: docker/setup-buildx-action@v4.3.0
-      - uses: docker/login-action@v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7.3.0
-        with:
-          context: .
-          outputs: type=cacheonly
-          build-args: |
-            VCS_REF=${{ github.sha }}
-            CODEX_VERSION=${{ needs.resolve.outputs.codex }}
-            GH_VERSION=${{ needs.resolve.outputs.gh }}
-            CLAUDE_VERSION=${{ needs.resolve.outputs.claude }}
-            OPENCODE_VERSION=${{ needs.resolve.outputs.opencode }}
-            ANTIGRAVITY_VERSION=${{ needs.resolve.outputs.antigravity }}
-            ANTIGRAVITY_URL=${{ needs.resolve.outputs.antigravity-url }}
-            ANTIGRAVITY_SHA512=${{ needs.resolve.outputs.antigravity-sha512 }}
-            PATCHRIGHT_VERSION=${{ needs.resolve.outputs.patchright }}
-            CHROME_VERSION=${{ needs.resolve.outputs.chrome }}
-            CHROME_URL=${{ needs.resolve.outputs.chrome-url }}
-            CHROME_SHA256=${{ needs.resolve.outputs.chrome-sha256 }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn:buildcache,mode=max,compression=zstd,compression-level=3,ignore-error=true
-          secrets: github_token=${{ github.token }}
-          provenance: false
-      - name: Refresh the beacon cache when main reuses validated images
-        if: always() && !cancelled()
-        uses: docker/build-push-action@v7.3.0
-        with:
-          context: .
-          target: beacon
-          outputs: type=cacheonly
-          build-args: VCS_REF=${{ github.sha }}
-          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn-beacon:buildcache
-          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/cairn-beacon:buildcache,mode=max,compression=zstd,compression-level=3,ignore-error=true
-          provenance: false
-
   publish:
     # The Intel nested Android test needs hardware GitHub does not provide; it runs locally
     # before releases when Android or runner changes need it (docs/DEPLOYMENT.md) and does not gate CI.
     needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, android-direct-build, android-direct, image, beacon-image]
-    if: always() && !cancelled() && inputs.validation-only != true && needs.resolve.outputs.reuse != 'true' && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success' && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
+    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success' && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -1394,66 +1286,18 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7.0.1
-      # Pull request images keep only the moving candidate tag until main or a
-      # release promotes their digest.
       - uses: ./.github/actions/promote-image
-        if: github.event_name != 'pull_request'
         with:
           digest: ${{ needs.image.outputs.digest }}
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: ./.github/actions/promote-image
-        if: github.event_name != 'pull_request'
         with:
           image: ghcr.io/${{ github.repository_owner }}/cairn-beacon
           digest: ${{ needs.beacon-image.outputs.digest }}
           token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Record the validated image
-        if: github.ref == 'refs/heads/main' && github.event_name == 'schedule'
-        env:
-          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
-          BEACON_IMAGE_DIGEST: ${{ needs.beacon-image.outputs.digest }}
-          GIT_TREE: ${{ needs.resolve.outputs.tree }}
-          CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
-          GH_VERSION: ${{ needs.resolve.outputs.gh }}
-          CLAUDE_VERSION: ${{ needs.resolve.outputs.claude }}
-          OPENCODE_VERSION: ${{ needs.resolve.outputs.opencode }}
-          ANTIGRAVITY_VERSION: ${{ needs.resolve.outputs.antigravity }}
-          PATCHRIGHT_VERSION: ${{ needs.resolve.outputs.patchright }}
-          CHROME_VERSION: ${{ needs.resolve.outputs.chrome }}
-          SERVED_FOUND: ${{ needs.resolve.outputs.served-found }}
-          SERVED_CODEX: ${{ needs.resolve.outputs.served-codex }}
-          SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}
-          SERVED_OPENCODE: ${{ needs.resolve.outputs.served-opencode }}
-        run: node scripts/ci/record-release-evidence.mjs
-      - uses: actions/upload-artifact@v7.0.1
-        if: github.ref == 'refs/heads/main' && github.event_name == 'schedule'
-        with:
-          name: ${{ needs.resolve.outputs.artifact }}
-          path: release-evidence/image.json
-          retention-days: 90
-          overwrite: true
-  promote:
-    needs: [resolve, backend-migration-qualification]
-    if: always() && !cancelled() && inputs.validation-only != true && needs.resolve.outputs.reuse == 'true' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/promote-image
-        with:
-          digest: ${{ needs.resolve.outputs.digest }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/promote-image
-        with:
-          image: ghcr.io/${{ github.repository_owner }}/cairn-beacon
-          digest: ${{ needs.resolve.outputs.beacon-digest }}
-          token: ${{ secrets.GITHUB_TOKEN }}
   deploy:
-    if: always() && !cancelled() && inputs.validation-only != true && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && (needs.publish.result == 'success' || needs.promote.result == 'success')
-    needs: [resolve, image, beacon-image, publish, promote]
+    if: always() && !cancelled() && inputs.validation-only != true && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success'
+    needs: [resolve, image, beacon-image, publish]
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -1488,10 +1332,9 @@ jobs:
           COOLIFY_SERVICE_UUID: ${{ vars.COOLIFY_SERVICE_UUID }}
           COOLIFY_TOKEN: ${{ secrets.CAIRN_RELEASE_COOLIFY_TOKEN }}
           CAIRN_BEACON_ORIGIN: ${{ vars.CAIRN_BEACON_ORIGIN }}
-          DEPLOY_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn-beacon@${{ needs.resolve.outputs.beacon-digest || needs.beacon-image.outputs.digest }}
-          DEPLOY_INSTALLATION_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn@${{ needs.resolve.outputs.digest || needs.image.outputs.digest }}
-          # A reused image reports the commit it was validated at, with this tag's tree.
-          DEPLOY_COMMIT: ${{ needs.resolve.outputs.commit }}
+          DEPLOY_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn-beacon@${{ needs.beacon-image.outputs.digest }}
+          DEPLOY_INSTALLATION_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn@${{ needs.image.outputs.digest }}
+          DEPLOY_COMMIT: ${{ github.sha }}
         run: node scripts/release/deploy-coolify.mjs
       - name: Verify installation update and execution readiness
         env:
@@ -1499,5 +1342,5 @@ jobs:
           CAIRN_RELEASE_SSH_USER: ${{ vars.CAIRN_RELEASE_SSH_USER }}
           CAIRN_RELEASE_SSH_KNOWN_HOSTS: ${{ vars.CAIRN_RELEASE_SSH_KNOWN_HOSTS }}
           CAIRN_RELEASE_SSH_KEY: ${{ secrets.CAIRN_RELEASE_SSH_KEY }}
-          DEPLOY_INSTALLATION_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn@${{ needs.resolve.outputs.digest || needs.image.outputs.digest }}
+          DEPLOY_INSTALLATION_IMAGE: ghcr.io/${{ github.repository_owner }}/cairn@${{ needs.image.outputs.digest }}
         run: node scripts/release/production-release.mjs verify

@@ -9,16 +9,14 @@ for their own scope.
 ## Host and release images
 
 Choose a fully successful `Quality and container` version-tag run for the
-intended Git tree. For fresh builds, use the paired digests from that run's
-`beacon-image` and `image` jobs. For historical reuse, use the pair selected
-by `resolve` from the same schema-3 `validated-image-<tree>/image.json`.
+intended Git tree. Use the paired digests from that run's `beacon-image` and
+`image` jobs.
 Set the following values together.
 
 - `CAIRN_BEACON_IMAGE=ghcr.io/leo91000/cairn-beacon@sha256:<beacon digest>`;
 - `CAIRN_INSTALLATION_IMAGE=ghcr.io/leo91000/cairn@sha256:<installation digest>`.
 
-Avoid moving candidates, `latest` and independently chosen releases. A reused
-image reports its tested commit, whose Git tree matches the release.
+Avoid moving candidates, `latest` and independently chosen releases.
 The beacon image contains `cairn-beacon` and the matching `pnpm build` output;
 it has no worker CLI or VM layers. `/health` returns no-store JSON with `status`,
 `commit`, `runtimeId` and `stun` (`status`, `receiveErrors`, `sendErrors`). STUN
@@ -197,8 +195,8 @@ Set these values in the service environment, without committing an `.env` file:
 
 | Variable | Value/action |
 | --- | --- |
-| `CAIRN_BEACON_IMAGE` | Validated beacon digest from the same release evidence |
-| `CAIRN_INSTALLATION_IMAGE` | Paired installation digest from the same evidence |
+| `CAIRN_BEACON_IMAGE` | Validated beacon digest from the release run |
+| `CAIRN_INSTALLATION_IMAGE` | Paired installation digest from the same run |
 | `CAIRN_BEACON_POSTGRES_PASSWORD` | Strong generated private password |
 | `CAIRN_BEACON_DATABASE_URL` | `postgres://cairn:<URL-encoded same password>@postgres:5432/cairn_beacon` |
 | `COOLIFY_PROXY_NETWORK` | Dedicated external bridge with persisted static proxy IP, configured below |
@@ -336,7 +334,7 @@ Historical workflows lack the current release checks and must no longer have a u
 deployment credential when rerun. Keep the new token in the operator password
 manager as well as the production environment secret.
 Remove the obsolete `CAIRN_PUBLIC_URL` deployment variable; the CLI no longer
-deploys a standalone public manager. Main/PR builds never deploy.
+deploys a standalone public manager. Branch builds never deploy.
 A tag promotes both tested digests, updates `CAIRN_BEACON_IMAGE` and
 `CAIRN_INSTALLATION_IMAGE` through the bulk endpoint, reads both literal values
 back, and repairs partial updates before restart. Failed repair restores the

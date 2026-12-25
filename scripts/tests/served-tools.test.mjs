@@ -124,38 +124,7 @@ describe('deploy verification', () => {
 })
 
 describe('served-tools command', () => {
-  it('records all three rollback targets on schema 3, or null when production is unknown', () => {
-    const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-evidence-'))
-    try {
-      const record = path.resolve('scripts/ci/record-release-evidence.mjs')
-      const served = { codex: '0.164.0', claude: '2.1.308', opencode: '1.19.4' }
-      for (const found of ['true', 'false']) {
-        const result = spawnSync(process.execPath, [record], {
-          cwd: directory,
-          encoding: 'utf8',
-          env: {
-            GITHUB_REPOSITORY: 'leo91000/cairn',
-            SERVED_FOUND: found,
-            SERVED_CODEX: served.codex,
-            SERVED_CLAUDE: served.claude,
-            SERVED_OPENCODE: served.opencode,
-            CODEX_VERSION: '0.165.0',
-          },
-        })
-        expect(result.status, result.stderr).toBe(0)
-        expect(JSON.parse(readFileSync(path.join(directory, 'release-evidence/image.json'), 'utf8'))).toMatchObject({
-          schema: 3,
-          served: found === 'true' ? served : null,
-          tools: { codex: '0.165.0' },
-        })
-      }
-    }
-    finally {
-      rmSync(directory, { recursive: true, force: true })
-    }
-  })
-
-  it('warns on pull requests and main, but fails a release, when the served release is unknown', () => {
+  it('warns on branches, but fails a release, when the served release is unknown', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-served-tools-'))
     try {
       const output = path.join(directory, 'outputs')

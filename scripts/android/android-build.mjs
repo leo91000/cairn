@@ -4,8 +4,6 @@ import process from 'node:process'
 import { smokeProbe } from './android-release-smoke.mjs'
 import { updateManifest } from './android-release.mjs'
 
-export const artifactName = 'validated-android-release'
-
 const firebaseKeys = ['APP_ID', 'PROJECT_ID', 'API_KEY', 'SENDER_ID']
 
 export function firebaseConfigurationFromEnvironment(environment = process.env) {
@@ -88,7 +86,7 @@ if (import.meta.main) {
   const config = {
     repository: process.env.GITHUB_REPOSITORY,
     commit: process.env.GITHUB_SHA,
-    runId: Number(process.env.VALIDATED_RUN_ID || process.env.GITHUB_RUN_ID),
+    runId: Number(process.env.GITHUB_RUN_ID),
     tag: process.env.RELEASE_TAG || undefined,
     beaconOrigin: process.env.CAIRN_BEACON_ORIGIN,
     firebaseConfiguration: firebaseConfigurationFromEnvironment(),

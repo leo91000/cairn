@@ -102,10 +102,7 @@ a shared `target/debug` cache. Native qualification retains its separate exact
 reference-binary cache, keyed by revision, host image and toolchain; the separate
 Firecracker discard workflow also retains its specialized build cache.
 
-Reuse of historical images requires successful validation of the exact Git tree,
-paired Beacon and installation digests, matching freshly resolved CLI versions,
-matching served engine releases and schema-3 provenance from this repository.
-Fork and manual runs cannot provide release proof. Missing or stale evidence
-requires full validation. See the
+Every version tag builds and qualifies its own images; no earlier run provides
+release proof. See the
 [release runbook](PRODUCTION-CAIRN.md) and
 [Android publication guards](../apps/android/docs/UPDATES.md#fast-tag-publication).

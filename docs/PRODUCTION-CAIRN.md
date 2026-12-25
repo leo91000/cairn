@@ -22,11 +22,10 @@ Infrastructure changes have their own scope and are not part of a routine releas
    [private upgrade rehearsal](#private-installation-upgrade-rehearsal) before
    pushing the tag.
 2. **Create the tag and release notes.** A pushed version tag starts the container
-   and Android workflows. For a fresh build, `Quality and container` qualifies
+   and Android workflows. `Quality and container` qualifies
    both images and deploys the paired digests from its `image` and `beacon-image`
-   jobs. Historical reuse requires a single compatible schema-3 record covering
-   both digests, the exact tree and [tool versions](CLI-UPDATES.md).
-   Android reuse requires the exact commit, version and build configuration.
+   jobs. The installation image uses the
+   [tool versions](CLI-UPDATES.md) resolved at the start of that run.
    Prepare release notes in English in a draft release if needed. The Android workflow signs the validated APK,
    attaches it and its update manifest, then publishes the release atomically.
    Leave the draft unpublished until that workflow completes.
