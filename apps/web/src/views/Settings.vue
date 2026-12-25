@@ -52,6 +52,7 @@ import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import { installationPreview, pageSession } from '../page-previews'
 import { pendingPhoneSectionFocus, phoneLayoutKey, phoneSettingsFocusParam } from '../settings-paths'
 import { iconButton } from '../ui'
+import { spaceNotesKey } from '../workspace-actions'
 
 const route = useRoute()
 const router = useRouter()
@@ -60,6 +61,7 @@ const navigationDisabled = computed(() => Boolean(installation?.current.value?.d
 const section = computed(() => String(route.params.section || ''))
 // Bare /settings shows Account on wide screens, and only the list of sections on phones.
 const phone = inject(phoneLayoutKey)!
+const spaceNotes = inject(spaceNotesKey)
 const sectionList = ref<HTMLElement>()
 onMounted(async () => {
   if (section.value)
@@ -223,7 +225,12 @@ async function copy(value: string) {
   </UiAlert>
   <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
   <div ref="sectionList" class="grid min-w-0 grid-cols-1">
-    <SettingsNav v-if="!section && phone" variant="page" class="grid" />
+    <SettingsNav
+      v-if="!section && phone"
+      variant="page"
+      class="grid"
+      :notes="spaceNotes"
+    />
     <section
       v-if="!section && phone"
       class="panel border-b border-line overflow-hidden settings-section mt-6 mb-5.5 appearance-section px-0 py-5"

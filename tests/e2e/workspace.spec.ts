@@ -80,7 +80,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await createAgent(page)
   await openAllAgents(page)
   await openSettings(page, 'Projects')
-  await page.getByRole('button', { name: 'Add project', exact: true }).click()
+  await page.getByRole('button', { name: 'Add a project', exact: true }).click()
   await page
     .getByRole('dialog')
     .getByLabel('Name', { exact: true })

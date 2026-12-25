@@ -40,17 +40,15 @@ import MenuButton from '../components/MenuButton.vue'
 import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
+import ProjectCard from '../components/ProjectCard.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
 import { agentStatuses, agentStatusTones } from '../fil-home'
 import {
-  FolderGit2,
-  GitBranch,
   MessageCircle,
   MoreHorizontal,
-  Pencil,
   Plus,
   Trash2,
 } from '../icons'
@@ -111,18 +109,6 @@ watch(
   () => void loadPluginGrantSummaries(),
   { immediate: true },
 )
-
-function repositoryLabel(origin?: string) {
-  if (!origin)
-    return 'Local project'
-  try {
-    const url = new URL(origin.replace(/^git@([^:]+):/, 'ssh://git@$1/'))
-    return (url.hostname + url.pathname).replace(/\.git$/, '')
-  }
-  catch {
-    return 'Git repository'
-  }
-}
 
 const resourceSave = useResourceSave()
 const editing = resourceSave.savedId
@@ -339,13 +325,16 @@ async function remove() {
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
       <h1>{{ isAgent ? "Agents" : "Projects" }}</h1>
+      <p v-if="!isAgent" class="mt-2 text-sm! text-muted phone:hidden">
+        What your agents work on.
+      </p>
     </div>
     <template v-if="state.installationRole === 'owner'">
       <RouterLink v-if="isAgent" to="/agents/new" :class="primaryLink">
         <Icon :name="Plus" :size="17" />New agent
       </RouterLink>
       <UiButton v-else variant="primary" @click="edit()">
-        <Icon :name="Plus" :size="17" />Add project
+        <Icon :name="Plus" :size="17" />Add a project
       </UiButton>
     </template>
   </div>
@@ -428,59 +417,11 @@ async function remove() {
     </ul>
   </div>
   <div v-else-if="items.length" class="@container">
-    <div class="resource-grid grid grid-cols-1 border-t border-line">
-      <article
-        v-for="item in state.projects"
-        :key="item.id"
-        class="resource-card grid min-w-0 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-3 border-b border-line py-4 @max-[540px]:grid-cols-[36px_minmax(0,1fr)] @max-[540px]:items-start @max-[540px]:gap-y-2"
-      >
-        <span class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
-        <div class="flex min-w-0 items-center gap-5 @max-[540px]:block">
-          <div class="min-w-0 flex-1">
-            <h2 class="text-sm font-semibold">
-              <button
-                v-if="state.installationRole === 'owner'"
-                class="max-w-full truncate text-left hover:text-accent focus-visible:rounded"
-                :title="item.name"
-                @click="edit(item)"
-              >
-                {{ item.name }}
-              </button>
-              <span v-else>{{ item.name }}</span>
-            </h2>
-            <p class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
-              {{ repositoryLabel(item.origin) }}
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted @max-[540px]:mt-2 @max-[540px]:gap-4 @max-[540px]:pr-0">
-            <span class="inline-flex max-w-36 items-center gap-1.5" :title="item.baseBranch"><Icon :name="GitBranch" :size="13" /><span class="truncate">{{ item.baseBranch }}</span></span>
-          </div>
-        </div>
-        <div class="col-start-3 row-start-1 flex items-center justify-between gap-4 @max-[540px]:col-start-2 @max-[540px]:row-start-2">
-          <NewConversationLink :query="{ project: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
-            <Icon :name="MessageCircle" :size="15" />Start chat
-          </NewConversationLink>
-          <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
-            <button
-              :class="iconButton"
-              :aria-label="`Edit ${item.name}`"
-              :title="`Edit ${item.name}`"
-              @click="edit(item)"
-            >
-              <Icon :name="Pencil" :size="15" />
-            </button>
-            <button
-              :class="iconButton"
-              :aria-label="`Delete ${item.name}`"
-              :title="`Delete ${item.name}`"
-              @click="deleting = item"
-            >
-              <Icon :name="Trash2" :size="15" />
-            </button>
-          </div>
-        </div>
-      </article>
-    </div>
+    <ul class="grid grid-cols-2 gap-3.5 @max-[720px]:grid-cols-1" aria-label="Projects">
+      <li v-for="project in state.projects" :key="project.id" class="grid min-w-0 grid-cols-1">
+        <ProjectCard :project="project" @edit="edit(project)" @remove="deleting = project" />
+      </li>
+    </ul>
   </div>
   <Empty
     v-else-if="listStatus[props.kind].phase === 'ready'"
@@ -496,7 +437,7 @@ async function remove() {
         <Icon :name="Plus" :size="16" />Create an agent
       </RouterLink>
       <UiButton v-else @click="edit()">
-        <Icon :name="Plus" :size="16" />Add a project
+        <Icon :name="Plus" :size="16" />Add your first project
       </UiButton>
     </template>
   </Empty><Modal

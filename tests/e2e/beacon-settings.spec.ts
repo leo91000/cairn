@@ -199,7 +199,7 @@ test('the phone Settings dock moves keyboard focus from Plugins into Settings', 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/plugins'))
   await signIn(page)
-  await expect(page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'Plugins', exact: true })).toHaveAttribute('aria-current', 'page')
 
   const dock = page.getByRole('navigation', { name: 'Quick navigation' })
   await dock.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
@@ -1020,25 +1020,25 @@ test('phone Settings keeps keyboard focus when opening the list and returning fr
 })
 
 for (const width of [390, 1440]) {
-  test(`Integrations starts at the active tab at ${width}px`, async ({ page }) => {
+  test(`Connections starts at the active tab at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 800 })
     // The rail's Space lists the integrations; phones list them in Settings and come back there.
     const start = width === 390 ? '/settings' : '/projects'
     await page.goto(workspacePath(start))
     await signIn(page)
-    const entry = sectionLink(page, 'Integrations')
+    const entry = sectionLink(page, 'Connections')
     await expect(entry).toBeEnabled()
     await entry.press('Enter')
 
-    const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
-    const connections = tabs.getByRole('link', { name: 'Connections', exact: true })
+    const tabs = page.getByRole('navigation', { name: 'Connections', exact: true })
+    const connections = tabs.getByRole('link', { name: 'All', exact: true })
     const plugins = tabs.getByRole('link', { name: 'Plugins', exact: true })
     await expect(connections).toHaveAttribute('aria-current', 'page')
     await expect(connections).toBeFocused()
     await page.keyboard.press('Tab')
     await expect(plugins).toBeFocused()
     await page.keyboard.press('Tab')
-    await expect(tabs.getByRole('link', { name: 'MCPs', exact: true })).toBeFocused()
+    await expect(tabs.getByRole('link', { name: 'MCP servers', exact: true })).toBeFocused()
     if (width !== 390)
       return
 
@@ -1054,12 +1054,12 @@ for (const width of [390, 1440]) {
   })
 }
 
-isolatedWorkspaceTest('the active Integrations tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
+isolatedWorkspaceTest('the active Connections tab outline contrasts with its fill and adjacent surface in both themes', async ({ page }) => {
   await page.goto(workspacePath('/projects'))
   await signIn(page)
 
-  await sectionLink(page, 'Integrations').press('Enter')
-  const tab = page.getByRole('navigation', { name: 'Integrations', exact: true }).getByRole('link', { name: 'Connections', exact: true })
+  await sectionLink(page, 'Connections').press('Enter')
+  const tab = page.getByRole('navigation', { name: 'Connections', exact: true }).getByRole('link', { name: 'All', exact: true })
   await expect(tab).toHaveAttribute('aria-current', 'page')
   await expect(tab).toBeFocused()
   await page.keyboard.press('Shift+Tab')
@@ -1106,12 +1106,12 @@ test('keyboard activation of an already open sidebar destination moves focus int
   await page.setViewportSize({ width: 1440, height: 800 })
   await page.goto(workspacePath('/connections'))
   await signIn(page)
-  const entry = sectionLink(page, 'Integrations')
-  const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
+  const entry = sectionLink(page, 'Connections')
+  const tabs = page.getByRole('navigation', { name: 'Connections', exact: true })
 
-  for (const label of ['Connections', 'Plugins', 'MCPs']) {
+  for (const label of ['All', 'Plugins', 'MCP servers']) {
     const tab = tabs.getByRole('link', { name: label, exact: true })
-    if (label !== 'Connections')
+    if (label !== 'All')
       await tab.click()
     await expect(tab).toHaveAttribute('aria-current', 'page')
     await entry.press('Enter')

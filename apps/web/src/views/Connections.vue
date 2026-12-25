@@ -1,39 +1,95 @@
 <script setup lang="ts">
+import type { RouteLocationRaw } from 'vue-router'
 import type { Account, Provider } from '../../../../packages/contracts/accounts'
-import { computed, ref } from 'vue'
+import type { McpView } from '../../../../packages/contracts/mcp'
+import type { PluginEntry } from '../plugins'
+import {
+  computed,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
+import { useRouter } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { connectsWithKey, useAccounts } from '../accounts'
+import {
+  checkResourceList,
+  listKnown,
+  listStatus,
+  refreshAgentList,
+  state,
+} from '../api'
+import { chatList } from '../chat-list'
 import AccountDetail from '../components/AccountDetail.vue'
 import AccountRow from '../components/AccountRow.vue'
 import AccountSignIn from '../components/AccountSignIn.vue'
 import Icon from '../components/Icon.vue'
+import McpAddDialog from '../components/McpAddDialog.vue'
+import McpMark from '../components/McpMark.vue'
+import MenuButton from '../components/MenuButton.vue'
+import PluginMark from '../components/PluginMark.vue'
 import ProviderMark from '../components/ProviderMark.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
+import ToolCard from '../components/ToolCard.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import {
   ArrowDown,
   ArrowUp,
+  Plug,
   Plus,
+  Puzzle,
   RefreshCw,
+  Server,
 } from '../icons'
+import {
+  agentsWithAccess,
+  connectionFix,
+  connectionHealth,
+  fixLabel,
+  needsAttention,
+} from '../mcp-tools'
+import { connectionState } from '../plugins'
+import {
+  accountNeedsOwner,
+  awaitedProviders,
+  pluginNeedsOwner,
+  shareSpaceRead,
+  usePluginCatalog,
+} from '../space-status'
+import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 
-// The accounts coding agents run on, grouped by coding agent.
+// The accounts coding agents run on, then the plugins and MCP servers they can use.
+const router = useRouter()
 const accounts = useAccounts()
+const shareAccounts = shareSpaceRead('accounts')
+watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, accounts.error], () => {
+  shareAccounts(accounts.loaded.value && !accounts.error.value
+    ? { accounts: accounts.accounts.value, signIn: accounts.signIn.value, required: accounts.required.value }
+    : undefined)
+})
+const plugins = usePluginCatalog()
+onMounted(() => {
+  // Who uses each server, and how it is doing, can have changed elsewhere.
+  checkResourceList('mcps')
+  void refreshAgentList().catch(() => {})
+})
 const opened = ref<string>()
 const adding = ref<Provider | 'any'>()
 const replacing = ref<Account>()
 const detail = computed<Account | undefined>(() => accounts.accounts.value.find(a => a.id === opened.value))
+// Coding agents whose runs wait: none of their accounts can be used, or they have none.
+const awaited = computed(() => awaitedProviders({ accounts: accounts.accounts.value, signIn: null, required: accounts.required.value }, state.agents, chatList.value))
+// What needs its owner comes first. Accounts tried in an order keep it.
 const groups = computed(() => (Object.keys(providers) as Provider[]).map((provider) => {
   const items = accounts.accounts.value.filter(a => a.provider === provider)
   if (providers[provider].ordered)
     items.sort((a, b) => (a.priority ?? Number.MAX_SAFE_INTEGER) - (b.priority ?? Number.MAX_SAFE_INTEGER) || (a.createdAt ?? 0) - (b.createdAt ?? 0))
-  return {
-    provider,
-    items,
-    available: items.filter(a => ['next', 'low', 'ready'].includes(a.status)).length,
-    running: items.reduce((total, a) => total + a.activeChatIds.length, 0),
-  }
-}))
+  else
+    items.sort((a, b) => Number(accountNeedsOwner(b)) - Number(accountNeedsOwner(a)))
+  return { provider, items, waits: awaited.value.includes(provider) || items.some(accountNeedsOwner) }
+}).filter(group => group.items.length).sort((a, b) => Number(b.waits) - Number(a.waits)))
+const missing = computed(() => awaited.value.filter(provider => !groups.value.some(group => group.provider === provider)))
 // A sign-in that is still pending or failed reopens its window, including after a reload.
 const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
 
@@ -61,121 +117,285 @@ function closeSignIn() {
   adding.value = undefined
   replacing.value = undefined
 }
+
+interface Tool {
+  key: string
+  to: RouteLocationRaw
+  name: string
+  detail: string
+  problem?: string
+  action?: string
+  tone?: 'danger' | 'warning'
+  muted?: boolean
+  plugin?: PluginEntry
+  mcp?: McpView
+}
+
+const agentCount = (count: number) => count ? `${count} ${count === 1 ? 'agent' : 'agents'}` : 'No agent yet'
+
+function pluginTool(entry: PluginEntry): Tool {
+  const connections = plugins.catalog.value.connections.filter(connection => connection.pluginId === entry.id)
+  const requests = connections.reduce((count, connection) => count + connection.requests.length, 0)
+  const failed = connections.map(connectionState).find(status => status.tone === 'coral')
+  const agents = new Set(connections.flatMap(connection => connection.agentIds ?? [])).size
+  const review = entry.status === 'needs_approval' || entry.status === 'invalid'
+  const problem = entry.status === 'invalid'
+    ? 'Invalid package'
+    : entry.status === 'needs_approval'
+      ? 'Needs approval'
+      : failed?.label ?? (requests ? `${requests} access ${requests === 1 ? 'request' : 'requests'}` : entry.status === 'update' ? 'Update to review' : undefined)
+  const paused = connections.length > 0 && connections.every(connection => !connection.enabled)
+  return {
+    key: `plugin:${entry.id}`,
+    // A package not approved yet has no page of its own: its review opens from the plugins.
+    to: review ? '/plugins' : `/plugins/${entry.id}`,
+    name: entry.manifest?.name ?? entry.id,
+    detail: paused ? 'Plugin · Paused' : entry.manifest?.agentAccess ? `Plugin · ${agentCount(agents)}` : 'Plugin',
+    problem,
+    action: problem ? failed || entry.status === 'invalid' ? 'Open' : 'Review' : undefined,
+    tone: failed || entry.status === 'invalid' ? 'danger' : 'warning',
+    muted: paused,
+    plugin: entry,
+  }
+}
+
+const healthProblems = {
+  'error': 'Connection failed',
+  'sign-in': 'Sign-in needed',
+  'credentials': 'Credentials needed',
+  'untested': 'Not tested yet',
+} as const
+
+function mcpTool(mcp: McpView): Tool {
+  const health = connectionHealth(mcp)
+  return {
+    key: `mcp:${mcp.id}`,
+    to: `/mcps/${mcp.id}`,
+    name: mcp.name,
+    detail: health === 'off' ? 'MCP · Off' : listKnown('agents') ? `MCP · ${agentCount(agentsWithAccess(state.agents, mcp).length)}` : 'MCP',
+    problem: health === 'connected' || health === 'off' ? undefined : healthProblems[health],
+    action: fixLabel(connectionFix(mcp)) || 'Open',
+    tone: health === 'error' ? 'danger' : 'warning',
+    muted: health === 'off',
+    mcp,
+  }
+}
+
+// What needs its owner comes first; a plugin nobody set up stays with the plugins.
+const tools = computed<Tool[]>(() => {
+  const { packages, connections } = plugins.catalog.value
+  return [
+    ...packages.filter(entry => pluginNeedsOwner(entry, connections) || connections.some(connection => connection.pluginId === entry.id)).map(pluginTool),
+    ...[...state.mcps].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a))).map(mcpTool),
+  ].sort((a, b) => Number(!!b.problem) - Number(!!a.problem) || Number(!!a.muted) - Number(!!b.muted))
+})
+const toolsRead = computed(() => plugins.loaded.value && listKnown('mcps'))
+const addingMcp = ref(false)
+const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>
 
 <template>
   <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
       <h1>Connections</h1>
-      <p class="mt-2 text-[13px] text-muted phone:hidden">
-        The accounts your agents run on.
+      <p class="mt-2 text-sm! text-muted phone:hidden">
+        The accounts your agents run on, and the tools they can use.
       </p>
     </div>
-    <UiButton
-      variant="primary"
-      :disabled="accounts.busy.value"
-      aria-label="Add account"
-      @click="adding = 'any'"
-    >
-      <Icon :name="Plus" :size="16" /><span class="phone:hidden">Add account</span>
-    </UiButton>
+    <MenuButton label="Connect something" :trigger-class="primaryButton" :width="250">
+      <template #trigger>
+        <Icon :name="Plus" :size="16" /><span>Connect<span class="phone:hidden"> something</span></span>
+      </template>
+      <template #default="{ select }">
+        <button
+          type="button"
+          role="menuitem"
+          tabindex="-1"
+          class="menu-item"
+          :disabled="accounts.busy.value"
+          @click="select(() => adding = 'any')"
+        >
+          <Icon :name="Plug" :size="16" />An account for your agents
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          tabindex="-1"
+          class="menu-item"
+          @click="select(() => router.push('/plugins'))"
+        >
+          <Icon :name="Puzzle" :size="16" />A plugin
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          tabindex="-1"
+          class="menu-item"
+          @click="select(() => addingMcp = true)"
+        >
+          <Icon :name="Server" :size="16" />An MCP server
+        </button>
+      </template>
+    </MenuButton>
   </div>
   <UiAlert v-if="accounts.error.value && !signingIn && !detail" class="mb-4">
     {{ accounts.error.value }}
   </UiAlert>
 
-  <section aria-labelledby="coding-agents">
-    <div class="mb-3 flex items-end justify-between gap-4">
-      <h2 id="coding-agents" class="eyebrow">
-        Coding agents
+  <section aria-labelledby="accounts-title">
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      <h2 id="accounts-title" class="text-base! font-bold!">
+        Accounts
       </h2>
-      <span class="flex items-center gap-2 text-xs text-muted">
-        <span class="phone:hidden">New runs use the account with the most capacity left</span>
+      <span class="flex items-center gap-2 text-[13px] text-muted">
+        <span class="tablet:hidden">New runs use the account with the most left</span>
         <button
           type="button"
-          class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-50"
+          class="grid size-8 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50 phone:size-11"
           aria-label="Check usage now"
           title="Check usage now"
           :disabled="accounts.busy.value"
           @click="accounts.refresh()"
         >
-          <Icon :name="RefreshCw" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': accounts.busy.value }" />
+          <Icon :name="RefreshCw" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': accounts.busy.value }" />
         </button>
+        <UiButton size="small" :disabled="accounts.busy.value" @click="adding = 'any'">
+          <Icon :name="Plus" :size="14" />Add account
+        </UiButton>
       </span>
     </div>
     <p v-if="!accounts.loaded.value" class="py-6 text-muted" role="status">
       Loading accounts…
     </p>
-    <div v-else class="grid gap-3.5">
+    <template v-else>
       <section
-        v-for="group in groups"
-        :key="group.provider"
-        class="account-group overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade"
-        :aria-label="`${providers[group.provider].label} accounts`"
+        v-for="provider in missing"
+        :key="provider"
+        class="mb-3 flex flex-wrap items-center gap-3.5 rounded-[18px] border border-danger/50 bg-surface px-5 py-4 phone:px-4"
+        :aria-label="`${providers[provider].label} accounts`"
       >
-        <header class="flex items-center gap-3 px-4.5 py-4 phone:px-4">
-          <ProviderMark :provider="group.provider" />
-          <div class="min-w-0 flex-1">
-            <h3 class="font-heading text-[15px] font-bold">
-              {{ providers[group.provider].label }}
-            </h3>
-            <p class="text-xs text-muted">
-              {{ providers[group.provider].vendor }} · {{ group.items.length }} {{ group.items.length === 1 ? 'account' : 'accounts' }}<span v-if="group.running" class="font-semibold text-accent"> · {{ group.running }} running</span>
-            </p>
-          </div>
-          <span v-if="group.items.length" class="text-xs text-muted phone:hidden">{{ group.available }} available</span>
-          <UiButton
-            size="small"
-            class="border-transparent text-muted"
-            :disabled="accounts.busy.value"
-            :aria-label="`Add ${providers[group.provider].label} account`"
-            @click="adding = group.provider"
-          >
-            <Icon :name="Plus" :size="14" /><span class="phone:hidden">Add</span>
-          </UiButton>
-        </header>
-        <p v-if="providers[group.provider].ordered && group.items.length > 1" class="border-t border-line px-4.5 py-2.5 text-xs text-muted phone:px-4">
-          Models offered by several connections run on the first available one, top to bottom.
+        <ProviderMark :provider="provider" />
+        <p class="min-w-0 flex-1 basis-52 text-[13.5px]">
+          <strong class="font-semibold">No {{ providers[provider].label }} account yet.</strong> {{ providers[provider].label }} runs wait until you add one.
         </p>
-        <div
-          v-for="(account, index) in group.items"
-          :key="account.id"
-          class="flex items-stretch"
+        <UiButton
+          size="small"
+          variant="primary"
+          :disabled="accounts.busy.value"
+          @click="adding = provider"
         >
-          <div class="@container min-w-0 flex-1">
-            <AccountRow
-              :account="account"
-              :selected="account.id === opened"
-              @open="opened = account.id"
-            />
-          </div>
-          <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 border-t border-line pr-3">
-            <button
-              type="button"
-              class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
-              :aria-label="`Move ${account.name} up`"
-              :disabled="accounts.busy.value || index === 0"
-              @click="move(group.items, index, -1)"
-            >
-              <Icon :name="ArrowUp" :size="14" />
-            </button>
-            <button
-              type="button"
-              class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
-              :aria-label="`Move ${account.name} down`"
-              :disabled="accounts.busy.value || index === group.items.length - 1"
-              @click="move(group.items, index, 1)"
-            >
-              <Icon :name="ArrowDown" :size="14" />
-            </button>
-          </div>
-        </div>
-        <p v-if="!group.items.length" class="border-t border-line px-4.5 py-4 text-sm text-muted phone:px-4">
-          No {{ providers[group.provider].label }} account yet.<template v-if="accounts.required.value.includes(group.provider)">
-            {{ providers[group.provider].label }} runs wait until you add one.
-          </template>
-        </p>
+          <Icon :name="Plus" :size="14" />Add {{ providers[provider].label }} account
+        </UiButton>
       </section>
+      <div v-if="groups.length" class="accounts divide-y divide-line overflow-hidden rounded-[20px] border border-line bg-surface">
+        <section
+          v-for="group in groups"
+          :key="group.provider"
+          class="account-group divide-y divide-line"
+          :aria-label="`${providers[group.provider].label} accounts`"
+        >
+          <p v-if="awaited.includes(group.provider)" class="px-5 py-2.5 text-[13px] font-semibold text-danger phone:px-4">
+            {{ providers[group.provider].label }} runs wait until you {{ group.items.some(accountNeedsOwner) ? 'sign in again' : 'resume an account' }}.
+          </p>
+          <p v-if="providers[group.provider].ordered && group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
+            {{ providers[group.provider].label }} models offered by several connections run on the first available one, top to bottom.
+          </p>
+          <div
+            v-for="(account, index) in group.items"
+            :key="account.id"
+            class="flex items-stretch"
+          >
+            <div class="@container min-w-0 flex-1">
+              <AccountRow
+                :account="account"
+                :selected="account.id === opened"
+                @open="opened = account.id"
+              />
+            </div>
+            <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 pr-3">
+              <button
+                type="button"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                :aria-label="`Move ${account.name} up`"
+                :disabled="accounts.busy.value || index === 0"
+                @click="move(group.items, index, -1)"
+              >
+                <Icon :name="ArrowUp" :size="14" />
+              </button>
+              <button
+                type="button"
+                class="grid size-7 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink disabled:opacity-30"
+                :aria-label="`Move ${account.name} down`"
+                :disabled="accounts.busy.value || index === group.items.length - 1"
+                @click="move(group.items, index, 1)"
+              >
+                <Icon :name="ArrowDown" :size="14" />
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+      <p v-else-if="!missing.length && !accounts.error.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
+        No account yet. Your agents work with your own Claude, Codex, OpenCode or Antigravity accounts.
+      </p>
+    </template>
+  </section>
+
+  <section class="mt-9" aria-labelledby="tools-title">
+    <h2 id="tools-title" class="mb-3 text-base! font-bold!">
+      Tools
+    </h2>
+    <UiAlert v-if="plugins.error.value" class="mb-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span>The plugins could not be loaded. {{ plugins.error.value }}</span>
+        <UiButton size="small" @click="plugins.retry()">
+          Try again
+        </UiButton>
+      </div>
+    </UiAlert>
+    <ResourceListStatus kind="mcps" errors-only class="mb-3" />
+    <ResourceListStatus kind="agents" errors-only class="mb-3" />
+    <p v-if="!toolsRead && !tools.length && !plugins.error.value && listStatus.mcps.phase !== 'error'" class="py-4 text-muted" role="status">
+      Loading tools…
+    </p>
+    <p v-else-if="toolsRead && !tools.length" class="mb-3 text-[13.5px] text-muted">
+      No tool yet. A plugin such as GitHub, or an MCP server, gives your agents new abilities.
+    </p>
+    <div class="@container">
+      <ul class="grid grid-cols-3 gap-3 @max-[900px]:grid-cols-2 @max-[560px]:grid-cols-1">
+        <li v-for="tool in tools" :key="tool.key" class="grid min-w-0 grid-cols-1">
+          <ToolCard
+            :to="tool.to"
+            :name="tool.name"
+            :detail="tool.detail"
+            :problem="tool.problem"
+            :action="tool.action"
+            :tone="tool.tone"
+            :muted="tool.muted"
+          >
+            <template #mark>
+              <PluginMark
+                v-if="tool.plugin"
+                :plugin="tool.plugin.id"
+                :brand="tool.plugin.manifest?.brand"
+                :size="38"
+              />
+              <McpMark
+                v-else
+                :name="tool.name"
+                :identity="tool.mcp!.id"
+                :size="38"
+                :muted="tool.muted"
+              />
+            </template>
+          </ToolCard>
+        </li>
+        <li class="grid min-w-0 grid-cols-1">
+          <RouterLink to="/plugins" class="flex min-h-17 items-center gap-3.5 rounded-[18px] border border-dashed border-control px-4 py-3.5 text-sm font-semibold text-muted hover:bg-hover/40 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
+            <span class="grid size-9.5 shrink-0 place-items-center rounded-[11px] bg-variant"><Icon :name="Puzzle" :size="18" /></span>See every plugin
+          </RouterLink>
+        </li>
+      </ul>
     </div>
   </section>
 
@@ -193,4 +413,5 @@ function closeSignIn() {
     :account="replacing"
     @close="closeSignIn"
   />
+  <McpAddDialog v-if="addingMcp" @close="addingMcp = false" />
 </template>

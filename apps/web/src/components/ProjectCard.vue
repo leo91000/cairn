@@ -1,0 +1,164 @@
+<script setup lang="ts">
+import type { Project } from '../../../../packages/contracts/contracts'
+import type { FilItem } from '../signal'
+import { computed, inject } from 'vue'
+import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
+import { relative, state } from '../api'
+import { chatListKnown } from '../chat-list'
+import {
+  FolderGit2,
+  GitBranch,
+  MessageCircle,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+} from '../icons'
+import { repositoryLabel } from '../repository-label'
+import { identityColor } from '../signal'
+import { iconButton } from '../ui'
+import { workspaceFilKey } from '../workspace-actions'
+import AgentAvatar from './AgentAvatar.vue'
+import Icon from './Icon.vue'
+import MenuButton from './MenuButton.vue'
+import NewConversationLink from './NewConversationLink.vue'
+
+// One project: what is happening in it now, who may work there and where its code comes from.
+const props = defineProps<{ project: Project }>()
+defineEmits<{ edit: [], remove: [] }>()
+const shell = inject(workspaceFilKey, undefined)
+const owner = computed(() => state.installationRole === 'owner')
+
+const latest = (items: readonly FilItem[]) => items.filter(item => item.projectId === props.project.id).toSorted((a, b) => b.at - a.at)[0]
+const working = computed(() => shell && latest(shell.fil.value.live))
+const last = computed(() => {
+  const fil = shell?.fil.value
+  return fil && latest([...fil.forYou, ...fil.waiting, ...fil.recent])
+})
+
+// Agents without a list of projects open them all.
+const agents = computed(() => state.agents
+  .filter(agent => !agent.access.projects || agent.access.projects.includes(props.project.id))
+  .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID)))
+const agentNames = computed(() => {
+  if (!agents.value.length)
+    return 'No agent can work here yet'
+  return agents.value.length === state.agents.length ? 'Every agent can work here' : `Open to ${agents.value.map(agent => agent.name).join(', ')}`
+})
+// The host is the same for most projects: the card shows the path, its tooltip the whole address.
+const address = computed(() => repositoryLabel(props.project.origin))
+const repository = computed(() => address.value.split('/').slice(1).join('/') || address.value)
+const repositoryName = computed(() => repository.value.split('/').at(-1)!)
+</script>
+
+<template>
+  <article
+    class="project-card flex min-w-0 flex-col rounded-[20px] border border-line bg-surface p-5 phone:p-4"
+    data-testid="project-card"
+    :style="{ '--project-color': identityColor(project.id) }"
+  >
+    <div class="flex min-w-0 items-start gap-3.5">
+      <span class="project-mark grid size-10.5 shrink-0 place-items-center rounded-[13px]"><Icon :name="FolderGit2" :size="20" /></span>
+      <div class="min-w-0 flex-1">
+        <h2 class="text-base! leading-snug! font-bold!">
+          <button
+            v-if="owner"
+            type="button"
+            class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            :title="project.name"
+            @click="$emit('edit')"
+          >
+            {{ project.name }}
+          </button>
+          <span v-else class="block truncate" :title="project.name">{{ project.name }}</span>
+        </h2>
+        <p class="truncate text-[13px] leading-snug text-muted" :title="project.description || address">
+          {{ project.description || repository }}
+        </p>
+      </div>
+      <MenuButton
+        v-if="owner"
+        :label="`More for ${project.name}`"
+        :trigger-class="[iconButton, '-mt-1 -mr-1.5']"
+        :width="220"
+      >
+        <template #trigger>
+          <Icon :name="MoreHorizontal" :size="18" />
+        </template>
+        <template #default="{ select }">
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item"
+            @click="select(() => $emit('edit'))"
+          >
+            <Icon :name="Pencil" :size="16" />Edit {{ project.name }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            class="menu-item text-danger"
+            @click="select(() => $emit('remove'))"
+          >
+            <Icon :name="Trash2" :size="16" />Delete {{ project.name }}
+          </button>
+        </template>
+      </MenuButton>
+    </div>
+
+    <p class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
+      <template v-if="working">
+        <AgentAvatar
+          :name="working.agent"
+          :identity="working.agentKey"
+          :size="24"
+          working
+        />
+        <RouterLink :to="working.to" class="min-w-0 truncate font-semibold text-ink hover:text-accent" :title="working.title">
+          <span class="sr-only">{{ working.agent }} is working on </span>{{ working.title }}
+        </RouterLink>
+      </template>
+      <template v-else-if="last">
+        <Icon :name="MessageCircle" :size="16" class="shrink-0 text-subtle" />
+        <RouterLink :to="last.to" class="min-w-0 truncate text-muted hover:text-ink" :title="last.title">
+          {{ last.title }}
+        </RouterLink>
+        <span class="ml-auto shrink-0 text-xs text-subtle">{{ relative(last.at) }}</span>
+      </template>
+      <span v-else class="text-muted">{{ chatListKnown ? 'No recent conversation' : 'Reading its conversations…' }}</span>
+    </p>
+
+    <div class="mt-auto flex min-w-0 items-center gap-3 border-t border-line pt-3.5">
+      <span v-if="agents.length" class="flex shrink-0 items-center" :title="agentNames">
+        <AgentAvatar
+          v-for="agent in agents.slice(0, 3)"
+          :key="agent.id"
+          :name="agent.name"
+          :identity="agent.id"
+          :size="26"
+          class="-ml-1 rounded-lg ring-2 ring-surface first:ml-0"
+        />
+        <span v-if="agents.length > 3" aria-hidden="true" class="ml-1 text-xs text-muted">+{{ agents.length - 3 }}</span>
+      </span>
+      <span class="sr-only">{{ agentNames }}</span>
+      <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted" :title="`${address} · ${project.baseBranch}`">
+        <Icon :name="GitBranch" :size="14" class="shrink-0" />
+        <span class="truncate"><span class="text-ink">{{ project.baseBranch }}</span><template v-if="project.description"> · <span class="phone:hidden">{{ repository.slice(0, -repositoryName.length) }}</span>{{ repositoryName }}</template></span>
+      </span>
+      <NewConversationLink
+        :query="{ project: project.id }"
+        class="press inline-flex min-h-8.5 shrink-0 items-center rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
+      >
+        New task<span class="sr-only"> in {{ project.name }}</span>
+      </NewConversationLink>
+    </div>
+  </article>
+</template>
+
+<style scoped>
+.project-mark {
+  background: color-mix(in srgb, var(--project-color) 14%, var(--color-surface));
+  color: light-dark(var(--project-color), color-mix(in srgb, var(--project-color) 45%, white));
+}
+</style>

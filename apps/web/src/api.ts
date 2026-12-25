@@ -574,6 +574,7 @@ let workspaceRequest = 0
 // an earlier success, but an older response must never undo a newer success.
 function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: T) => void) {
   const status = ref<ListStatus>({ phase: 'loading' })
+  const loaded = ref(false)
   let started = 0
   let applied = 0
   let pending: Promise<void> | undefined
@@ -589,6 +590,7 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
       if (request > applied && state.authenticated && !state.signingOut) {
         apply(items)
         applied = request
+        loaded.value = true
         if (request === started)
           status.value = { phase: 'ready' }
       }
@@ -618,6 +620,7 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
 
   return {
     status,
+    loaded,
     refresh,
     join: () => pending ?? refresh(),
     recover(probe: Promise<void>) {
@@ -751,6 +754,11 @@ export const listStatus = reactive({
   mcps: resourceStatus('mcps'),
 })
 
+/** Whether a list says what the installation holds: it was read and its latest read did not fail. */
+export function listKnown(kind: keyof typeof resources) {
+  return resources[kind].loaded.value && listStatus[kind].phase !== 'error'
+}
+
 // A tab can miss a whole outage while asleep. Recheck a cached empty
 // list on entry, without duplicating a workspace read already in flight.
 export function checkResourceList(kind: keyof typeof resources) {
@@ -777,6 +785,8 @@ watch([connectionScope, () => state.authenticated, () => state.signingOut, () =>
 // Renewing the same session keeps open editors and the last usable rows
 // intact. Never retain them across accounts, installations or role changes.
 watch([() => state.accountId, () => state.installationId, () => state.installationRole, () => state.authenticated], () => {
+  for (const list of lists)
+    list.loaded.value = false
   state.usableAgents = null
   state.agents = []
   state.projects = []

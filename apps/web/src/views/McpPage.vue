@@ -721,9 +721,9 @@ const accountState = computed(() => {
       <RouterLink
         to="/mcps"
         class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink @max-[660px]:min-w-11 @max-[660px]:justify-center"
-        aria-label="Back to MCPs"
+        aria-label="Back to MCP servers"
       >
-        <span class="hidden @max-[660px]:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 @max-[660px]:hidden">MCPs<Icon :name="ChevronRight" :size="14" /></span>
+        <span class="hidden @max-[660px]:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 @max-[660px]:hidden">MCP servers<Icon :name="ChevronRight" :size="14" /></span>
       </RouterLink>
       <McpMark
         :name="draft.name || connection?.name || '?'"
@@ -752,7 +752,7 @@ const accountState = computed(() => {
         <UiButton
           :disabled="!!busy || dirty"
           :title="dirty ? 'Save your changes before testing' : undefined"
-          class="@max-[660px]:flex-1"
+          class="@max-[660px]:flex-1 @max-[660px]:px-2.5!"
           @click="act('test')"
         >
           <Icon :name="busy === 'test' ? LoaderCircle : Activity" :size="15" :class="{ 'animate-spin motion-reduce:animate-none': busy === 'test' }" />Test now
@@ -797,7 +797,7 @@ const accountState = computed(() => {
     </UiAlert>
     <div v-else-if="loaded && !connection" class="rounded-xl border border-dashed border-line p-6 text-sm text-muted">
       This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline">
-        Back to MCPs
+        Back to MCP servers
       </RouterLink>
     </div>
 
@@ -865,7 +865,7 @@ const accountState = computed(() => {
             </UiButton>
           </div>
 
-          <div class="grid grid-cols-2 overflow-hidden rounded-xl border border-line bg-surface">
+          <div class="grid grid-cols-2 overflow-hidden rounded-[18px] border border-line bg-surface">
             <button type="button" class="grid gap-0.5 border-r border-line px-5 py-4 text-left hover:bg-hover" @click="open('tools')">
               <span class="font-heading text-xl font-extrabold">{{ enabledCount }}<span class="text-sm font-semibold text-muted"> / {{ connection.tools.length }}</span></span>
               <span class="text-xs text-muted">tools enabled</span>
@@ -876,7 +876,7 @@ const accountState = computed(() => {
             </button>
           </div>
 
-          <div class="overflow-hidden rounded-xl border border-line bg-surface">
+          <div class="overflow-hidden rounded-[18px] border border-line bg-surface">
             <div class="flex min-w-0 items-center gap-3 border-b border-line px-5 py-3.5">
               <Icon :name="connection.transport === 'http' ? Server : Terminal" :size="16" class="shrink-0 text-muted" />
               <span class="min-w-0 flex-1">
@@ -948,7 +948,7 @@ const accountState = computed(() => {
             Overview
           </button>
           <template v-for="group in sections" :key="group.group">
-            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
+            <p class="mt-4 mb-1 px-3.5 text-xs leading-4 font-semibold text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
               {{ group.group }}
             </p>
             <button
@@ -1127,7 +1127,7 @@ const accountState = computed(() => {
                 :placeholder="connection.hasToken && !endpointChanged ? 'Saved · leave blank to keep' : 'Paste the token'"
               ></label>
               <template v-if="draft.auth === 'oauth'">
-                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4">
+                <div class="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-line bg-surface px-5 py-4">
                   <span class="min-w-0">
                     <span class="block text-sm font-semibold">Account</span>
                     <span class="block text-xs text-muted">{{ connection.auth === 'oauth' ? accountState : 'Save, then sign in.' }}</span>
@@ -1273,7 +1273,7 @@ const accountState = computed(() => {
               <p v-else-if="!shownTools.length" class="text-sm text-muted">
                 No matching tools.
               </p>
-              <div v-else class="overflow-hidden rounded-xl border border-line bg-surface">
+              <div v-else class="overflow-hidden rounded-[18px] border border-line bg-surface">
                 <component
                   :is="showToolGroups ? 'details' : 'div'"
                   v-for="group in groups"
@@ -1323,7 +1323,7 @@ const accountState = computed(() => {
               <p v-if="!connection.enabled || !draft.enabled" class="rounded-xl bg-hover px-5 py-3.5 text-sm text-muted">
                 Turned off: agents keep their selection but cannot call this MCP until it is available again.
               </p>
-              <div class="overflow-hidden rounded-xl border border-line bg-surface">
+              <div class="overflow-hidden rounded-[18px] border border-line bg-surface">
                 <div v-for="entry in access" :key="entry.agent.id" class="flex min-w-0 items-center gap-3 border-b border-line px-5 py-3.5 last:border-b-0">
                   <AgentAvatar :name="entry.agent.name" :identity="entry.agent.id" :size="32" />
                   <span class="min-w-0 flex-1">
@@ -1356,7 +1356,7 @@ const accountState = computed(() => {
 
             <!-- Network -->
             <template v-else-if="section === 'network'">
-              <div class="flex items-center justify-between gap-4 rounded-xl border border-line bg-surface px-5 py-4">
+              <div class="flex items-center justify-between gap-4 rounded-[18px] border border-line bg-surface px-5 py-4">
                 <span class="min-w-0">
                   <span class="flex items-center gap-2 text-sm font-semibold"><Icon :name="Shield" :size="15" />Allow private network</span>
                   <span class="mt-1 block text-xs leading-relaxed text-muted">Lets this server and its OAuth provider use plain HTTP or internal addresses. Use only for trusted self-hosted services.</span>

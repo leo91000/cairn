@@ -745,7 +745,7 @@ const blocked = computed(() => {
 
 const submitLabel = computed(() => {
   if (parsed.value.kind === 'config')
-    return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCPs` : 'Add MCP'
+    return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCP servers` : 'Add MCP'
   const selectedAuth = (single.value && pendingRequest(single.value)?.input.auth) || auth.value
   return parsed.value.kind === 'url' && selectedAuth === 'oauth' ? 'Add and sign in' : 'Add and test'
 })
@@ -782,7 +782,7 @@ const footerHint = computed(() => {
     return ''
   if (kind === 'url')
     return 'Cairn tests the connection right after adding it.'
-  return 'Agents with access to all MCPs can use new connections.'
+  return 'Agents with access to all MCP servers can use new connections.'
 })
 
 function chooseAuth(value: Auth) {
@@ -1085,7 +1085,7 @@ async function addConfig() {
 
   if (!sameCreateScope())
     return
-  const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.'
+  const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP server' : 'MCP servers'} added` : 'Selected connections were already saved.'
   notify([summary, ...testErrors].join('. '))
   emit('close')
 }
@@ -1164,7 +1164,7 @@ function endpoint(server: McpDraft) {
         </div>
         <div class="grid gap-3">
           <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
-            <span class="text-3xs font-bold uppercase tracking-[.12em] text-subtle">Server URL, command or JSON config</span>
+            <span class="text-xs font-semibold text-subtle">Server URL, command or JSON config</span>
             <textarea
               v-model="text"
               aria-label="Server URL, command or JSON config"

@@ -118,7 +118,7 @@ const note = computed(() => {
       </div>
 
       <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="account-usage">
-        <h3 id="account-usage" class="eyebrow mb-3.5">
+        <h3 id="account-usage" class="mb-3.5 text-sm! font-bold!">
           Usage left
         </h3>
         <template v-if="quota?.windows.length">
@@ -183,7 +183,7 @@ const note = computed(() => {
       </section>
 
       <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="account-runs">
-        <h3 id="account-runs" class="eyebrow mb-2">
+        <h3 id="account-runs" class="mb-2 text-sm! font-bold!">
           Running now · {{ running.length }} of {{ account.maxConcurrentRuns }}
         </h3>
         <p v-if="!running.length" class="text-sm text-muted">

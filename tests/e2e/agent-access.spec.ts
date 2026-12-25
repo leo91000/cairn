@@ -853,7 +853,7 @@ for (const kind of ['projects'] as const) {
       await page.goto(workspacePath(`/${kind}`))
       await authenticateWorkspace(page)
       const label = 'project'
-      await page.getByRole('button', { name: 'Add project', exact: true }).click()
+      await page.getByRole('button', { name: 'Add a project', exact: true }).click()
       const dialog = page.getByRole('dialog')
       const name = `Retry ${kind} ${failure}`
       await dialog.getByLabel('Name', { exact: true }).fill(name)
@@ -932,7 +932,7 @@ for (const kind of ['projects'] as const) {
 
       if (failure === 'refresh') {
         rejectUpdate = true
-        await page.getByRole('button', { name: `Edit ${name} edited`, exact: true }).click()
+        await page.getByRole('button', { name: `${name} edited`, exact: true }).click()
         await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
         await expect(dialog.getByRole('alert')).toHaveText(`Could not save the ${label}. Update temporarily rejected`)
       }

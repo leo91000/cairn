@@ -1,0 +1,110 @@
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { limits, seedCodexAccount } from './accounts'
+import {
+  expect,
+  initializeRepository,
+  signIn,
+  isolatedWorkspaceTest as test,
+  useRelayForHttpMocks,
+  workspacePath,
+} from './fixtures'
+import { expectTarget, openSettings, sectionLink } from './navigation'
+
+test('a project card says what happens in it and starts a task there', async ({ page, workspace }) => {
+  initializeRepository(workspace.projectPath)
+  // Nothing runs in this one, so nothing is fetched from its address.
+  const notes = join(workspace.projectPath, 'field-notes')
+  await mkdir(notes, { recursive: true })
+  initializeRepository(notes)
+  execFileSync('git', ['-C', notes, 'remote', 'add', 'origin', 'https://github.com/studio/field-notes.git'])
+  workspace.service.project({
+    name: 'Field notes',
+    description: 'Guides',
+    path: notes,
+    baseBranch: 'main',
+  })
+  const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
+  const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const card = (name: string) => page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name, exact: true }) })
+  const work = card('Design system').getByRole('link', { name: /^Main agent is working on / })
+  await expect(work).toBeVisible({ timeout: 20000 })
+  await expect(card('Design system')).toContainText('Local project')
+  await expect(card('Design system')).toContainText('Every agent can work here')
+  await expect(card('Field notes')).toContainText('No recent conversation')
+  await expect(card('Field notes')).toContainText('main · studio/field-notes')
+  await expect(card('Field notes')).toContainText('Open to Main agent, Release engineer')
+
+  // The list beside the page counts the same work.
+  await expect(sectionLink(page, 'Projects')).toHaveAccessibleDescription(/^\d+, 1 at work$/)
+
+  // The menu works from the keyboard and gives the focus back to its button.
+  const more = page.getByRole('button', { name: 'More for Design system', exact: true })
+  await more.press('Enter')
+  await expect(page.getByRole('menuitem', { name: 'Edit Design system', exact: true })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(more).toBeFocused()
+
+  await work.click()
+  await expect(page).toHaveURL(/\/chats\//)
+  await page.goBack()
+  await page.getByRole('link', { name: 'New task in Design system', exact: true }).click()
+  await expectTarget(page, 'Project', 'Design system')
+})
+
+test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  await workspace.api('/api/mcps', 'POST', {
+    name: 'Tickets',
+    transport: 'http',
+    url: 'https://tickets.example.com/mcp',
+    auth: 'none',
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  // Never tested, the server waits for its owner: the list says so before the page is opened.
+  await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription('1 needs you')
+
+  await openSettings(page, 'Connections')
+  await expect(page.getByRole('region', { name: 'Codex accounts' }).getByRole('button', { name: /^Studio,/ })).toBeVisible()
+  const tickets = page.getByTestId('tool-card').filter({ hasText: 'Tickets' })
+  await expect(tickets).toContainText('Not tested yet')
+
+  const connect = page.getByRole('button', { name: 'Connect something', exact: true })
+  await connect.click()
+  await page.getByRole('menuitem', { name: 'An MCP server', exact: true }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(connect).toBeFocused()
+
+  await tickets.click()
+  await expect(page).toHaveURL(/\/mcps\//)
+  await expect(page.getByRole('heading', { name: 'Tickets', exact: true })).toBeVisible()
+
+  await page.getByRole('navigation', { name: 'Connections', exact: true }).getByRole('link', { name: 'All', exact: true }).click()
+  await page.getByRole('link', { name: 'See every plugin', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Plugins', exact: true })).toBeVisible()
+})
+
+test('a paused account says which runs wait for it, on a phone too', async ({ page, workspace }) => {
+  await seedCodexAccount(workspace, 'Personal', limits(), { enabled: false })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await expect(page.getByRole('region', { name: 'Codex accounts' })).toContainText('Codex runs wait until you resume an account.')
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+
+  await page.goto(workspacePath('/settings'))
+  await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription(/needs? you$/)
+})

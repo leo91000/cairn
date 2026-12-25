@@ -70,7 +70,7 @@ async function act(program: ProgramState, action: 'check' | 'install' | 'rollbac
 </script>
 
 <template>
-  <section class="grid gap-3 rounded-2xl border border-line bg-surface p-4" aria-label="Installed programs">
+  <section class="grid gap-3 rounded-[20px] border border-line bg-surface p-4" aria-label="Installed programs">
     <h2 class="text-sm! font-semibold">
       Installed programs
     </h2>

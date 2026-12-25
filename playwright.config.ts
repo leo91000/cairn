@@ -90,6 +90,8 @@ export default defineConfig({
       grep: /keeps projects/,
       use: { browserName: 'webkit' },
     },
+    { name: 'journeys-space', testMatch: 'space.spec.ts' },
+    { name: 'layout-webkit-space', testMatch: 'space.spec.ts', use: { browserName: 'webkit', hasTouch: true } },
     { name: 'journeys-models', testMatch: ['models.spec.ts', 'assistant-picker.spec.ts'] },
     { name: 'layout-webkit-models', testMatch: ['models.spec.ts', 'assistant-picker.spec.ts'], use: { browserName: 'webkit', hasTouch: true } },
     { name: 'journeys-signal', testMatch: 'signal.spec.ts' },

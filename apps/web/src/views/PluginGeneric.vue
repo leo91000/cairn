@@ -562,7 +562,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
+  <div class="mx-auto w-full max-w-310">
     <nav class="flex items-center gap-1.5 text-xs font-medium text-muted" aria-label="Breadcrumb">
       <RouterLink to="/plugins" class="hover:text-ink">
         Plugins
@@ -625,7 +625,7 @@ onBeforeUnmount(() => {
 
       <div class="mt-1 grid items-start gap-5" :class="manifest.agentAccess ? 'grid-cols-[minmax(0,1fr)_300px] tablet:grid-cols-1' : ''">
         <div class="min-w-0">
-          <section v-if="loaded && !connections.length && entry.active" class="mt-5 grid gap-4 rounded-2xl border border-line bg-surface p-5" aria-labelledby="plugin-first">
+          <section v-if="loaded && !connections.length && entry.active" class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5" aria-labelledby="plugin-first">
             <header class="flex items-start justify-between gap-3 phone:flex-wrap">
               <div class="min-w-0">
                 <h2 id="plugin-first" class="text-[15px]! font-bold">
@@ -653,7 +653,7 @@ onBeforeUnmount(() => {
           <article
             v-for="connection in connections"
             :key="connection.id"
-            class="mt-5 grid gap-4 rounded-2xl border border-line bg-surface p-5"
+            class="mt-5 grid gap-4 rounded-[20px] border border-line bg-surface p-5"
             :aria-label="connection.name"
           >
             <header class="flex items-center justify-between gap-3">
@@ -669,7 +669,7 @@ onBeforeUnmount(() => {
             </p>
             <dl v-if="shownFields.length || secretFields.length || delegates" class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
               <div v-for="field in shownFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+                <dt class="text-xs font-semibold text-subtle">
                   {{ field.title }}
                 </dt>
                 <dd class="mt-1 truncate text-xs font-semibold">
@@ -677,7 +677,7 @@ onBeforeUnmount(() => {
                 </dd>
               </div>
               <div v-for="field in secretFields" :key="field.key" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+                <dt class="text-xs font-semibold text-subtle">
                   {{ field.title }}
                 </dt>
                 <dd class="mt-1 flex items-center gap-1.5 text-xs font-semibold" :class="connection.secretKeys?.includes(field.key) ? '' : 'text-coral'">
@@ -685,7 +685,7 @@ onBeforeUnmount(() => {
                 </dd>
               </div>
               <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+                <dt class="text-xs font-semibold text-subtle">
                   Answers as
                 </dt>
                 <dd class="mt-1 truncate text-xs font-semibold">
@@ -695,7 +695,7 @@ onBeforeUnmount(() => {
                 </dd>
               </div>
               <div v-if="delegates" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-                <dt class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+                <dt class="text-xs font-semibold text-subtle">
                   This hour
                 </dt>
                 <dd class="mt-1 text-xs font-semibold">
@@ -835,7 +835,7 @@ onBeforeUnmount(() => {
           </article>
         </div>
 
-        <aside v-if="manifest.agentAccess" class="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-2xl border border-line bg-surface p-4.5" aria-labelledby="plugin-agents">
+        <aside v-if="manifest.agentAccess" class="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-[20px] border border-line bg-surface p-4.5" aria-labelledby="plugin-agents">
           <h2 id="plugin-agents" class="flex items-center gap-2 text-[13px]! font-semibold">
             <Icon :name="Terminal" :size="16" class="text-accent" />How agents use it
           </h2>
@@ -843,7 +843,7 @@ onBeforeUnmount(() => {
             Only agents granted an active {{ singular.toLowerCase() }} on their page get these, in their conversations.
           </p>
           <div v-if="manifest.commands?.length" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
-            <h3 class="text-3xs! font-semibold uppercase tracking-[.12em] text-subtle">
+            <h3 class="text-xs! font-semibold text-subtle">
               Commands
             </h3>
             <div v-for="command in manifest.commands" :key="command.name">
@@ -856,7 +856,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-if="manifest.tools?.length" class="grid min-w-0 gap-1.5">
-            <h3 class="text-3xs! font-semibold uppercase tracking-[.12em] text-subtle">
+            <h3 class="text-xs! font-semibold text-subtle">
               Tools
             </h3>
             <p v-for="tool in manifest.tools" :key="tool.name" class="flex items-start gap-2 text-2xs text-muted">
@@ -864,7 +864,7 @@ onBeforeUnmount(() => {
             </p>
           </div>
           <div v-if="manifest.programs?.length" class="grid min-w-0 gap-1.5 break-words">
-            <h3 class="text-3xs! font-semibold uppercase tracking-[.12em] text-subtle">
+            <h3 class="text-xs! font-semibold text-subtle">
               Programs
             </h3>
             <p v-for="program in manifest.programs" :key="program.name" class="text-2xs text-muted">
@@ -928,7 +928,7 @@ onBeforeUnmount(() => {
             {{ completion.errors.form }}
           </UiAlert>
           <header>
-            <p class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+            <p class="text-xs font-semibold text-subtle">
               Step {{ step + 1 }} of {{ steps.length }}
             </p>
             <h3 class="mt-1 text-[17px]! font-bold">

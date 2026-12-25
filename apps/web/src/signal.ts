@@ -35,6 +35,7 @@ export interface FilItem {
   /** The coding agent of its latest turn. */
   harness?: Provider
   project: string | null
+  projectId?: string | null
   at: number
   to: string
   /** Read state is independent of the execution/action kind. */
@@ -138,6 +139,7 @@ export function filOf(
       agentKey: chat.agentId,
       harness: chat.provider ?? undefined,
       project: chat.projectName,
+      projectId: chat.projectId,
       at: chat.updatedAt,
       to: chatPath(chat),
       chatId: chat.id,

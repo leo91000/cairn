@@ -105,10 +105,12 @@ import {
 } from './settings-paths'
 import { typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
+import { useSpaceNotes } from './space-status'
 import { useConfigurationScroll } from './use-configuration-scroll'
 import {
   activateNewConversation,
   newComposerHash,
+  spaceNotesKey,
   workspaceActionsKey,
   workspaceFilKey,
 } from './workspace-actions'
@@ -293,9 +295,9 @@ const rulesPage = computed(() => workspaceSection(route.path) === 'rules')
 const listHidden = computed(() => fullWidthPage(route.path))
 const rulesList = computed(() => rulesPage.value && !listHidden.value)
 const integrations = computed(() => [
-  { to: '/connections', label: 'Connections' },
+  { to: '/connections', label: 'All' },
   { to: '/plugins', label: 'Plugins' },
-  { to: '/mcps', label: 'MCPs' },
+  { to: '/mcps', label: 'MCP servers' },
 ].filter(item => state.installationRole === 'owner' || !ownerPage(item.to)))
 const integrationSection = computed(() => integrationPage(route.path) && !route.path.startsWith('/mcps/callback') && !route.path.startsWith('/plugins/oauth/')
   ? integrations.value.find(item => route.path === item.to || route.path.startsWith(`${item.to}/`))
@@ -684,6 +686,9 @@ const filClock = window.setInterval(() => filNow.value = Date.now(), 30000)
 onBeforeUnmount(() => clearInterval(filClock))
 const fil = computed(() => filOf(chats.value, localReads, filNow.value, state.usableAgents))
 provide(workspaceFilKey, { fil, now: filNow })
+// Phones list the places of the space in their Settings screen.
+const spaceNotes = useSpaceNotes(computed(() => state.authenticated && (phone.value ? route.path === '/settings' : settingsMode.value && settingsScope.value === 'space')), fil)
+provide(spaceNotesKey, spaceNotes)
 const unread = computed(() => filViews(fil.value).unread)
 const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
 
@@ -1015,6 +1020,7 @@ function submitSnooze() {
             v-else
             :scope="settingsScope"
             :disabled="navigationDisabled"
+            :notes="settingsScope === 'space' ? spaceNotes : undefined"
             class="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4 [scrollbar-width:thin]"
           />
         </template>
@@ -1079,7 +1085,7 @@ function submitSnooze() {
             @click="backFromIntegrations($event, navigate)"
           ><Icon :name="ArrowLeft" :size="16" />Back to settings</a>
         </RouterLink>
-        <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Integrations">
+        <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Connections">
           <RouterLink
             v-for="item in integrations"
             :key="item.to"

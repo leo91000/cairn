@@ -89,7 +89,7 @@ test('a plugin project source handles retry, search, keyboard selection and impo
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole('button', { name: 'Add project', exact: true }).click()
+  await page.getByRole('button', { name: 'Add a project', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('combobox', { name: 'Add from' }).click()
   await page.getByRole('option', { name: /Code host repository/ }).click()
