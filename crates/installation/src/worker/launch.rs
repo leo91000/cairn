@@ -1683,6 +1683,15 @@ impl Execution<'_> {
 
     /// Select retirement, or leave the environment available for its continuation.
     async fn close_idle_environment(&self) -> Result<Option<HeldTurn>> {
+        self.close_environment_without_work(None).await
+    }
+
+    /// As `close_idle_environment`, recording `reason` in activity with the
+    /// closure itself.
+    async fn close_environment_without_work(
+        &self,
+        reason: Option<&'static str>,
+    ) -> Result<Option<HeldTurn>> {
         let id = self.id.clone();
         self.checkpoint
             .decide(move |saved, db| {
@@ -1710,6 +1719,9 @@ impl Execution<'_> {
                         .is_some_and(|held| now() >= held.expires_at)
                 {
                     return Ok(Some(HeldTurn::Expired));
+                }
+                if let Some(reason) = reason {
+                    db.event(&id, &EventKind::Diagnostic, reason, None)?;
                 }
                 if let Some(held) = saved.held_environment.take() {
                     super::held::settle_retirement(
@@ -2034,12 +2046,14 @@ impl Execution<'_> {
                         // The environment refuses only while no job runs, when it
                         // cannot list its containers. A slow Docker daemon must not
                         // end a finished turn as failed.
-                        tracing::warn!(
-                            run_id = self.id,
-                            attempt = held.attempt,
-                            message,
-                            "Held environment could not report its activity"
-                        );
+                        if refused_since.is_none() {
+                            tracing::warn!(
+                                run_id = self.id,
+                                attempt = held.attempt,
+                                message,
+                                "Held environment could not report its activity"
+                            );
+                        }
                         if resting.is_some() || pending {
                             return Err(Error::unavailable(message));
                         }
@@ -2050,14 +2064,11 @@ impl Execution<'_> {
                         }
                         // Without an answer there is no useful work to keep: close
                         // as if the environment had reported none.
-                        if let Some(retirement) = self.close_idle_environment().await? {
+                        let closed = self
+                            .close_environment_without_work(Some(DOCKER_UNANSWERED))
+                            .await?;
+                        if let Some(retirement) = closed {
                             docker_unanswered = true;
-                            let id = self.id.clone();
-                            s.store
-                                .transaction(move |db| {
-                                    db.event(&id, &EventKind::Diagnostic, DOCKER_UNANSWERED, None)
-                                })
-                                .await?;
                             return Ok(retirement);
                         }
                         s.worker.notify();
