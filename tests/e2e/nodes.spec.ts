@@ -1354,7 +1354,7 @@ test('a silent built-in runner needs attention, and cards open and return focus 
 
   const runner = nodeRow(page, 'This server (built-in runner)')
   await expect(runner).toContainText('Needs attention')
-  await expect(runner).toContainText('Last usable report 5 min ago')
+  await expect(runner).toContainText('The built-in runner\'s last usable report was 5 min ago: check that it is running')
   await expect(page.getByTestId('fleet-summary')).toContainText('1 of 2 connected')
 
   const row = nodeRow(page, 'Online host')
