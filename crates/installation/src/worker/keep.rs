@@ -355,7 +355,8 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
     let (answer, mut next) = if request.seconds == 0 {
         let answer = json!({ "kept": false, "deadline": timestamp(deadline) });
         let next = match previous {
-            Some(mut active) if active.active(at) => {
+            // A release also records a keep that ran out unnoticed during this turn.
+            Some(mut active) if active.ended.is_none() => {
                 active.ended = Some(EnvironmentKeepEnd::Agent);
                 announce_end(db, &chat, EnvironmentKeepEnd::Agent)?;
                 active
@@ -614,6 +615,23 @@ mod tests {
                 .filter_map(|event| event["ended"].as_str().map(str::to_owned))
                 .collect();
             assert_eq!(ends, ["agent", "person"]);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_release_records_a_keep_that_ran_out_during_the_turn() {
+        with_store(|db| {
+            let at = now();
+            apply(db, call("keep", 10, "Postgres", at + 3_600_000), at)?;
+            apply(db, call("release", 0, "Done", at + 3_600_000), at + 20_000)?;
+            assert_eq!(hold(db, CHAT, ATTEMPT, at + 20_000)?, Hold::None);
+            let ends: Vec<_> = keep_events(db)?
+                .into_iter()
+                .filter_map(|event| event["ended"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(ends, ["agent"]);
             Ok(())
         })
         .await;

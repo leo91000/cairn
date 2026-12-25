@@ -49,6 +49,8 @@ struct Controller {
     jobs: AtomicBool,
     /// Containers still run in the environment.
     containers: AtomicBool,
+    /// The container probe fails, so activity requests are refused.
+    probe_refused: AtomicBool,
     frozen: AtomicBool,
     close_fails: AtomicBool,
     /// The agent loses access after the environment took the message.
@@ -118,6 +120,13 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                             return (status, Json(json!({ "code": code }))).into_response();
                         }
                         let _reply = state.replies.lock().await;
+                        if state.probe_refused.load(Ordering::SeqCst) {
+                            return Json(Event::Refused {
+                                request_id,
+                                message: "Docker activity is unavailable.".into(),
+                            })
+                            .into_response();
+                        }
                         Ok(Json(Event::Activity {
                             request_id,
                             jobs: state.jobs.load(Ordering::SeqCst),
@@ -2336,6 +2345,24 @@ async fn a_kept_environment_holds_until_its_keep_expires() {
         .await
         .unwrap();
     assert!(keep.is_none(), "the closed environment keeps nothing");
+}
+
+#[tokio::test]
+async fn a_failed_container_probe_does_not_close_a_kept_environment() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture
+        .controller
+        .probe_refused
+        .store(true, Ordering::SeqCst);
+    fixture.keep(Duration::from_secs(600)).await;
+    let resumed = fixture
+        .hold(async {
+            fixture.observed(3).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
 }
 
 #[tokio::test]

@@ -690,16 +690,17 @@ async fn an_agent_keeps_its_environment_within_the_deadline_once_per_call() {
     let early = call(json!({ "durationSeconds": 60, "reason": "Postgres" })).await;
     assert_eq!(early["result"]["isError"], true, "{early}");
 
+    // In its first turn the environment is not held yet: its runner plan carries
+    // the fixed deadline.
     let deadline = cairn_installation::config::now() + 600_000;
-    common::set_checkpoint(
-        &s.store,
-        &chat_id,
-        json!({
-            "runnerId": "environment",
-            "heldEnvironment": { "attempt": "environment", "generation": "g", "expiresAt": deadline },
-        }),
+    common::set_checkpoint(&s.store, &chat_id, json!({ "runnerId": "environment" })).await;
+    let plans = s.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(
+        plans.join("environment.json"),
+        json!({ "expires": deadline }).to_string(),
     )
-    .await;
+    .unwrap();
     for invalid in [
         json!({ "durationSeconds": 60 }),
         json!({ "durationSeconds": -1, "reason": "Postgres" }),

@@ -166,7 +166,10 @@ person sees that new keep and can end it too.
 
 The timeline shows each keep and its end through the shared reducer
 (ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
-whether the agent, the person or the deadline ended it. The reason is read from
+whether the agent, the person or its own end time ended it. When the
+environment itself ends first (Stop, cancellation, its fixed deadline or a
+failed turn), that event's own card reports it and no separate keep end is
+written; the conversation then no longer shows the keep. The reason is read from
 the source event, never stored in the projection. `get_chat` and `list_chats`
 expose the active keep as `environmentKeep`.
 

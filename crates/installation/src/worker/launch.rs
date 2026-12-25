@@ -2041,6 +2041,9 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                     }
+                    // Only the container probe refuses an activity request. A keep
+                    // holds whatever it reports, so the next poll retries it.
+                    Ok(crate::background_jobs::protocol::Event::Refused { .. }) if kept => {}
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
                         return Err(Error::unavailable(message));
                     }
