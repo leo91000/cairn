@@ -1237,7 +1237,9 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Ordinary worker')
-  await openAgentSection(page, 'Elevated rights')
+  await openAgentSection(page, 'Nodes')
+  const reserve = page.getByRole('switch', { name: 'Can reserve Current runner exclusively', exact: true })
+  await reserve.focus()
   const release = Promise.withResolvers<void>()
   await page.route('**/codex/model-availability', async (route) => {
     await release.promise
@@ -1245,8 +1247,14 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   })
   const checking = page.waitForRequest('**/codex/model-availability')
   try {
-    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.keyboard.press('Control+s')
     await checking
+    // Neither a press nor the keyboard reaches a right while the agent is being created.
+    const place = (await reserve.boundingBox())!
+    await page.mouse.click(place.x + place.width / 2, place.y + place.height / 2)
+    await page.keyboard.press('Space')
+    await expect(reserve).not.toBeChecked()
+    await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Access' }).click()
     await expect(page.getByRole('switch', { name: 'Manage this installation', exact: true })).toBeDisabled()
     await expect(page.getByRole('switch', { name: 'Create and administer agents' })).toBeDisabled()
   }
@@ -1258,6 +1266,39 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   const agent = (await workspace.api('/api/agents')).find((item: { name: string }) => item.name === 'Ordinary worker')
   expect(agent.access.installation).toBe(false)
   expect(agent.access.agentAdministration).toBeFalsy()
+  expect(agent.exclusiveNodes).toEqual([])
+})
+
+isolatedWorkspaceTest('a right changed while its review is prepared is neither shown as reviewed nor sent', async ({ page, workspace }) => {
+  const first = await enroll(page, workspace, 'first-box')
+  const second = await enroll(page, workspace, 'second-box')
+  const agent = workspace.service.agent({ name: 'Careful agent' })
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { access: { nodes: [first, second] } })
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route(`**/api/agents/${agent.id}/preview`, async (route) => {
+    await release.promise
+    await route.continue()
+  })
+  await signIn(page)
+  await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
+  const reserve = (name: string) => page.getByRole('switch', { name: `Can reserve ${name} exclusively`, exact: true })
+  await reserve('first-box').check()
+  const previewing = page.waitForRequest(`**/api/agents/${agent.id}/preview`)
+  await page.keyboard.press('Control+s')
+  await previewing
+  await reserve('second-box').check()
+  release.resolve()
+
+  const review = page.getByRole('dialog', { name: 'Review before saving' })
+  await expect(review).toContainText('first-box')
+  await expect(review).not.toContainText('second-box')
+  await review.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(review).toHaveCount(0)
+  // The later change waits for its own review.
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toContainText('1 change not saved')
+  await expect(reserve('second-box')).toBeChecked()
+  expect((await workspace.api(`/api/agents/${agent.id}`)).exclusiveNodes).toEqual([first])
 })
 
 test('installation management is a reviewed power, and the main agent keeps its fixed access', async ({ page, workspace }, testInfo) => {

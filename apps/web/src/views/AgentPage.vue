@@ -187,7 +187,12 @@ const serverError = ref('')
 const conflict = ref(false)
 const attempted = ref(false)
 const fieldErrors = ref<Partial<Record<SectionId, string>>>({})
-const review = ref<{ lines: ReviewLine[], delegations: DelegationEffect[], nativeNodes: string[] } | null>(null)
+const review = ref<{
+  lines: ReviewLine[]
+  delegations: DelegationEffect[]
+  nativeNodes: string[]
+  reviewed: AgentDraft
+} | null>(null)
 const reviewError = ref('')
 const leaving = ref(false)
 const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
@@ -738,11 +743,11 @@ watch(draft, () => {
     validate()
 }, { deep: true })
 
-function body(reapprove: string[] = [], nativeNodes: string[] = [], reviewed = draft.value): ReplaceAgentInput {
+function body(reapprove: string[] = [], nativeNodes: string[] = [], settings = draft.value): ReplaceAgentInput {
   // Also set once a new agent exists: a recovery update must not overwrite another client's change.
   const revision = agent.value?.revision
   // Only a loaded connection list says which ones were deleted.
-  const profile = savedDraft(reviewed, state.workspaceLoaded && state.installationRole === 'owner' ? state.mcps.map(connection => connection.id) : undefined)
+  const profile = savedDraft(settings, state.workspaceLoaded && state.installationRole === 'owner' ? state.mcps.map(connection => connection.id) : undefined)
   return {
     agentId: agent.value?.id ?? id.value,
     revision: revision ?? '',
@@ -781,6 +786,9 @@ async function requestSave() {
     return
   }
 
+  // One picture of the draft for the preview, the review and the save: what changes meanwhile is
+  // neither shown as reviewed nor sent.
+  const reviewed: AgentDraft = JSON.parse(JSON.stringify(draft.value))
   busy.value = true
   try {
     await resolveGrantResourceNames()
@@ -789,15 +797,15 @@ async function requestSave() {
     busy.value = false
   }
 
-  let lines = [...reviewLines(saved.value, draft.value, context.value), ...grantReviewLines()]
+  let lines = [...reviewLines(saved.value, reviewed, context.value), ...grantReviewLines()]
   let effects: DelegationEffect[] = []
   let current: Preview | null = null
-  if (persistedId.value && changed.value.length) {
+  if (persistedId.value && changes(saved.value, reviewed).length) {
     busy.value = true
     try {
       // The server says which queued or running work and which delegations the change affects.
-      const preview = await previewAgent(api, body())
-      lines = [...reviewLines(saved.value, draft.value, context.value, preview.runs), ...grantReviewLines()]
+      const preview = await previewAgent(api, body([], [], reviewed))
+      lines = [...reviewLines(saved.value, reviewed, context.value, preview.runs), ...grantReviewLines()]
       effects = preview.delegations.filter(item => item.suspended)
       current = preview
     }
@@ -815,7 +823,7 @@ async function requestSave() {
     try {
       if (persistedId.value) {
         if (!current)
-          current = await previewAgent(api, body())
+          current = await previewAgent(api, body([], [], reviewed))
         await people.load()
         if (people.error.value || (!people.loaded.value))
           throw new Error(people.error.value || 'Who can use this agent could not be loaded.')
@@ -829,7 +837,7 @@ async function requestSave() {
         hookRules: current?.hookRules ?? [],
       }
       // Plugin grant changes are powers too, so the audience line follows them.
-      lines = [...lines, audienceReviewLine(audience, draft.value.access.agentAdministration)]
+      lines = [...lines, audienceReviewLine(audience, reviewed.access.agentAdministration)]
     }
     catch (e) {
       failed(e)
@@ -844,11 +852,16 @@ async function requestSave() {
   // else saves directly.
   if (needsReview(lines, current)) {
     reviewError.value = ''
-    review.value = { lines, delegations: effects, nativeNodes: nativeReviewNodes(draft.value, context.value) }
+    review.value = {
+      lines,
+      delegations: effects,
+      nativeNodes: nativeReviewNodes(reviewed, context.value),
+      reviewed,
+    }
     return
   }
 
-  await commit([])
+  await commit([], reviewed)
 }
 
 function failed(e: unknown) {
@@ -941,9 +954,9 @@ async function agentRequest<T>(options: RequestInit, replaying: boolean, createB
   return await replaceAgent(api, update) as T
 }
 
-async function commit(reapprove: string[]) {
+async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? draft.value) {
   // What is typed while the save is on its way stays in the draft, as a change not saved yet.
-  let submitted: AgentDraft = JSON.parse(JSON.stringify(draft.value))
+  let submitted: AgentDraft = JSON.parse(JSON.stringify(reviewed))
 
   function adopt(found: Agent) {
     const next = draftOf(found)
@@ -957,21 +970,21 @@ async function commit(reapprove: string[]) {
   serverError.value = ''
   reviewError.value = ''
   // An explicit reapproval belongs to the revision-checked profile API, even for grant-only edits.
-  const profileChanged = isNew.value || changes(saved.value, draft.value).length > 0 || reapprove.length > 0
+  const profileChanged = isNew.value || changes(saved.value, submitted).length > 0 || reapprove.length > 0
   let result: Agent
   try {
     if (isNew.value) {
       const replaying = creation.pendingCreation.value
       if (!agent.value && !replaying)
-        await requireCodingAgentConnection(draft.value.provider)
+        await requireCodingAgentConnection(submitted.provider)
       const createBody = (creationId: string) => {
-        const profile = body(reapprove, nativeNodes)
+        const profile = body(reapprove, nativeNodes, submitted)
         return { creationId, settings: profile.settings, review: profile.review }
       }
 
-      let original = draft.value
+      let original = submitted
       result = await creation.save<Agent>('/agents', {
-        body: () => body(reapprove, nativeNodes),
+        body: () => body(reapprove, nativeNodes, submitted),
         request: (_path, options) => agentRequest(options, replaying, createBody, (settings) => { original = settings }),
         createBody,
         // A replayed creation updates the agent it created, at that agent's revision.
@@ -994,9 +1007,8 @@ async function commit(reapprove: string[]) {
       })
     }
     else if (profileChanged) {
-      if (draft.value.provider !== saved.value.provider)
-        await requireCodingAgentConnection(draft.value.provider)
-      // Exactly what was reviewed: a right changed during the connection check waits for its own review.
+      if (submitted.provider !== saved.value.provider)
+        await requireCodingAgentConnection(submitted.provider)
       result = await replaceAgent(api, body(reapprove, nativeNodes, submitted))
     }
     else {
@@ -1193,6 +1205,18 @@ watch(tab, async () => {
     focusAndReveal(page.value?.querySelector<HTMLElement>('[aria-label="Agent sections"] [aria-current="page"]'))
 })
 
+// A new agent leaves this page once created, so nothing it holds changes on the way.
+const creating = computed(() => isNew.value && busy.value)
+let creatingFrom: Element | null = null
+watch(creating, (value) => {
+  if (value)
+    creatingFrom = document.activeElement
+})
+watch(creating, (value) => {
+  if (!value && creatingFrom instanceof HTMLElement && creatingFrom.isConnected && focusIsUnclaimed(document))
+    creatingFrom.focus({ preventScroll: true })
+}, { flush: 'post' })
+
 function saveShortcut(event: KeyboardEvent) {
   if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 's')
     return
@@ -1369,7 +1393,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           @open="open"
         />
 
-        <section v-else-if="detail" :aria-labelledby="`agent-section-${detail}`" class="grid min-w-0 gap-5">
+        <section
+          v-else-if="detail"
+          :inert="creating"
+          :aria-labelledby="`agent-section-${detail}`"
+          class="grid min-w-0 gap-5"
+        >
           <div class="flex min-w-0 items-center gap-2">
             <RouterLink
               :to="{ query: { tab: 'access' } }"
@@ -1595,7 +1624,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           </template>
         </section>
 
-        <div v-else-if="tab === 'access'" class="grid min-w-0 gap-3">
+        <div v-else-if="tab === 'access'" :inert="creating" class="grid min-w-0 gap-3">
           <p v-if="isMain" class="mb-1 rounded-[18px] bg-soft px-5 py-3.5 text-sm leading-relaxed">
             The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
           </p>
@@ -1619,7 +1648,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           </section>
         </div>
 
-        <div v-else ref="settingsPanel" class="grid min-w-0 grid-cols-[minmax(0,1fr)_340px] items-start gap-x-10 gap-y-8 @max-[760px]:grid-cols-1">
+        <div
+          v-else
+          ref="settingsPanel"
+          :inert="creating"
+          class="grid min-w-0 grid-cols-[minmax(0,1fr)_340px] items-start gap-x-10 gap-y-8 @max-[760px]:grid-cols-1"
+        >
           <section class="grid min-w-0 gap-5">
             <h2 id="agent-section-identity" tabindex="-1" class="-mb-2.5 text-base! font-bold! outline-none">
               {{ isNew ? 'Who it is' : titles.identity }}
@@ -1631,7 +1665,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <template v-for="part in isNew ? ['name', 'instructions'] : ['instructions', 'name']" :key="part">
               <label v-if="part === 'instructions'"><span :class="{ 'sr-only': !isNew }">Instructions</span><textarea
                 v-model="draft.instructions"
-                :readonly="busy && isNew"
                 rows="9"
                 class="max-h-[60vh] min-h-[min(236px,50vh)] rounded-[18px]! px-5! py-4.5! text-[14.5px]! leading-relaxed! phone:text-[16px]! field-sizing-content"
                 placeholder="Conventions, responsibilities, or checks this agent should always follow."
@@ -1639,7 +1672,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               <template v-else>
                 <label>Name<input
                   v-model="draft.name"
-                  :readonly="busy && isNew"
                   required
                   maxlength="100"
                   placeholder="e.g. Release engineer"
@@ -1648,7 +1680,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 ></label>
                 <label>Description<textarea
                   v-model="draft.description"
-                  :readonly="busy && isNew"
                   rows="2"
                   maxlength="500"
                   placeholder="A short reminder of what this is for."
