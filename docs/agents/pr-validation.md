@@ -30,8 +30,9 @@
 ## Shared local and GitHub commands
 
 `pnpm validate:pr` runs the full core: `quality contracts rust backend`.
-Select explicit suites to add platform coverage or run the same command as a CI
-job. `pnpm validate:pr all` adds Android and the complete browser suite.
+Select explicit suites to add deployment or platform coverage, or to run the same
+command as a CI job. `pnpm validate:pr all` adds deployment, Android and the
+complete browser suite.
 `pnpm validate:pr --dry-run all` prints the commands without running them.
 The launcher prints the source commit/tree, dirty state, commands and final result;
 it stops on the first failure and isolates live agent credentials before tests.
@@ -40,10 +41,11 @@ suites; the behavior map determines the additional qualification required.
 
 | Suite | Coverage and prerequisites |
 | --- | --- |
-| `quality` | Formatting, lint, JS/TS regression tests, type checking, web build and Python 3 guest Docker service tests. |
+| `quality` | Formatting, lint, JS/TS regression tests, type checking, web build and Python 3 tests of the guest Docker service and native qualification tooling. |
 | `contracts` | Regeneration without a diff, Kotlin contract corpus, generated API schemas. Requires the pinned Rust toolchain and JDK 21. |
 | `rust` | Workspace Clippy on every target, with warnings denied. Requires native build dependencies. |
 | `backend` | Workspace Rust tests and documentation examples through the isolated backend launcher. Use a disposable Postgres database for Beacon tests. |
+| `deploy` | Installer, updater, compressed swap, node supervisor, native host, administrator Docker wrapper, guest trim and production release tests with fixture services. Requires Python 3 and Bash. The `node-checks` job runs this same list, then `guest_projects_test.py` and the container tests, which need a build, `sudo` or Docker. |
 | `android` | Spotless, the full debug unit suite and Android lint. Requires JDK 21 and the Android SDK. |
 | `browser` | Builds the real fixture binaries and web app, then runs all Playwright projects. Requires browser binaries, native dependencies and disposable Postgres; see [browser setup](../../tests/e2e/README.md). |
 

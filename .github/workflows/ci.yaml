@@ -207,14 +207,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
       - name: Validate shared contracts and generated schemas
         run: pnpm validate:pr contracts
-      - name: Check native reference selection for all workflow events
-        run: python3 -m unittest discover -s scripts/tests -p test_native_reference.py -v
-      - name: Check native qualification RPC diagnostics
-        run: python3 -m unittest discover -s scripts/tests -p test_native_chat_fixture.py -v
-      - name: Check native qualification phase diagnostics without real workloads
-        run: python3 -m unittest discover -s scripts/tests -p test_native_phase_diagnostics.py -v
-      - name: Check native Compose service readiness
-        run: python3 -m unittest discover -s scripts/tests -p test_native_docker_workload.py -v
   rust-check:
     needs: resolve
     if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && (inputs.backend-only == true || needs.resolve.outputs.reuse != 'true' || github.ref == 'refs/heads/main')
@@ -606,15 +598,8 @@ jobs:
         run: pnpm exec vite build --config apps/web/vite.config.ts
       - name: Validate node supervisor and local disk runtime
         run: |
-          python3 scripts/tests/guest_trim_test.py
+          pnpm validate:pr deploy
           python3 scripts/tests/guest_projects_test.py
-          python3 scripts/tests/node_supervisor_test.py
-          python3 deploy/nodes/test_native_host.py
-          bash -n deploy/nodes/native-install.sh
-          python3 scripts/tests/installation_installer_test.py
-          python3 scripts/tests/compressed_swap_test.py
-          python3 scripts/tests/installation_updates_test.py
-          python3 scripts/tests/production_release_test.py
           bash tests/installation-installer-container.sh
           python3 tests/installation_update_containers.py
           for selected in 'storage::' 'native::directory::' 'microvm::pool::' 'runner::'; do

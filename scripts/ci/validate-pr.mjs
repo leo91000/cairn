@@ -9,6 +9,10 @@ export const suites = {
   quality: [
     ['pnpm', 'check'],
     ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_microvm_docker_service.py', '-v'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_native_reference.py', '-v'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_native_chat_fixture.py', '-v'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_native_phase_diagnostics.py', '-v'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_native_docker_workload.py', '-v'],
   ],
   contracts: [
     ['pnpm', 'check:contracts'],
@@ -17,6 +21,17 @@ export const suites = {
   ],
   rust: [['cargo', 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings']],
   backend: [['pnpm', 'test:backend'], ['pnpm', 'test:backend', '--doc']],
+  deploy: [
+    ['bash', '-n', 'deploy/nodes/native-install.sh'],
+    ['python3', '-B', 'deploy/nodes/test_native_host.py'],
+    ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_native_administrator_docker.py', '-v'],
+    ['python3', '-B', 'scripts/tests/guest_trim_test.py'],
+    ['python3', '-B', 'scripts/tests/node_supervisor_test.py'],
+    ['python3', '-B', 'scripts/tests/installation_installer_test.py'],
+    ['python3', '-B', 'scripts/tests/compressed_swap_test.py'],
+    ['python3', '-B', 'scripts/tests/installation_updates_test.py'],
+    ['python3', '-B', 'scripts/tests/production_release_test.py'],
+  ],
   android: [['apps/android/gradlew', '-p', 'apps/android', 'spotlessCheck', 'testDebugUnitTest', 'lintDebug', '--no-daemon']],
   browser: [
     ['cargo', 'build', '--locked', '--bin', 'cairn', '--bin', 'cairn-beacon', '--example', 'worker_fixture', '--example', 'browser_fixture', '--example', 'beacon_sql_fixture'],
