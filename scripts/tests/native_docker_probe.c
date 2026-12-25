@@ -52,7 +52,8 @@ int main(int argc, char **argv) {
         puts("metadata-preserved");
     } else if (!strcmp(argv[1], "oom")) {
         sleep(10); /* Let the disposable harness record readiness first. */
-        size_t size = (size_t)2 * 1024 * 1024 * 1024;
+        /* Exceed the 1 GiB attempt ceiling plus its 1.5 GiB swap allowance. */
+        size_t size = (size_t)3 * 1024 * 1024 * 1024;
         volatile unsigned char *memory = malloc(size); require(memory != NULL);
         for (size_t i = 0; i < size; i += 4096) memory[i] = 1;
         puts("unexpectedly-survived-node-ceiling"); return 99;

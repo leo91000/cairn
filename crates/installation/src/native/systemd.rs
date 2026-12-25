@@ -435,7 +435,7 @@ fn io_properties(path: &Path, bytes_per_second: u64) -> Result<Vec<String>> {
     ])
 }
 
-/// Swap the shared workload slice may use beside `memory` bytes of RAM.
+/// Swap a workload may use beside `memory` bytes of RAM (ADR-0030).
 fn swap_allowance(memory: u64) -> u64 {
     memory.saturating_add(memory / 2)
 }
@@ -781,10 +781,8 @@ fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
     ))
 }
 
-/// Fixed properties of every attempt's unit. Swap is bounded by the shared
-/// workload slice (`budget_properties`): forbidding it here would further
-/// restrict the slice and leave MemoryHigh reclaim unable to move anonymous
-/// memory out.
+/// Fixed properties of every attempt's unit. Its swap is set with its memory
+/// ceiling in `attempt_resources`.
 const UNIT_PROPERTIES: [&str; 15] = [
     "KillMode=control-group",
     "ExecStop=!/run/cairn-entrypoint/cairn native-docker-stop",
@@ -803,12 +801,15 @@ const UNIT_PROPERTIES: [&str; 15] = [
     "Nice=10",
 ];
 
-/// An attempt's own CPU/RAM ceilings. Its swap is bounded by the shared slice:
-/// a unit-level `MemorySwapMax` could only restrict that allowance further.
+/// An attempt's own CPU/memory ceilings. Its swap allowance keeps `MemoryMax`
+/// an OOM boundary: past RAM plus that swap the attempt is killed. A zero
+/// allowance would instead leave the shared slice's reclaim stalled.
 fn attempt_resources(cpu: u64, memory_mib: u64) -> Vec<String> {
+    let swap = swap_allowance(memory_mib.saturating_mul(1_048_576));
     vec![
         format!("CPUQuota={}%", cpu * 100),
         format!("MemoryMax={memory_mib}M"),
+        format!("MemorySwapMax={swap}"),
     ]
 }
 
@@ -1582,15 +1583,22 @@ mod tests {
     #[test]
     fn attempts_may_swap_within_the_shared_budget() {
         // A unit-level MemorySwapMax=0 cancels the slice's allowance and turns
-        // MemoryHigh reclaim into an indefinite stall of every attempt.
+        // MemoryHigh reclaim into an indefinite stall of every attempt. A bounded
+        // allowance keeps the attempt's own ceiling an OOM boundary.
         let unit = attempt_resources(4, 16384);
-        assert_eq!(unit, ["CPUQuota=400%", "MemoryMax=16384M"]);
+        let swap = 24 * 1_073_741_824_u64;
+        assert_eq!(
+            unit,
+            [
+                "CPUQuota=400%".to_owned(),
+                "MemoryMax=16384M".to_owned(),
+                format!("MemorySwapMax={swap}"),
+            ]
+        );
         assert!(
-            UNIT_PROPERTIES
+            !UNIT_PROPERTIES
                 .iter()
-                .copied()
-                .chain(unit.iter().map(String::as_str))
-                .all(|property| !property.starts_with("MemorySwapMax="))
+                .any(|property| property.starts_with("MemorySwapMax="))
         );
         assert_eq!(swap_allowance(u64::MAX), u64::MAX);
     }

@@ -1925,17 +1925,20 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 metrics['dockerCgroup']['descendantNames'] = sorted(set(process_names))
                 assert int((group / 'memory.max').read_text()) == 1024 * 1024 * 1024
                 assert (group / 'cpu.max').read_text().split()[0] != 'max'
-                # Attempts inherit swap from the shared workload slice, which
-                # allows 1.5 times its RAM ceiling (ADR-0030). A zero here would
-                # turn the slice's memory.high reclaim into a stall.
+                # The attempt and the shared workload slice each allow 1.5 times
+                # their RAM ceiling in swap (ADR-0030). A zero would turn the
+                # slice's memory.high reclaim into a stall.
                 swap_accounting = (group / 'memory.swap.max').is_file()
                 metrics['dockerCgroup']['swapAccounting'] = swap_accounting
                 print('Native qualification: swap accounting ' + ('checked' if swap_accounting else 'unavailable, swap limits not checked'), flush=True)
                 if swap_accounting:
-                    workloads = next(parent for parent in group.parents if parent.name.endswith('-workloads.slice'))
-                    # Every cgroup between the attempt and the shared slice must
-                    # leave swap unrestricted, or it cancels the shared allowance.
-                    for level in [group, *group.parents[:group.parents.index(workloads)]]:
+                    workloads = next((parent for parent in group.parents if parent.name.endswith('-workloads.slice')), None)
+                    assert workloads is not None, 'Attempt cgroup is outside the shared workload slice: ' + str(group)
+                    attempt_memory = int((group / 'memory.max').read_text())
+                    assert int((group / 'memory.swap.max').read_text()) == attempt_memory + attempt_memory // 2
+                    # No cgroup between the attempt and the shared slice may
+                    # restrict swap further, or it cancels both allowances.
+                    for level in group.parents[:group.parents.index(workloads)]:
                         assert (level / 'memory.swap.max').read_text().strip() == 'max', level
                     shared_memory = (workloads / 'memory.max').read_text().strip()
                     shared_swap = (workloads / 'memory.swap.max').read_text().strip()

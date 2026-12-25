@@ -112,7 +112,8 @@ Administrator enforcement remains cooperative because root can escape cgroups.
 The controller defaults to one slot and supports configurable concurrent executions.
 All slots share the configured CPU/RAM ceiling through a systemd workload slice,
 and the existing disk budget. Per-conversation limits are ceilings, not reservations.
-Workloads may also use host swap, up to 1.5 times the RAM ceiling in total.
+Workloads may also use host swap, up to 1.5 times the RAM ceiling in total, and
+each conversation up to 1.5 times its own RAM ceiling before it is killed.
 Without host swap, anonymous memory above 90% of the RAM ceiling stalls every
 workload instead of being swapped out. The native installer does not configure
 swap; enable it as described in

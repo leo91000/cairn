@@ -120,9 +120,11 @@ The shared slice now allows swap up to one and a half times its RAM budget
 (`MemorySwapMax` = 1.5 × `MemoryMax`): a 64 GiB budget allows up to 96 GiB of
 swap. The value is only a ceiling. A host with less swap provides less, a host
 without swap keeps the previous behavior, and swap added later takes effect at
-once. Attempt units no longer set `MemorySwapMax`, so they inherit the slice's
-bound. Native placement gives every attempt the node's whole RAM budget, so a
-per-attempt swap ceiling would equal the slice's and is not set.
+once. Each attempt's unit likewise allows one and a half times its own
+`MemoryMax` instead of zero, so its ceiling stays an OOM boundary: an attempt is
+killed past its RAM plus that swap rather than swapping without limit. Placement
+gives an attempt the node's whole RAM budget, so the two bounds usually match;
+they differ for smaller plans and for attempts admitted before a budget change.
 
 Consequences:
 
