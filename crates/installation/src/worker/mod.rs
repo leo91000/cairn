@@ -313,6 +313,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, state) in held {
         let mut saved: checkpoint::RunCheckpoint = serde_json::from_str(&state)?;
+        idle::undo_hand_over(db, &id, &saved)?;
         if let Some(held) = saved.held_environment.take() {
             let closing =
                 saved.closing_held_generation.take().as_deref() == Some(held.generation.as_str());
@@ -339,11 +340,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 && matches!(current.status, RunStatus::Queued | RunStatus::Running);
             let running = current.status == RunStatus::Running;
             // The unfinished turn took an idle environment. Nothing else ran there.
-            let took_idle = (running || current.status == RunStatus::Queued)
-                && idle::took(db, &id, &db.run(&id)?.unwrap_or_default())?;
-            // Like a turn started in a new environment, it has no hold to inherit.
-            let received_after_idle =
-                took_idle && saved.native_resume.is_none() && saved.native_history.is_none();
+            let turn = db.run(&id)?.unwrap_or_default();
+            let took_idle =
+                (running || current.status == RunStatus::Queued) && idle::took(db, &id, &turn)?;
+            let received_after_idle = took_idle && idle::left_no_hold(db, &id, &turn, &saved)?;
             if (closing && queued_turn) || returned || received_after_idle {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
@@ -442,7 +442,8 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             } else {
                 RunStatus::Waiting
             };
-            if took_idle && running {
+            let recovering = running && (took_idle || returned);
+            if recovering {
                 db.event(&id, &EventKind::Status, RECOVERING, None)?;
             } else if !took_idle && !resting {
                 db.event(&id, &EventKind::Status,
@@ -453,7 +454,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 crate::runs::RunChanges {
                     status: Some(status),
                     recovery_pending: Some(true),
-                    account_wait_reason: (took_idle && running && status == RunStatus::Queued)
+                    account_wait_reason: (recovering && status == RunStatus::Queued)
                         .then(|| Some(format!("{RECOVERING}."))),
                     ..Default::default()
                 },

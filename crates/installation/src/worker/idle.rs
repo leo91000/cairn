@@ -431,22 +431,51 @@ pub(super) fn return_to_queue(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) 
 /// have received it. The marker returns, so the fence waits for its files.
 pub(super) fn return_unsent(db: &Db<'_>, id: &str, saved: &mut RunCheckpoint) -> Result<bool> {
     let run = crate::error::required(db.run(id)?, "Run not found")?;
-    let Some(held) = saved.held_environment.clone() else {
-        return Ok(false);
-    };
-    if RunStatus::of(&run) != Some(RunStatus::Running)
-        || !run["cancelRequestedAt"].is_null()
-        || saved.turn_pending != Some(true)
-        || matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
-        || saved.launched_turn.as_deref() == run["chatExecution"]["messageId"].as_str()
-        || !owns(saved, &held)
-    {
+    if RunStatus::of(&run) != Some(RunStatus::Running) || !unsent(&run, saved) {
         return Ok(false);
     }
+    let Some(held) = saved.held_environment.take() else {
+        return Ok(false);
+    };
     mark(db, id, &held.attempt)?;
-    saved.held_environment = None;
     return_to_queue(db, id, saved)?;
     Ok(true)
+}
+
+/// Whether the current message of `run` was never sent to the held environment.
+fn unsent(run: &Value, saved: &RunCheckpoint) -> bool {
+    run["cancelRequestedAt"].is_null()
+        && saved.turn_pending == Some(true)
+        && !matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
+        && saved.launched_turn.as_deref() != run["chatExecution"]["messageId"].as_str()
+        && saved
+            .held_environment
+            .as_ref()
+            .is_some_and(|held| owns(saved, held))
+}
+
+/// The manager can stop between handing a message over and sending it. After a
+/// restart, that message is where it was before it took the idle environment.
+pub(super) fn undo_hand_over(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<()> {
+    let run = crate::error::required(db.run(id)?, "Run not found")?;
+    if let Some(held) = &saved.held_environment
+        && unsent(&run, saved)
+        && took(db, id, &run)?
+    {
+        mark(db, id, &held.attempt)?;
+    }
+    Ok(())
+}
+
+/// A message received in an idle environment, or never sent to it, recovers like
+/// one started in a new environment. It inherits no hold and no deadline.
+pub(super) fn left_no_hold(
+    db: &Db<'_>,
+    id: &str,
+    run: &Value,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    Ok(saved.native_resume.is_none() && saved.native_history.is_none() && took(db, id, run)?)
 }
 
 impl Worker {

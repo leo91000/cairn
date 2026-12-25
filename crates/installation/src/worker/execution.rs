@@ -37,7 +37,7 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let run_id = text(&run, "chatId").to_owned();
     let admission_revision = run["environmentAdmissionRevision"].clone();
-    let saved = RunCheckpoint::load(&s.store, &run_id).await?;
+    let saved = load_to_start(&s.store, &run_id).await?;
     let existing = saved.is_some();
     let state = saved
         .unwrap_or_else(|| RunCheckpoint::fresh(run_limits::budget_ms(&run["snapshot"]["agent"])));
@@ -107,6 +107,25 @@ pub(super) async fn execute(
     await_fixture_retirement(s, checkpoint.id.as_str()).await?;
     checkpoint.persist().await?;
     release(s, &checkpoint, admission.account.as_ref(), fenced).await
+}
+
+/// The checkpoint of a new execution, whose previous environment is fenced.
+pub(super) async fn load_to_start(
+    store: &crate::store::Store,
+    run_id: &str,
+) -> Result<Option<RunCheckpoint>> {
+    let id = run_id.to_owned();
+    store
+        .read(move |db| {
+            let mut saved = RunCheckpoint::load_in(db, &id)?;
+            if let (Some(saved), Some(run)) = (&mut saved, db.run(&id)?)
+                && super::idle::left_no_hold(db, &id, &run, saved)?
+            {
+                saved.held_environment = None;
+            }
+            Ok(saved)
+        })
+        .await
 }
 
 /// The disposable worker fixture can retain the actual final checkpoint write.

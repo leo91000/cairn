@@ -264,8 +264,15 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
         })
         .await
         .unwrap();
+    // The owner started before its turn left an environment to hold.
+    let held = saved.held_environment.take();
+    let checkpoint = Checkpoint::new(service.store.clone(), id, saved);
+    checkpoint
+        .update(|saved| saved.held_environment = held)
+        .await
+        .unwrap();
     Fixture {
-        checkpoint: Checkpoint::new(service.store.clone(), id, saved),
+        checkpoint,
         credentials: RunCredentials::default(),
         root,
         service,
@@ -448,6 +455,14 @@ impl Fixture {
         .await
         .expect("the environment did not become idle");
         assert!(!self.controller.closed.load(Ordering::SeqCst));
+    }
+
+    /// When the environment of the next execution has to end.
+    async fn next_deadline(&self) -> Option<i64> {
+        let (store, id) = (&self.service.store, self.id());
+        let saved = crate::worker::execution::load_to_start(store, &id);
+        let saved = saved.await.unwrap().unwrap();
+        Checkpoint::new(store.clone(), id, saved).deadline()
     }
 
     async fn marked(&self) -> bool {
@@ -720,6 +735,7 @@ async fn check_ending(ending: Ending, confirmed: bool) {
     }
 
     let id = fixture.id();
+    let retries = confirmed && matches!(ending, Ending::ConnectionLost | Ending::ProviderError);
     match ending {
         Ending::ConnectionLost => {
             let error = Error::unavailable("The node is unreachable.");
@@ -830,6 +846,9 @@ async fn check_ending(ending: Ending, confirmed: bool) {
             assert_eq!(saved.native_resume.is_none(), confirmed, "{case}");
         }
     }
+    if retries {
+        assert_eq!(fixture.next_deadline().await, None, "{case}");
+    }
 }
 
 /// Claude Code can refuse to start, for example without its required settings.
@@ -903,6 +922,7 @@ async fn an_engine_that_did_not_start_leaves_an_ordinary_retry() {
                 assert!(crate::worker::retry::schedule_in(
                     db, &id, &mut saved, &state, &run, cause,
                 )?);
+                saved.store_in(db, &id)?;
                 Ok(saved)
             })
             .await
@@ -913,15 +933,23 @@ async fn an_engine_that_did_not_start_leaves_an_ordinary_retry() {
         let earlier = if paused_before { "second" } else { "first" };
         assert_eq!(saved.launched_turn.as_deref(), Some(earlier));
         assert_eq!(fixture.status().await, RunStatus::Queued);
+        // A pause may have used the old environment for longer: its cutoff stays.
+        assert_eq!(fixture.next_deadline().await.is_some(), paused_before);
     }
 }
 
 /// A restart can fall between accepting a message and sending it. An earlier
 /// message that took the environment can have left background work in it.
 #[tokio::test]
-async fn a_restart_before_dispatch_only_reports_lost_background_work() {
-    for (taken_by, lost_work) in [("second", false), ("first", true)] {
+async fn a_restart_before_dispatch_returns_the_message_that_took_the_environment() {
+    for (taken_by, disk) in [
+        ("second", Disk::Flushed),
+        ("second", Disk::Pending),
+        ("first", Disk::Flushed),
+    ] {
+        let lost_work = taken_by == "first";
         let fixture = fixture(Provider::Codex, WINDOW).await;
+        *fixture.controller.disk.lock().unwrap() = disk;
         *fixture.controller.turn.lock().unwrap() = Some(TurnReply::Accepted);
         let resumed = fixture
             .hold(async {
@@ -953,6 +981,28 @@ async fn a_restart_before_dispatch_only_reports_lost_background_work() {
         let last = &events.0.last().unwrap().text;
         assert_eq!(last.starts_with("Background work was"), lost_work, "{last}");
         assert_eq!(last == "Recovering after worker restart", !lost_work);
+        assert_eq!(fixture.marked().await, !lost_work);
+        if lost_work {
+            continue;
+        }
+
+        // The old environment can still be writing files the message needs.
+        let queued = service.store.run(&fixture.id()).await.unwrap();
+        crate::recovery::fence(service, &queued).await.unwrap();
+        let run = service.store.run_state(&fixture.id()).await.unwrap();
+        assert_eq!(run.status, RunStatus::Queued, "{disk:?}");
+        assert!(run.error.is_none(), "{disk:?}");
+        let id = fixture.id();
+        let saved = RunCheckpoint::load(&service.store, &id).await;
+        let saved = saved.unwrap().unwrap();
+        assert!(saved.finalization_error().is_none(), "{disk:?}");
+        assert!(saved.settled().is_none() && saved.native_resume.is_none());
+        assert_eq!(saved.turn_pending, Some(true));
+        assert_eq!(
+            saved.pending_native_cleanup().is_some(),
+            disk == Disk::Pending
+        );
+        fixture.assert_no_error().await;
     }
 }
 
