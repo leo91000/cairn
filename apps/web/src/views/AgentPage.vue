@@ -800,7 +800,7 @@ async function requestSave() {
   let lines = [...reviewLines(saved.value, reviewed, context.value), ...grantReviewLines()]
   let effects: DelegationEffect[] = []
   let current: Preview | null = null
-  if (persistedId.value && changes(saved.value, reviewed).length) {
+  if (persistedId.value && (changes(saved.value, reviewed).length || grantsChanged.value)) {
     busy.value = true
     try {
       // The server says which queued or running work and which delegations the change affects.
