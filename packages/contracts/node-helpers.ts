@@ -181,9 +181,9 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
   return lag != null && lag >= HEARTBEAT_TIMEOUT_MS ? relativeAge(node.lastSeen!, clock!) : null
 }
 
-const SUPERVISOR_RECOVERY = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+const SUPERVISOR_RECOVERY = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
 
-// The first sentence also identifies the warning saved by the previous manager.
+// The server's own first sentence, which also identifies the warning saved by the previous manager.
 function supervisorOutdated(node: ExecutionNode) {
   return node.capabilities.backend === 'native' && node.updateError?.startsWith('The native supervisor on this node cannot install this Cairn release.')
 }

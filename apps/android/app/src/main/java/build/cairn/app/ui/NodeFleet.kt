@@ -52,6 +52,18 @@ internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List
     return chats.orEmpty().filter { it.id in holding }.sortedByDescending { it.lastActivityAt ?: 0 }
 }
 
+/** Why a conversation that holds a slot is not working, or null while it works. */
+internal fun slotState(chat: Chat): String? =
+    when {
+        chat.pendingQuestions == 1L -> "Une question vous attend"
+        chat.pendingQuestions > 1 -> "${chat.pendingQuestions} questions vous attendent"
+        chat.exclusiveSuspended -> "Suspendue"
+        chat.paused -> "En pause"
+        chat.status == "running" -> null
+        chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
+        else -> statusLabel(chat.status)
+    }
+
 /** One machine of the fleet: its state, what runs on it, what it has left and who may use it. */
 @Composable
 internal fun MachineCard(
@@ -261,15 +273,16 @@ internal fun MachinePage(
             ReservationCard(it, state.busy, actions)
         }
 
-        // A machine out of contact no longer says what runs on it.
+        // A machine out of contact no longer says what is on it.
         if (live && conversations.isNotEmpty()) {
-            SignalSection("En cours ici", conversations.size)
+            SignalSection("Sur ses slots", conversations.size)
             conversations.forEachIndexed { index, chat ->
                 key(chat.id) {
                     if (index > 0) RowDivider()
                     SignalRow(
                         chat.title,
-                        listOfNotNull(chat.agentName, chat.projectName).joinToString(" · "),
+                        listOfNotNull(chat.agentName, chat.projectName, slotState(chat))
+                            .joinToString(" · "),
                         leading = { AgentAvatar(chat.agentName, chat.agentId, size = 40.dp) },
                         onClick = { actions.openChat(chat.id) },
                     )

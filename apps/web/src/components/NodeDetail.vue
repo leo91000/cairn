@@ -22,7 +22,7 @@ import {
 import { nodeBackend } from '../agent-access'
 import { state } from '../api'
 import { Server, Settings2 } from '../icons'
-import { machineWork } from '../machine-work'
+import { machineWork, slotState } from '../machine-work'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -224,7 +224,7 @@ const reserve = computed(() => {
 
           <section v-if="live && conversations.length" class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-work">
             <h3 id="node-work" class="eyebrow mb-2">
-              Working here
+              On its slots
             </h3>
             <ul class="-mx-2 grid grid-cols-1" aria-labelledby="node-work">
               <li v-for="item in conversations" :key="item.chatId" class="min-w-0">
@@ -237,7 +237,7 @@ const reserve = computed(() => {
                   />
                   <span class="min-w-0 leading-snug">
                     <span class="block font-semibold wrap-anywhere">{{ item.title }}</span>
-                    <span class="block text-xs wrap-anywhere text-muted">{{ item.agent }}{{ item.project ? ` · ${item.project}` : '' }}</span>
+                    <span class="block text-xs wrap-anywhere text-muted">{{ [item.agent, item.project, slotState(item)].filter(Boolean).join(' · ') }}</span>
                   </span>
                 </RouterLink>
               </li>

@@ -374,7 +374,7 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
     await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
     const last = page.getByRole('button', { name: 'Set per machine', exact: true })
     await last.focus()
-    for (const name of ['Execution mode', 'Who can use it', 'Nodes', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
+    for (const name of ['Execution mode', 'Who can use it', 'Machines', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
       const change = page.getByRole('button', { name: `Change ${name}`, exact: true })
       await change.focus()
       await expectUncovered(change)
@@ -835,7 +835,7 @@ test('an agent is created on its page and its access is inherited by a scheduled
   const id = await createAgent(page)
   await expect(page.getByRole('heading', { name: 'Scoped reviewer', level: 1 })).toBeVisible()
   await openAllAgents(page)
-  await expect(page.locator('li[data-agent-card]').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 node')
+  await expect(page.locator('li[data-agent-card]').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 machine')
   await expect(page.getByRole('main').locator(`a[href$="/agents/${id}"]`).first()).toBeVisible()
   await page.goto(workspacePath(`/rules?agent=${id}`))
   await page.getByRole('button', { name: 'Schedule an agent' }).click()

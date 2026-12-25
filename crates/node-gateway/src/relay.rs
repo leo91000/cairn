@@ -96,7 +96,7 @@ pub async fn open(config: &Config) -> Result<TlsStream<DuplexStream>, Refused> {
         {
             Err(Refused::new(
                 502,
-                "The manager's certificate does not match this node. Copy a fresh command from Cairn → Nodes.",
+                "The manager's certificate does not match this node. Copy a fresh command from Cairn → Machines.",
             ))
         }
         _ => Err(Refused::new(

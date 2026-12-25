@@ -1003,7 +1003,7 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("En cours ici").assertExists()
+            compose.onNodeWithText("Sur ses slots").assertExists()
             compose.onNodeWithText("Refaire l’index").performScrollTo().performClick()
             assertEquals(listOf("running-chat"), opened.toList())
             opened.clear()

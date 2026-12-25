@@ -31,8 +31,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   the card, and in amounts on the page.
 - **What runs on a machine** comes from `occupiedBy`, new in `list_nodes` for HTTP, public MCP
   and `cairn_installation`: the conversations holding `occupiedSlots`, including one that waits
-  with its environment open. Web lists them under **Working here** in the machine's panel,
-  Android under **En cours ici** on its page. A slot held by a conversation missing from the
+  with its environment open. Web lists them under **On its slots** in the machine's panel,
+  Android under **Sur ses slots** on its page, with the state of one that is not working. A slot held by a conversation missing from the
   person's list is only counted. An installation not updated yet does not send the field: the
   web card says how many slots are in use, and Android keeps that number in the state line.
 - A machine out of contact shows neither its measures nor its conversations on the card.
@@ -570,7 +570,7 @@ The run log (`RunsScreen`, `/runs`, `/run/{id}`) and the “Clean up worktree”
 
 ## Incompatible native supervisor (2026-12-11)
 
-In **Machines**, the card of each app directly indicate that the
+In **Machines**, the card of each app directly indicates that the
 supervisor cannot install the proposed version. The instruction is in English on
 web and in French on Android. Re-run the installation command shown by the
 manager, then restart `cairn-native-node` when the node is idle. An offline

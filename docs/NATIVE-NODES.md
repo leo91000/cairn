@@ -322,7 +322,7 @@ graphics card for agent browsers**; the next turn applies it.
 
 The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
-**Machines** shows “The native supervisor on this node cannot install this Cairn
+**Machines** shows “The native supervisor on this machine cannot install this Cairn
 release” with recovery instructions. The same warning is available in
 `list_nodes` as `updateError`.
 

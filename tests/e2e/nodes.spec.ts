@@ -140,7 +140,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await workspace.signIn(page)
   // Beside the space list, the narrowest desktop window still leaves the name a usable width.
   await page.setViewportSize({ width: 680, height: 900 })
-  const machineName = nodeRow(page, 'Disk capacity fixture').locator('[title="Disk capacity fixture"]')
+  const machineName = nodeRow(page, 'Disk capacity fixture').getByText('Disk capacity fixture', { exact: true })
   await expect(machineName).toBeVisible()
   expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
@@ -816,7 +816,7 @@ test('shows native supervisor recovery in the fleet and node overview', async ({
 
   await page.goto(workspacePath('/nodes'))
   await authenticateWorkspace(page)
-  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
   const row = nodeRow(page, name)
   await expect(row).toContainText(recovery)
   await expect(row.getByText(recovery, { exact: false })).not.toHaveCSS('white-space', 'nowrap')
@@ -1358,7 +1358,7 @@ test('a silent built-in runner needs attention, and cards open and return focus 
   await expect(page.getByTestId('fleet-summary')).toContainText('1 of 2 connected')
 
   const row = nodeRow(page, 'Online host')
-  // A larger text size keeps the state beside the name, never over it.
+  // A larger text size keeps the state beside or under the name, never over it.
   await page.setViewportSize({ width: 1360, height: 844 })
   const machines = page.getByRole('list', { name: 'Machines', exact: true })
   for (const [fontSize, width] of [[12, 320], [20, 320], [20, 790]] as const) {
@@ -1368,8 +1368,8 @@ test('a silent built-in runner needs attention, and cards open and return focus 
     }, { fontSize, width })
     const badge = (await runner.locator('.node-health').boundingBox())!
     const name = (await runner.getByText('This server', { exact: true }).boundingBox())!
-    expect(name.x + name.width).toBeLessThanOrEqual(badge.x)
-    expect(name.width).toBeGreaterThan(40)
+    expect(name.x + name.width <= badge.x || name.y + name.height <= badge.y).toBe(true)
+    expect(name.width).toBeGreaterThan(100)
   }
 
   await machines.evaluate((element) => {
@@ -1385,6 +1385,7 @@ test('a silent built-in runner needs attention, and cards open and return focus 
     await expect(row.getByText('28 GiB of 32 GiB')).toBeVisible()
     await expect(row.getByText('VM', { exact: true })).toBeVisible()
     expect(await row.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await row.evaluate(element => element.closest('main')!.scrollWidth - element.closest('main')!.clientWidth)).toBeLessThanOrEqual(1)
     if (width === 390)
       await page.screenshot({ path: 'test-results/node-fleet.png' })
   }
@@ -1596,7 +1597,7 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await authenticateWorkspace(page)
 
   const card = nodeRow(page, 'Busy host')
-  const conversation = card.getByRole('link', { name: /Rebuild the search index$/ })
+  const conversation = card.getByRole('link', { name: /Rebuild the search index/ })
   await expect(conversation).toBeVisible()
   await expect(card).toContainText('1 more in use')
   await expect(card).toContainText('2 of 4 slots free')
@@ -1609,8 +1610,30 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await expect(cleaning).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  // Once the disks are freed their button goes: the keyboard stays on this machine.
+  await page.route('**/api/nodes/*/stale-disks/*', (route) => {
+    machine.staleDisks = { count: 0, diskMiB: 0 }
+    const operationId = route.request().postDataJSON()?.operationId ?? new URL(route.request().url()).pathname.split('/').at(-1)
+    return route.fulfill({
+      json: {
+        operationId,
+        total: 2,
+        pending: 0,
+        retrying: 0,
+        freed: 2,
+        freedMiB: 2048,
+        failed: 0,
+      },
+    })
+  })
+  await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).press('Enter')
+  await cleaning.getByRole('button', { name: 'Delete 2 GiB', exact: true }).click()
+  await expect(cleaning).toHaveCount(0, { timeout: 10000 })
+  await expect(card.getByRole('button', { name: /^Free/ })).toHaveCount(0)
+  await expect(nodeButton(page, 'Busy host')).toBeFocused()
+
   const panel = await openNode(page, 'Busy host')
-  await expect(panel.getByRole('region', { name: 'Working here' }).getByRole('link', { name: /Rebuild the search index/ })).toBeVisible()
+  await expect(panel.getByRole('region', { name: 'On its slots' }).getByRole('link', { name: /Rebuild the search index/ })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
 

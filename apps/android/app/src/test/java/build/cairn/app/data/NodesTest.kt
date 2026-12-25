@@ -4,6 +4,7 @@ import build.cairn.app.ui.accepting
 import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
 import build.cairn.app.ui.machineConversations
+import build.cairn.app.ui.slotState
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -42,6 +43,9 @@ class NodesTest {
             )
         val busy = node.copy(occupiedSlots = 3, occupiedBy = listOf("asks", "gone", "runs"))
         assertEquals(listOf("runs", "asks"), machineConversations(busy, chats).map { it.id })
+        assertNull(slotState(chats[2]))
+        assertEquals("Une question vous attend", slotState(chats[0].copy(pendingQuestions = 1)))
+        assertEquals("En pause", slotState(chats[2].copy(paused = true)))
         // Neither an older installation nor a list not read yet names any.
         assertTrue(machineConversations(busy.copy(occupiedBy = null), chats).isEmpty())
         assertTrue(machineConversations(busy, null).isEmpty())

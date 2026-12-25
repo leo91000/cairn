@@ -10,6 +10,22 @@ export interface MachineWork {
   free: number
 }
 
+/** Why a conversation that holds a slot is not working; empty while it works, or when its line only names its agent. */
+export function slotState(item: Pick<FilItem, 'kind' | 'subtitle' | 'agent'>) {
+  return item.kind === 'running' || item.subtitle.startsWith(item.agent) ? '' : item.subtitle
+}
+
+/** What stops a machine, as short sentences: its state, then the cause unless that already says it. */
+export function machineAlarm(node: ExecutionNode, state: string, reasons: readonly string[]) {
+  const failed = node.maintenance != null && node.maintenanceError ? [`Update preparation failed: ${node.maintenanceError}`] : []
+  const sentence = (text: string) => /[.!?]$/.test(text) ? text : `${text}.`
+  const cause = [...failed, ...reasons].find(reason => reason.startsWith(state.replace(/\.$/, '')))
+  if (cause)
+    return { state: '', cause: sentence(cause) }
+
+  return { state: sentence(state), cause: reasons[0] ? sentence(reasons[0]) : '' }
+}
+
 /** What takes the slots of a machine: its conversations by name, then the rest as a count. */
 export function machineWork(node: ExecutionNode, fil?: Fil): MachineWork {
   const holding = new Set(node.occupiedBy ?? [])

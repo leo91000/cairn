@@ -594,7 +594,7 @@ function revoke() {
           <span class="phone:hidden">Where your agents work. </span><span v-if="loaded" data-testid="fleet-summary">{{ fleetLine }}<strong v-if="summary.attention" class="font-semibold text-danger phone:whitespace-nowrap"> · {{ summary.attention }} {{ summary.attention === 1 ? 'needs' : 'need' }} attention</strong></span>
         </p>
       </div>
-      <div class="flex items-center gap-2.5 phone:w-full">
+      <div class="flex items-center gap-2.5 phone:w-full phone:flex-wrap">
         <UiButton class="phone:flex-1" @click="configureRecovery">
           <Icon :name="Settings2" :size="16" />Runtime settings
         </UiButton>
@@ -692,7 +692,7 @@ function revoke() {
       <h2
         id="machines-heading"
         ref="machinesHeading"
-        class="sr-only"
+        class="sr-only focus:not-sr-only focus:mb-3! focus:text-sm! focus:font-semibold!"
         tabindex="-1"
       >
         Your machines

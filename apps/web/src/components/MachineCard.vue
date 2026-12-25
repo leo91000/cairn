@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../../../../packages/contracts/nodes'
-import { computed, inject } from 'vue'
+import {
+  computed,
+  inject,
+  nextTick,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import {
   formatMiB,
   nodeAdministrator,
@@ -18,7 +24,7 @@ import {
   MemoryStick,
   Server,
 } from '../icons'
-import { machineWork } from '../machine-work'
+import { machineAlarm, machineWork, slotState } from '../machine-work'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -42,7 +48,7 @@ const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? 
 const alarm = computed(() => ['offline', 'attention'].includes(health.value.state))
 // What it last said is not what happens on it now.
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
-const reason = computed(() => alarm.value ? nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null)[0] : undefined)
+const problem = computed(() => alarm.value ? machineAlarm(props.node, health.value.detail, nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null)) : undefined)
 const resources = computed(() => {
   const { usage, limits } = props.node
   if (!live.value || !usage)
@@ -74,10 +80,22 @@ const runtime = computed(() => props.node.capabilities.backend === 'native' ? no
 const agents = computed(() => props.node.agents ?? [])
 const agentCount = computed(() => agents.value.length ? `${agents.value.length} ${agents.value.length === 1 ? 'agent' : 'agents'}` : 'No agents')
 const staleDisks = computed(() => live.value && props.node.staleDisks?.count ? formatMiB(props.node.staleDisks.diskMiB) : '')
+const opener = useTemplateRef('opener')
+const cleaner = useTemplateRef('cleaner')
+
+// Freed disks take their button away: the focus it held stays on this machine.
+watch(staleDisks, async (now) => {
+  if (now || document.activeElement !== cleaner.value?.$el)
+    return
+
+  await nextTick()
+  opener.value?.focus()
+})
+
 // Said in one breath by a screen reader: the card shows the same around the name.
 const label = computed(() => {
   const { node } = props
-  const parts = [`${node.name}${node.local ? ' (built-in runner)' : ''}`, `${health.value.label}: ${health.value.detail}`, runtime.value]
+  const parts = [`${node.name}${node.local ? ' (built-in runner)' : ''}`, `${health.value.label}: ${health.value.detail}`, runtime.value, `${node.limits.cpu} CPU`]
   // The health detail already counts slots when the machine takes work.
   if (live.value && slots.value && health.value.state !== 'ready')
     parts.push(`${work.value.free} of ${slots.value} slots free`)
@@ -94,18 +112,19 @@ const label = computed(() => {
     :class="[alarm ? 'border-danger/50' : 'border-line', { 'ring-2 ring-accent/40': selected }]"
     data-testid="machine-card"
   >
-    <div class="flex min-w-0 items-center gap-3.5">
+    <div class="flex min-w-0 flex-wrap items-center gap-x-3.5 gap-y-2.5">
       <span class="grid size-10.5 shrink-0 place-items-center rounded-[13px] bg-inset" :class="live ? 'text-ink' : 'text-muted'"><Icon :name="Server" :size="20" /></span>
-      <h3 class="min-w-0 flex-1 text-base! leading-snug! font-bold!">
+      <h3 class="min-w-0 flex-1 basis-36 text-base! leading-snug! font-bold!">
         <!-- The whole card opens the machine; what it holds stays above this layer. -->
         <button
+          ref="opener"
           type="button"
           class="block w-full text-left outline-none after:absolute after:inset-0 after:rounded-[20px] focus-visible:after:outline-2 focus-visible:after:outline-offset-2 focus-visible:after:outline-accent"
           :aria-label="label"
           :data-node-id="node.id"
           @click="$emit('open')"
         >
-          <span class="block truncate" :class="{ 'text-muted': !live }" :title="node.name">{{ node.name }}</span>
+          <span class="block wrap-anywhere" :class="{ 'text-muted': !live }">{{ node.name }}</span>
           <span class="block text-[13px] font-normal text-muted">{{ node.local ? 'Built-in runner · ' : '' }}<span :class="{ 'font-semibold text-power': runtime === 'Native · admin' }">{{ runtime }}</span> · {{ node.limits.cpu }} CPU</span>
         </button>
       </h3>
@@ -113,9 +132,9 @@ const label = computed(() => {
       <Icon :name="ChevronRight" :size="16" class="text-subtle transition-transform group-hover:translate-x-0.5 phone:hidden" />
     </div>
 
-    <p v-if="alarm" class="mt-4 flex items-start gap-3 rounded-[14px] bg-danger-surface px-4 py-3 text-[13.5px]">
+    <p v-if="problem" class="mt-4 flex items-start gap-3 rounded-[14px] bg-danger-surface px-4 py-3 text-[13.5px]">
       <Icon :name="CircleAlert" :size="17" class="mt-0.5 shrink-0 text-danger" />
-      <span class="min-w-0 wrap-anywhere"><strong class="font-semibold">{{ health.detail }}.</strong><template v-if="reason"> {{ reason }}</template></span>
+      <span class="min-w-0 wrap-anywhere"><strong v-if="problem.state" class="font-semibold">{{ problem.state }}</strong> {{ problem.cause }}</span>
     </p>
     <p v-else-if="!['ready', 'revoked'].includes(health.state)" class="mt-3 flex items-start gap-2 text-[13.5px] text-muted">
       <Icon :name="Clock" :size="15" class="mt-0.5 shrink-0" />
@@ -129,7 +148,7 @@ const label = computed(() => {
           :key="item.chatId"
           :to="item.to"
           class="relative z-1 inline-flex h-9.5 max-w-full min-w-0 items-center gap-2 rounded-[13px] bg-inset pr-3.5 pl-2 font-semibold text-ink hover:text-accent focus-visible:outline-2 focus-visible:outline-accent phone:h-11"
-          :title="item.title"
+          :title="slotState(item) ? `${item.title} · ${slotState(item)}` : item.title"
         >
           <AgentAvatar
             :name="item.agent"
@@ -137,7 +156,13 @@ const label = computed(() => {
             :size="24"
             :working="item.kind === 'running'"
           />
-          <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}</span>
+          <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="slotState(item)" class="sr-only">, {{ slotState(item) }}</span></span>
+          <Icon
+            v-if="slotState(item)"
+            :name="Clock"
+            :size="14"
+            class="shrink-0 text-muted"
+          />
         </RouterLink>
         <span v-if="others" class="inline-flex h-9.5 items-center rounded-[13px] bg-inset px-3.5 text-muted">{{ others }} {{ named.length ? 'more' : '' }} in use</span>
         <span class="inline-flex min-w-0 flex-wrap items-center gap-1.5">
@@ -180,6 +205,7 @@ const label = computed(() => {
       <Icon :name="HardDrive" :size="16" class="shrink-0 text-muted" />
       <span class="min-w-0 flex-1 basis-48">{{ staleDisks }} belong to conversations deleted or moved elsewhere.</span>
       <UiButton
+        ref="cleaner"
         size="small"
         class="relative z-1"
         :aria-label="`Free ${staleDisks} on ${node.name}`"

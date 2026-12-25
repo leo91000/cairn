@@ -380,13 +380,13 @@ function exclusiveBlocked(node: ExecutionNode) {
         :key="`run-${item.id}`"
         role="listitem"
         class="flex flex-wrap items-center gap-3 border-b border-line px-1 py-3.5"
-        :aria-label="item.problem === 'missing' ? 'Removed node' : nodeName(item.node, item.id)"
+        :aria-label="item.problem === 'missing' ? 'Removed machine' : nodeName(item.node, item.id)"
       >
         <span class="min-w-0 flex-1 text-sm text-muted">{{ item.problem === 'missing' ? 'Removed machine' : `${nodeName(item.node, item.id)} · other execution backend` }} · can run its conversations</span>
         <AccessChip :tone="item.problem === 'missing' ? 'missing' : 'unavailable'">
           {{ item.problem === 'missing' ? 'Not found' : 'Unavailable' }}
         </AccessChip>
-        <UiButton size="small" :aria-label="`Remove permission to run on ${item.problem === 'missing' ? 'a removed node' : nodeName(item.node, item.id)}`" @click="setRun(item.id, false)">
+        <UiButton size="small" :aria-label="`Remove permission to run on ${item.problem === 'missing' ? 'a removed machine' : nodeName(item.node, item.id)}`" @click="setRun(item.id, false)">
           <Icon :name="X" :size="13" />Remove
         </UiButton>
       </div>
@@ -434,7 +434,7 @@ function exclusiveBlocked(node: ExecutionNode) {
       </p>
     </details>
     <p v-if="exclusiveCount" class="rounded-xl bg-power-surface px-5 py-3 text-xs text-power">
-      Exclusive reservation granted on {{ exclusiveCount }} {{ exclusiveCount === 1 ? 'node' : 'nodes' }}. While it holds a reservation, other agents’ conversations on that machine are suspended.
+      Exclusive reservation granted on {{ exclusiveCount }} {{ exclusiveCount === 1 ? 'machine' : 'machines' }}. While it holds a reservation, other agents’ conversations on that machine are suspended.
     </p>
   </div>
 </template>

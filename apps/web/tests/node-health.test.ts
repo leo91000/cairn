@@ -115,6 +115,7 @@ describe('node health', () => {
 
   it('shows native supervisor recovery directly on the node', () => {
     const updateError = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+    const recovery = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
     const native = node({
       executionReady: false,
       capabilities: { ...node().capabilities, backend: 'native', kvm: false },
@@ -123,9 +124,9 @@ describe('node health', () => {
       updateError,
     })
     for (const warning of [{}, { budgetError: 'cgroup' }, { nativeModeStatus: 'pending' }, { maintenance: 'draining' }] as const)
-      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: updateError })
-    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining(updateError))
-    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(updateError)
+      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: recovery })
+    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining('native supervisor'))
+    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(recovery)
     expect(nodeHealth({ ...native, revoked: true }).state).toBe('revoked')
   })
 
