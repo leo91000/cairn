@@ -3,10 +3,6 @@ import { getPluginOperation } from '../../../packages/contracts/generated/getPlu
 import { api, ApiError } from './api'
 
 /** Installation continues on the manager while each relay request stays short. */
-export async function pluginOperation<T = unknown>(path: string, body?: unknown, method = 'POST'): Promise<T> {
-  return pluginRequest(path, { method, body: body === undefined ? undefined : JSON.stringify(body) })
-}
-
 export async function pluginRequest<T>(path: string, options: RequestInit): Promise<T> {
   const result = await api<T & { operation?: string }>(path, options)
   if (!result.operation)

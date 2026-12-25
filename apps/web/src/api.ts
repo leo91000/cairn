@@ -873,15 +873,6 @@ export function relative(value: number) {
   return date(value)
 }
 
-export function duration(start: number | null, end: number | null) {
-  if (!start)
-    return '—'
-  const seconds = Math.floor(((end ?? Date.now()) - start) / 1000)
-  return seconds < 60
-    ? `${seconds}s`
-    : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
-}
-
 export function finishAccountSignOut(accountId = state.accountId) {
   rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetAccountDrafts(accountId)

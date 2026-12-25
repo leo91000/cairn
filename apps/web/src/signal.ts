@@ -82,8 +82,6 @@ export interface Fil {
   recent: FilItem[]
 }
 
-export const outcomeLabels = { blocked: 'Blocked' } as const
-
 /** 9:00 tomorrow, local time: default snooze deadline. */
 export function tomorrowMorning(now = Date.now()) {
   const date = new Date(now)
@@ -453,9 +451,4 @@ export function shortAge(at: number, now = Date.now()) {
   if (seconds < 7 * 86400)
     return `${Math.round(seconds / 86400)}d`
   return new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-}
-
-export function greeting(date = new Date()) {
-  const hour = date.getHours()
-  return hour < 5 ? 'Good night' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
 }

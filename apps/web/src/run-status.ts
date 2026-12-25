@@ -27,8 +27,3 @@ export function headerStatus(status: string) {
     return null
   return { label: status, failed: status === 'Failed' || status === 'Interrupted' }
 }
-
-/** Presentation only: the run remains active for cancellation and queued input. */
-export function runDisplayStatus(run: RunState) {
-  return isExclusivelySuspended(run) ? 'suspended' : run.status
-}

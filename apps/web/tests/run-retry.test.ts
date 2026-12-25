@@ -1,6 +1,6 @@
 import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
-import { retryNotice, retryState } from '../src/run-retry'
+import { retryState } from '../src/run-retry'
 
 const run = {
   status: 'queued',
@@ -13,11 +13,11 @@ const run = {
   },
 } as ConversationExecution
 
-describe('retry notice', () => {
+describe('retry state', () => {
   it('counts down and shows the next attempt without asking for user input', () => {
-    expect(retryNotice(run, 1000)).toBe('Temporary agent error. Retrying in 30 seconds (attempt 1/3).')
-    expect(retryNotice(run, 11_100)).toContain('in 20 seconds')
-    expect(retryNotice(run, 31_000)).toContain('Retrying now')
+    expect(retryState(run, 1000)?.message).toBe('Temporary agent error. Retrying in 30 seconds (attempt 1/3).')
+    expect(retryState(run, 11_100)?.message).toContain('in 20 seconds')
+    expect(retryState(run, 31_000)?.message).toContain('Retrying now')
   })
 
   it('presents startup recovery and accepts retry records from previous releases', () => {
@@ -31,10 +31,10 @@ describe('retry notice', () => {
   })
 
   it('keeps account and fencing waits visible and stops when the run starts', () => {
-    expect(retryNotice({ ...run, cancelRequestedAt: 1 }, 1000)).toBeNull()
-    expect(retryNotice({ ...run, accountRequired: 'codex' }, 1000)).toBeNull()
-    expect(retryNotice({ ...run, accountWaitReason: 'Waiting for the previous VM to stop.' }, 1000)).toBeNull()
-    expect(retryNotice({ ...run, status: 'running' }, 1000)).toBeNull()
-    expect(retryNotice({ ...run, status: 'cancelled' }, 1000)).toBeNull()
+    expect(retryState({ ...run, cancelRequestedAt: 1 }, 1000)).toBeNull()
+    expect(retryState({ ...run, accountRequired: 'codex' }, 1000)).toBeNull()
+    expect(retryState({ ...run, accountWaitReason: 'Waiting for the previous VM to stop.' }, 1000)).toBeNull()
+    expect(retryState({ ...run, status: 'running' }, 1000)).toBeNull()
+    expect(retryState({ ...run, status: 'cancelled' }, 1000)).toBeNull()
   })
 })

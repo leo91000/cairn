@@ -32,10 +32,6 @@ export function launchMessage(messageId: string, top: number, { first = false } 
   }
 }
 
-export function launchFirstMessage(messageId: string, top: number, now = Date.now()) {
-  launchMessage(messageId, top, { first: true }, now)
-}
-
 function motionOf(messageId: string, first: boolean, duration: number, now: number) {
   if (!launch || launch.messageId !== messageId || launch.first !== first || now - launch.at > LAUNCH_EXPIRY_MS)
     return null

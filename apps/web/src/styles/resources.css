@@ -1,7 +1,3 @@
-.table-name:hover {
-  text-decoration: underline;
-}
-
 .skill-card-top .icon-button {
   margin-left: auto;
 }
@@ -28,18 +24,6 @@
 
 .skill-card code {
   font-size: 11px;
-}
-
-.connection-card footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.connection-card footer code {
-  font-size: 11px;
-  color: light-dark(#8d8aad, var(--dark-subtle));
 }
 
 .device-flow p {
@@ -118,16 +102,6 @@
   color: light-dark(#8d8aad, var(--dark-subtle));
 }
 
-.consent-card h1 {
-  font-size: 27px;
-  margin-bottom: 18px;
-}
-
-.consent-card p {
-  font-size: 13px;
-  color: light-dark(#74719a, var(--dark-muted));
-}
-
 @media (max-width: 640px) {
   .settings-section .panel-heading {
     align-items: flex-start;
@@ -144,10 +118,5 @@
   }
   .section-intro p {
     font-size: 12px;
-  }
-  .connection-card footer {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 13px;
   }
 }
