@@ -7,6 +7,7 @@ use super::{
     },
 };
 use crate::{
+    chats::side_questions,
     config::Config,
     error::{Error, Result},
     skills::private_dir,
@@ -92,33 +93,15 @@ impl Sides {
     }
 
     async fn publish(&self, id: &str, answer: Result<String>) -> Result<()> {
-        match answer {
-            Ok(answer) if crate::chats::side_questions::answer_fits(&answer) => {
-                emit(
-                    &self.events,
-                    json!({ "type": "chat.side.answered", "sideQuestionId": id, "text": answer }),
-                )
-                .await
-            }
-            Ok(_) => {
-                self.failed(id, "The side answer exceeded the size limit.")
-                    .await
-            }
-            Err(error) => self.failed(id, &error.message).await,
-        }
+        let event = match answer {
+            Ok(answer) => side_questions::answered_event(id, &answer),
+            Err(error) => side_questions::failed_event(id, &error.message),
+        };
+        emit(&self.events, event).await
     }
 
     async fn failed(&self, id: &str, error: &str) -> Result<()> {
-        let error = if crate::chats::side_questions::error_fits(error) {
-            error
-        } else {
-            "The side question error exceeded the size limit."
-        };
-        emit(
-            &self.events,
-            json!({ "type": "chat.side.failed", "sideQuestionId": id, "error": error }),
-        )
-        .await
+        emit(&self.events, side_questions::failed_event(id, error)).await
     }
 
     /// The reply ended: questions still being answered can be asked again later.

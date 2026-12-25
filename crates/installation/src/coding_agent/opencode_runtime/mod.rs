@@ -3,6 +3,7 @@
 mod history;
 mod turn;
 
+pub(crate) use turn::STOPPED;
 pub use turn::run;
 
 use crate::{
