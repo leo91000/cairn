@@ -1,6 +1,7 @@
 //! Node-side HTTP relay. The master can address only the private VM controller.
 use super::{
     executor::{Executor, Session},
+    route::Route,
     transport::RELAY_CONTROLLER_UNAVAILABLE,
 };
 use crate::{
@@ -211,110 +212,6 @@ pub async fn run(
     result
 }
 
-fn route(method: &str, path: &str) -> Result<()> {
-    let (path, query) = path
-        .split_once('?')
-        .map_or((path, None), |(path, query)| (path, Some(query)));
-    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
-    if let Some(query) = query {
-        match (method, parts.as_slice()) {
-            ("GET", ["runs", _, "logs"]) => {
-                crate::runner::logs::offset(Some(query))?;
-            }
-            ("DELETE", ["runs", _])
-                if crate::background_jobs::controller::stop_turn_query(Some(query))?.is_some() => {}
-            ("POST", ["runs", _, "wait"])
-                if matches!(
-                    query,
-                    crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY
-                        | crate::runner::CODEX_CLOSE_WAIT_QUERY
-                ) => {}
-            ("GET", ["runs", _, "turn", _]) if query == crate::runner::CODEX_RECEIPT_QUERY => {}
-            ("GET", ["runs", _, "turn", _, "start"])
-                if query == crate::runner::NATIVE_CURSOR_QUERY => {}
-            _ => return Err(Error::bad("Unsupported execution query.")),
-        }
-    }
-    let uuid = |id: &str| crate::validation::uuid(id).is_ok();
-    let allowed = match parts.as_slice() {
-        ["health"] => method == "GET",
-        ["exclusive"] => method == "GET",
-        ["exclusive", "acquire" | "release"] => method == "POST",
-        ["runs", id] => uuid(id) && ["POST", "DELETE"].contains(&method),
-        ["runs", id, operation] => {
-            uuid(id)
-                && matches!(
-                    (method, *operation),
-                    (
-                        "GET",
-                        "logs"
-                            | "administrative-pause"
-                            | "cleanup-status"
-                            | crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH
-                    ) | ("POST", "wait")
-                        | (
-                            "POST",
-                            "artifact"
-                                | "environment"
-                                | crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH
-                                | crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH
-                        )
-                )
-        }
-        ["runs", id, "turn", turn]
-        | [
-            "runs",
-            id,
-            "turn",
-            turn,
-            "start" | crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
-        ] => method == "GET" && uuid(id) && uuid(turn),
-        ["runs", id, "projects", project] => method == "POST" && uuid(id) && uuid(project),
-        ["storage-policy"] => method == "POST",
-        ["disks", id, operation] => {
-            method == "POST" && uuid(id) && ["delete", "storage-status"].contains(operation)
-        }
-        _ => false,
-    };
-    if !allowed {
-        return Err(Error::bad("Unsupported execution operation."));
-    }
-    Ok(())
-}
-
-/// How long the controller may take to answer, by operation.
-fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
-    if method == "GET"
-        && path.contains("/turn/")
-        && path.split_once('?').map(|(_, query)| query) == Some(crate::runner::CODEX_RECEIPT_QUERY)
-    {
-        return crate::runner::CODEX_RECEIPT_REQUEST_TIMEOUT;
-    }
-    if native && crate::nodes::is_project_import_request(method, path) {
-        return crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT;
-    }
-    if native && super::is_disk_delete_request(method, path) {
-        return super::NATIVE_DISK_DELETE_RELAY_TIMEOUT;
-    }
-    let seconds = if (method == "GET" && path.contains("/turn/"))
-        || (method == "POST" && path.ends_with("/environment"))
-    {
-        60
-    } else if method == "POST" && matches!(path, "/exclusive/acquire" | "/exclusive/release") {
-        150
-    } else if path.starts_with("/prepare/")
-        || native
-            && method == "DELETE"
-            && path.starts_with("/runs/")
-            && path.matches('/').count() == 2
-    {
-        300
-    } else {
-        25
-    };
-    Duration::from_secs(seconds)
-}
-
 /// One frame of read-ahead plus the unused tail of the current controller chunk.
 /// Both stay in the command task so cancellation drops the read and POST together.
 struct ReplyBody {
@@ -425,45 +322,46 @@ async fn forward(
         return master.send(&reply).await;
     }
     let native = executor.native();
-    let project_import = native && crate::nodes::is_project_import_request(method, path);
+    // The call itself refuses an operation outside the list.
+    let route = Route::parse(method, path).unwrap_or(Route::Ordinary);
+    let project_import = native && route == Route::ImportProject;
     let operation = call_controller(master, runner, runner_token, command, executor);
-    let response =
-        match tokio::time::timeout(controller_timeout(method, path, native), operation).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error))
-                if native
-                    && matches!(
-                        error.code.as_deref(),
-                        Some(
-                            crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE
-                                | crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE
-                                | crate::background_jobs::protocol::RESUME_STAGING_FAILED
-                        )
-                    ) =>
-            {
-                let reply = End {
-                    data: Some(STANDARD.encode(json!({ "code": error.code }).to_string())),
-                    ..End::with_status(id, error.status)
-                };
-                return master.send(&reply).await;
-            }
-            Ok(Err(error)) if project_import => {
-                tracing::warn!(
-                    status = error.status,
-                    error = %error,
-                    "Native project import failed before reaching the controller"
-                );
-                return master.send(&End::with_status(id, error.status)).await;
-            }
-            Err(_) if project_import => return master.send(&End::with_status(id, 504)).await,
-            _ => {
-                let unavailable = End {
-                    data: Some(STANDARD.encode(RELAY_CONTROLLER_UNAVAILABLE)),
-                    ..End::with_status(id, 503)
-                };
-                return master.send(&unavailable).await;
-            }
-        };
+    let response = match tokio::time::timeout(route.timeouts(native).controller, operation).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error))
+            if native
+                && matches!(
+                    error.code.as_deref(),
+                    Some(
+                        crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE
+                            | crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE
+                            | crate::background_jobs::protocol::RESUME_STAGING_FAILED
+                    )
+                ) =>
+        {
+            let reply = End {
+                data: Some(STANDARD.encode(json!({ "code": error.code }).to_string())),
+                ..End::with_status(id, error.status)
+            };
+            return master.send(&reply).await;
+        }
+        Ok(Err(error)) if project_import => {
+            tracing::warn!(
+                status = error.status,
+                error = %error,
+                "Native project import failed before reaching the controller"
+            );
+            return master.send(&End::with_status(id, error.status)).await;
+        }
+        Err(_) if project_import => return master.send(&End::with_status(id, 504)).await,
+        _ => {
+            let unavailable = End {
+                data: Some(STANDARD.encode(RELAY_CONTROLLER_UNAVAILABLE)),
+                ..End::with_status(id, 503)
+            };
+            return master.send(&unavailable).await;
+        }
+    };
     let content_type = response
         .headers()
         .get("content-type")
@@ -547,7 +445,9 @@ async fn call_controller(
 ) -> Result<reqwest::Response> {
     let method = text(command, "method");
     let path = text(command, "path");
-    route(method, path)?;
+    if Route::parse(method, path)? == Route::Prepare {
+        return Err(Error::bad("Unsupported execution operation."));
+    }
     let bytes = STANDARD
         .decode(text(command, "body"))
         .map_err(|_| Error::bad("Invalid execution payload."))?;
@@ -662,11 +562,11 @@ mod tests {
         let path = format!("/runs/{}/turn/{}", crate::config::id(), crate::config::id());
         let query = crate::runner::NATIVE_CURSOR_QUERY;
         let start = format!("{path}/start?{query}");
-        route("GET", &start).unwrap();
-        assert!(route("POST", &start).is_err());
-        assert!(route("GET", &format!("{start}&extra=1")).is_err());
-        assert!(route("GET", &format!("{path}?{query}")).is_err());
-        assert!(route("GET", &format!("/runs/invalid/turn/invalid/start?{query}")).is_err());
+        Route::parse("GET", &start).unwrap();
+        assert!(Route::parse("POST", &start).is_err());
+        assert!(Route::parse("GET", &format!("{start}&extra=1")).is_err());
+        assert!(Route::parse("GET", &format!("{path}?{query}")).is_err());
+        assert!(Route::parse("GET", &format!("/runs/invalid/turn/invalid/start?{query}")).is_err());
     }
 
     #[test]
@@ -757,17 +657,141 @@ mod tests {
         server.abort();
     }
 
+    /// The manager waits for the first frame of an answer slightly longer than the
+    /// node waits for its controller, so the node's own refusal arrives in time.
+    #[test]
+    fn every_accepted_operation_keeps_its_nested_deadlines() {
+        use crate::{background_jobs::protocol, runner};
+
+        let (run, other) = (crate::config::id(), crate::config::id());
+        let runs = |rest: &str| format!("/runs/{run}{rest}");
+        let turn = |rest: &str| format!("/runs/{run}/turn/{other}{rest}");
+        let default = [25, 25, 30, 30];
+        // Seconds for the controller, then for the first frame, on VM and native nodes.
+        let accepted = [
+            ("GET", "/health".into(), default),
+            ("GET", "/exclusive".into(), default),
+            ("POST", "/exclusive/acquire".into(), [150; 4]),
+            ("POST", "/exclusive/release".into(), [150; 4]),
+            ("POST", "/storage-policy".into(), default),
+            ("POST", runs(""), default),
+            ("DELETE", runs(""), [25, 300, 30, 300]),
+            (
+                "DELETE",
+                runs(&format!("?turn={other}")),
+                [25, 300, 30, 300],
+            ),
+            ("GET", runs("/logs"), default),
+            ("GET", runs("/logs?cursor=1&offset=7"), default),
+            ("GET", runs("/administrative-pause"), default),
+            ("GET", runs("/cleanup-status"), default),
+            (
+                "GET",
+                runs(&format!("/{}", protocol::NATIVE_RESUME_CLOCK_PATH)),
+                default,
+            ),
+            ("POST", runs("/wait"), default),
+            (
+                "POST",
+                runs(&format!(
+                    "/wait?{}",
+                    runner::NATIVE_CLEANUP_RETIREMENT_QUERY
+                )),
+                default,
+            ),
+            (
+                "POST",
+                runs(&format!("/wait?{}", runner::CODEX_CLOSE_WAIT_QUERY)),
+                default,
+            ),
+            ("POST", runs("/artifact"), default),
+            ("POST", runs("/environment"), [60, 60, 65, 65]),
+            (
+                "POST",
+                runs(&format!("/{}", protocol::NATIVE_RESUME_READINESS_PATH)),
+                default,
+            ),
+            (
+                "POST",
+                runs(&format!("/{}", protocol::NATIVE_DISK_RECEIPTS_PATH)),
+                default,
+            ),
+            ("GET", turn(""), [60, 60, 65, 65]),
+            (
+                "GET",
+                turn(&format!("?{}", runner::CODEX_RECEIPT_QUERY)),
+                [5, 5, 65, 65],
+            ),
+            ("GET", turn("/start"), [60, 60, 65, 65]),
+            (
+                "GET",
+                turn(&format!("/start?{}", runner::NATIVE_CURSOR_QUERY)),
+                [60, 60, 65, 65],
+            ),
+            (
+                "GET",
+                turn(&format!("/{}", protocol::NATIVE_RECOVERY_REFUSAL_PATH)),
+                [60, 60, 65, 65],
+            ),
+            (
+                "POST",
+                runs(&format!("/projects/{other}")),
+                [25, 270, 30, 285],
+            ),
+            ("POST", format!("/disks/{run}/delete"), [25, 65, 30, 75]),
+            ("POST", format!("/disks/{run}/storage-status"), default),
+        ];
+        for (method, path, seconds) in accepted {
+            Route::parse(method, &path).unwrap();
+            assert_eq!(deadlines(method, &path), seconds, "{method} {path}");
+            for refused in ["GET", "POST", "PUT", "DELETE"] {
+                let shared = path == format!("/runs/{run}") && refused != "GET" && refused != "PUT";
+                if refused != method && !shared {
+                    assert!(Route::parse(refused, &path).is_err(), "{refused} {path}");
+                }
+            }
+            assert!(Route::parse(method, &format!("{path}/extra")).is_err());
+            assert!(Route::parse(method, &format!("{path}?extra=1")).is_err());
+            assert!(
+                Route::parse(method, &path.replace(&run, "invalid")).is_err()
+                    || !path.contains(&run)
+            );
+        }
+        // The node prepares a workspace itself; its controller never sees this path.
+        let prepare = format!("/prepare/{run}");
+        assert_eq!(deadlines("POST", &prepare), [300; 4]);
+        for (method, path) in [
+            ("POST", "/node-budget"),
+            ("POST", "/native-mode"),
+            ("POST", &format!("/runs/{run}/lease")),
+            ("GET", ""),
+        ] {
+            assert!(Route::parse(method, path).is_err());
+        }
+    }
+
+    fn deadlines(method: &str, path: &str) -> [u64; 4] {
+        let route = Route::parse(method, path).unwrap();
+        let (vm, native) = (route.timeouts(false), route.timeouts(true));
+        [vm.controller, native.controller, vm.head, native.head].map(|timeout| timeout.as_secs())
+    }
+
+    fn controller_timeout(method: &str, path: &str, native: bool) -> Duration {
+        let route = Route::parse(method, path).unwrap();
+        route.timeouts(native).controller
+    }
+
     #[test]
     fn exclusive_commands_cross_the_outbound_relay_with_their_acknowledgement_deadline() {
-        assert!(route("GET", "/exclusive").is_ok());
+        assert!(Route::parse("GET", "/exclusive").is_ok());
         assert_eq!(
             controller_timeout("GET", "/exclusive", false),
             Duration::from_secs(25)
         );
         for action in ["acquire", "release"] {
             let path = format!("/exclusive/{action}");
-            assert!(route("POST", &path).is_ok());
-            assert!(route("GET", &path).is_err());
+            assert!(Route::parse("POST", &path).is_ok());
+            assert!(Route::parse("GET", &path).is_err());
             assert_eq!(
                 controller_timeout("POST", &path, false),
                 Duration::from_secs(150)
@@ -779,7 +803,7 @@ mod tests {
             ("POST", "/exclusive/renew"),
             ("POST", "/exclusive/acquire/extra"),
         ] {
-            assert!(route(method, path).is_err());
+            assert!(Route::parse(method, path).is_err());
         }
     }
 
@@ -869,10 +893,10 @@ mod tests {
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         }
-        assert!(route("POST", &pause).is_err());
-        assert!(route("GET", &receipts).is_err());
-        assert!(route("GET", "/runs/invalid/administrative-pause").is_err());
-        assert!(route("GET", &format!("{pause}/extra")).is_err());
+        assert!(Route::parse("POST", &pause).is_err());
+        assert!(Route::parse("GET", &receipts).is_err());
+        assert!(Route::parse("GET", "/runs/invalid/administrative-pause").is_err());
+        assert!(Route::parse("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();
         server.await.unwrap();
     }
@@ -1139,10 +1163,10 @@ mod tests {
                 json!({ "StatusCode": 0 })
             );
             assert_eq!(end["done"], true);
-            assert!(route("GET", &path).is_err());
-            assert!(route("POST", &format!("{path}&extra=1")).is_err());
-            assert!(route("POST", &format!("/runs/invalid/wait?{query}")).is_err());
-            assert!(route("POST", &format!("/runs/{attempt}?{query}")).is_err());
+            assert!(Route::parse("GET", &path).is_err());
+            assert!(Route::parse("POST", &format!("{path}&extra=1")).is_err());
+            assert!(Route::parse("POST", &format!("/runs/invalid/wait?{query}")).is_err());
+            assert!(Route::parse("POST", &format!("/runs/{attempt}?{query}")).is_err());
         }
         let turn = crate::config::id();
         let close_query = crate::runner::CODEX_CLOSE_WAIT_QUERY;
@@ -1153,10 +1177,10 @@ mod tests {
             controller_timeout("GET", &receipt, false),
             crate::runner::CODEX_RECEIPT_REQUEST_TIMEOUT,
         );
-        assert!(route("POST", &receipt).is_err());
-        assert!(route("GET", &format!("{receipt}&extra=1")).is_err());
+        assert!(Route::parse("POST", &receipt).is_err());
+        assert!(Route::parse("GET", &format!("{receipt}&extra=1")).is_err());
         assert!(
-            route(
+            Route::parse(
                 "GET",
                 &format!("/runs/{attempt}/turn/{turn}/start?{receipt_query}")
             )
@@ -1220,7 +1244,7 @@ mod tests {
         let path = format!("/disks/{run}/delete");
         assert_eq!(
             controller_timeout("POST", &path, true),
-            super::super::NATIVE_DISK_DELETE_RELAY_TIMEOUT
+            Duration::from_secs(65)
         );
         assert_eq!(
             controller_timeout("POST", &path, false),
@@ -1237,10 +1261,10 @@ mod tests {
         let run = crate::config::id();
         let turn = crate::config::id();
         let path = format!("/runs/{run}?turn={turn}");
-        assert!(route("DELETE", &path).is_ok());
-        assert!(route("DELETE", &format!("{path}&other=1")).is_err());
-        assert!(route("DELETE", &format!("/runs/{run}?unrelated={turn}")).is_err());
-        assert!(route("POST", &path).is_err());
+        assert!(Route::parse("DELETE", &path).is_ok());
+        assert!(Route::parse("DELETE", &format!("{path}&other=1")).is_err());
+        assert!(Route::parse("DELETE", &format!("/runs/{run}?unrelated={turn}")).is_err());
+        assert!(Route::parse("POST", &path).is_err());
         assert_eq!(
             controller_timeout("DELETE", &path, true),
             Duration::from_secs(300)
@@ -1293,10 +1317,6 @@ mod tests {
         );
         assert_eq!(
             controller_timeout("DELETE", &path, false),
-            Duration::from_secs(25)
-        );
-        assert_eq!(
-            controller_timeout("POST", &format!("{path}/lease"), true),
             Duration::from_secs(25)
         );
     }

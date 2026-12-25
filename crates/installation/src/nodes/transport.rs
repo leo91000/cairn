@@ -1,4 +1,5 @@
 //! Bounded outbound RPC. Node identities can answer only their own outstanding calls.
+use super::route::Route;
 use crate::{
     error::{Error, Result},
     http::App,
@@ -158,10 +159,12 @@ impl Transport {
             id,
         };
         self.changed.notify_waiters();
-        let head = tokio::time::timeout(head_timeout(method, path, native), head_rx)
+        // The node refuses an operation outside the list.
+        let route = Route::parse(method, path).unwrap_or(Route::Ordinary);
+        let head = tokio::time::timeout(route.timeouts(native).head, head_rx)
             .await
             .map_err(|_| {
-                if native && super::is_project_import_request(method, path) {
+                if native && route == Route::ImportProject {
                     Error::gateway_timeout("Project import node response timed out.")
                 } else {
                     transport_unavailable("Node did not acknowledge execution.")
@@ -327,36 +330,6 @@ fn is_retry(call: &Call, sequence: u64) -> Result<bool> {
     Ok(false)
 }
 
-/// How long a node may take to start answering, by operation.
-fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
-    if (method == "POST" && path.ends_with("/environment"))
-        || (method == "GET" && path.contains("/turn/"))
-    {
-        return Duration::from_secs(65);
-    }
-
-    if native && crate::nodes::is_project_import_request(method, path) {
-        return crate::nodes::PROJECT_OPEN_HEAD_TIMEOUT;
-    }
-    if native && super::is_disk_delete_request(method, path) {
-        return super::NATIVE_DISK_DELETE_HEAD_TIMEOUT;
-    }
-    let seconds = if method == "POST" && matches!(path, "/exclusive/acquire" | "/exclusive/release")
-    {
-        150
-    } else if path.starts_with("/prepare/")
-        || native
-            && method == "DELETE"
-            && path.starts_with("/runs/")
-            && path.matches('/').count() == 2
-    {
-        300
-    } else {
-        return crate::nodes::EXECUTION_RELAY_HEAD_TIMEOUT;
-    };
-    Duration::from_secs(seconds)
-}
-
 pub async fn authenticate(s: &Service, headers: &axum::http::HeaderMap) -> Result<String> {
     let token_key = node_token_key(headers)?;
     s.store
@@ -507,8 +480,11 @@ mod tests {
             crate::config::id(),
             crate::config::id()
         );
-        let project_timeout = head_timeout("POST", &path, true);
-        assert_eq!(project_timeout, crate::nodes::PROJECT_OPEN_HEAD_TIMEOUT);
+        let head_timeout = |method, path: &str, native| {
+            let route = Route::parse(method, path).unwrap();
+            route.timeouts(native).head
+        };
+        assert_eq!(head_timeout("POST", &path, true), Duration::from_secs(285));
         assert_eq!(head_timeout("POST", &path, false), Duration::from_secs(30));
         assert_eq!(
             head_timeout("GET", "/health", true),
@@ -561,7 +537,8 @@ mod tests {
         let hub = Arc::new(Transport::default());
         let node = crate::config::id();
         let path = format!("/disks/{}/delete", crate::config::id());
-        assert_eq!(head_timeout("POST", &path, false), Duration::from_secs(30));
+        let route = Route::parse("POST", &path).unwrap();
+        assert_eq!(route.timeouts(false).head, Duration::from_secs(30));
         let (request_hub, request_node) = (hub.clone(), node.clone());
         let pending = tokio::spawn(async move {
             request_hub

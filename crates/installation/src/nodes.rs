@@ -16,6 +16,7 @@ pub mod moves;
 pub mod native_mode;
 pub mod placement;
 pub mod relay;
+mod route;
 pub mod run_placement;
 pub(crate) mod settings;
 pub mod storage;
@@ -66,48 +67,9 @@ pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
 pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(90);
 
-/// Native disk deletion can hold storage through the pressure-reclamation window.
-pub(crate) const NATIVE_DISK_DELETE_RELAY_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(65);
-
-/// The manager allows time for command delivery and the durable receipt frame.
-pub(crate) const NATIVE_DISK_DELETE_HEAD_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(75);
-
-pub(crate) fn is_disk_delete_request(method: &str, path: &str) -> bool {
-    method == "POST"
-        && path
-            .strip_prefix("/disks/")
-            .and_then(|path| path.strip_suffix("/delete"))
-            .is_some_and(|run| crate::validation::uuid(run).is_ok())
-}
-
 /// End-to-end ceiling for opening an on-demand project in a running execution.
 pub(crate) const PROJECT_OPEN_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(300);
-
-/// Queueing and relay reserve stays inside the end-to-end project-open ceiling.
-pub(crate) const PROJECT_OPEN_HEAD_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(285);
-
-/// Includes node-side seed reception and the final controller import.
-pub(crate) const PROJECT_OPEN_RELAY_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(270);
-
-/// Whether this request is the bounded import used by `open_project`.
-pub(crate) fn is_project_import_request(method: &str, path: &str) -> bool {
-    if method != "POST" {
-        return false;
-    }
-
-    let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        ["runs", attempt, "projects", project] => {
-            crate::validation::uuid(attempt).is_ok() && crate::validation::uuid(project).is_ok()
-        }
-        _ => false,
-    }
-}
 
 /// Execution progress of a conversation relative to its node, persisted in `run.nodeState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
