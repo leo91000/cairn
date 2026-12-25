@@ -1028,7 +1028,7 @@ onMounted(async () => {
         @action="addInstallation"
       />
       <span v-else class="min-w-0 truncate font-semibold" :title="installation.name">{{ installation.name }}</span>
-      <span class="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted" :title="`${installationStatus(installation)} · ${state.transportRoute === 'direct' ? 'Direct' : 'Relais'}`">
+      <span class="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted" :title="`${installationStatus(installation)} · ${state.transportRoute === 'direct' ? 'Direct' : 'Relay'}`">
         <span
           role="status"
           aria-label="Installation availability"
@@ -1041,7 +1041,7 @@ onMounted(async () => {
           aria-label="Connection route"
           :data-transport-route="state.transportRoute"
           class="text-xs text-muted"
-        >{{ state.transportRoute === 'direct' ? 'Direct' : 'Relais' }}</span>
+        >{{ state.transportRoute === 'direct' ? 'Direct' : 'Relay' }}</span>
       </span>
       <UiButton
         class="size-11 p-0"
@@ -1101,7 +1101,7 @@ onMounted(async () => {
       {{ error }}
     </UiAlert>
     <UiAlert v-if="installation.updateRequired || state.protocolError" class="mx-4 my-2">
-      {{ state.protocolError || 'Mise à jour nécessaire. This installation must finish updating before it can be used here.' }}
+      {{ state.protocolError || 'Update required. This installation must finish updating before it can be used here.' }}
     </UiAlert>
     <p v-if="navigationPending" role="status" class="px-6 py-4 text-muted">
       Opening installation…
