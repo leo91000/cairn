@@ -381,10 +381,12 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
     })
     await expect.poll(clearance).toBeGreaterThanOrEqual(0)
 
+    // The growth takes about a pixel from the 8px reserved above the bar; the reveal gives it back.
     releaseAgents()
     await expect(agentsWithAccess).not.toContainText('No agent yet')
     await expect(control).toBeFocused()
-    await expect.poll(clearance).toBeGreaterThanOrEqual(0)
+    await expect(control).toBeInViewport()
+    await expect.poll(clearance).toBeGreaterThanOrEqual(7.5)
   }
   finally {
     releaseAgents()

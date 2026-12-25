@@ -321,6 +321,8 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     }
 
     const noticeScrollIntent = (event: Event) => {
+      // Input after a return to the window means the next refocus is the person's own.
+      windowLeft = false
       const scroller = editor.closest('.page') ?? document.documentElement
       if (!scroller.contains(event.target as Node))
         return

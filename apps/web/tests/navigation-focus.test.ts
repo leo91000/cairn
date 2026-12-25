@@ -756,7 +756,8 @@ it('reveals the focused editor control when content grows around it until the pe
     grow()
     expect(control.scrollIntoView).toHaveBeenCalledTimes(2)
 
-    // Focusing it again deliberately follows it again.
+    // Pressing it after coming back to the window follows it again.
+    view.dispatchEvent(new Event('blur'))
     dispatch('pointerdown', text)
     dispatch('focusin', control.element)
     dispatch('keydown', control.element, { key: 'Tab' })
