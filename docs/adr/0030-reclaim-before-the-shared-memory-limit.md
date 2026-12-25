@@ -116,13 +116,32 @@ attempt on the node stalled for more than two hours, including provider
 processes that had just started. Reclaim could only drop file cache, exactly
 the state this decision describes for hosts without swap.
 
-The shared slice now allows swap up to one and a half times its RAM budget
-(`MemorySwapMax` = 1.5 × `MemoryMax`), and attempt units no longer forbid it, so
-they inherit the slice's bound. An owner can thus keep most of a node's RAM for
-other uses and let swap carry the larger part of the workloads' memory: a
-40 GiB budget allows up to 60 GiB of swap. Peaks above `memory.high` move to the host swap and slow down instead of
-freezing the node, and workloads cannot fill the host's swap. Native execution
-is trusted host execution ([ADR-0050](0050-trusted-native-execution.md)): its
-memory already shares the host swap with the owner's other processes. Hosts
-should still prefer compressed swap as described in
-[DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap).
+The shared slice now allows swap up to one and a half times its RAM budget,
+capped at the host's total swap when the budget is applied (`MemorySwapMax` =
+min(1.5 × `MemoryMax`, `SwapTotal`)). A 64 GiB budget thus allows up to 96 GiB
+of swap on a host that has it, and a host without swap keeps the previous
+behavior. Each attempt's unit allows swap up to one and a half times its own
+RAM ceiling, so one runaway attempt cannot take the whole shared allowance; it
+still meets its own `MemoryMax` and `OOMPolicy=kill`.
+
+Consequences:
+
+- Peaks above `memory.high` move to swap and slow down instead of freezing
+  every attempt. Once the slice has used its whole swap allowance, reclaim is
+  again limited to file cache and the stall described above can return;
+  sustained pressure at that point needs a larger budget or fewer slots.
+- The allowance is relative to the RAM budget, not reserved: the host's swap is
+  shared with the owner's other processes, so workloads can still exhaust it on
+  a host whose swap is smaller than the allowance plus its own needs. The cap
+  only prevents workloads from asking for more swap than the host has.
+- Confidentiality: native attempts' memory, including credentials of the
+  trusted people who run them, can now be written to the host's swap. With a
+  plain swap file or partition it can persist on disk after the attempt ends.
+  This follows the trust model of [ADR-0050](0050-trusted-native-execution.md):
+  native nodes are hosts their owner trusts with that work, and the owner's
+  choice of swap applies to it as it does to the owner's own processes. Owners
+  who need memory to stay off persistent storage should use compressed swap
+  without writeback or encrypted swap, as already required for VM pageout in
+  [ADR-0040](0040-exclusive-node-reservations.md), or no swap, which restores
+  the previous behavior. Compressed swap is described in
+  [DEPLOYMENT.md](../DEPLOYMENT.md#compressed-host-swap).

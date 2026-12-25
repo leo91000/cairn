@@ -233,7 +233,16 @@ pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Res
     }
     let pool = super::workspace::data_root(&super::state_dir());
 
-    let mut properties = budget_properties(budget);
+    let meminfo = tokio::fs::read_to_string("/proc/meminfo").await;
+    let host_swap = match meminfo.as_deref().map(swap_total) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(_) => {
+            tracing::warn!("Host swap size is unavailable; native workloads will not swap");
+            0
+        }
+    };
+
+    let mut properties = budget_properties(budget, host_swap);
     properties.extend(io_properties(&pool, super::io_sharing::SLICE)?);
     let mut args = vec!["set-property", "--runtime", &slice];
     args.extend(properties.iter().map(String::as_str));
@@ -434,14 +443,28 @@ fn io_properties(path: &Path, bytes_per_second: u64) -> Result<Vec<String>> {
     ])
 }
 
-fn budget_properties(budget: &crate::microvm::budget::Budget) -> Vec<String> {
+/// Swap a workload may use beside `memory` bytes of RAM (ADR-0030).
+fn swap_allowance(memory: u64) -> u64 {
+    memory.saturating_add(memory / 2)
+}
+
+/// Total host swap in bytes, from `/proc/meminfo`.
+fn swap_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("SwapTotal:"))?;
+    let kibibytes = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+    Some(kibibytes.saturating_mul(1024))
+}
+
+fn budget_properties(budget: &crate::microvm::budget::Budget, host_swap: u64) -> Vec<String> {
     let memory = budget.limits.memory_mi_b.saturating_mul(1_048_576);
 
     // Above MemoryHigh the kernel reclaims instead of killing. Without swap it
     // can only drop file cache, so anonymous memory over the threshold throttles
     // every attempt indefinitely (ADR-0030). Let the host swap absorb such peaks,
-    // bounded relative to the RAM budget so workloads cannot fill the host's swap.
-    let swap = memory.saturating_add(memory / 2);
+    // up to 1.5 times the RAM budget and never more than the host's swap.
+    let swap = swap_allowance(memory).min(host_swap);
     vec![
         format!("CPUQuota={}%", u64::from(budget.limits.cpu) * 100),
         format!("MemoryMax={memory}"),
@@ -774,8 +797,8 @@ fn codex_daemon_mount(plan: &Value, identity: &Identity) -> Option<String> {
     ))
 }
 
-/// Fixed properties of every attempt's unit. Swap is bounded by the shared
-/// workload slice (`budget_properties`): forbidding it here would leave the
+/// Fixed properties of every attempt's unit. `arguments` bounds the unit's swap
+/// from its own RAM ceiling: forbidding swap here would leave the shared
 /// slice's MemoryHigh reclaim unable to move anonymous memory out.
 const UNIT_PROPERTIES: [&str; 15] = [
     "KillMode=control-group",
@@ -883,6 +906,12 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     ));
     property(format!("CPUQuota={}%", cpu * 100));
     property(format!("MemoryMax={}M", memory));
+    // One runaway attempt must not take the whole shared swap allowance and
+    // bring the slice back to a reclaim stall; it still dies at its own ceiling.
+    property(format!(
+        "MemorySwapMax={}",
+        swap_allowance(memory.saturating_mul(1_048_576))
+    ));
     for limit in io_properties(launch.workspace, super::io_sharing::ATTEMPT)? {
         property(limit);
     }
@@ -1553,23 +1582,39 @@ mod tests {
                 disk_mi_b: 512000,
             },
         };
-        let properties = budget_properties(&budget);
+        let gib = 1_073_741_824_u64;
+        let properties = budget_properties(&budget, 132 * gib);
         assert!(properties.contains(&"CPUQuota=1200%".into()));
-        assert!(properties.contains(&format!("MemoryMax={}", 32768_u64 * 1_048_576)));
-        assert!(properties.contains(&format!("MemorySwapMax={}", 49152_u64 * 1_048_576)));
-        assert!(!properties.contains(&"MemorySwapMax=0".into()));
+        assert!(properties.contains(&format!("MemoryMax={}", 32 * gib)));
+        assert!(properties.contains(&format!("MemorySwapMax={}", 48 * gib)));
+
+        // The allowance never exceeds the host's swap, nor invents swap.
+        let small_host = budget_properties(&budget, 8 * gib);
+        assert!(small_host.contains(&format!("MemorySwapMax={}", 8 * gib)));
+        let no_swap = budget_properties(&budget, 0);
+        assert!(no_swap.contains(&"MemorySwapMax=0".into()));
         assert!(workload_slice().unwrap().ends_with("-workloads.slice"));
     }
 
     #[test]
     fn attempts_may_swap_within_the_shared_budget() {
-        // A unit-level MemorySwapMax=0 overrides the slice's allowance and
+        // A fixed unit-level MemorySwapMax=0 overrides the slice's allowance and
         // turns MemoryHigh reclaim into an indefinite stall of every attempt.
         assert!(
             !UNIT_PROPERTIES
                 .iter()
                 .any(|property| property.starts_with("MemorySwapMax="))
         );
+        assert_eq!(swap_allowance(16 * 1_073_741_824), 24 * 1_073_741_824);
+        assert_eq!(swap_allowance(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn host_swap_is_read_from_meminfo() {
+        let meminfo = "MemTotal:       98000000 kB\nSwapTotal:      138223620 kB\nSwapFree: 1 kB\n";
+        assert_eq!(swap_total(meminfo), Some(138_223_620 * 1024));
+        assert_eq!(swap_total("SwapTotal:            0 kB\n"), Some(0));
+        assert_eq!(swap_total("MemTotal: 1 kB\n"), None);
     }
 
     fn fake_bdi(sys: &Path, max_bytes: u64, strict: u64) -> PathBuf {
