@@ -510,7 +510,7 @@ internal fun ScheduleAgentPage(
 
 /** A row naming the current choice, which opens the others. */
 @Composable
-private fun PickRow(
+internal fun PickRow(
     label: String,
     value: String,
     options: List<Pair<String, String>>,

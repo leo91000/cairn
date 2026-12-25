@@ -3,9 +3,10 @@ import type { HookRule } from '../../../../packages/contracts/generated/typescri
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import type { HookRuleVersion } from '../../../../packages/contracts/generated/typescript/HookRuleVersion'
-import type { RuleDetailFocus } from '../rule-detail-focus'
+import type { RuleDetailFocus, RuleTab } from '../rule-detail-focus'
 import {
   computed,
+  inject,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -27,16 +28,24 @@ import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import RuleAgenda from '../components/RuleAgenda.vue'
+import RuleCalendar from '../components/RuleCalendar.vue'
+import RuleDescribe from '../components/RuleDescribe.vue'
 import RuleDetail from '../components/RuleDetail.vue'
+import RulesColumn from '../components/RulesColumn.vue'
+import RulesNotices from '../components/RulesNotices.vue'
 import ScheduleAgent from '../components/ScheduleAgent.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { CalendarClock, Plus, Search } from '../icons'
-import { focusAndReveal } from '../navigation-focus'
+import { focusAndReveal, restoreUnclaimedFocus } from '../navigation-focus'
 import { pageSession, rulePreview } from '../page-previews'
+import { nextDay, startOfWeek } from '../rule-calendar'
 import { captureRuleDetailFocus, findRuleDetailFocus } from '../rule-detail-focus'
+import { useRuleRuns } from '../rule-runs'
+import { phoneLayoutKey } from '../settings-paths'
 
-// Rules open beside the list on wide screens and in a sheet on phones.
+// Wide windows list the rules beside the page, which shows their week or the chosen one.
+// Phones show the list alone and open a rule in a sheet.
 const route = useRoute()
 const router = useRouter()
 const rules = ref<HookRuleSummary[]>([])
@@ -45,14 +54,16 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = shallowRef<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
+const shownError = ref('')
 const listConfirmed = ref(false)
 const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
 const filter = ref<'all' | 'mine' | 'blocked'>('all')
-const wideQuery = window.matchMedia('(width > 1180px)')
-const wide = ref(wideQuery.matches)
-const tab = ref<'code' | 'history' | 'versions'>('code')
+// The shell and this page change layout together, so that focus finds its place in both.
+const phone = inject(phoneLayoutKey, ref(false))
+const wide = ref(!phone.value)
+const tab = ref<RuleTab>('overview')
 const versions = shallowRef<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
 const versionCursor = ref<string | null>(null)
@@ -67,9 +78,9 @@ const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
 const detail = useTemplateRef<HTMLElement>('detail')
 const sheetDetailId = useId()
 const sheetTarget = `#${CSS.escape(sheetDetailId)}`
-const autoSheetId = ref<string | null>(null)
 let sheetFocus: RuleDetailFocus | undefined
 let sheetRuleId: string | undefined
+let leftRuleId: string | undefined
 let detailScrollTop = 0
 let timer: ReturnType<typeof setInterval>
 let disposed = false
@@ -81,18 +92,29 @@ const listInput = computed(() => ({
   ...(typeof route.query.instance === 'string' ? { instanceId: route.query.instance } : {}),
 }))
 const listScope = computed(() => JSON.stringify([pageSession.value, listInput.value]))
-const scoped = computed(() => rules.value)
 const filters = computed(() => [
-  { value: 'all' as const, label: 'All', count: scoped.value.length },
-  { value: 'mine' as const, label: 'Mine', count: scoped.value.filter(rule => rule.creatorAccountId === state.accountId).length },
-  { value: 'blocked' as const, label: 'Stopped', count: scoped.value.filter(rule => rule.blocks.length).length },
+  { value: 'all' as const, label: 'All', count: rules.value.length },
+  { value: 'mine' as const, label: 'Mine', count: rules.value.filter(rule => rule.creatorAccountId === state.accountId).length },
+  { value: 'blocked' as const, label: 'Stopped', count: rules.value.filter(rule => rule.blocks.length).length },
 ])
-const visible = computed(() => scoped.value.filter(rule =>
+const visible = computed(() => rules.value.filter(rule =>
   (filter.value === 'all' || (filter.value === 'mine' ? rule.creatorAccountId === state.accountId : rule.blocks.length > 0))
   && `${rule.name} ${rule.description}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 const creatorNames = ref<Record<string, string>>({})
 const creatorName = (account: string) => account === state.accountId ? 'you' : creatorNames.value[account] ?? 'another person'
 const newRuleLocation = computed(() => ({ path: '/rules/new', query: { ...(typeof route.query.agent === 'string' ? { agent: route.query.agent } : {}), ...(typeof route.query.instance === 'string' ? { instance: route.query.instance } : {}) } }))
+
+const agentName = (id: string) => state.agents.find(agent => agent.id === id)?.name ?? catalog.value?.agents.find(agent => agent.agentId === id)?.name ?? 'Agent'
+
+const notices = computed(() => ({
+  catalogError: catalogError.value,
+  catalogLoading: catalogLoading.value,
+  agent: typeof route.query.agent === 'string' ? agentName(route.query.agent) : undefined,
+  plugin: typeof route.query.instance === 'string'
+    ? catalog.value?.hooks.find(entry => entry.trigger.type === 'plugin' && entry.trigger.instanceId === route.query.instance)?.instanceName ?? 'selected instance'
+    : undefined,
+}))
+const noRules = 'Write a JavaScript rule to call a tool or start an agent when an event arrives.'
 
 function clearScope() {
   const { agent: _agent, instance: _instance, ...query } = route.query
@@ -110,21 +132,13 @@ async function scheduled(rule: HookRule) {
   await changed(rule)
 }
 
-const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
-// Clock rules open on the full agenda. Keep automatic detail for event-only lists.
-const hasAgenda = computed(() => scoped.value.some(rule => rule.trigger.type === 'clock'))
-const overview = computed(() => hasAgenda.value && !chosenId.value)
-const selectedId = computed(() => chosenId.value ?? (hasAgenda.value ? undefined : visible.value[0]?.id))
-const shownId = computed(() => wide.value || chosenId.value || autoSheetId.value === selectedId.value ? selectedId.value : undefined)
-// Keep the same detail while the narrow layout shows only the list.
-const detailId = computed<string | undefined>(previous => shownId.value ?? (previous === selectedId.value ? previous : undefined))
+const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : undefined)
 // Let an open confirmation keep the top layer when a sheet would open below it.
-const sheetOpen = computed<boolean>(previous => !wide.value && !!shownRule.value && shownRule.value.id === shownId.value && (!deleting.value || previous === true))
-const agentName = (id: string) => state.agents.find(agent => agent.id === id)?.name ?? catalog.value?.agents.find(agent => agent.agentId === id)?.name ?? 'Agent'
+const sheetOpen = computed<boolean>(previous => !wide.value && !!shownRule.value && shownRule.value.id === chosenId.value && (!deleting.value || previous === true))
 const detailScroller = () => wide.value ? inlineDetail.value : sheetDetail.value?.parentElement
 
 async function onWide() {
-  const next = wideQuery.matches
+  const next = !phone.value
   if (next === wide.value)
     return
 
@@ -135,11 +149,10 @@ async function onWide() {
     detailScrollTop = previousScroller.scrollTop
   sheetFocus = next ? undefined : focus
   if (!next && !sheetFocus && deleting.value) {
-    const opener = detail.value?.querySelector('[data-rule-delete]') ?? null
+    const opener = detail.value?.querySelector('[data-rule-more] button') ?? null
     sheetFocus = captureRuleDetailFocus(detail.value, opener, ruleId)
   }
 
-  autoSheetId.value = !next && !chosenId.value ? sheetFocus?.ruleId ?? null : null
   wide.value = next
 
   await nextTick()
@@ -152,6 +165,9 @@ async function onWide() {
   focusAndReveal(findRuleDetailFocus(detail.value, focus, ruleId))
 }
 
+// Before the shell redraws: the focused control is still where the reader left it.
+watch(phone, onWide, { flush: 'sync' })
+
 function initialSheetFocus() {
   const focus = sheetFocus
   sheetFocus = undefined
@@ -160,7 +176,7 @@ function initialSheetFocus() {
 }
 
 function sheetReturnFocus() {
-  // The resize handler moves focus back into the inline detail when it reappears.
+  // The resize handler moves focus back into the page when it reappears.
   if (wide.value || disposed)
     return false as const
 
@@ -195,8 +211,8 @@ async function load() {
 async function loadShown() {
   const request = ++detailRequest
   const scope = listScope.value
-  const id = detailId.value
-  const current = () => !disposed && request === detailRequest && scope === listScope.value && detailId.value === id
+  const id = chosenId.value
+  const current = () => !disposed && request === detailRequest && scope === listScope.value && chosenId.value === id
   if (!id) {
     shownRule.value = null
     return
@@ -204,21 +220,73 @@ async function loadShown() {
 
   try {
     const rule = await getHookRule(api, { ruleId: id })
-    if (current())
-      shownRule.value = rule
+    if (!current())
+      return
+    shownRule.value = rule
+    shownError.value = ''
   }
   catch (e) {
     if (current())
-      error.value = (e as Error).message
+      shownError.value = (e as Error).message
   }
 }
+
+const mine = computed({
+  get: () => filter.value === 'mine',
+  set: (own) => {
+    filter.value = own ? 'mine' : 'all'
+  },
+})
+
+// The calendar follows the choice of whose rules, not the words that look one up in the list.
+const calendarRules = computed(() => mine.value ? rules.value.filter(rule => rule.creatorAccountId === state.accountId) : rules.value)
+const calendarIds = computed(() => new Set(calendarRules.value.map(rule => rule.id)))
+const concerns = (ids: string[] = []) => ids.some(id => calendarIds.value.has(id))
+const now = ref(Date.now())
+const thisWeek = computed(() => startOfWeek(new Date(now.value)).getTime())
+const monday = ref(new Date(thisWeek.value))
+const currentWeek = computed(() => monday.value.getTime() === thisWeek.value)
+
+// Each week is read alone, so that what the answer misses is missing from that week.
+function weekFrom(from: Date) {
+  return wide.value && rules.value.length
+    ? { from: from.getTime(), to: nextDay(from, 7).getTime() }
+    : undefined
+}
+
+const recent = useRuleRuns(() => weekFrom(new Date(thisWeek.value)))
+const other = useRuleRuns(() => currentWeek.value ? undefined : weekFrom(monday.value))
+const week = computed(() => currentWeek.value ? recent : other)
+const weekRuns = computed(() => week.value.runs.value)
+// Without the runs, the list still knows when each rule runs next.
+const upcoming = computed(() => weekRuns.value?.upcoming
+  ?? rules.value.filter(rule => !rule.blocks.length && rule.nextRun != null).map(rule => ({ ruleId: rule.id, at: rule.nextRun! })))
+const weekCount = computed(() => {
+  const output = recent.runs.value
+  if (!output)
+    return undefined
+  const count = output.runs.filter(run => !run.skipped && calendarIds.value.has(run.ruleId)).length
+  return `${count}${concerns(output.runsTruncated) ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
+})
+const failed = computed(() => new Set(recent.runs.value?.latest.filter(run => run.status === 'failed').map(run => run.ruleId)))
+
+function loadRuns() {
+  void recent.load()
+  if (!currentWeek.value)
+    void other.load()
+}
+
+// A page left open over a Sunday night moves on with the week it was showing.
+watch(thisWeek, (next, previous) => {
+  if (monday.value.getTime() === previous)
+    monday.value = new Date(next)
+})
 
 function select(rule: HookRuleSummary) {
   void router.replace({ query: { ...route.query, rule: rule.id } })
 }
 
 function closeSheet() {
-  autoSheetId.value = null
   if (!chosenId.value)
     return
 
@@ -257,13 +325,16 @@ async function changed(rule: HookRule | null) {
   listRequest++
   detailRequest++
   if (!rule) {
-    rules.value = rules.value.filter(entry => entry.id !== detailId.value)
+    rules.value = rules.value.filter(entry => entry.id !== chosenId.value)
     shownRule.value = null
     closeSheet()
   }
   else {
-    if (detailId.value === rule.id)
+    if (chosenId.value === rule.id) {
       shownRule.value = rule
+      shownError.value = ''
+    }
+
     rules.value = rules.value.map(entry => entry.id === rule.id
       ? {
           ...entry,
@@ -278,6 +349,7 @@ async function changed(rule: HookRule | null) {
       : entry)
   }
 
+  loadRuns()
   await load()
 }
 
@@ -295,21 +367,37 @@ watch(listScope, () => {
     void load()
 }, { immediate: true, flush: 'sync' })
 
-watch([selectedId, listScope], () => {
-  tab.value = 'code'
+watch([chosenId, listScope], () => {
+  tab.value = 'overview'
   expandedVersions.value = []
   deleting.value = false
-  autoSheetId.value = null
   detailScrollTop = 0
   sheetFocus = undefined
-}, { immediate: true })
-
-watch([detailId, listScope], () => {
   shownRule.value = null
+  shownError.value = ''
   void loadShown()
 }, { immediate: true })
 
-watch([detailId, tab, listScope], ([id, section], _previous, onCleanup) => {
+// The entry that opened a rule is gone with the calendar, and the rule with it on the way back.
+watch(chosenId, async (id, previous) => {
+  if (!wide.value)
+    return
+  leftRuleId = id ? undefined : previous
+  await nextTick()
+  if (chosenId.value !== id || !wide.value)
+    return
+  inlineDetail.value?.scrollTo({ top: 0 })
+  if (!id)
+    restoreUnclaimedFocus(document, document.querySelector<HTMLElement>(`[data-rule-calendar] [data-rule-entry="${CSS.escape(leftRuleId ?? '')}"]`) ?? rulesHeading.value)
+})
+watch(shownRule, async (rule, previous) => {
+  if (!rule || previous?.id === rule.id || !wide.value)
+    return
+  await nextTick()
+  restoreUnclaimedFocus(document, detail.value?.querySelector<HTMLElement>('h2'))
+})
+
+watch([chosenId, tab, listScope], ([id, section], _previous, onCleanup) => {
   versions.value = null
   versionCursor.value = null
   versionsError.value = ''
@@ -324,7 +412,7 @@ watch([detailId, tab, listScope], ([id, section], _previous, onCleanup) => {
 })
 
 async function loadVersions() {
-  const id = detailId.value
+  const id = chosenId.value
   if (!id || loadingVersions.value)
     return
 
@@ -367,7 +455,6 @@ async function loadCatalog() {
 }
 
 onMounted(() => {
-  wideQuery.addEventListener('change', onWide)
   const accountScope = `${state.installationId}:${state.accountId}`
   if (state.installationRole === 'owner') {
     void fetch(`/api/installations/${encodeURIComponent(state.installationId)}/sharing`, { headers: { 'X-CSRF-Token': state.csrf } })
@@ -380,19 +467,25 @@ onMounted(() => {
   }
 
   void loadCatalog()
+  let turn = 0
   timer = setInterval(() => {
-    if (!document.hidden) {
-      void load()
-      if (shownId.value)
-        void loadShown()
-    }
+    if (document.hidden)
+      return
+    now.value = Date.now()
+    void load()
+    if (chosenId.value)
+      void loadShown()
+    // The runs weigh more than the list, and change less often.
+    if (++turn % 3 === 0)
+      loadRuns()
   }, 10000)
 })
 onBeforeUnmount(() => {
   disposed = true
   clearInterval(timer)
-  wideQuery.removeEventListener('change', onWide)
 })
+
+const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted hover:bg-table-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50'
 </script>
 
 <template>
@@ -403,9 +496,6 @@ onBeforeUnmount(() => {
     @close="schedule(false)"
     @created="scheduled"
   />
-  <UiAlert v-if="error">
-    {{ error }}
-  </UiAlert>
   <Modal
     :open="sheetOpen"
     :title="shownRule?.definition.name ?? 'Selected rule'"
@@ -417,66 +507,137 @@ onBeforeUnmount(() => {
   >
     <div :id="sheetDetailId" ref="sheetDetail" />
   </Modal>
-  <div class="rules flex min-h-0 flex-1">
-    <section
-      class="flex min-h-0 shrink-0 flex-col"
-      :class="wide && !overview ? 'w-111 pr-6' : 'w-full'"
-      aria-label="Rule list"
-    >
-      <header class="@container flex flex-wrap items-center gap-2">
-        <h1 ref="rulesHeading" tabindex="-1" class="m-0! mr-auto! font-heading text-[32px] leading-10 font-bold tracking-[-0.8px]">
+  <template v-if="wide">
+    <Teleport defer to="#rules-list-actions">
+      <button
+        v-if="!route.query.instance"
+        type="button"
+        :class="listAction"
+        aria-label="Schedule an agent"
+        title="Schedule an agent"
+        :disabled="!catalog?.agents.length"
+        @click="schedule(true)"
+      >
+        <Icon :name="CalendarClock" :size="18" />
+      </button>
+      <button
+        type="button"
+        :class="listAction"
+        aria-label="New rule"
+        title="New rule"
+        :disabled="!catalog?.agents.length"
+        @click="router.push(newRuleLocation)"
+      >
+        <Icon :name="Plus" :size="19" />
+      </button>
+    </Teleport>
+    <Teleport defer to="#rules-list">
+      <RulesColumn
+        v-model:query="query"
+        v-model:mine="mine"
+        :rules="rules"
+        :catalog="catalog"
+        :selected="chosenId"
+        :week-runs="weekCount"
+        :elsewhere="!currentWeek"
+        :failed="failed"
+        :loading="loading"
+        :unavailable="!!error"
+        :agent-name="agentName"
+        @week="monday = new Date(thisWeek)"
+      >
+        <RulesNotices v-bind="notices" @retry="loadCatalog" @clear="clearScope" />
+      </RulesColumn>
+    </Teleport>
+  </template>
+
+  <div class="rules @container/page relative flex min-h-0 flex-1 flex-col">
+    <template v-if="wide">
+      <h1 ref="rulesHeading" tabindex="-1" class="sr-only">
+        Rules
+      </h1>
+      <UiAlert v-if="error || shownError" class="mx-4 mt-4">
+        {{ shownError || error }}
+      </UiAlert>
+      <template v-if="!chosenId">
+        <div v-if="!rules.length && !loading" class="grid min-h-0 flex-1 place-items-center overflow-y-auto px-6 pt-6 pb-24">
+          <Empty v-if="!error" title="No rules yet" :description="noRules">
+            <UiButton :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
+              <Icon :name="Plus" :size="16" />Create a rule
+            </UiButton>
+          </Empty>
+        </div>
+        <RuleCalendar
+          v-else
+          v-model:monday="monday"
+          :rules="calendarRules"
+          :runs="weekRuns?.runs ?? []"
+          :upcoming="upcoming"
+          :now="now"
+          :loaded="!!weekRuns"
+          :error="week.error.value"
+          :outdated="week.outdated.value"
+          :runs-truncated="concerns(weekRuns?.runsTruncated)"
+          :upcoming-truncated="concerns(weekRuns?.upcomingTruncated)"
+          :agent-name="agentName"
+          @retry="loadRuns"
+        />
+        <div class="pointer-events-none absolute inset-x-4 bottom-4.5 z-20">
+          <RuleDescribe
+            class="pointer-events-auto"
+            place="week"
+            label="Describe a rule"
+            placeholder="Describe a rule: “every Friday at five, write the release notes”"
+            :prompt="words => `Create a rule: ${words}`"
+          />
+        </div>
+      </template>
+      <p v-else-if="!shownRule && !shownError" role="status" class="px-12 pt-20 text-sm text-muted tablet:px-6">
+        Loading the rule…
+      </p>
+    </template>
+
+    <section v-else class="flex min-h-0 flex-1 flex-col" aria-label="Rule list">
+      <UiAlert v-if="error || shownError">
+        {{ shownError || error }}
+      </UiAlert>
+      <header class="flex flex-wrap items-center gap-2">
+        <h1 ref="rulesHeading" tabindex="-1" class="mr-auto! font-heading text-[32px] leading-10 font-bold tracking-[-0.8px] outline-none">
           Rules
         </h1>
-        <div class="order-1 flex items-center gap-1.5">
-          <button
-            v-if="!route.query.instance"
-            class="flex h-11 items-center gap-2 rounded-xl bg-accent px-3 font-semibold text-on-brand disabled:opacity-50"
-            aria-label="Schedule an agent"
-            :disabled="!catalog?.agents.length"
-            @click="schedule(true)"
-          >
-            <Icon :name="CalendarClock" :size="17" /> Schedule
-          </button>
-          <button
-            class="grid size-11 shrink-0 place-items-center rounded-xl border border-line bg-surface hover:bg-hover disabled:opacity-50"
-            aria-label="New rule"
-            title="New rule"
-            :disabled="!catalog?.agents.length"
-            @click="router.push(newRuleLocation)"
-          >
-            <Icon :name="Plus" :size="20" />
-          </button>
-        </div>
-        <label class="search-field order-last flex w-full flex-row! min-h-11 items-center gap-2 rounded-xl @[650px]:order-none @[650px]:w-64 border border-line bg-surface px-4">
+        <button
+          v-if="!route.query.instance"
+          class="flex h-11 items-center gap-2 rounded-xl bg-primary px-3 font-semibold text-on-primary disabled:opacity-50"
+          aria-label="Schedule an agent"
+          :disabled="!catalog?.agents.length"
+          @click="schedule(true)"
+        >
+          <Icon :name="CalendarClock" :size="17" /> Schedule
+        </button>
+        <button
+          class="grid size-11 shrink-0 place-items-center rounded-xl border border-line bg-surface hover:bg-hover disabled:opacity-50"
+          aria-label="New rule"
+          title="New rule"
+          :disabled="!catalog?.agents.length"
+          @click="router.push(newRuleLocation)"
+        >
+          <Icon :name="Plus" :size="20" />
+        </button>
+        <label class="flex! min-h-11 w-full flex-row! items-center gap-2 rounded-xl border border-line bg-surface px-4 focus-within:border-focus-ring">
           <Icon :name="Search" :size="16" class="text-muted" /><input
             v-model="query"
-            class="w-full! min-w-0 flex-1 outline-none"
-            placeholder="Search rules"
-            aria-label="Search rules"
+            type="search"
+            class="min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px]! shadow-none! outline-none!"
+            placeholder="Find a rule"
+            aria-label="Find a rule"
+            data-responsive-nav="rules-search"
           >
         </label>
       </header>
-      <div v-if="catalogError" class="mt-3 rounded-xl bg-coral/8 p-3 text-sm" role="alert">
-        <p class="m-0!">
-          The rule catalog could not be loaded. {{ catalogError }}
-        </p>
-        <button
-          type="button"
-          class="mt-2 font-semibold text-accent"
-          :disabled="catalogLoading"
-          @click="loadCatalog"
-        >
-          Retry loading the catalog
-        </button>
+      <div class="mt-3 empty:hidden">
+        <RulesNotices v-bind="notices" @retry="loadCatalog" @clear="clearScope" />
       </div>
-      <div v-if="route.query.agent || route.query.instance" class="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-accent/8 px-3 py-2 text-xs" role="status">
-        <span v-if="typeof route.query.agent === 'string'">Agent: {{ agentName(route.query.agent) }}</span>
-        <span v-if="typeof route.query.instance === 'string'">Plugin: {{ catalog?.hooks.find(entry => entry.trigger.type === 'plugin' && entry.trigger.instanceId === route.query.instance)?.instanceName ?? 'selected instance' }}</span>
-        <button type="button" class="ml-auto font-semibold text-accent" @click="clearScope">
-          Show all rules
-        </button>
-      </div>
-      <div class="mt-3 flex shrink-0 gap-5 border-b border-line" role="group" aria-label="Filter rules">
+      <div class="flex shrink-0 gap-5 border-b border-line" role="group" aria-label="Filter rules">
         <button
           v-for="option in filters"
           :key="option.value"
@@ -494,29 +655,27 @@ onBeforeUnmount(() => {
           :key="listScope + filter + query"
           :rules="visible"
           :catalog="catalog"
-          :selected="wide ? shownId : undefined"
-          :overview="overview"
           :busy="!listConfirmed || toggling"
           @select="select"
           @toggle="toggle"
         />
-        <template v-else-if="!loading">
-          <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'Write a JavaScript rule to call a tool or start an agent when an event arrives.'">
-            <UiButton v-if="!rules.length" :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
-              <Icon :name="Plus" :size="16" />Create a rule
-            </UiButton>
-          </Empty>
-        </template>
+        <Empty v-else-if="!loading && !error" :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : noRules">
+          <UiButton v-if="!rules.length" :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
+            <Icon :name="Plus" :size="16" />Create a rule
+          </UiButton>
+        </Empty>
       </div>
     </section>
+
+    <!-- The same detail moves between the page and the sheet, with its section, its scroll and its focus. -->
     <section
-      v-show="wide && !overview"
+      v-show="wide && shownRule"
       ref="inlineDetail"
-      class="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line pl-6 [scrollbar-width:thin]"
+      class="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-12 pb-12 [scrollbar-width:thin] [scroll-padding-top:4.5rem] tablet:px-6"
       aria-label="Selected rule"
     >
       <Teleport :to="sheetTarget" :disabled="wide">
-        <div v-if="shownRule" ref="detail" :class="wide ? 'max-w-200' : 'px-5 pt-5 pb-6'">
+        <div v-if="shownRule" ref="detail" :class="wide ? 'mx-auto max-w-280' : 'px-5 pt-5 pb-6'">
           <RuleDetail
             :key="shownRule.id"
             v-model:tab="tab"
@@ -529,14 +688,13 @@ onBeforeUnmount(() => {
             :loading-versions="loadingVersions"
             :catalog="catalog"
             :creator-name="creatorName(shownRule.creatorAccountId)"
-            :sheet="!wide || hasAgenda"
+            :sheet="!wide"
             @older-versions="loadVersions"
             @changed="changed"
             @close="closeSheet"
           />
         </div>
       </Teleport>
-      <Empty v-if="!shownRule && !loading" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
     </section>
   </div>
 </template>

@@ -1,3 +1,5 @@
+export type RuleTab = 'overview' | 'history' | 'code' | 'versions'
+
 const selectedTab = '[data-rule-detail-tabs] button[aria-pressed="true"]'
 
 export interface RuleDetailFocus {

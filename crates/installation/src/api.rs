@@ -323,6 +323,17 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             "list_hook_rule_templates",
             json!({ "instanceId": query("instanceId") }),
         ),
+        ("GET", ["hook-rules", "runs"]) => {
+            let time = |field: &str| {
+                let value = input.query.get(field).and_then(|value| value.parse().ok());
+                value.ok_or_else(|| Error::bad("Give the period in Unix milliseconds."))
+            };
+            let (from, to): (i64, i64) = (time("from")?, time("to")?);
+            (
+                "list_hook_rule_runs",
+                json!({ "from": from, "to": to, "ruleId": query("ruleId") }),
+            )
+        }
         ("POST", ["hook-rules", "templates", "install"]) => {
             ("install_hook_rule_template", input.body.clone())
         }
