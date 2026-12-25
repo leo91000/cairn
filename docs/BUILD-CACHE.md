@@ -102,6 +102,78 @@ the workload. An explicit `MBX_STATS_REPORT` destination takes precedence.
 Protected and VM clients retain private scheduler state and never join the
 administrator pool.
 
+## Optional temporary resources on administrator nodes
+
+Install the companion next to the administrator launcher on each participating
+Linux host with kernel 5.3 or later and Python 3.9 or later at `/usr/bin/python3`
+with `os.pidfd_open` support.
+
+```sh
+sudo install -m 0755 scripts/ops/cairn-resource.py /opt/cairn-mbx/bin/cairn-resource
+```
+
+New eligible turns get instructions when the helper is present. The agent
+registers a disposable foreground process by launching it through the helper.
+There is no discovery by PID, name or CPU usage. Already running VMs, protected
+native tasks, Firecracker guests and the node's own VM lifecycle are unaffected.
+
+```sh
+cairn-resource run --memory-mib 9216 -- \
+  qemu-system-x86_64 -enable-kvm -m 8192 -display none -snapshot -drive file=test.img,format=qcow2 \
+  ::: ./wait-for-guest-and-test
+
+cairn-resource run --interactive --memory-mib 512 -- python3 -m http.server 8800 --bind 127.0.0.1
+```
+
+Declare peak memory including overhead. Admission waits for that much space
+in the installation's local mbx compiler pool before either command starts.
+This is a fixed estimate. Leave space for concurrent builds and avoid waiting
+for nested work that needs the same capacity. The reservation lasts through
+service shutdown. No bucket credentials are required.
+
+The helper uses the internal `MBX_RESERVE_WORKER=1` switch in the pinned
+mbx 2.5.1 so a queued worker receives the Linux parent death signal directly.
+Before upgrading mbx, hold capacity with one reservation, kill the supervisor
+of a second queued request and verify its worker and output streams close
+while the first reservation is still active.
+
+The command after `:::` owns the service for its entire lifetime, including
+silent tests. Wait for readiness inside that command and join any parallel
+work before returning. Its failure status propagates. Success requires a
+live service when the helper observes test completion. An early service exit or
+loss of the reservation fails the run and cancels the consumer. Use one
+foreground process per command that handles shutdown of its own children.
+Avoid daemonization, external container daemons and persistent databases.
+Only the two direct commands receive signals. Use disposable disks or arrange
+application-level shutdown before returning if data integrity matters.
+
+For manual sessions use a live terminal or pipe. The helper prints a question
+on stderr after 15 minutes without a renewal, or two minutes when the Linux
+host memory PSI `some avg10` reaches 10%. Send `keep` or `stop` followed by
+a newline. If stderr is full, the helper retries once per second and only
+starts the optional expiry timer after writing the question successfully.
+An unanswered question keeps the resource by default. Closing stdin
+or losing the controlling parent ends the session. A job with no stdin should
+use the test form. The helper sends SIGTERM (override with `--signal SIGINT`
+before `--`), then SIGKILL after the grace period. Linux also kills direct
+children if the supervisor dies unexpectedly.
+
+To tune the policy per installation, provision the same root-owned
+`/opt/cairn-mbx/resources/<installation cache UUID>.json` on its participating
+hosts. Omitted fields use these defaults. Values are whole seconds from 1 to
+86400. Only `expireSeconds` accepts zero. A positive value opts into stopping
+an interactive service that many seconds after an unanswered question.
+Test runs never expire on this timer. Changes apply on the next invocation.
+
+```json
+{
+  "idleSeconds": 900,
+  "pressureIdleSeconds": 120,
+  "expireSeconds": 0,
+  "stopGraceSeconds": 30
+}
+```
+
 ## Optional S3 or Cloudflare R2
 
 Use the same bucket, region and HTTPS origin on both machines and in the apps.
