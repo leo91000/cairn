@@ -150,7 +150,9 @@ application-level shutdown before returning if data integrity matters.
 For manual sessions use a live terminal or pipe. The helper prints a question
 on stderr after 15 minutes without a renewal, or two minutes when the Linux
 host memory PSI `some avg10` reaches 10%. Send `keep` or `stop` followed by
-a newline. An unanswered question keeps the resource by default. Closing stdin
+a newline. If stderr is full, the helper retries once per second and only
+starts the optional expiry timer after writing the question successfully.
+An unanswered question keeps the resource by default. Closing stdin
 or losing the controlling parent ends the session. A job with no stdin should
 use the test form. The helper sends SIGTERM (override with `--signal SIGINT`
 before `--`), then SIGKILL after the grace period. Linux also kills direct

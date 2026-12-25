@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   afterEach,
   beforeEach,
@@ -151,6 +152,9 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
     const job = start(['--interactive', '--', 'sh', '-c', 'exec yes noise >&2'])
     job.child.stderr.pause()
     try {
+      await vi.waitFor(() => expect(existsSync(join(root, 'held'))).toBe(true), { timeout: 5000 })
+      await delay(1500)
+      job.child.stdin.write('stop\n')
       await vi.waitFor(() => expect(existsSync(join(root, 'released'))).toBe(true), { timeout: 7000 })
     }
     finally {
@@ -158,6 +162,34 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
     }
 
     expect(await job.closed).toBe(0)
+  })
+
+  it('retries blocked prompts before starting the expiry timer', async () => {
+    // One large write can leave room for a prompt on a Unix socket.
+    writeFileSync(policy, '{"idleSeconds":1,"expireSeconds":1}')
+    const job = start([
+      '--interactive',
+      '--',
+      '/usr/bin/python3',
+      '-c',
+      'import os,time\nfor _ in range(4096): os.write(2,b"x"*128)\ntime.sleep(60)',
+    ])
+    job.child.stderr.pause()
+    await vi.waitFor(() => expect(existsSync(join(root, 'held'))).toBe(true), { timeout: 5000 })
+    await delay(2500)
+    expect(job.child.exitCode).toBeNull()
+    job.child.stderr.resume()
+    await vi.waitFor(() => expect(job.output().includes('Still using')).toBe(true), { timeout: 5000 })
+    expect(await job.closed).toBe(0)
+  })
+
+  it.each([[0, 1], [17, 17]])('checks the reservation through shutdown for test exit %i', async (status, expected) => {
+    scheduler('echo ready; while ! test -f "$HOME/stopping"; do sleep .02; done; exit 23')
+    const service = 'trap "touch stopping; sleep .3; exit 0" TERM; touch started; while :; do sleep .02; done'
+    const test = `while ! test -f started; do sleep .02; done; exit ${status}`
+    const job = start(['--', 'sh', '-c', service, ':::', 'sh', '-c', test])
+    expect(await job.closed).toBe(expected)
+    expect(job.output()).toContain('Reservation failed during shutdown')
   })
 
   it('preserves test status when launched with ignored SIGCHLD', () => {

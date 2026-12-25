@@ -82,9 +82,10 @@ def log(message):
     previous = signal.signal(signal.SIGALRM, timeout)
     try:
         signal.setitimer(signal.ITIMER_REAL, 0.1)
-        os.write(2, f"Cairn: {message}\n".encode())
+        line = f"Cairn: {message}\n".encode()
+        return os.write(2, line) == len(line)
     except OSError:
-        pass
+        return False
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
@@ -99,6 +100,7 @@ class Control:
     def keep(self):
         self.renewed = time.monotonic()
         self.prompted = None
+        self.retry_after = 0
 
     def read(self):
         data = os.read(0, 4096)
@@ -129,10 +131,12 @@ class Control:
         delay = self.policy["idleSeconds"]
         if under_pressure():
             delay = min(delay, self.policy["pressureIdleSeconds"])
-        if now - self.renewed >= delay:
-            self.prompted = now
+        if now - self.renewed >= delay and now >= self.retry_after:
             warning = f" Stopping in {expiry}s without confirmation." if expiry else ""
-            log(f"Still using this resource? Send keep or stop.{warning}")
+            if log(f"Still using this resource? Send keep or stop.{warning}"):
+                self.prompted = time.monotonic()
+            else:
+                self.retry_after = now + 1
         return False
 
 
@@ -167,8 +171,9 @@ def stop(child, sig, grace):
 
 
 def release(permit, admitted):
+    exited = os.waitid(os.P_PID, permit.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     permit.stdin.close()
-    if admitted:
+    if admitted and not exited:
         try:
             permit.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -184,6 +189,7 @@ def release(permit, admitted):
             pass
         permit.wait()
     permit.stdout.close()
+    return not admitted or (not exited and permit.returncode == 0)
 
 
 def supervise(args, service_command, test_command, policy, env):
@@ -224,9 +230,11 @@ def supervise(args, service_command, test_command, policy, env):
          "/bin/sh", "-c", "echo ready && exec /bin/cat >/dev/null"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=env["MBX_CACHE_DIR"], env=env,
     )
-    service = test = service_fd = test_fd = None
-    lost = False
-    try:
+    service = test = None
+
+    def monitor():
+        nonlocal service, test
+        service_fd = test_fd = None
         permit_fd = watch(permit)
         admission = permit.stdout.fileno()
         poller.register(admission, select.POLLIN)
@@ -235,7 +243,6 @@ def supervise(args, service_command, test_command, policy, env):
             if interrupted:
                 return interrupted
             if permit_fd in events:
-                lost = True
                 log("Reservation lost.")
                 return 1
             if test_fd in events:
@@ -278,13 +285,21 @@ def supervise(args, service_command, test_command, policy, env):
             else:
                 test = launch(test_command)
                 test_fd = watch(test)
+
+    try:
+        result = monitor()
     finally:
         for fd in descriptors:
             os.close(fd)
         grace = policy["stopGraceSeconds"]
         stop(test, signal.SIGTERM, grace)
         stop(service, getattr(signal, args.signal), grace)
-        release(permit, service is not None and not lost)
+        released = release(permit, service is not None)
+
+    if not released:
+        log("Reservation failed during shutdown.")
+        return result or 1
+    return result or interrupted
 
 
 def main():
