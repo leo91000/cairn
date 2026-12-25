@@ -23,8 +23,8 @@ its workspace.
 
 A turn has priority when a person wrote its message, or wrote a message that waits
 for this turn: queued behind it, or handed to it but not read before an interruption.
-A paused queue does not count. Cairn already records the
-writer in the transaction that accepts a message
+A paused queue does not count, except for an answer to a question, which passes the
+pause. Cairn already records the writer in the transaction that accepts a message
 ([ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md)); the scheduler reads that
 record and nothing the caller declares. The record covers the web, Android and the
 public MCP that a person authorized. A message from a person whom a plugin
