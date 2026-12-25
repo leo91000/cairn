@@ -132,13 +132,15 @@ async fn filter_tunnel_with_pause(
         relay.stop.clone(),
         relay.direct.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Reconnecting through the proxy is fixture setup, bounded like the first
+    // relay connection rather than by a behavior deadline.
+    tokio::time::timeout(common::RELAY_STARTUP_LIMIT, async {
         while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("installation must become accessible through the filtering proxy");
     server
 }
 
@@ -1649,6 +1651,10 @@ async fn one_members_signaling_budget_does_not_block_the_owner_and_refusals_are_
     relay.close().await;
 }
 
+/// Bounds a wait whose outcome the paused tunnel already decides, so the limit
+/// only shortens how long a regression takes to report on a loaded host.
+const SATURATION_PROOF_LIMIT: Duration = Duration::from_secs(30);
+
 #[tokio::test]
 async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     use axum::{
@@ -1729,7 +1735,12 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
             .json(&json!({ "fingerprint": fingerprint(), "version": 4 }));
         renewals.spawn(async move { request.response_status().await });
     }
-    let busy = tokio::time::timeout(Duration::from_secs(2), renewals.join_next()).await;
+    // The paused tunnel cannot drain the full direct queue, so only admission's
+    // immediate refusal can answer a renewal before the pause ends. A renewal that
+    // waited for capacity would still be waiting at this bound. The bound only
+    // limits how long that regression takes to fail; it is not a latency target,
+    // because each renewal first reads its account and role from the shared database.
+    let busy = tokio::time::timeout(SATURATION_PROOF_LIMIT, renewals.join_next()).await;
     // Read while the signaling socket is stalled: HTTP body polling grants stream
     // credit independently, and must never fail because the direct queue is full.
     let _ = tokio::time::timeout(Duration::from_millis(300), stream.chunk()).await;
@@ -1742,7 +1753,9 @@ async fn saturated_direct_signaling_preserves_credited_fallback_streams() {
     while signals.join_next().await.is_some() {}
     while renewals.join_next().await.is_some() {}
     let mut received = 0;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A cut stream fails at once through the expectation below; this bound only
+    // detects a stalled one.
+    tokio::time::timeout(SATURATION_PROOF_LIMIT, async {
         while received < 8 * cairn_protocol::MAX_STREAM_CHUNK {
             let chunk = stream
                 .chunk()

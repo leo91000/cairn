@@ -363,21 +363,33 @@ impl Fixture {
         }
     }
 
-    /// Waits until the run `id` satisfies `condition`.
-    async fn until(&self, id: &str, condition: impl Fn(&Value) -> bool) -> Value {
-        eventually(
-            Duration::from_secs(60),
-            Duration::from_millis(30),
-            async || {
-                let run = self.service.store.run(id).await.unwrap();
-                condition(&run).then_some(run)
-            },
-        )
-        .await
+    /// Waits until the run `id` satisfies `condition`. A timeout reports the
+    /// caller and the last observed run, such as its account wait reason.
+    #[track_caller]
+    fn until(&self, id: &str, condition: impl Fn(&Value) -> bool) -> impl Future<Output = Value> {
+        let caller = std::panic::Location::caller();
+        async move {
+            let mut last = Value::Null;
+            let found = tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, async {
+                loop {
+                    let run = self.service.store.run(id).await.unwrap();
+                    if condition(&run) {
+                        return run;
+                    }
+                    last = run;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await;
+            found.unwrap_or_else(|_| {
+                panic!("run {id} did not reach the awaited state (waited at {caller}); last observed: {last}")
+            })
+        }
     }
 
-    async fn until_finished(&self, id: &str) -> Value {
-        self.until(id, finished).await
+    #[track_caller]
+    fn until_finished(&self, id: &str) -> impl Future<Output = Value> {
+        self.until(id, finished)
     }
 
     /// A session exists before the restart fixture's first turn saves its work.
