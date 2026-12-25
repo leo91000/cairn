@@ -563,7 +563,7 @@ fun NodesScreen(
                     "Cette machine perd immédiatement son accès au master et les agents ne peuvent plus l’utiliser."
                 )
                 append(
-                    " Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de cette node. Leurs environnements expirent. Le prochain message crée un environnement vide sur une node autorisée. Les conversations fixées à cette node attendent un changement de placement."
+                    " Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de cette machine. Leurs environnements expirent. Le prochain message crée un environnement vide sur une machine autorisée. Les conversations fixées à cette machine attendent un changement de placement."
                 )
                 append(
                     "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus :"
@@ -651,25 +651,25 @@ internal fun RetireNode(
     val nextNative = next.capabilities.backend == NATIVE_BACKEND
     val previousNative = previous.capabilities.backend == NATIVE_BACKEND
     val agents = previous.agents.filter { !it.allNodes }.map { it.name }
-    DetailSheet("Retirer l’ancienne node ${if (previousNative) "native" else "VM"} ?", keep) {
+    DetailSheet("Retirer l’ancien runtime ${if (previousNative) "natif" else "VM"} ?", keep) {
         Text(
-            "${next.name} tourne maintenant comme node ${if (nextNative) "native" else "VM"}. Révoquez l’ancienne node ${if (previousNative) "native" else "VM"}, ${previous.name}, pour terminer la bascule : elle perd son accès au master et les agents ne peuvent plus l’utiliser."
+            "${next.name} utilise maintenant le runtime ${if (nextNative) "natif" else "VM"}. Révoquez l’ancien runtime ${if (previousNative) "natif" else "VM"}, ${previous.name}, pour terminer la bascule : il perd son accès au master et les agents ne peuvent plus l’utiliser."
         )
         if (agents.isNotEmpty())
             Text(
-                "Agents autorisés sur l’ancienne node : ${agents.joinToString(", ")}. Pour les faire tourner sur la nouvelle, passez-les en ${if (nextNative) "exécution native" else "VM Firecracker"} sur leur fiche et autorisez-la."
+                "Agents autorisés sur l’ancien runtime : ${agents.joinToString(", ")}. Pour les faire tourner sur le nouveau, passez-les en ${if (nextNative) "exécution native" else "VM Firecracker"} sur leur fiche et autorisez-le."
             )
         Text(
-            "Les conversations fixées sur l’ancienne node ou qui la préfèrent reviennent au placement automatique. Les conversations gardent leur backend d’exécution : leurs prochains environnements démarrent sur d’autres nodes ${if (previousNative) "natives" else "VM"}."
+            "Les conversations fixées sur l’ancien runtime ou qui le préfèrent reviennent au placement automatique. Les conversations gardent leur backend d’exécution : leurs prochains environnements démarrent sur d’autres machines ${if (previousNative) "natives" else "VM"}."
         )
         Text(
-            "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de l’ancienne node. Leurs environnements expirent. Le prochain message crée un environnement vide."
+            "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de l’ancien runtime. Leurs environnements expirent. Le prochain message crée un environnement vide."
         )
         Text("Puis désinstallez l’ancien runtime sur la machine :")
         Code(uninstallCommand(previous))
         CopyButton("Copier la commande", uninstallCommand(previous))
         Text(
-            "Supprimer ces répertoires efface aussi les disques de conversation conservés pour l’ancienne node.",
+            "Supprimer ces répertoires efface aussi les disques de conversation conservés pour l’ancien runtime.",
             style = MaterialTheme.typography.bodySmall,
         )
         if (previousNative)
@@ -691,7 +691,7 @@ internal fun RetireNode(
                         contentColor = MaterialTheme.colorScheme.onError,
                     ),
             ) {
-                Text("Révoquer l’ancienne node")
+                Text("Révoquer l’ancien runtime")
             }
         }
     }
@@ -745,9 +745,9 @@ private fun FirstAgents(
                         when {
                             mismatch ->
                                 if (agent.access.backend == NATIVE_BACKEND)
-                                    "Agent en exécution native : réservé aux nodes natives"
-                                else "Agent en VM : réservé aux nodes VM"
-                            everywhere -> "Autorisé sur toutes les nodes"
+                                    "Agent en exécution native : réservé aux machines natives"
+                                else "Agent en VM : réservé aux machines VM"
+                            everywhere -> "Autorisé sur toutes les machines"
                             already -> "Déjà autorisé sur cette machine"
                             else -> null
                         }

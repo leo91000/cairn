@@ -156,7 +156,7 @@ const label = computed(() => {
           :size="24"
           :working="!item.state"
         />
-        <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="item.state" class="sr-only">, {{ item.state }}</span></span>
+        <span class="relative max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="item.state" class="sr-only">, {{ item.state }}</span></span>
         <Icon
           v-if="item.state"
           :name="Clock"

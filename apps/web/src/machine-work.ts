@@ -43,7 +43,10 @@ export function slotState(chat: ChatView) {
     return chat.pendingQuestions === 1 ? 'A question to answer' : `${chat.pendingQuestions} questions to answer`
   if (['running', 'queued'].includes(chat.status) && chat.accountRequired)
     return `${providers[chat.accountRequired].label} account needed`
-  if (chat.paused)
+  // Pausing only holds what comes next, and a turn that failed pauses what follows it.
+  if (['failed', 'interrupted', 'cancelled'].includes(chat.status))
+    return restingStates[chat.status]!
+  if (chat.paused && chat.status !== 'running')
     return 'Paused'
   if (isExclusivelySuspended(chat))
     return exclusiveSuspensionLabel

@@ -307,7 +307,7 @@ private fun supervisorOutdated(node: ExecutionNode) =
         ) == true
 
 private const val SUPERVISOR_RECOVERY =
-    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque le node est inactif."
+    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque la machine est inactive."
 
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins. Online

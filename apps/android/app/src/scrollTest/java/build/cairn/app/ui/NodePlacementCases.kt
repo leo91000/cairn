@@ -113,11 +113,11 @@ abstract class NodePlacementCases {
             }
         }
         compose
-            .onNodeWithText("Workstation GPU tourne maintenant comme node native", substring = true)
+            .onNodeWithText("Workstation GPU utilise maintenant le runtime natif", substring = true)
             .assertExists()
         // Only agents granted this node by name lose it; "all nodes" agents keep others.
         compose
-            .onNodeWithText("Agents autorisés sur l’ancienne node : Builder.", substring = true)
+            .onNodeWithText("Agents autorisés sur l’ancien runtime : Builder.", substring = true)
             .assertExists()
         compose
             .onNodeWithText("reviennent au placement automatique", substring = true)
@@ -128,7 +128,7 @@ abstract class NodePlacementCases {
             .assertExists()
         capture("retire-switched-node")
         compose.onNodeWithText("Garder les deux pour l’instant").performScrollTo().performClick()
-        compose.onNodeWithText("Révoquer l’ancienne node").performScrollTo().performClick()
+        compose.onNodeWithText("Révoquer l’ancien runtime").performScrollTo().performClick()
         compose.runOnIdle {
             assertTrue(kept)
             assertTrue(revoked)
@@ -750,7 +750,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNode(isOff() and hasText("Agent VM")).assertIsNotEnabled()
-            compose.onNodeWithText("Agent en VM : réservé aux nodes VM").assertExists()
+            compose.onNodeWithText("Agent en VM : réservé aux machines VM").assertExists()
             compose.onNode(isOff() and hasText("Agent natif")).assertIsEnabled().performClick()
             compose.onNodeWithText("Terminer").performScrollTo().performClick()
             compose.waitUntil(10000) {
@@ -2026,7 +2026,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             capture("first-agents")
-            compose.onNodeWithText("Autorisé sur toutes les nodes").assertExists()
+            compose.onNodeWithText("Autorisé sur toutes les machines").assertExists()
             // An agent already allowed here stays allowed: finishing never revokes it.
             compose.onNodeWithText("Déjà autorisé sur cette machine").assertExists()
             compose.onNode(isOn() and hasText("Agent autorisé")).assertIsNotEnabled()
@@ -2034,7 +2034,7 @@ abstract class NodePlacementCases {
             // An agent of another execution backend cannot run on this VM node.
             compose.onNode(isOff() and hasText("Agent natif")).assertIsNotEnabled()
             compose
-                .onNodeWithText("Agent en exécution native : réservé aux nodes natives")
+                .onNodeWithText("Agent en exécution native : réservé aux machines natives")
                 .assertExists()
             compose.onNodeWithText("Agent test").performScrollTo().performClick()
             // Another window grants an agent meanwhile; the next refresh brings it in.

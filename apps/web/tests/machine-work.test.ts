@@ -58,7 +58,15 @@ describe('what takes the slots of a machine', () => {
     expect(slotState(chat('snoozed', { snoozedUntil: Date.now() + 60_000 }))).toBe('')
     expect(slotState(chat('asks', { pendingQuestions: 2 }))).toBe('2 questions to answer')
     expect(slotState(chat('signs in', { accountRequired: 'claude' }))).toBe('Claude Code account needed')
-    expect(slotState(chat('paused', { paused: true, snoozedUntil: 1, unread: true }))).toBe('Paused')
+    expect(slotState(chat('paused', {
+      status: 'queued',
+      paused: true,
+      snoozedUntil: 1,
+      unread: true,
+    }))).toBe('Paused')
+    // Pausing the queue leaves the turn working, and a failure says more than the pause it caused.
+    expect(slotState(chat('works', { paused: true }))).toBe('')
+    expect(slotState(chat('failed', { status: 'failed', paused: true }))).toBe('Failed')
     expect(slotState(chat('suspended', { suspendedByExclusive: {} as NonNullable<ChatView['suspendedByExclusive']> }))).toBe('Suspended for exclusive work')
     expect(slotState(chat('quota', { accountWaitReason: 'Usage exhausted.' }))).toBe('Waiting for quota')
     // The Fil says it needs a runner, which it has here.

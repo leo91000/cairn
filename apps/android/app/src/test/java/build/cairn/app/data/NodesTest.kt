@@ -46,7 +46,11 @@ class NodesTest {
         assertEquals(listOf("runs", "asks"), machineConversations(busy, chats).map { it.id })
         assertNull(slotState(chats[2]))
         assertEquals("Une question vous attend", slotState(chats[0].copy(pendingQuestions = 1)))
-        assertEquals("En pause", slotState(chats[2].copy(paused = true)))
+        assertEquals("En pause", slotState(chats[2].copy(status = "queued", paused = true)))
+        // Pausing the queue leaves the turn working, and a failure says more than the pause it
+        // caused.
+        assertNull(slotState(chats[2].copy(paused = true)))
+        assertEquals("Échec", slotState(chats[2].copy(status = "failed", paused = true)))
         assertEquals("En attente", slotState(chats[2].copy(status = "queued")))
         assertEquals(
             "Compte Claude Code requis pour continuer",
@@ -530,7 +534,7 @@ class NodesTest {
         assertTrue(health.detail.contains("superviseur natif"))
         assertTrue(health.detail.contains("commande d’installation affichée par le manager"))
         assertTrue(health.detail.contains("redémarrez cairn-native-node"))
-        assertTrue(health.detail.contains("inactif"))
+        assertTrue(health.detail.contains("machine est inactive"))
     }
 
     @Test

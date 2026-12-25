@@ -1562,7 +1562,7 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   test.slow()
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { chatId: chat.id, title: 'Rebuild the search index', revision: chat.revision })
+  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { chatId: chat.id, title: 'Rebuild the search index of the documentation and check every language it covers', revision: chat.revision })
   const machine = {
     id: randomUUID(),
     name: 'Busy host',
@@ -1604,6 +1604,13 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await expect(conversation).toBeVisible()
   await expect(card).toContainText('1 more in use')
   await expect(card).toContainText('2 of 4 slots free')
+
+  // A long title and the state read after it stay inside the card.
+  const viewport = page.viewportSize()!
+  await expect(conversation).toHaveAccessibleName(/language it covers ?, Not started$/)
+  await page.setViewportSize({ width: 320, height: 844 })
+  expect(await card.evaluate(element => [...document.querySelectorAll('main, main .page')].concat(element).map(box => box.scrollWidth - box.clientWidth))).toEqual([0, 0, 0])
+  await page.setViewportSize(viewport)
 
   // Its own controls stay above the button that fills the card.
   await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).click()

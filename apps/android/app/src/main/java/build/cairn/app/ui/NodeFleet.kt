@@ -60,7 +60,9 @@ internal fun slotState(chat: Chat): String? {
         chat.pendingQuestions > 1 -> "${chat.pendingQuestions} questions vous attendent"
         chat.status in setOf("running", "queued") && account != null ->
             "Compte ${providerLabel(account)} requis pour continuer"
-        chat.paused -> "En pause"
+        // Pausing only holds what comes next, and a turn that failed pauses what follows it.
+        chat.status in setOf("failed", "interrupted", "cancelled") -> statusLabel(chat.status)
+        chat.paused && chat.status != "running" -> "En pause"
         chat.exclusiveSuspended -> "Suspendue"
         isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
