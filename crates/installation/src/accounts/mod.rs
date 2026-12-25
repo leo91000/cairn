@@ -1159,24 +1159,12 @@ impl Accounts {
         provider: Provider,
         ids: &[String],
     ) -> Result<CodingAgentAccounts> {
-        self.reorder_authorized(s, provider, ids, None, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn reorder_authorized(
-        &self,
-        s: &Service,
-        provider: Provider,
-        ids: &[String],
-        public_credential: Option<&str>,
-        authorize: impl Fn(&Db<'_>) -> Result<()> + Send + 'static,
-    ) -> Result<CodingAgentAccounts> {
         self.reorder_live(
             s,
             provider,
             ids,
-            public_credential,
-            crate::authorization::Authorization::local(authorize),
+            None,
+            crate::authorization::Authorization::default(),
         )
         .await
     }
