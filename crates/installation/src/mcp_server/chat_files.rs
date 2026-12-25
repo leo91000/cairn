@@ -41,12 +41,7 @@ pub(super) async fn invoke(
     authorize_chat.recheck().await?;
     let (record, attachment_path) = s
         .store
-        .read(move |db| {
-            let transaction = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let db = &Db(&transaction);
+        .read_snapshot(move |db| {
             check.authorize(db)?;
             active_chat(db, &chat_id)?;
             let mut attachment_path = None;
@@ -72,7 +67,6 @@ pub(super) async fn invoke(
                 attachment_path = Some(upload.path(&data_dir));
                 serde_json::to_value(upload.metadata)?
             };
-            transaction.commit()?;
             Ok((result, attachment_path))
         })
         .await?;

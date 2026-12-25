@@ -35,14 +35,14 @@ async fn recheck_read(
 }
 
 crate::capabilities::operations! {
-    ArtifactOperation, ARTIFACT_OPERATIONS, artifact_operation;
-    "list_chat_artifacts", "read", ListChatArtifactsInput => ListChatArtifactsOutput,
+    ArtifactOperation, ArtifactOperationId, ARTIFACT_OPERATIONS, artifact_operation;
+    ListChatArtifacts = "list_chat_artifacts", "read", ListChatArtifactsInput => ListChatArtifactsOutput,
         "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.";
-    "read_chat_artifact", "read", ReadChatArtifactInput => ReadChatArtifactOutput,
+    ReadChatArtifact = "read_chat_artifact", "read", ReadChatArtifactInput => ReadChatArtifactOutput,
         "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
-    "delete_chat_artifacts", "manage", DeleteChatArtifactsInput => DeleteChatArtifactsOutput,
+    DeleteChatArtifacts = "delete_chat_artifacts", "manage", DeleteChatArtifactsInput => DeleteChatArtifactsOutput,
         "Permanently delete selected conversation files, including ALL versions and public links. Only when explicitly requested. Pass one latest version ID per key from list_chat_artifacts, or all latest IDs to clear the conversation. Stale selections fail together.";
-    "set_chat_artifact_visibility", "manage", SetChatArtifactVisibilityInput => Deliverable,
+    SetChatArtifactVisibility = "set_chat_artifact_visibility", "manage", SetChatArtifactVisibilityInput => Deliverable,
         "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
 }
 
@@ -84,8 +84,8 @@ impl ArtifactOperation {
         if let Some(credential) = &credential {
             crate::relay::authorize_read_mcp(s, credential).await?;
         }
-        match self.name {
-            "list_chat_artifacts" => {
+        match self.id {
+            ArtifactOperationId::ListChatArtifacts => {
                 let input: ListChatArtifactsInput = decode(input)?;
                 if input.offset > 9007199254740991 || !(1..=100).contains(&input.limit) {
                     return Err(Error::bad("Invalid artifact page."));
@@ -125,7 +125,7 @@ impl ArtifactOperation {
                     has_more: next < items.len(),
                 })?)
             }
-            "read_chat_artifact" => {
+            ArtifactOperationId::ReadChatArtifact => {
                 let input: ReadChatArtifactInput = decode(input)?;
                 let chat = input.chat_id.to_string();
                 let id = input.artifact_id.to_string();
@@ -172,12 +172,12 @@ impl ArtifactOperation {
                     data: STANDARD.encode(bytes),
                 })?)
             }
-            "delete_chat_artifacts" => {
+            ArtifactOperationId::DeleteChatArtifacts => {
                 let output =
                     crate::artifacts::deletion::delete(s, decode(input)?, authority).await?;
                 Ok(serde_json::to_value(output)?)
             }
-            _ => {
+            ArtifactOperationId::SetChatArtifactVisibility => {
                 let input: SetChatArtifactVisibilityInput = decode(input)?;
                 crate::artifacts::sharing::set_live(
                     s,

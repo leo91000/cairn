@@ -695,14 +695,9 @@ pub(crate) async fn operation(
         .iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| Error::not_found("Unknown operation"))?;
+    context.require_scope(&tool.scope)?;
     match context {
-        ResumeContext::Public(scopes, _) => {
-            if !scopes.contains(&tool.scope) {
-                return Err(Error::forbidden(format!(
-                    "The {} scope is required.",
-                    tool.scope
-                )));
-            }
+        ResumeContext::Public(..) => {
             let args = parse(&format!("mcp:{name}"), args)?;
             invoke(s, name, args, None).await
         }

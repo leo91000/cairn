@@ -13,32 +13,32 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 crate::capabilities::operations! {
-    ResourceOperation, RESOURCE_OPERATIONS, resource_operation;
-    "import_project", "manage", ImportProjectInput => PluginOperationStarted,
+    ResourceOperation, ResourceOperationId, RESOURCE_OPERATIONS, resource_operation;
+    ImportProject = "import_project", "manage" [outside], ImportProjectInput => PluginOperationStarted,
         "Import a project through an already authorized plugin instance. Does not grant project or plugin access to the caller. Returns an operation id; poll get_plugin_operation.";
-    "list_source_projects", "manage", ListSourceProjectsInput => PluginOperationStarted,
+    ListSourceProjects = "list_source_projects", "manage" [outside], ListSourceProjectsInput => PluginOperationStarted,
         "List a bounded page of projects from an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.";
-    "list_skills", "read", ListSkillsInput => Vec<Skill>,
+    ListSkills = "list_skills", "read" [outside], ListSkillsInput => Vec<Skill>,
         "List skills, source metadata and usage. Optional scope is global or a project UUID; omit it to list all scopes.";
-    "read_skill", "read", ReadSkillInput => ReadSkillOutput,
+    ReadSkill = "read_skill", "read" [outside], ReadSkillInput => ReadSkillOutput,
         "Read a skill bundle, or one file when path is supplied. Scope defaults to global.";
-    "save_skill", "manage", SaveSkillInput => SkillMetadata,
+    SaveSkill = "save_skill", "manage" [outside], SaveSkillInput => SkillMetadata,
         "Create or replace SKILL.md through the existing bundle writer. Scope defaults to global.";
-    "edit_skill_files", "manage", EditSkillFilesInput => SkillBundle,
+    EditSkillFiles = "edit_skill_files", "manage" [outside], EditSkillFilesInput => SkillBundle,
         "Atomically edit a skill bundle against base revision (null to create). Stage large files first.";
-    "stage_skill_upload", "manage", StageSkillUploadInput => SkillUpload,
+    StageSkillUpload = "stage_skill_upload", "manage" [outside], StageSkillUploadInput => SkillUpload,
         "Stage base64 file/archive bytes (maximum 5 MiB) for import or edit_skill_files. Returns a private upload id expiring after one hour. Raw HTTP uploads are an equivalent transport.";
-    "import_skill", "manage", ImportSkillInput => PluginOperationStarted,
+    ImportSkill = "import_skill", "manage" [outside], ImportSkillInput => PluginOperationStarted,
         "Import a skill from a staged archive or an already authorized plugin instance. Multiple folders return bounded candidates without writing. Returns an operation id; poll get_plugin_operation.";
-    "delete_skill", "manage", SkillInput => DeleteSkillOutput,
+    DeleteSkill = "delete_skill", "manage" [outside], SkillInput => DeleteSkillOutput,
         "Delete a skill and forget its source.";
-    "export_skill_archive", "read", ExportSkillArchiveInput => SkillArchiveChunk,
+    ExportSkillArchive = "export_skill_archive", "read" [outside], ExportSkillArchiveInput => SkillArchiveChunk,
         "Export one base64 ZIP chunk (512 KiB decoded). Repeat with the returned revision and offset plus decoded bytes until size is reached.";
-    "get_skill_source_status", "manage", SkillInput => PluginOperationStarted,
+    GetSkillSourceStatus = "get_skill_source_status", "manage" [outside], SkillInput => PluginOperationStarted,
         "Compare an imported skill's source with its latest version through an already authorized plugin instance. Returns an operation id; poll get_plugin_operation.";
-    "update_skill_source", "manage", UpdateSkillSourceInput => PluginOperationStarted,
+    UpdateSkillSource = "update_skill_source", "manage" [outside], UpdateSkillSourceInput => PluginOperationStarted,
         "Replace an imported skill from the chosen source version against its current base revision. Returns an operation id; poll get_plugin_operation.";
-    "forget_skill_source", "manage", SkillInput => ForgetSkillSourceOutput,
+    ForgetSkillSource = "forget_skill_source", "manage" [outside], SkillInput => ForgetSkillSourceOutput,
         "Forget a skill's source while retaining its files.";
 }
 
@@ -50,19 +50,19 @@ fn output<T: DeserializeOwned + Serialize>(value: Value) -> Result<Value> {
 impl ResourceOperation {
     fn deferred(&self) -> bool {
         matches!(
-            self.name,
-            "import_project"
-                | "list_source_projects"
-                | "import_skill"
-                | "get_skill_source_status"
-                | "update_skill_source"
+            self.id,
+            ResourceOperationId::ImportProject
+                | ResourceOperationId::ListSourceProjects
+                | ResourceOperationId::ImportSkill
+                | ResourceOperationId::GetSkillSourceStatus
+                | ResourceOperationId::UpdateSkillSource
         )
     }
 
     fn annotations(&self) -> Value {
         serde_json::json!({
-            "readOnlyHint": self.scope == "read" || matches!(self.name, "get_skill_source_status" | "list_source_projects"),
-            "destructiveHint": matches!(self.name, "delete_skill" | "update_skill_source" | "edit_skill_files" | "save_skill" | "forget_skill_source"),
+            "readOnlyHint": self.scope == "read" || matches!(self.id, ResourceOperationId::GetSkillSourceStatus | ResourceOperationId::ListSourceProjects),
+            "destructiveHint": matches!(self.id, ResourceOperationId::DeleteSkill | ResourceOperationId::UpdateSkillSource | ResourceOperationId::EditSkillFiles | ResourceOperationId::SaveSkill | ResourceOperationId::ForgetSkillSource),
             "openWorldHint": true,
         })
     }
@@ -97,8 +97,11 @@ impl ResourceOperation {
         };
         let writer = if let Some(bearer) = &reader
             && matches!(
-                self.name,
-                "save_skill" | "edit_skill_files" | "import_skill" | "update_skill_source"
+                self.id,
+                ResourceOperationId::SaveSkill
+                    | ResourceOperationId::EditSkillFiles
+                    | ResourceOperationId::ImportSkill
+                    | ResourceOperationId::UpdateSkillSource
             ) {
             let run = crate::installation_mcp::authorize(s, bearer).await?;
             let chat = crate::validation::text(&run, "chatId").to_owned();
@@ -118,35 +121,47 @@ impl ResourceOperation {
         if self.deferred() {
             let result_authority = authority.retain_result_authority();
             let service = s.clone();
-            let name = self.name;
+            let operation = resource_operation(self.name).unwrap();
             return s.plugins.operations.start_with_result_authority(
                 s.clone(),
                 audience,
                 result_authority,
                 async move {
-                    let result = Box::pin(
-                        resource_operation(name)
-                            .unwrap()
-                            .execute(&service, input, authority, writer, reader),
-                    )
-                    .await?;
-                    Ok(match name {
-                        "import_project" => PluginOperationResult::Project {
+                    let result =
+                        Box::pin(operation.execute(&service, input, authority, writer, reader))
+                            .await?;
+                    Ok(match operation.id {
+                        ResourceOperationId::ImportProject => PluginOperationResult::Project {
                             project: Box::new(serde_json::from_value(result)?),
                         },
-                        "list_source_projects" => PluginOperationResult::SourceProjects {
-                            page: Box::new(serde_json::from_value(result)?),
-                        },
-                        "import_skill" => PluginOperationResult::SkillImport {
+                        ResourceOperationId::ListSourceProjects => {
+                            PluginOperationResult::SourceProjects {
+                                page: Box::new(serde_json::from_value(result)?),
+                            }
+                        }
+                        ResourceOperationId::ImportSkill => PluginOperationResult::SkillImport {
                             imported: Box::new(serde_json::from_value(result)?),
                         },
-                        "get_skill_source_status" => PluginOperationResult::SkillSource {
-                            status: Box::new(serde_json::from_value(result)?),
-                        },
-                        "update_skill_source" => PluginOperationResult::SkillBundle {
-                            bundle: Box::new(serde_json::from_value(result)?),
-                        },
-                        _ => unreachable!(),
+                        ResourceOperationId::GetSkillSourceStatus => {
+                            PluginOperationResult::SkillSource {
+                                status: Box::new(serde_json::from_value(result)?),
+                            }
+                        }
+                        ResourceOperationId::UpdateSkillSource => {
+                            PluginOperationResult::SkillBundle {
+                                bundle: Box::new(serde_json::from_value(result)?),
+                            }
+                        }
+                        ResourceOperationId::ListSkills
+                        | ResourceOperationId::ReadSkill
+                        | ResourceOperationId::SaveSkill
+                        | ResourceOperationId::EditSkillFiles
+                        | ResourceOperationId::StageSkillUpload
+                        | ResourceOperationId::DeleteSkill
+                        | ResourceOperationId::ExportSkillArchive
+                        | ResourceOperationId::ForgetSkillSource => {
+                            unreachable!("only deferred operations start a job")
+                        }
                     })
                 },
             );
@@ -162,18 +177,18 @@ impl ResourceOperation {
         writer: crate::conversation_writers::EntryWriter,
         reader: Option<String>,
     ) -> Result<Value> {
-        let result = match self.name {
-            "import_project" => {
+        let result = match self.id {
+            ResourceOperationId::ImportProject => {
                 let input: ImportProjectInput = decode(input)?;
                 return crate::plugins::projects::import(s, &input, authority).await;
             }
-            "list_source_projects" => {
+            ResourceOperationId::ListSourceProjects => {
                 let input: ListSourceProjectsInput = decode(input)?;
                 return output::<PluginProjectPage>(
                     crate::plugins::projects::list(s, &input, authority).await?,
                 );
             }
-            "list_skills" => {
+            ResourceOperationId::ListSkills => {
                 let input: ListSkillsInput = decode(input)?;
                 let mut items = Vec::new();
                 if input.scope.as_deref().is_none_or(|scope| scope == "global") {
@@ -233,7 +248,7 @@ impl ResourceOperation {
                 authority.recheck(s).await?;
                 return output::<Vec<Skill>>(items.into());
             }
-            "stage_skill_upload" => {
+            ResourceOperationId::StageSkillUpload => {
                 use base64::Engine;
                 let input: StageSkillUploadInput = decode(input)?;
                 if input.content.len() > skills::bundle::UPLOAD_BYTES.div_ceil(3) * 4 {
@@ -244,7 +259,7 @@ impl ResourceOperation {
                     .map_err(|_| Error::bad("Invalid base64 content."))?;
                 return stage_resource_upload(s, &bytes, authority).await;
             }
-            "import_skill" => {
+            ResourceOperationId::ImportSkill => {
                 let command: ImportSkillInput = decode(input)?;
                 let scope = match &command {
                     ImportSkillInput::Archive { scope, .. }
@@ -300,7 +315,7 @@ impl ResourceOperation {
                 }
                 return output::<SkillImport>(result);
             }
-            "read_skill" => {
+            ResourceOperationId::ReadSkill => {
                 let input: ReadSkillInput = decode(input)?;
                 skills::name(&input.name)?;
                 let catalog = authority.catalog(s, &input.scope).await?;
@@ -349,7 +364,7 @@ impl ResourceOperation {
                 }
                 return Ok(result);
             }
-            "save_skill" => {
+            ResourceOperationId::SaveSkill => {
                 let input: SaveSkillInput = decode(input)?;
                 let project = authority.project(s, &input.scope).await?;
                 crate::conversation_writers::record_skill_intent(
@@ -383,7 +398,7 @@ impl ResourceOperation {
 
                 return output::<SkillMetadata>(saved);
             }
-            "edit_skill_files" => {
+            ResourceOperationId::EditSkillFiles => {
                 let input: EditSkillFilesInput = decode(input)?;
                 let project = authority.project(s, &input.scope).await?;
                 let (changes, uploads) = s.skills.changes(input.changes).await?;
@@ -421,7 +436,7 @@ impl ResourceOperation {
                 sources::source(s, &input.scope, &input.name, &mut bundle).await?;
                 return output::<SkillBundle>(bundle);
             }
-            "export_skill_archive" => {
+            ResourceOperationId::ExportSkillArchive => {
                 let input: ExportSkillArchiveInput = decode(input)?;
                 if input.offset > u64::from(u32::MAX) {
                     return Err(Error::bad("offset: too large"));
@@ -454,7 +469,7 @@ impl ResourceOperation {
                 }
                 return output::<SkillArchiveChunk>(result);
             }
-            "update_skill_source" => {
+            ResourceOperationId::UpdateSkillSource => {
                 let input: UpdateSkillSourceInput = decode(input)?;
                 let project = authority.project(s, &input.scope).await?;
                 crate::conversation_writers::record_skill_intent(
@@ -478,12 +493,14 @@ impl ResourceOperation {
 
                 return output::<SkillBundle>(bundle);
             }
-            _ => {
+            ResourceOperationId::GetSkillSourceStatus
+            | ResourceOperationId::ForgetSkillSource
+            | ResourceOperationId::DeleteSkill => {
                 let input: SkillInput = decode(input)?;
                 skills::name(&input.name)?;
                 let project = authority.project(s, &input.scope).await?;
-                match self.name {
-                    "get_skill_source_status" => {
+                match self.id {
+                    ResourceOperationId::GetSkillSourceStatus => {
                         let result = sources::status(
                             s,
                             &input.scope,
@@ -495,11 +512,11 @@ impl ResourceOperation {
                         authority.recheck(s).await?;
                         return Ok(serde_json::to_value(result)?);
                     }
-                    "forget_skill_source" => {
+                    ResourceOperationId::ForgetSkillSource => {
                         sources::forget(s, &input.scope, &input.name, authority).await?;
                         serde_json::to_value(ForgetSkillSourceOutput { detached: true })?
                     }
-                    "delete_skill" => {
+                    ResourceOperationId::DeleteSkill => {
                         authority.recheck(s).await?;
                         crate::conversation_writers::record_skill_intent(
                             s,

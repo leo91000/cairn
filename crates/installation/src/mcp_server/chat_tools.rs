@@ -1,5 +1,6 @@
 //! Chat management shared by public MCP and revocable installation grants.
 use crate::{
+    capabilities::conversations::ChatOperationId,
     chats,
     config::now,
     conversation_lifecycle::{is_active, require_active},
@@ -414,7 +415,7 @@ fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
 
 pub(crate) async fn invoke(
     s: &Arc<Service>,
-    name: &str,
+    operation: ChatOperationId,
     args: Value,
     bearer: Option<&str>,
     reader: Option<String>,
@@ -423,18 +424,28 @@ pub(crate) async fn invoke(
 ) -> Result<Value> {
     let origin = crate::native::policy::origin();
     let control = matches!(
-        name,
-        "resume_chat" | "resume_chat_wait" | "switch_chat_coding_agent"
-    ) || (name == "set_chat_paused" && args["paused"] != true);
+        operation,
+        ChatOperationId::ResumeChat
+            | ChatOperationId::ResumeChatWait
+            | ChatOperationId::SwitchChatCodingAgent
+    ) || (operation == ChatOperationId::SetChatPaused && args["paused"] != true);
     if origin.known() {
-        match name {
-            "create_chat" => {
+        match operation {
+            ChatOperationId::CreateChat => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
-            "fork_chat" | "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery" => {
+            ChatOperationId::ForkChat
+            | ChatOperationId::SendChatMessage
+            | ChatOperationId::EditChatMessage
+            | ChatOperationId::ResolveChatDelivery => {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
             }
-            _ if control => {
+            ChatOperationId::ResumeChat
+            | ChatOperationId::ResumeChatWait
+            | ChatOperationId::SwitchChatCodingAgent
+            | ChatOperationId::SetChatPaused
+                if control =>
+            {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
             }
             _ => {}
@@ -452,8 +463,8 @@ pub(crate) async fn invoke(
         Ok(())
     });
     let authorize = if let Some(account) = member_account {
-        match name {
-            "create_chat" => {
+        match operation {
+            ChatOperationId::CreateChat => {
                 let agent = args["agentId"]
                     .as_str()
                     .unwrap_or(crate::config::MAIN_AGENT_ID)
@@ -462,34 +473,53 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_agent_in(db, &account, &agent)
                 })
             }
-            "delete_chat" | "fork_chat" => {
+            ChatOperationId::DeleteChat | ChatOperationId::ForkChat => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
-            "send_chat_message"
-            | "resolve_chat_delivery"
-            | "ask_chat_side_question"
-            | "edit_chat_message"
-            | "answer_chat_question"
-            | "cancel_chat_question"
-            | "switch_chat_coding_agent"
-            | "resume_chat"
-            | "resume_chat_wait"
-            | "compact_chat" => {
+            ChatOperationId::SendChatMessage
+            | ChatOperationId::ResolveChatDelivery
+            | ChatOperationId::AskChatSideQuestion
+            | ChatOperationId::EditChatMessage
+            | ChatOperationId::AnswerChatQuestion
+            | ChatOperationId::CancelChatQuestion
+            | ChatOperationId::SwitchChatCodingAgent
+            | ChatOperationId::ResumeChat
+            | ChatOperationId::ResumeChatWait
+            | ChatOperationId::CompactChat => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_in(db, &account, &chat_id)
                 })
             }
-            "set_chat_paused" if args["paused"] != true => {
+            ChatOperationId::SetChatPaused if args["paused"] != true => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_in(db, &account, &chat_id)
                 })
             }
-            _ => authorize,
+            ChatOperationId::SetChatPaused
+            | ChatOperationId::StopChat
+            | ChatOperationId::RenameChat
+            | ChatOperationId::DeleteChatMessage
+            | ChatOperationId::CancelChatSideQuestion
+            | ChatOperationId::GetChatCodingAgentOptions
+            | ChatOperationId::ListChats
+            | ChatOperationId::GetChat
+            | ChatOperationId::ListChatQuestions
+            | ChatOperationId::ListChatSideQuestions
+            | ChatOperationId::ReadChatHistory
+            | ChatOperationId::ReadChatActivity
+            | ChatOperationId::ReadChatTimeline
+            | ChatOperationId::ReadChatContent
+            | ChatOperationId::GetChatShare
+            | ChatOperationId::SetChatShare
+            | ChatOperationId::RevokeChatShare
+            | ChatOperationId::UploadChatAttachment
+            | ChatOperationId::GetConversationRetention
+            | ChatOperationId::SetConversationRetention => authorize,
         }
     } else {
         authorize
@@ -505,322 +535,323 @@ pub(crate) async fn invoke(
                 Ok(())
             })
     };
-    if name == "get_chat_coding_agent_options" {
-        return chats::coding_agent::options_live(s, text(&args, "chatId"), authorize).await;
-    }
-    if name == "switch_chat_coding_agent" {
-        return s.switch_chat_coding_agent_live(args, authorize).await;
-    }
-    if matches!(
-        name,
-        "list_chats"
-            | "get_chat"
-            | "list_chat_questions"
-            | "list_chat_side_questions"
-            | "read_chat_history"
-            | "read_chat_activity"
-            | "read_chat_timeline"
-            | "read_chat_content"
-    ) {
-        let operation = name.to_owned();
-        if let Some(reader) = reader.as_deref().filter(|_| name == "list_chats") {
-            crate::reads::begin(s, reader).await?;
+    match operation {
+        ChatOperationId::GetChatCodingAgentOptions => {
+            chats::coding_agent::options_live(s, text(&args, "chatId"), authorize).await
         }
-        return s
-            .store
-            .read(move |db| {
-                let transaction = rusqlite::Transaction::new_unchecked(
-                    db.0,
-                    rusqlite::TransactionBehavior::Deferred,
-                )?;
-                let db = &Db(&transaction);
-                authorize.authorize(db)?;
-                let result = match operation.as_str() {
-                    "list_chats" => list(db, &args, reader.as_deref())?,
-                    "get_chat" => detail(db, &args, reader.as_deref())?,
-                    "read_chat_history" => history(db, &args)?,
-                    "read_chat_activity" => activity(db, &args)?,
-                    "read_chat_timeline" => timeline(db, &args)?,
-                    "read_chat_content" => content(db, &args)?,
-                    "list_chat_side_questions" => {
-                        let detail = chats::detail(db, text(&args, "chatId"))?;
-                        side_question_page(&detail, &args)?
-                    }
-                    _ => {
-                        let detail = chats::detail(db, text(&args, "chatId"))?;
-                        question_page(detail["questions"].as_array().unwrap(), &args)?
-                    }
-                };
-                transaction.commit()?;
-                Ok(result)
-            })
-            .await;
-    }
-    if name == "set_chat_paused" {
-        let chat_id = text(&args, "chatId").to_owned();
-        let paused = args["paused"] == true;
-        let check = authorize.clone();
-        let record = s
-            .store
-            .read({
-                let chat_id = chat_id.clone();
-                move |db| {
-                    check.authorize(db)?;
-                    let chat = required(db.conversation(&chat_id)?, "Chat not found")?;
-                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-                        return Err(Error::conflict("This conversation has been deleted."));
-                    }
-                    let waiting = match db.run(&chat_id)? {
-                        Some(run) => chats::skips_replay(db, &chat_id, &run)?,
-                        None => false,
+        ChatOperationId::SwitchChatCodingAgent => {
+            s.switch_chat_coding_agent_live(args, authorize).await
+        }
+        ChatOperationId::ListChats
+        | ChatOperationId::GetChat
+        | ChatOperationId::ListChatQuestions
+        | ChatOperationId::ListChatSideQuestions
+        | ChatOperationId::ReadChatHistory
+        | ChatOperationId::ReadChatActivity
+        | ChatOperationId::ReadChatTimeline
+        | ChatOperationId::ReadChatContent => {
+            if let Some(reader) = reader
+                .as_deref()
+                .filter(|_| operation == ChatOperationId::ListChats)
+            {
+                crate::reads::begin(s, reader).await?;
+            }
+            s.store
+                .read_snapshot(move |db| {
+                    authorize.authorize(db)?;
+                    let result = match operation {
+                        ChatOperationId::ListChats => list(db, &args, reader.as_deref())?,
+                        ChatOperationId::GetChat => detail(db, &args, reader.as_deref())?,
+                        ChatOperationId::ReadChatHistory => history(db, &args)?,
+                        ChatOperationId::ReadChatActivity => activity(db, &args)?,
+                        ChatOperationId::ReadChatTimeline => timeline(db, &args)?,
+                        ChatOperationId::ReadChatContent => content(db, &args)?,
+                        ChatOperationId::ListChatSideQuestions => {
+                            let detail = chats::detail(db, text(&args, "chatId"))?;
+                            side_question_page(&detail, &args)?
+                        }
+                        _ => {
+                            let detail = chats::detail(db, text(&args, "chatId"))?;
+                            question_page(detail["questions"].as_array().unwrap(), &args)?
+                        }
                     };
-                    Ok((chat, db.run_state(&chat_id)?, waiting))
-                }
-            })
-            .await?;
-        // A message written since the turn stopped starts the next turn instead of a replay.
-        if !paused
-            && !record.0.cancelled_by_deletion
-            && !record.2
-            && let Some(run) = record.1.filter(|run| run.status.is_resumable())
-        {
-            s.worker
-                .resume_live(s, &run.chat_id, commit_authority.clone())
+                    Ok(result)
+                })
+                .await
+        }
+        ChatOperationId::SetChatPaused => {
+            let chat_id = text(&args, "chatId").to_owned();
+            let paused = args["paused"] == true;
+            let check = authorize.clone();
+            let record = s
+                .store
+                .read({
+                    let chat_id = chat_id.clone();
+                    move |db| {
+                        check.authorize(db)?;
+                        let chat = required(db.conversation(&chat_id)?, "Chat not found")?;
+                        if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                            return Err(Error::conflict("This conversation has been deleted."));
+                        }
+                        let waiting = match db.run(&chat_id)? {
+                            Some(run) => chats::skips_replay(db, &chat_id, &run)?,
+                            None => false,
+                        };
+                        Ok((chat, db.run_state(&chat_id)?, waiting))
+                    }
+                })
                 .await?;
-        }
-        let result = s
-            .store
-            .transaction(move |db| {
-                commit_authority.authorize(db)?;
-                db.delete(&format!("chat-error:{chat_id}"))?;
-                chats::pause_in(db, &chat_id, paused)
-            })
-            .await?;
-        s.worker.notify();
-        return Ok(result);
-    }
-    if name == "resume_chat" {
-        let input: cairn_contracts::ResumeChatInput =
-            serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
-        let chat_id = input.chat_id.to_string();
-        let commit_chat_id = chat_id.clone();
-        let expected_turn_id = input.turn_id;
-        let mut selection = input.selection;
-        if expected_turn_id
-            .as_ref()
-            .is_some_and(|turn| turn.is_empty() || turn.chars().count() > 200)
-        {
-            return Err(Error::bad("Invalid turn identifier."));
-        }
-        if selection.is_some() && expected_turn_id.is_none() {
-            return Err(Error::bad(
-                "A turn identifier is required when selecting a model for resume.",
-            ));
-        }
-        let check = authorize.clone();
-        let check_chat_id = chat_id.clone();
-        s.store
-            .read(move |db| {
-                check.authorize(db)?;
-                let chat = required(db.conversation_boundary(&check_chat_id)?, "Chat not found")?;
-                require_active(&chat)?;
-                required(db.run_state(&check_chat_id)?, "Run not found")?;
-                Ok(())
-            })
-            .await?;
-        let selected_resume = selection.is_some();
-        let mut run = s.store.run(&chat_id).await?;
-        let saved_auto_catalog =
-            if !selected_resume && crate::resume_selection::has_saved_opencode_auto(&run) {
-                let preflight_id = chat_id.clone();
-                let preflight_authority = authorize.clone();
-                run = s
-                    .store
-                    .read(move |db| {
-                        preflight_authority.authorize(db)?;
-                        required(db.run(&preflight_id)?, "Run not found")
-                    })
+            // A message written since the turn stopped starts the next turn instead of a replay.
+            if !paused
+                && !record.0.cancelled_by_deletion
+                && !record.2
+                && let Some(run) = record.1.filter(|run| run.status.is_resumable())
+            {
+                s.worker
+                    .resume_live(s, &run.chat_id, commit_authority.clone())
                     .await?;
-                crate::resume_selection::saved_opencode_auto_catalog(s, &run).await
+            }
+            let result = s
+                .store
+                .transaction(move |db| {
+                    commit_authority.authorize(db)?;
+                    db.delete(&format!("chat-error:{chat_id}"))?;
+                    chats::pause_in(db, &chat_id, paused)
+                })
+                .await?;
+            s.worker.notify();
+            Ok(result)
+        }
+        ChatOperationId::ResumeChat => {
+            let input: cairn_contracts::ResumeChatInput =
+                serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
+            let chat_id = input.chat_id.to_string();
+            let commit_chat_id = chat_id.clone();
+            let expected_turn_id = input.turn_id;
+            let mut selection = input.selection;
+            if expected_turn_id
+                .as_ref()
+                .is_some_and(|turn| turn.is_empty() || turn.chars().count() > 200)
+            {
+                return Err(Error::bad("Invalid turn identifier."));
+            }
+            if selection.is_some() && expected_turn_id.is_none() {
+                return Err(Error::bad(
+                    "A turn identifier is required when selecting a model for resume.",
+                ));
+            }
+            let check = authorize.clone();
+            let check_chat_id = chat_id.clone();
+            s.store
+                .read(move |db| {
+                    check.authorize(db)?;
+                    let chat =
+                        required(db.conversation_boundary(&check_chat_id)?, "Chat not found")?;
+                    require_active(&chat)?;
+                    required(db.run_state(&check_chat_id)?, "Run not found")?;
+                    Ok(())
+                })
+                .await?;
+            let selected_resume = selection.is_some();
+            let mut run = s.store.run(&chat_id).await?;
+            let saved_auto_catalog =
+                if !selected_resume && crate::resume_selection::has_saved_opencode_auto(&run) {
+                    let preflight_id = chat_id.clone();
+                    let preflight_authority = authorize.clone();
+                    run = s
+                        .store
+                        .read(move |db| {
+                            preflight_authority.authorize(db)?;
+                            required(db.run(&preflight_id)?, "Run not found")
+                        })
+                        .await?;
+                    crate::resume_selection::saved_opencode_auto_catalog(s, &run).await
+                } else {
+                    None
+                };
+            let selected_provider = if let Some(selection) = selection.as_mut() {
+                let expected_turn_id = expected_turn_id.as_deref().ok_or_else(|| {
+                    Error::bad("A turn identifier is required when selecting a model for resume.")
+                })?;
+                Some(crate::resume_selection::validate(s, &run, selection, expected_turn_id).await?)
             } else {
                 None
             };
-        let selected_provider = if let Some(selection) = selection.as_mut() {
-            let expected_turn_id = expected_turn_id.as_deref().ok_or_else(|| {
-                Error::bad("A turn identifier is required when selecting a model for resume.")
-            })?;
-            Some(crate::resume_selection::validate(s, &run, selection, expected_turn_id).await?)
-        } else {
-            None
-        };
-        let resume_authority = commit_authority.with_publication(move |db| {
-            let chat = required(db.conversation_boundary(&commit_chat_id)?, "Chat not found")?;
-            require_active(&chat)?;
-            Ok(())
-        });
-        return s
-            .worker
-            .resume_selected_live(
-                s,
-                &chat_id,
-                crate::worker::ResumeSelectionContext {
-                    expected_turn_id,
-                    selection,
-                    selected_provider,
-                    saved_auto_catalog,
-                },
-                resume_authority,
-            )
-            .await;
-    }
-    if name == "cancel_chat_question" {
-        let native = crate::native::policy::chat_authorization(text(&args, "chatId"));
-        return s
-            .question_cancel_live(
+            let resume_authority = commit_authority.with_publication(move |db| {
+                let chat = required(db.conversation_boundary(&commit_chat_id)?, "Chat not found")?;
+                require_active(&chat)?;
+                Ok(())
+            });
+            s.worker
+                .resume_selected_live(
+                    s,
+                    &chat_id,
+                    crate::worker::ResumeSelectionContext {
+                        expected_turn_id,
+                        selection,
+                        selected_provider,
+                        saved_auto_catalog,
+                    },
+                    resume_authority,
+                )
+                .await
+        }
+        ChatOperationId::CancelChatQuestion => {
+            let native = crate::native::policy::chat_authorization(text(&args, "chatId"));
+            s.question_cancel_live(
                 text(&args, "chatId"),
                 text(&args, "questionId"),
                 commit_authority.with_publication(native),
             )
-            .await;
-    }
-    if name == "answer_chat_question" {
-        return s
-            .question_answer_live(
+            .await
+        }
+        ChatOperationId::AnswerChatQuestion => {
+            s.question_answer_live(
                 text(&args, "chatId"),
                 text(&args, "questionId"),
                 args["answer"].clone(),
                 commit_authority,
             )
-            .await;
-    }
-    if name == "ask_chat_side_question" {
-        let question = serde_json::from_value(args["question"].clone())?;
-        return s
-            .side_question_ask_live(text(&args, "chatId"), question, authorize)
-            .await;
-    }
-    if name == "cancel_chat_side_question" {
-        return s
-            .side_question_cancel_live(
+            .await
+        }
+        ChatOperationId::AskChatSideQuestion => {
+            let question = serde_json::from_value(args["question"].clone())?;
+            s.side_question_ask_live(text(&args, "chatId"), question, authorize)
+                .await
+        }
+        ChatOperationId::CancelChatSideQuestion => {
+            s.side_question_cancel_live(
                 text(&args, "chatId"),
                 text(&args, "sideQuestionId"),
                 authorize,
             )
-            .await;
-    }
-    if name == "delete_chat" {
-        return s
-            .chat_delete_live(
+            .await
+        }
+        ChatOperationId::DeleteChat => {
+            s.chat_delete_live(
                 text(&args, "chatId"),
                 args["confirm"] == true,
                 commit_authority,
             )
-            .await;
-    }
-    if name == "compact_chat" {
-        // Compaction starts model work: the conversation's own grant is checked when it commits.
-        return s
-            .chat_compact_live(text(&args, "chatId"), commit_authority)
-            .await;
-    }
-    if name == "stop_chat" {
-        return s
-            .worker
-            .stop_chat_live(s, text(&args, "chatId"), commit_authority)
-            .await;
-    }
-    if name == "resume_chat_wait" {
-        let mut accepted = s
-            .worker
-            .resume_chat_wait_live(
-                s,
-                text(&args, "chatId"),
-                text(&args, "wakeupId"),
-                commit_authority,
-            )
-            .await?;
-        accepted["wakeup"] = wakeup_summary(&accepted).unwrap_or(Value::Null);
-        return Ok(accepted);
-    }
-
-    if origin.known() {
-        if name == "create_chat" {
-            crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
-        } else if matches!(
-            name,
-            "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery"
-        ) {
-            crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
+            .await
         }
-    }
-    let name = name.to_owned();
-    let result = s
-        .store
-        .transaction(move |db| {
-            commit_authority.authorize(db)?;
-            let id = text(&args, "chatId");
-            match name.as_str() {
-                "fork_chat" => chats::fork(db, &args, &origin),
-                "create_chat" => chats::create_as(db, args, &origin),
-                "send_chat_message" => chats::send_with_delivery(
-                    db,
-                    id,
-                    chats::parse_message(args["message"].clone())?,
-                    None,
-                    &origin,
-                    delivery,
-                ),
-                "edit_chat_message" => {
-                    let mut message = args["message"].clone();
-                    message["id"] = args["messageId"].clone();
-                    let message = chats::parse_edit(message)?;
-                    chats::edit_as(db, id, text(&args, "messageId"), Some(message), &origin)
+        ChatOperationId::CompactChat => {
+            // Compaction starts model work: the conversation's own grant is checked when it commits.
+            s.chat_compact_live(text(&args, "chatId"), commit_authority)
+                .await
+        }
+        ChatOperationId::StopChat => {
+            s.worker
+                .stop_chat_live(s, text(&args, "chatId"), commit_authority)
+                .await
+        }
+        ChatOperationId::ResumeChatWait => {
+            let mut accepted = s
+                .worker
+                .resume_chat_wait_live(
+                    s,
+                    text(&args, "chatId"),
+                    text(&args, "wakeupId"),
+                    commit_authority,
+                )
+                .await?;
+            accepted["wakeup"] = wakeup_summary(&accepted).unwrap_or(Value::Null);
+            Ok(accepted)
+        }
+        ChatOperationId::ForkChat
+        | ChatOperationId::CreateChat
+        | ChatOperationId::SendChatMessage
+        | ChatOperationId::EditChatMessage
+        | ChatOperationId::ResolveChatDelivery
+        | ChatOperationId::DeleteChatMessage
+        | ChatOperationId::RenameChat => {
+            if origin.known() {
+                if operation == ChatOperationId::CreateChat {
+                    crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
+                } else if matches!(
+                    operation,
+                    ChatOperationId::SendChatMessage
+                        | ChatOperationId::EditChatMessage
+                        | ChatOperationId::ResolveChatDelivery
+                ) {
+                    crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
                 }
-                "resolve_chat_delivery" => chats::resolve_delivery(
-                    db,
-                    id,
-                    text(&args, "messageId"),
-                    args["resend"] == true,
-                    &origin,
-                ),
-                "delete_chat_message" => {
-                    chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
-                }
-                "rename_chat" => {
-                    let title = text(&args, "title").trim();
-                    if title.is_empty() || title.chars().any(char::is_control) {
-                        return Err(Error::bad(
-                            "Choose a nonempty title without control characters.",
-                        ));
-                    }
-                    if title.chars().count() > 90 {
-                        return Err(Error::bad("Choose a title of at most 90 characters."));
-                    }
-                    let mut chat = required(db.conversation(id)?, "Chat not found")?;
-                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-                        return Err(Error::conflict("This conversation has been deleted."));
-                    }
-                    if chat.revision != text(&args, "revision") {
-                        return Err(Error::conflict(
-                            "This conversation changed. Reload before renaming.",
-                        ));
-                    }
-                    if chat.last_activity_at.is_none() {
-                        chat.last_activity_at = Some(chat.updated_at);
-                    }
-                    chat.title = title.to_owned();
-                    chat.updated_at = now();
-                    let saved = db.save_conversation(&chat)?;
-                    // The title is the person's from now on: automatic titles stop for good.
-                    crate::chat_titles::set_manual(db, id)?;
-                    Ok(serde_json::to_value(saved)?)
-                }
-                _ => Err(Error::not_found("Unknown tool")),
             }
-        })
-        .await?;
-    s.worker.notify();
-    Ok(result)
+            let result = s
+                .store
+                .transaction(move |db| {
+                    commit_authority.authorize(db)?;
+                    let id = text(&args, "chatId");
+                    match operation {
+                        ChatOperationId::ForkChat => chats::fork(db, &args, &origin),
+                        ChatOperationId::CreateChat => chats::create_as(db, args, &origin),
+                        ChatOperationId::SendChatMessage => chats::send_with_delivery(
+                            db,
+                            id,
+                            chats::parse_message(args["message"].clone())?,
+                            None,
+                            &origin,
+                            delivery,
+                        ),
+                        ChatOperationId::EditChatMessage => {
+                            let mut message = args["message"].clone();
+                            message["id"] = args["messageId"].clone();
+                            let message = chats::parse_edit(message)?;
+                            chats::edit_as(db, id, text(&args, "messageId"), Some(message), &origin)
+                        }
+                        ChatOperationId::ResolveChatDelivery => chats::resolve_delivery(
+                            db,
+                            id,
+                            text(&args, "messageId"),
+                            args["resend"] == true,
+                            &origin,
+                        ),
+                        ChatOperationId::DeleteChatMessage => {
+                            chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
+                        }
+                        ChatOperationId::RenameChat => {
+                            let title = text(&args, "title").trim();
+                            if title.is_empty() || title.chars().any(char::is_control) {
+                                return Err(Error::bad(
+                                    "Choose a nonempty title without control characters.",
+                                ));
+                            }
+                            if title.chars().count() > 90 {
+                                return Err(Error::bad("Choose a title of at most 90 characters."));
+                            }
+                            let mut chat = required(db.conversation(id)?, "Chat not found")?;
+                            if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                                return Err(Error::conflict("This conversation has been deleted."));
+                            }
+                            if chat.revision != text(&args, "revision") {
+                                return Err(Error::conflict(
+                                    "This conversation changed. Reload before renaming.",
+                                ));
+                            }
+                            if chat.last_activity_at.is_none() {
+                                chat.last_activity_at = Some(chat.updated_at);
+                            }
+                            chat.title = title.to_owned();
+                            chat.updated_at = now();
+                            let saved = db.save_conversation(&chat)?;
+                            // The title is the person's from now on: automatic titles stop for good.
+                            crate::chat_titles::set_manual(db, id)?;
+                            Ok(serde_json::to_value(saved)?)
+                        }
+                        _ => unreachable!("not a transactional chat command"),
+                    }
+                })
+                .await?;
+            s.worker.notify();
+            Ok(result)
+        }
+        ChatOperationId::GetChatShare
+        | ChatOperationId::SetChatShare
+        | ChatOperationId::RevokeChatShare
+        | ChatOperationId::UploadChatAttachment
+        | ChatOperationId::GetConversationRetention
+        | ChatOperationId::SetConversationRetention => Err(Error::not_found("Unknown tool")),
+    }
 }
 
 #[cfg(test)]
