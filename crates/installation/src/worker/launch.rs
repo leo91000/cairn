@@ -57,6 +57,8 @@ const ACTIVITY_REFUSAL_GRACE: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+const DOCKER_UNANSWERED: &str = "Docker in this environment stopped answering, so Cairn closed the environment and its containers.";
+
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
 mod stream_tests;
@@ -1761,7 +1763,10 @@ impl Execution<'_> {
         };
         let mut disk_results_seen = Vec::new();
         let mut resting: Option<Idle> = None;
+        // Only consecutive refusals count: an iteration that does not ask the
+        // environment ends the period.
         let mut activity_refused_since: Option<std::time::Instant> = None;
+        let mut docker_unanswered = false;
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -1780,6 +1785,7 @@ impl Execution<'_> {
                     () = hold.wake.notified() => {}
                     _ = timer.tick() => {}
                 }
+                let refused_since = activity_refused_since.take();
                 if let Some(idle) = &mut resting {
                     let rest = if hold.release.is_cancelled() {
                         Rest::Release("pressure")
@@ -1996,7 +2002,6 @@ impl Execution<'_> {
                         disk,
                         ..
                     }) => {
-                        activity_refused_since = None;
                         if let Some(disk) = disk {
                             let pending = disk.pending;
                             super::held::record_disk_activity(
@@ -2038,14 +2043,21 @@ impl Execution<'_> {
                         if resting.is_some() || pending {
                             return Err(Error::unavailable(message));
                         }
-                        let since =
-                            *activity_refused_since.get_or_insert_with(std::time::Instant::now);
+                        let since = refused_since.unwrap_or_else(std::time::Instant::now);
                         if since.elapsed() < ACTIVITY_REFUSAL_GRACE {
+                            activity_refused_since = Some(since);
                             continue;
                         }
                         // Without an answer there is no useful work to keep: close
                         // as if the environment had reported none.
                         if let Some(retirement) = self.close_idle_environment().await? {
+                            docker_unanswered = true;
+                            let id = self.id.clone();
+                            s.store
+                                .transaction(move |db| {
+                                    db.event(&id, &EventKind::Diagnostic, DOCKER_UNANSWERED, None)
+                                })
+                                .await?;
                             return Ok(retirement);
                         }
                         s.worker.notify();
@@ -2155,7 +2167,8 @@ impl Execution<'_> {
             tokio::join!(
                 super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
                 async {
-                    if reached_deadline {
+                    // Refused activity replies carry no disk recovery results.
+                    if reached_deadline || docker_unanswered {
                         super::held::harvest_native_disk_activity(s, self.run, &held.attempt).await;
                     }
                 },

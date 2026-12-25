@@ -1447,13 +1447,26 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
             fixture.activity_after(2).await;
             assert!(!fixture.marked().await);
             *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
-            fixture.activity_after(1).await;
-            // One slow answer from Docker does not end the hold.
+            // A second check proves the first refusal was answered by waiting.
+            fixture.activity_after(2).await;
             assert!(!fixture.controller.closed.load(Ordering::SeqCst));
         })
         .await;
     assert!(!resumed);
     fixture.assert_closed_quietly().await;
+    let id = fixture.id();
+    let diagnostics: Vec<String> = fixture
+        .service
+        .store
+        .read(move |db| {
+            let mut rows =
+                db.0.prepare("SELECT text FROM events WHERE chat_id=? AND type='diagnostic'")?;
+            let texts = rows.query_map([id], |row| row.get(0))?;
+            Ok(texts.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(diagnostics, [DOCKER_UNANSWERED]);
     assert!(
         fixture.activity() > 3,
         "the check was retried before closing"
