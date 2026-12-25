@@ -1307,14 +1307,7 @@ impl BrowserProfiles {
 
 fn authorize_run_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
     let denied = || Error::unauthorized("Browser profile access expired or was revoked.");
-    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(denied)?;
-    let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
-    if grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
-        || run["status"] != RunStatus::Running
-        || !run["cancelRequestedAt"].is_null()
-    {
-        return Err(denied());
-    }
+    let (_, run) = db.live_run_grant(bearer)?.ok_or_else(denied)?;
     if crate::chats::planning(&run) {
         return Err(Error::forbidden(
             "The browser is unavailable during a plan turn.",

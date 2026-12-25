@@ -3,8 +3,6 @@
 use crate::{
     error::{Error, Result},
     mcp_server::empty_listing,
-    mcps::grant_key,
-    run_status::RunStatus,
     service::{Service, allowed, covers, policy},
     store::Db,
     validation::text,
@@ -39,15 +37,10 @@ pub(crate) async fn authorize_with_authority(
 
 pub(crate) fn authorize_in(db: &Db<'_>, bearer: &str) -> Result<Value> {
     let denied = || Error::unauthorized("Installation access expired or was revoked.");
-    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(denied)?;
-    let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
-    if !grant.installation
-        || grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
-        || run["status"] != RunStatus::Running
-        || !run["cancelRequestedAt"].is_null()
-    {
-        return Err(denied());
-    }
+    let (_, run) = db
+        .live_run_grant(bearer)?
+        .filter(|(grant, _)| grant.installation)
+        .ok_or_else(denied)?;
     let agent = &run["snapshot"]["agent"];
     let current = db.agent_snapshot(text(agent, "id"))?.ok_or_else(denied)?;
     if policy(agent)["installation"] != true || !agent_allowed(&current, agent) {
@@ -135,6 +128,11 @@ pub(crate) fn agent_allowed(caller: &Value, target: &Value) -> bool {
 }
 
 /// Authorization for management effects after asynchronous preparation.
+///
+/// A public caller gets no second check here on purpose: Beacon rechecks the credential
+/// immediately before dispatch and keeps its permit until the installation answers, so the
+/// scopes verified for that request hold for the whole request (docs/MCP.md). Families whose
+/// effects outlive the request recheck the public credential themselves.
 pub(crate) async fn management_authorization(
     s: &Service,
     bearer: Option<&str>,

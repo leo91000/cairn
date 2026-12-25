@@ -8,7 +8,6 @@ use crate::{
     error::{Error, Result, required},
     mcp_oauth::{ADVERTISED_OAUTH_PROBE_LIMIT, OPTIONAL_OAUTH_PROBE_LIMIT},
     network::{PRIVATE_NETWORK_DISABLED, requires_private_network},
-    run_status::RunStatus,
     service::{Service, allowed, covers, policy},
     store::Db,
     validation::text,
@@ -1509,18 +1508,12 @@ fn validate_input(input: &mut McpInput) -> Result<()> {
 
 pub(crate) fn grant_in(db: &Db<'_>, id: &str, bearer: &str) -> Result<(McpServer, GrantScope)> {
     let expired = || Error::unauthorized("MCP run access expired or was revoked.");
-    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(expired)?;
-    let run = db.run(&grant.run_id)?.ok_or_else(expired)?;
+    let (grant, run) = db.live_run_grant(bearer)?.ok_or_else(expired)?;
     let server = db.mcp_server(id)?.ok_or_else(expired)?;
     let Some(scope) = grant.servers.get(id) else {
         return Err(expired());
     };
-    let revoked = grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
-        || !run["cancelRequestedAt"].is_null()
-        || run["status"] != RunStatus::Running
-        || !server.enabled
-        || server.revision != scope.revision;
-    if revoked {
+    if !server.enabled || server.revision != scope.revision {
         return Err(expired());
     }
     let agent = &run["snapshot"]["agent"];
