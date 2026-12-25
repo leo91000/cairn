@@ -7,7 +7,7 @@ use crate::{
     config::now,
     error::Result,
     provider::Provider,
-    store::{Db, Store},
+    store::{Db, Store, columns},
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -74,16 +74,9 @@ CREATE INDEX account_leases_account ON account_leases(account_id,chat_id);
 const COLUMNS: &str = "id,provider,name,enabled,email,plan,identity,created_at,checked_at,state,error,last_used_at,max_concurrent_runs,reset_error,priority,model_provider,model_provider_name,revision";
 
 fn account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
-    let provider: String = row.get(1)?;
-    let state: String = row.get(9)?;
     Ok(Account {
         id: row.get(0)?,
-        provider: match provider.as_str() {
-            "codex" => Provider::Codex,
-            "claude" => Provider::Claude,
-            "antigravity" => Provider::Antigravity,
-            _ => Provider::Opencode,
-        },
+        provider: columns::tag(row, 1)?,
         name: row.get(2)?,
         enabled: row.get(3)?,
         email: row.get(4)?,
@@ -91,11 +84,7 @@ fn account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         identity: row.get(6)?,
         created_at: row.get(7)?,
         checked_at: row.get(8)?,
-        state: match state.as_str() {
-            "pending" => AccountState::Pending,
-            "ready" => AccountState::Ready,
-            _ => AccountState::Error,
-        },
+        state: columns::tag(row, 9)?,
         error: row.get(10)?,
         last_used_at: row.get(11)?,
         max_concurrent_runs: row.get::<_, Option<i64>>(12)?.map(|n| n as u64),
@@ -111,16 +100,10 @@ fn account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
 }
 
 fn lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
-    let provider: String = row.get(2)?;
     Ok(Lease {
         run_id: row.get(0)?,
         account_id: row.get(1)?,
-        provider: match provider.as_str() {
-            "codex" => Provider::Codex,
-            "claude" => Provider::Claude,
-            "antigravity" => Provider::Antigravity,
-            _ => Provider::Opencode,
-        },
+        provider: columns::tag(row, 2)?,
         model: row.get(3)?,
         home: row.get::<_, String>(4)?.into(),
     })
@@ -444,5 +427,45 @@ impl Store {
         let account = account.clone();
         self.transaction(move |db| db.save_coding_account(&account))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_stored_providers_and_states_fail() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let account = |provider: &str, state: &str| {
+            db.query_row(
+                "SELECT 'id',?1,'Name',1,NULL,NULL,NULL,NULL,NULL,?2,'',NULL,NULL,NULL,NULL,NULL,NULL,'revision'",
+                [provider, state],
+                account_row,
+            )
+        };
+        for provider in Provider::ALL {
+            for state in [
+                AccountState::Pending,
+                AccountState::Ready,
+                AccountState::Error,
+            ] {
+                let name = serde_json::to_value(state).unwrap();
+                let row = account(provider.as_str(), name.as_str().unwrap()).unwrap();
+                assert_eq!((row.provider, row.state), (provider, state));
+            }
+        }
+        assert!(account("gemini", "ready").is_err());
+        assert!(account("codex", "paused").is_err());
+
+        let lease = |provider: &str| {
+            db.query_row(
+                "SELECT 'run','id',?1,'model','/home'",
+                [provider],
+                lease_row,
+            )
+        };
+        assert_eq!(lease("claude").unwrap().provider, Provider::Claude);
+        assert!(lease("gemini").is_err());
     }
 }
