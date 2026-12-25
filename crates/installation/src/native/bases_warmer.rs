@@ -1,11 +1,13 @@
 //! Background preparation of bases and environments, most used projects first.
 //!
 //! Selection and publication are short steps under the storage gate. Copies run
-//! outside it at low priority, covered by a disk reservation, so a foreground
-//! operation neither waits for one nor has to cancel it. Work that lacks space
-//! or finds the gate busy backs off instead of polling.
+//! outside it, covered by a disk reservation, so a foreground operation neither
+//! waits for the gate nor has to cancel one. They run at low priority, except
+//! the build of a base while first starts wait for it. Work that lacks space or
+//! finds the gate busy backs off instead of polling.
 use super::{
-    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Evicted, Eviction, Ready, base_sizes},
+    bases::{Bases, BuildAdmission, CATALOGUE_MIB, Evicted, Eviction, Ready, Space, base_sizes},
+    bases_flight::{Builds, Lead, Urgency},
     capacity::{Capacity, Shortage},
     disk,
     spares::{self, Spare, SpareUse, Withdrawn},
@@ -108,11 +110,29 @@ struct Queue {
     /// Bases whose spare was claimed and has not been replaced yet.
     claimed: HashSet<String>,
     paused_until: Option<Instant>,
-    copying: Option<CancellationToken>,
+    /// Copies that a foreground operation may stop to have their space.
+    copying: HashMap<u64, RunningCopy>,
+    last_copy: u64,
     /// Withdrawn environments whose files are being deleted without the gate.
     deleting: usize,
     /// Compare existing spares with the current room once per catalogue.
     check_room: bool,
+}
+
+struct RunningCopy {
+    stop: CancellationToken,
+    /// Absent for a copy that no start can wait for.
+    urgency: Option<Arc<Urgency>>,
+    /// What an admitted base will add to the cache once it is published.
+    base_bytes: u64,
+}
+
+impl RunningCopy {
+    fn awaited(&self) -> bool {
+        self.urgency
+            .as_ref()
+            .is_some_and(|urgency| urgency.raised())
+    }
 }
 
 /// Which projects deserve space. Starts on this node decide; the catalogue
@@ -121,6 +141,8 @@ struct Queue {
 struct Ranks {
     demand: HashMap<String, Start>,
     catalogue: HashMap<String, String>,
+    /// The projects that starts prepare now, once for each of them.
+    wanted: Vec<Vec<(String, String)>>,
 }
 
 impl Ranks {
@@ -144,6 +166,9 @@ impl Ranks {
     /// Eviction order for making room at `demand`, or none to keep the entry.
     /// Equal demand never evicts: that would only rotate ready environments.
     fn evictable(&self, projects: &Projects, demand: u64) -> Option<u64> {
+        if self.wanted.iter().any(|wanted| wanted == projects) {
+            return None;
+        }
         // The catalogue also omits a project whose archive is not cached now,
         // so absence alone does not outrank a recorded start.
         let own = self.demand(projects);
@@ -171,6 +196,27 @@ fn demand_id<'a>(projects: impl Iterator<Item = &'a str>) -> String {
         .to_string()
 }
 
+/// A first start that prepares its files. While it exists, later starts of these
+/// projects know that they are not alone, no other base replaces one of these
+/// projects, and a lack of space takes that one last. Neither the catalogue nor
+/// the starts recorded so far have to know the projects yet.
+#[must_use]
+pub(super) struct Wanted {
+    warmer: Arc<Warmer>,
+    projects: Vec<(String, String)>,
+    /// No other start was preparing these projects when this one began.
+    pub(super) alone: bool,
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        let wanted = &mut self.warmer.queue().ranks.wanted;
+        if let Some(index) = wanted.iter().position(|other| *other == self.projects) {
+            wanted.swap_remove(index);
+        }
+    }
+}
+
 enum Step {
     Settled,
     /// A foreground operation owns or awaits the storage gate.
@@ -188,13 +234,23 @@ enum Prepared {
 /// dropped after the copy and its cleanup have settled.
 struct Copying<'a> {
     warmer: &'a Warmer,
+    id: u64,
     stop: CancellationToken,
+}
+
+impl Copying<'_> {
+    /// Caller holds the storage gate.
+    fn set_base_bytes(&self, bytes: u64) {
+        if let Some(copy) = self.warmer.queue().copying.get_mut(&self.id) {
+            copy.base_bytes = bytes;
+        }
+    }
 }
 
 impl Drop for Copying<'_> {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.warmer.queue().copying = None;
+        self.warmer.queue().copying.remove(&self.id);
         self.warmer.settled.notify_waiters();
     }
 }
@@ -211,7 +267,7 @@ impl Drop for Deleting<'_> {
 }
 
 struct Gate {
-    _owner: disk::StorageOwnership,
+    _owner: Box<dyn Send>,
     limit: u64,
 }
 
@@ -220,6 +276,7 @@ pub(crate) struct Warmer {
     capacity: Arc<Mutex<Capacity>>,
     wake: Notify,
     settled: Notify,
+    builds: Builds,
     #[cfg(test)]
     pub(super) foreground_deferred: Notify,
 }
@@ -237,6 +294,7 @@ impl Warmer {
             capacity,
             wake: Notify::new(),
             settled: Notify::new(),
+            builds: Builds::default(),
             #[cfg(test)]
             foreground_deferred: Notify::new(),
         }
@@ -244,6 +302,30 @@ impl Warmer {
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts that wait for the build of `key`, or none without such a build.
+    #[cfg(test)]
+    pub(super) fn waiting(&self, key: &str) -> Option<usize> {
+        self.builds.waiting(key)
+    }
+
+    /// A build that the background has just begun, until the result is dropped.
+    #[cfg(test)]
+    pub(super) fn begin(&self, key: &str, stop: &CancellationToken) -> Lead {
+        self.builds.lead(key, stop).ok().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wanted(&self) -> usize {
+        self.queue().ranks.wanted.len()
+    }
+
+    /// After the controller stopped: until no copy or deletion remains, also of a
+    /// base that was built for a start.
+    pub async fn finish(&self) {
+        self.wait_idle().await;
+        self.interrupt().await;
     }
 
     pub async fn wait_idle(&self) {
@@ -329,26 +411,37 @@ impl Warmer {
         spares::miss(&bases.state, &projects(archives))
     }
 
-    /// Stop a running copy, then wait until its files and reservation are gone
+    /// Stop running copies, then wait until their files and reservations are gone
     /// and running deletions have finished. Returns whether there was anything
     /// to wait for. The caller may hold the storage gate.
     pub(super) async fn interrupt(&self) -> bool {
+        self.interrupt_where(|_| true).await
+    }
+
+    async fn interrupt_where(&self, selected: impl Fn(&RunningCopy) -> bool) -> bool {
+        let mut stopped = HashSet::new();
         {
             let queue = self.queue();
-            if queue.copying.is_none() && queue.deleting == 0 {
+            for (id, copy) in &queue.copying {
+                if selected(copy) {
+                    copy.stop.cancel();
+                    stopped.insert(*id);
+                }
+            }
+            if stopped.is_empty() && queue.deleting == 0 {
                 return false;
             }
-            if let Some(copying) = &queue.copying {
-                copying.cancel();
-            }
         }
+        let remains = |queue: &Queue| {
+            queue.deleting > 0 || stopped.iter().any(|id| queue.copying.contains_key(id))
+        };
         let settled = async {
             loop {
                 let mut notified = std::pin::pin!(self.settled.notified());
                 notified.as_mut().enable();
                 {
                     let queue = self.queue();
-                    if queue.copying.is_none() && queue.deleting == 0 {
+                    if !remains(&queue) {
                         return;
                     }
                 }
@@ -361,10 +454,18 @@ impl Warmer {
         true
     }
 
-    /// As `interrupt`, and leave the space to foreground work for a while.
+    /// As `interrupt`, and prepare nothing for later starts for a while. Only a
+    /// caller that lacks the space itself may stop a base that starts wait for:
+    /// each of them then needs room for its own copy.
     pub(super) async fn yield_space(&self) -> bool {
         self.queue().paused_until = Some(Instant::now() + PRESSURE_PAUSE);
         self.interrupt().await
+    }
+
+    /// As `yield_space`, except for copies that a start waits for.
+    pub(super) async fn yield_unawaited_space(&self) -> bool {
+        self.queue().paused_until = Some(Instant::now() + PRESSURE_PAUSE);
+        self.interrupt_where(|copy| !copy.awaited()).await
     }
 
     /// Caller holds the storage gate. Withdraw the least used environments that
@@ -426,8 +527,10 @@ impl Warmer {
         stop: &CancellationToken,
     ) -> Result<()> {
         let needed = shortage.needed();
-        let stopped =
-            self.interrupt().await | crate::project_archives::stop_prefetch(&bases.state).await?;
+        let stopped = self.interrupt_where(|copy| !copy.awaited()).await
+            | crate::project_archives::stop_prefetch(&bases.state).await?;
+        // A build that starts wait for keeps running and its base keeps the space,
+        // so the conversation that grows now does not wait for it.
         if stopped {
             // The shortfall included their reservations. If it persists, the
             // manager repeats the request and prepared environments go then.
@@ -597,7 +700,7 @@ impl Warmer {
         let limits = budget.lock().await;
         match storage_gate(bases, key) {
             Ok(owner) => Ok(Some(Gate {
-                _owner: owner,
+                _owner: Box::new(owner),
                 limit: disk_limit(&limits),
             })),
             Err(error) if error.is_conflict() => {
@@ -609,10 +712,53 @@ impl Warmer {
         }
     }
 
-    fn copying(&self, stop: &CancellationToken) -> Copying<'_> {
+    /// As `gate`, in turn with the other foreground operations, or none once
+    /// stopped: whoever stops this work can hold the gate until it has settled.
+    async fn foreground_gate(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Budget>,
+        key: &str,
+        stop: &CancellationToken,
+    ) -> Result<Option<Gate>> {
+        let owner = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok(None),
+            owner = disk::observed_lock(&bases.state, "native_storage_base_build", key) => owner?,
+        };
+        Ok(Some(Gate {
+            _owner: Box::new(owner),
+            limit: disk_limit(&*budget.lock().await),
+        }))
+    }
+
+    fn copying(&self, stop: &CancellationToken, urgency: Option<&Arc<Urgency>>) -> Copying<'_> {
         let stop = stop.child_token();
-        self.queue().copying = Some(stop.clone());
-        Copying { warmer: self, stop }
+        let mut queue = self.queue();
+        queue.last_copy += 1;
+        let id = queue.last_copy;
+        let copy = RunningCopy {
+            stop: stop.clone(),
+            urgency: urgency.cloned(),
+            base_bytes: 0,
+        };
+        queue.copying.insert(id, copy);
+        drop(queue);
+        Copying {
+            warmer: self,
+            id,
+            stop,
+        }
+    }
+
+    /// What admitted builds will add to the cache. One that was stopped adds nothing.
+    fn unpublished_bytes(&self) -> u64 {
+        let queue = self.queue();
+        let running = queue
+            .copying
+            .values()
+            .filter(|copy| !copy.stop.is_cancelled());
+        running.fold(0, |total, copy| total.saturating_add(copy.base_bytes))
     }
 
     fn deleting(&self) -> Deleting<'_> {
@@ -651,17 +797,41 @@ impl Warmer {
             return Ok(Step::Settled);
         }
 
-        // The first lookup after a restart hashes the whole base.
-        let (reader, wanted) = (bases.clone(), job.clone());
-        let stored =
-            low_priority(async move { reader.lookup(&wanted.archives, wanted.disk_mib).await })
-                .await?;
-        let ready = match stored {
-            Some(ready) => ready,
-            None => match self.prepare_base(bases, budget, stop, &job).await? {
-                Prepared::Ready(ready) => *ready,
+        let ready = loop {
+            let lead = match self.builds.lead(&job.key, stop) {
+                Ok(lead) => lead,
+                Err(finished) => {
+                    #[cfg(test)]
+                    self.foreground_deferred.notify_one();
+                    // A start builds it: only its result is needed here.
+                    finished.cancelled().await;
+                    if stop.is_cancelled() {
+                        return Ok(Step::Interrupted);
+                    }
+                    continue;
+                }
+            };
+            // Only the leader publishes this base, so it cannot appear after this
+            // lookup. The first one after a restart hashes the whole base.
+            let (reader, wanted) = (bases.clone(), job.clone());
+            let stored =
+                low_priority(async move { reader.lookup(&wanted.archives, wanted.disk_mib).await })
+                    .await?;
+            if let Some(ready) = stored {
+                break ready;
+            }
+            let (reader, archives) = (bases.clone(), job.archives.clone());
+            let reading = lead.stop.clone();
+            let expansion =
+                low_priority(async move { reader.expansion(&archives, &reading).await }).await?;
+            let Some(expanded) = expansion else {
+                return Ok(Step::Settled);
+            };
+            let prepared = self.prepare_base(bases, budget, &lead, &job, expanded);
+            match prepared.await? {
+                Prepared::Ready(ready) => break *ready,
                 Prepared::Stopped(step) => return Ok(step),
-            },
+            }
         };
 
         // A start can still use an older revision than the catalogue. Its base
@@ -686,45 +856,145 @@ impl Warmer {
         self.retire_superseded(bases, budget, &ready).await
     }
 
+    /// Have the base of a start that found none built once, for every start that
+    /// waits for it. Returning without a base is not an error: the caller then
+    /// expands its archives privately, within its own reservation. `progress`
+    /// receives the number of steps that the build has made meanwhile.
+    pub(super) async fn share(
+        self: &Arc<Self>,
+        bases: &Bases,
+        archives: Vec<Archive>,
+        disk_mib: u64,
+        budget: &Arc<Mutex<Budget>>,
+        stop: &CancellationToken,
+        progress: &(dyn Fn(u64) + Sync),
+    ) -> Result<()> {
+        // Without shared blocks a base costs one more copy than it saves.
+        if !Bases::eligible(&archives, disk_mib) || !bases.reflink_enabled().await? {
+            return Ok(());
+        }
+        let limit = disk_limit(&*budget.lock().await);
+        let job = Job::new(bases, archives, disk_mib)?;
+        let Some(job) = job.within(bases, limit, Some(disk_mib))? else {
+            return Ok(());
+        };
+
+        // Each start decides this for its own grant, before it leads or joins a
+        // build that would serve the grants of others.
+        let reading = stop.child_token();
+        let _reading = reading.clone().drop_guard();
+        let Some(expanded) = bases.expansion(&job.archives, &reading).await? else {
+            return Ok(());
+        };
+        if !bases.serves(expanded, disk_mib) {
+            return Ok(());
+        }
+
+        while !stop.is_cancelled() {
+            let (mut waiting, lead) = self.builds.board(&job.key, stop);
+            if let Some(lead) = lead {
+                let (warmer, bases, budget) = (self.clone(), bases.clone(), budget.clone());
+                let job = job.clone();
+                tokio::spawn(async move {
+                    let build = warmer.build_for_start(&bases, &budget, &lead, &job, expanded);
+                    let built = build.await;
+                    if let Err(error) = built {
+                        tracing::warn!(key = job.key, status = error.status, message = %error.message, "Shared native base was not built");
+                    }
+                });
+            }
+            if waiting.finished(progress).await
+                || bases.lookup(&job.archives, job.disk_mib).await?.is_some()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn want(self: &Arc<Self>, archives: &[Archive]) -> Wanted {
+        let projects = projects(archives);
+        let wanted = &mut self.queue().ranks.wanted;
+        let alone = !wanted.contains(&projects);
+        wanted.push(projects.clone());
+        Wanted {
+            warmer: self.clone(),
+            projects,
+            alone,
+        }
+    }
+
+    async fn build_for_start(
+        &self,
+        bases: &Bases,
+        budget: &Mutex<Budget>,
+        lead: &Lead,
+        job: &Job,
+        expanded: u64,
+    ) -> Result<()> {
+        // Another build may have published it before this one began.
+        let stored = bases.lookup(&job.archives, job.disk_mib).await?;
+        if stored.is_none() {
+            self.prepare_base(bases, budget, lead, job, expanded)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Work for later starts yields to everything else. Once a start waits for
+    /// it, the remaining steps take their turn as that start's own would.
     async fn prepare_base(
         &self,
         bases: &Bases,
         budget: &Mutex<Budget>,
-        stop: &CancellationToken,
+        lead: &Lead,
         job: &Job,
+        expanded: u64,
     ) -> Result<Prepared> {
-        let (reader, archives, reading) = (bases.clone(), job.archives.clone(), stop.clone());
-        let expansion =
-            low_priority(async move { reader.expansion(&archives, &reading).await }).await?;
-        let Some(expanded) = expansion else {
-            return Ok(Prepared::Stopped(Step::Settled));
-        };
-
         let policy = saved_policy(bases).await?;
-        let ranks = self.queue().ranks.clone();
-        let demand = ranks.last_start(&job.demand);
         // At most one round for free space and one for the cache budget.
         for _ in 0..3 {
-            let Some(gate) = self.gate(bases, budget, &job.key).await? else {
-                return Ok(Prepared::Stopped(Step::Busy));
+            let gate = if lead.urgency.raised() {
+                self.foreground_gate(bases, budget, &job.key, &lead.stop)
+                    .await?
+            } else {
+                self.gate(bases, budget, &job.key).await?
             };
-            // Foreground work can have asked for the space since this job began.
-            if self.queue().paused() {
+            // An abandoned build may not make others give way any more.
+            if lead.stop.is_cancelled() {
                 return Ok(Prepared::Stopped(Step::Interrupted));
             }
+            let Some(gate) = gate else {
+                return Ok(Prepared::Stopped(Step::Busy));
+            };
+            // The starts may have come or gone during the wait for the gate.
+            let awaited = lead.urgency.raised();
+            // Foreground work can have asked for the space since this job began.
+            if !awaited && self.queue().paused() {
+                return Ok(Prepared::Stopped(Step::Interrupted));
+            }
+            let ranks = self.queue().ranks.clone();
+            let demand = if awaited {
+                u64::MAX
+            } else {
+                ranks.last_start(&job.demand)
+            };
             let mut room = self.room(bases, gate.limit, &policy).await?;
-            if !self.capacity.lock().await.attempts.is_empty() {
+            if !awaited && !self.capacity.lock().await.attempts.is_empty() {
                 // Leave most of it to the conversations that run now.
                 room /= spares::ROOM_SHARE;
             }
-            let copying = self.copying(stop);
+            let copying = self.copying(&lead.stop, Some(&lead.urgency));
             let admission = bases
                 .admit_build(
                     &job.archives,
                     job.disk_mib,
                     expanded,
-                    gate.limit,
-                    room,
+                    Space {
+                        limit: gate.limit,
+                        room,
+                        building: self.unpublished_bytes(),
+                    },
                     |base| {
                         let replaced = gate.limit >= CATALOGUE_MIB * disk::MIB
                             && base_sizes(base.disk_mib()).next() != Some(base.disk_mib());
@@ -741,21 +1011,28 @@ impl Warmer {
                     },
                 )
                 .await?;
+            if let BuildAdmission::Admitted(build) = &admission {
+                copying.set_base_bytes(build.required);
+            }
             drop(gate);
 
             let build = match admission {
                 BuildAdmission::Refused => return Ok(Prepared::Stopped(Step::NoRoom)),
                 BuildAdmission::Evicted(evicted) => {
                     let worker = bases.clone();
-                    low_priority(async move { worker.delete_evicted(evicted).await }).await?;
+                    let deleting = async move { worker.delete_evicted(evicted).await };
+                    isolated(lead.urgency.raised(), deleting).await?;
                     continue;
                 }
-                BuildAdmission::Admitted(build) => build,
+                BuildAdmission::Admitted(mut build) => {
+                    build.urgency = lead.urgency.clone();
+                    build
+                }
             };
             let (worker, archives, build_stop) =
                 (bases.clone(), job.archives.clone(), copying.stop.clone());
             let build_policy = policy.clone();
-            let (build, filled) = low_priority(async move {
+            let (build, filled) = isolated(lead.urgency.raised(), async move {
                 let filled = worker
                     .fill_build(&build, &archives, &build_policy, &build_stop)
                     .await;
@@ -769,7 +1046,8 @@ impl Warmer {
                 Err(error) => Err(error),
             };
             let worker = bases.clone();
-            low_priority(async move { worker.abandon_build(build).await }).await?;
+            let abandoning = async move { worker.abandon_build(build).await };
+            isolated(lead.urgency.raised(), abandoning).await?;
             if copying.stop.is_cancelled() {
                 return Ok(Prepared::Stopped(Step::Interrupted));
             }
@@ -788,8 +1066,17 @@ impl Warmer {
     ) -> Result<Prepared> {
         let mut delay = FIRST_RETRY / 4;
         while !copying.stop.is_cancelled() {
-            if let Some(_gate) = self.gate(bases, budget, &ready.key).await? {
-                return Ok(if bases.publish_build(build, &ready).await? {
+            let gate = if build.urgency.raised() {
+                self.foreground_gate(bases, budget, &ready.key, &copying.stop)
+                    .await?
+            } else {
+                self.gate(bases, budget, &ready.key).await?
+            };
+            if let Some(_gate) = gate {
+                let published = bases.publish_build(build, &ready).await;
+                // From here on the cache itself counts what was published.
+                copying.set_base_bytes(0);
+                return Ok(if published? {
                     Prepared::Ready(Box::new(ready))
                 } else {
                     Prepared::Stopped(Step::NoRoom)
@@ -823,7 +1110,7 @@ impl Warmer {
                 return Ok(Step::Interrupted);
             }
             let room = self.room(bases, gate.limit, &policy).await?;
-            let copying = self.copying(stop);
+            let copying = self.copying(stop, None);
             let admission = spares::admit(bases, ready, room, |spare: &Spare| {
                 ranks.evictable(&spare.projects, demand)
             })
@@ -1086,10 +1373,17 @@ async fn pause(delay: Duration, stop: &CancellationToken, wake: Option<&Notify>)
     }
 }
 
-/// Run copies and deletions on their own runtime. Its filesystem workers and
-/// child processes inherit the lowest CPU and disk priority of this thread; the
-/// controller's shared threads never change theirs.
 async fn low_priority<T: Send + 'static>(
+    operation: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    isolated(false, operation).await
+}
+
+/// Run copies and deletions on their own runtime. Unless a start waits for them,
+/// its filesystem workers and child processes inherit the lowest CPU and disk
+/// priority of this thread; the controller's shared threads never change theirs.
+async fn isolated<T: Send + 'static>(
+    awaited: bool,
     operation: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
@@ -1100,9 +1394,11 @@ async fn low_priority<T: Send + 'static>(
         .name("native-prepare".into())
         .spawn(move || {
             // Priority is an optimization. Failure to lower it is harmless.
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-                libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+            if !awaited {
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                    libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE);
+                }
             }
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1117,6 +1413,42 @@ async fn low_priority<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stopped_build_leaves_the_cache_budget_to_the_others() {
+        let (warmer, stop) = (Warmer::default(), CancellationToken::new());
+        let (stopped, running) = (warmer.copying(&stop, None), warmer.copying(&stop, None));
+        stopped.set_base_bytes(5);
+        running.set_base_bytes(7);
+        assert_eq!(warmer.unpublished_bytes(), 12);
+        stopped.stop.cancel();
+        assert_eq!(warmer.unpublished_bytes(), 7);
+        running.set_base_bytes(0);
+        assert_eq!(warmer.unpublished_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_unawaited_copies_does_not_wait_for_an_awaited_build() {
+        let (warmer, stop) = (Warmer::default(), CancellationToken::new());
+        let builds = Builds::default();
+        let (_waiting, lead) = builds.board("awaited", &stop);
+        let awaited = warmer.copying(&stop, Some(&lead.unwrap().urgency));
+        let background = builds.lead("unawaited", &stop).ok().unwrap();
+        let unawaited = warmer.copying(&stop, Some(&background.urgency));
+        let copy = async {
+            unawaited.stop.cancelled().await;
+            drop(unawaited);
+        };
+
+        // Less than STOP_DEADLINE, after which every wait ends.
+        let (stopped, ()) = tokio::time::timeout(STOP_DEADLINE / 2, async {
+            tokio::join!(warmer.yield_unawaited_space(), copy)
+        })
+        .await
+        .unwrap();
+        assert!(stopped);
+        assert!(!awaited.stop.is_cancelled());
+    }
 
     #[tokio::test]
     async fn growth_takes_no_spare_when_stopping_a_copy_can_be_enough() {
@@ -1138,10 +1470,10 @@ mod tests {
             spares::is_prepared(&bases.state, &ready.key).unwrap()
         };
 
-        let copying = warmer.copying(&stop);
+        let copying = warmer.copying(&stop, None);
         let copy = async {
             copying.stop.cancelled().await;
-            drop(copying.warmer.copying(&stop));
+            drop(copying);
         };
         let (kept, ()) = tokio::join!(relieve(), copy);
         assert!(kept);
@@ -1227,6 +1559,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wanted_base_makes_way_for_no_other_and_goes_last() {
+        let warmer = Arc::new(Warmer::default());
+        let archives = [archive("a", "2")];
+        warmer.queue().accept(Vec::new(), Some(&archives));
+        let evictable = |project: &str, hash: &str| {
+            let ranks = warmer.queue().ranks.clone();
+            let projects = revision(project, hash);
+            let order = ranks.eviction_order(&projects);
+            (ranks.evictable(&projects, u64::MAX), order)
+        };
+        let unknown = [archive("new", "1")];
+        assert_eq!(evictable("new", "1"), (Some(OBSOLETE), OBSOLETE));
+
+        let (first, second) = (warmer.want(&unknown), warmer.want(&unknown));
+        assert!(first.alone && !second.alone && warmer.want(&archives).alone);
+        assert_eq!(evictable("new", "1"), (None, u64::MAX));
+        assert_eq!(evictable("a", "1"), (Some(OBSOLETE), OBSOLETE));
+        drop(first);
+        assert_eq!(evictable("new", "1"), (None, u64::MAX));
+        drop(second);
+        assert_eq!(evictable("new", "1"), (Some(OBSOLETE), OBSOLETE));
+    }
+
+    #[test]
     fn refused_work_returns_with_a_later_catalogue_unless_it_is_outdated() {
         let mut queue = Queue::default();
         let current = [archive("a", "1")];
@@ -1301,15 +1657,22 @@ mod tests {
 
     #[tokio::test]
     async fn background_work_lowers_only_its_own_priority() {
-        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        let before = nice();
-        let inside = low_priority(async move {
-            let worker = tokio::task::spawn_blocking(nice).await.unwrap();
-            Ok((nice(), worker))
-        })
-        .await
-        .unwrap();
-        assert_eq!(inside, (19, 19));
-        assert_eq!(nice(), before);
+        // The CPU priority, and the class above the bits of the disk priority.
+        let priority = || unsafe {
+            let cpu = libc::getpriority(libc::PRIO_PROCESS, 0);
+            (cpu, libc::syscall(libc::SYS_ioprio_get, 1, 0) >> 13)
+        };
+        let before = priority();
+        assert_ne!(before, (19, 3));
+        for (awaited, expected) in [(false, (19, 3)), (true, before)] {
+            let inside = isolated(awaited, async move {
+                let worker = tokio::task::spawn_blocking(priority).await.unwrap();
+                Ok((priority(), worker))
+            })
+            .await
+            .unwrap();
+            assert_eq!(inside, (expected, expected));
+            assert_eq!(priority(), before);
+        }
     }
 }

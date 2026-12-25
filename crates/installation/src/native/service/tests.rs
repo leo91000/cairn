@@ -1,4 +1,5 @@
 use super::*;
+use crate::native::bases_warmer::Wanted;
 
 #[tokio::test]
 async fn first_capacity_negotiation_preempts_background_storage_and_wakes_telemetry() {
@@ -235,6 +236,17 @@ async fn a_start_waiting_at_the_manager_stops_a_background_copy() {
     refused_beside_a_background_copy(Foreground::WaitingAtManager).await;
 }
 
+#[tokio::test]
+async fn a_start_waiting_at_the_manager_leaves_a_build_that_another_start_awaits() {
+    refused_beside_a_copy(Foreground::WaitingAtManager, true).await;
+}
+
+#[tokio::test]
+async fn a_start_or_seed_without_room_takes_the_space_of_a_build_that_another_start_awaits() {
+    refused_beside_a_copy(Foreground::Start, true).await;
+    refused_beside_a_copy(Foreground::Seed, true).await;
+}
+
 enum Foreground {
     Start,
     Seed,
@@ -242,6 +254,10 @@ enum Foreground {
 }
 
 async fn refused_beside_a_background_copy(foreground: Foreground) {
+    refused_beside_a_copy(foreground, false).await;
+}
+
+async fn refused_beside_a_copy(foreground: Foreground, awaited: bool) {
     use crate::native::{
         bases::{self, BuildFixture},
         bases_tests,
@@ -263,7 +279,8 @@ async fn refused_beside_a_background_copy(foreground: Foreground) {
     // The copy waits with its reservation of just over 16 MiB.
     let entered = Arc::new(tokio::sync::Notify::new());
     bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
-    let request = json!({ "archives": [archive], "diskMiB": 128 });
+    let request = json!({ "archives": [&archive], "diskMiB": 128 });
+    let shared = bases.clone();
     controller
         .base_warmer
         .enqueue(
@@ -302,12 +319,38 @@ async fn refused_beside_a_background_copy(foreground: Foreground) {
         sample.available_bytes
     };
     let available = staging(0).await;
+    // Another start joins that copy, and would build again once storage is free.
+    let _awaiting = if awaited {
+        bases::assume_reflink(&shared).await;
+        let key = shared.key(std::slice::from_ref(&archive), 128).unwrap();
+        let start = tokio::spawn({
+            let controller = controller.clone();
+            async move {
+                let (budget, stop) = (&controller.budget, &controller.stop);
+                controller
+                    .base_warmer
+                    .share(&shared, vec![archive], 128, budget, stop, &|_| {})
+                    .await
+            }
+        });
+        waiting_for_base(&controller, &key, Some(1)).await;
+        Some(tokio_util::task::AbortOnDropHandle::new(start))
+    } else {
+        None
+    };
     if matches!(foreground, Foreground::WaitingAtManager) {
         let mut reply = json!({ "grants": [] });
         controller.apply_growth(&reply).await.unwrap();
         assert_eq!(copies(), 1);
         reply["startWaiting"] = true.into();
         controller.apply_growth(&reply).await.unwrap();
+        if awaited {
+            // Nothing reports that the copy was left alone, so leave time to stop it.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(copies(), 1);
+            controller.base_warmer.yield_space().await;
+            return;
+        }
         tokio::time::timeout(Duration::from_secs(10), controller.base_warmer.wait_idle())
             .await
             .unwrap();
@@ -2681,6 +2724,417 @@ async fn native_disk_admission_retries_physical_contention_during_bootstrap() {
         "invalid storage fixture must reject before image preparation"
     );
     assert_ne!(error.message, directory::DISK_BUSY);
+}
+
+/// A start of an archived project without a base, whose shared build waits for
+/// the held storage.
+struct StartWithoutBase {
+    _roots: [tempfile::TempDir; 2],
+    controller: Controller,
+    id: String,
+    archive: crate::project_archives::Archive,
+    key: String,
+    stop: CancellationToken,
+    start: tokio::task::JoinHandle<Result<(bool, directory::Mounted, Option<Wanted>)>>,
+    storage: crate::file_lock::Guard,
+    /// Another start that prepares the same project.
+    other: Option<Wanted>,
+    /// A build of the base that no start waits for.
+    build: Option<crate::native::bases_flight::Lead>,
+}
+
+struct StartOptions {
+    alone: bool,
+    /// The background has begun to build the base.
+    building: bool,
+    wait: Duration,
+    lifetime: Option<Duration>,
+    /// The base would not fit the grant of the start.
+    oversized: bool,
+    /// The cached archive cannot be read.
+    damaged: bool,
+    budget_held: Duration,
+    /// What an earlier start of the same conversation left.
+    retained: Option<Retained>,
+    protected: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Retained {
+    Record,
+    Workload,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            alone: false,
+            building: false,
+            wait: Duration::from_secs(60),
+            lifetime: None,
+            oversized: false,
+            damaged: false,
+            budget_held: Duration::ZERO,
+            retained: None,
+            protected: false,
+        }
+    }
+}
+
+async fn start_without_base(options: StartOptions) -> StartWithoutBase {
+    use crate::native::{bases, bases_tests};
+
+    let (cache, bases, mut archive, policy) = bases_tests::fixture().await;
+    if options.oversized {
+        archive.logical_bytes = 1024 * disk::MIB;
+    }
+    if options.damaged {
+        let bytes = vec![0; archive.bytes as usize];
+        std::fs::write(archive.path(&bases.data), bytes).unwrap();
+    }
+    let (root, mut controller) = fixture().await;
+    (controller.data, controller.state) = (bases.data.clone(), bases.state.clone());
+    controller.identity = Arc::new(systemd::Identity {
+        user: "synthetic-workload".into(),
+        uid: bases.identity.0,
+        gid: bases.identity.1,
+    });
+    let saved = serde_json::to_vec(&policy).unwrap();
+    atomic_write(&controller.state.join("storage-policy.json"), &saved)
+        .await
+        .unwrap();
+    controller.apply_growth(&json!({})).await.unwrap();
+    bases::assume_reflink(&bases).await;
+
+    let id = crate::config::id();
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    let lease = crate::nodes::boot_ms() + 60_000;
+    controller.leases.lock().await.insert(id.clone(), lease);
+    let expires = options
+        .lifetime
+        .map(|lifetime| crate::config::now() + lifetime.as_millis() as i64);
+    let run = crate::config::id();
+    let retained = options.retained.map(|retained| match retained {
+        Retained::Record => crate::storage::environment::directory(&controller.state, &run)
+            .unwrap()
+            .join("directory.json"),
+        Retained::Workload => workspace::workload(&controller.state, &run)
+            .unwrap()
+            .join("file"),
+    });
+    if let Some(retained) = retained {
+        std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        std::fs::write(retained, "{}").unwrap();
+    }
+    let plan = json!({
+        "runId": run,
+        "expires": expires,
+        "resources": { "diskMiB": 128 },
+        // A protected one shares bases only where the host can map their owner.
+        "nativeMode": { "mode": if options.protected { "protected" } else { "administrator" } },
+        "nativeProjectArchives": [&archive],
+        "projectRoot": "/fixture/project",
+        "imports": [{ "source": "/fixture/seed", "target": "/fixture/project" }],
+    });
+    let storage =
+        crate::file_lock::exclusive(&controller.state.join("storage.lock"), "fixture owner")
+            .unwrap();
+    if !options.budget_held.is_zero() {
+        let budget = controller.budget.clone().lock_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(options.budget_held).await;
+            drop(budget);
+        });
+    }
+    let stop = CancellationToken::new();
+    let archives = std::slice::from_ref(&archive);
+    let key = bases.key(archives, 128).unwrap();
+    let build = options
+        .building
+        .then(|| controller.base_warmer.begin(&key, &stop));
+    let other = (!options.alone).then(|| controller.base_warmer.want(archives));
+    let start = tokio::spawn({
+        let (controller, id, stop) = (controller.clone(), id.clone(), stop.clone());
+        async move {
+            let scope = controller.bootstrap.begin(&id);
+            controller
+                .mount_after_release_observed(
+                    &id,
+                    &plan,
+                    &stop,
+                    options.wait,
+                    &scope.trace(),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+        }
+    });
+    StartWithoutBase {
+        _roots: [cache, root],
+        controller,
+        id,
+        archive,
+        key,
+        stop,
+        start,
+        storage,
+        other,
+        build,
+    }
+}
+
+async fn waiting_for_base(controller: &Controller, key: &str, starts: Option<usize>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while controller.base_warmer.waiting(key) != starts {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_start_stops_waiting_for_a_shared_base_with_its_attempt() {
+    for expired in [false, true] {
+        let lifetime = expired.then_some(Duration::from_secs(10));
+        let waiting = start_without_base(StartOptions {
+            lifetime,
+            ..Default::default()
+        })
+        .await;
+        waiting_for_base(&waiting.controller, &waiting.key, Some(1)).await;
+        if !expired {
+            waiting.stop.cancel();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(30), waiting.start)
+            .await
+            .expect("the start still waits for the base")
+            .unwrap()
+            .err()
+            .unwrap();
+        let expected = if expired {
+            "Native execution exceeded its time limit before disk admission."
+        } else {
+            "Native disk preparation stopped."
+        };
+        assert_eq!(error.message, expected);
+        // Storage is still held: nothing of the build waits for it.
+        waiting_for_base(&waiting.controller, &waiting.key, None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_that_kept_its_files_waits_for_no_base() {
+    for retained in [Retained::Record, Retained::Workload] {
+        waits_for_no_base(
+            StartOptions {
+                retained: Some(retained),
+                ..Default::default()
+            },
+            (2, 0),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_must_change_every_owner_waits_for_no_base() {
+    let pool = tempfile::tempdir().unwrap();
+    if crate::native::identity::idmapped_mounts_supported(pool.path()).await {
+        return; // Only as root on a file system that maps owners.
+    }
+    waits_for_no_base(
+        StartOptions {
+            protected: true,
+            ..Default::default()
+        },
+        (2, 0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_continues_when_a_shared_base_cannot_even_be_considered() {
+    waits_for_no_base(
+        StartOptions {
+            damaged: true,
+            ..Default::default()
+        },
+        (4, 0),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_start_keeps_the_base_it_wants_until_it_can_pin_it() {
+    // What it wants is known before whether a base could serve its grant.
+    waits_for_no_base(
+        StartOptions {
+            oversized: true,
+            ..Default::default()
+        },
+        (4, 1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_lone_start_waits_for_no_base_and_is_known_to_later_ones() {
+    // Staging its archives usually has the background begin a build.
+    for building in [false, true] {
+        waits_for_no_base(
+            StartOptions {
+                alone: true,
+                building,
+                ..Default::default()
+            },
+            (2, 1),
+        )
+        .await;
+    }
+}
+
+/// Its own admission wants the storage, or the build of a base would.
+async fn waiting_for_storage(controller: &Controller) {
+    let intent = controller.state.join("storage-foreground.lock");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::file_lock::exclusive(&intent, "probe").is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Checks which milestones the start has used when it reaches disk admission,
+/// and how many bases it then keeps in the cache.
+async fn waits_for_no_base(options: StartOptions, (milestones, wanted): (u64, usize)) {
+    let mut waiting = start_without_base(options).await;
+    let other = usize::from(waiting.other.is_some());
+    {
+        waiting_for_storage(&waiting.controller).await;
+        let starts = waiting.controller.base_warmer.waiting(&waiting.key);
+        assert_eq!(starts, waiting.build.is_some().then_some(0));
+        // The manager renews its deadline for each new one, so the clone after
+        // this admission still needs its own.
+        let progress = waiting
+            .controller
+            .bootstrap
+            .preparation_progress(&waiting.id);
+        assert_eq!(progress, Some(milestones));
+        assert_eq!(waiting.controller.base_warmer.wanted(), other + wanted);
+        drop(waiting.other.take());
+        waiting.stop.cancel();
+        let error = waiting.start.await.unwrap().err().unwrap();
+        assert_eq!(error.message, "Native disk preparation stopped.");
+        assert_eq!(waiting.controller.base_warmer.wanted(), 0);
+    }
+}
+
+fn reported_steps(controller: &Controller, id: &str) -> u64 {
+    let report = serde_json::to_value(controller.bootstrap.get(id).unwrap()).unwrap();
+    let counters = report["counters"].as_array().unwrap();
+    counters
+        .iter()
+        .find(|counter| counter["counter"] == "seed_allocations")
+        .map_or(0, |counter| counter["value"].as_u64().unwrap())
+}
+
+#[tokio::test]
+async fn the_wait_for_a_shared_base_is_no_disk_admission() {
+    // Whether a base could serve this start is known only after its whole
+    // deadline for disk admission. Storage is still held then.
+    let wait = Duration::from_secs(3);
+    let budget_held = wait + Duration::from_millis(200);
+    let waiting = start_without_base(StartOptions {
+        wait,
+        oversized: true,
+        budget_held,
+        ..Default::default()
+    })
+    .await;
+    tokio::time::sleep(budget_held + Duration::from_millis(100)).await;
+    drop(waiting.other);
+    // The start has not pinned a base yet.
+    assert_eq!(waiting.controller.base_warmer.wanted(), 1);
+    drop(waiting.storage);
+
+    // The mount itself needs privileges that this test may lack.
+    let result = tokio::time::timeout(Duration::from_secs(60), waiting.start)
+        .await
+        .unwrap()
+        .unwrap();
+    match result {
+        Ok(started) => drop(started),
+        Err(error) => assert_ne!(error.message, DISK_WAIT_TIMEOUT),
+    }
+    assert_eq!(waiting.controller.base_warmer.wanted(), 0);
+}
+
+#[tokio::test]
+async fn a_slow_preparation_leaves_the_mount_its_whole_time() {
+    let (_fixture, controller) = fixture().await;
+    let (_, id, plan) = busy_disk_fixture(&controller).await;
+    // The checks after disk admission read this budget.
+    let wait = Duration::from_secs(3);
+    let budget = controller.budget.clone().lock_owned().await;
+    let held = tokio::spawn(async move {
+        tokio::time::sleep(wait + Duration::from_millis(200)).await;
+        drop(budget);
+    });
+    let stop = CancellationToken::new();
+    let error = controller
+        .mount_after_release(&id, &plan, &stop, wait)
+        .await
+        .err()
+        .unwrap();
+    held.await.unwrap();
+    assert!(!stop.is_cancelled());
+    // The mount itself refuses this fixture.
+    assert!(error.message.contains("metadata is missing"), "{error}");
+}
+
+#[tokio::test]
+async fn a_shared_wait_leaves_the_manager_a_milestone_for_the_clone() {
+    // The manager renews its deadline for each one, and the queue for storage may
+    // use a whole deadline. A lone start has the phase itself as a milestone.
+    for (alone, queued, cloning) in [(false, 1, 2), (true, 0, 0)] {
+        let waiting = start_without_base(StartOptions {
+            alone,
+            damaged: true,
+            ..Default::default()
+        })
+        .await;
+        waiting_for_storage(&waiting.controller).await;
+        assert_eq!(reported_steps(&waiting.controller, &waiting.id), queued);
+        drop(waiting.storage);
+        let _mounted = tokio::time::timeout(Duration::from_secs(60), waiting.start)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reported_steps(&waiting.controller, &waiting.id), cloning);
+    }
+}
+
+#[tokio::test]
+async fn a_start_reports_the_steps_of_its_shared_base_as_progress() {
+    let waiting = start_without_base(StartOptions::default()).await;
+    waiting_for_base(&waiting.controller, &waiting.key, Some(1)).await;
+    drop(waiting.storage);
+    let _mounted = tokio::time::timeout(Duration::from_secs(60), waiting.start)
+        .await
+        .unwrap()
+        .unwrap();
+    let controller = &waiting.controller;
+    assert_eq!(controller.base_warmer.waiting(&waiting.key), None);
+    // The start itself counts one step when its wait ends and one when it clones.
+    assert!(reported_steps(controller, &waiting.id) > 2);
+    let base = controller.bases().lookup(&[waiting.archive], 128).await;
+    assert!(base.unwrap().is_some());
 }
 
 #[tokio::test]

@@ -49,6 +49,15 @@ A base is hashed in full when it is published and verified once per controller
 lifetime; later lookups trust the sealed, root-only tree. Its allocated size is
 recorded at publication, so cache trimming and usage accounting never walk it.
 
+Revised 2026-12-25. The first start of a revision still expands the archives
+into its own directory. Starts that begin meanwhile have one base built and
+clone it, instead of each repeating the expansion. A lone start does not wait
+for a base: the digest, the flush and the clone would take it longer than the
+expansion alone. Expansion and digest run on several threads. A pool that cannot
+share blocks keeps the private expansion for every start, and so does a
+protected start on a host without idmapped mounts. See [first start of a
+revision](../NATIVE-BASES.md#first-start-of-a-revision).
+
 ### Ownership through idmapped mounts
 
 On a reflink-capable XFS pool, protected environments store a root ID, a
@@ -96,10 +105,12 @@ cache mutation and the cold project-archive path.
 The background warmer holds the gate only to select, reserve and publish, and
 tries it only when no foreground operation waits. Extraction, verification,
 cloning and deletion run without the gate, on threads and child processes with
-the lowest CPU priority and idle disk priority. A disk reservation covers each
-copy, a hard link pins the base it reads, and a lock beside the control records
-says which builder owns a spare. When the gate is busy the warmer backs off from
-250 ms to 30 s; a new request wakes it. It records nothing while waiting.
+the lowest CPU priority and idle disk priority. A base that a start waits for is
+foreground work: it queues for the gate and runs at normal priority. A disk
+reservation covers each copy, a hard link pins the base it reads, and a lock
+beside the control records says which builder owns a spare. When the gate is
+busy the warmer backs off from 250 ms to 30 s; a new request wakes it. It
+records nothing while waiting.
 
 ### Seed cache
 
@@ -151,25 +162,30 @@ active. With five projects, none of 46 observed first starts found a spare.
   connector's archive prefetch reserves the whole archive in at most a quarter
   of the room, downloads it without the gate and takes the gate again to publish.
   It stops as soon as a conversation downloads an archive of its own.
-- **First to leave.** An initial seed or a cold archive that does not fit stops the
-  running copy or prefetch and pauses preparation for five minutes. A start or a
-  grant that the controller cannot fit also removes spares, least used first,
-  until they free what is missing. When that is not enough, unused bases go with
-  their spares, again least used first. Neither goes when all that could be
-  reclaimed would still leave it refused. Only bytes that a spare
-  does not share with its base count as freed. While conversations run, a new
-  base may take only a quarter of the room. Growth that a
-  running copy or prefetch held up stops it first and takes spares or bases only
-  if the manager's next request still does not fit. Budget changes and restarts also
-  remove the spares. The manager's growth reply tells the node when a queued start
-  waits for its disk space, which also stops the copy or prefetch.
+- **First to leave.** An initial seed or a cold archive that does not fit stops
+  the running copy or prefetch and pauses preparation for five minutes. A start
+  or a grant that the controller cannot fit also removes spares, least used
+  first, until they free what is missing. When that is not enough, unused bases
+  go with their spares, again least used first. Neither goes when all that could
+  be reclaimed would still leave it refused. Only bytes that a spare does not
+  share with its base count as freed. While conversations run, a base prepared
+  for later starts may take only a quarter of the room. One that a start waits
+  for may take all of it. Growth that a running copy or prefetch held up stops
+  it first and takes spares or bases only if the manager's next request still
+  does not fit. It does not stop a base that starts wait for. When nothing else
+  runs, spares and unused bases go at once: that base keeps its space once it is
+  published, and the growing conversation runs now. Budget changes and restarts
+  also remove the spares. The manager's growth reply tells the node when a
+  queued start waits for its disk space, which also stops the copy or prefetch.
+  It leaves a base that admitted starts wait for: stopping it would have each of
+  them write its own copy.
 - **Not charged twice.** The manager admits starts and growth from the pool's quota
   totals, where XFS charges a spare in full. While a spare is ready its base owns
   the same blocks and nothing writes to either. The controller measures the shared
   bytes once after the clone and leaves them out of that total, so ready spares do
   not make active allowances look unbacked. A clone that is still being made or
   deleted is charged in full; on a nearly full node this can delay a grant until
-  the refusal has stopped the copy.
+  the refusal has stopped the copy, or until a base that starts wait for is built.
 - **One base per project.** Starts of 4 GiB or more use the 32 GiB catalogue base
   when its full copy fits their grant. A plan that already pinned another base
   keeps it. Separate bases per grant size had no spare and competed for the cache.
@@ -206,3 +222,6 @@ comparison against that base and a second writer of verified trees.
 - **Creating conversations speculatively from the clients** needs client and
   manager changes and leaves orphan conversations; a node-side anonymous pool
   reaches the same start time without either.
+- **Sharing blocks between private expansions** (`FIDEDUPERANGE` after the fact)
+  reclaims space but not time: each start would still decompress, write and flush
+  every file.
