@@ -1335,6 +1335,32 @@ async fn refresh_recovery_pause(
         .await
 }
 
+/// Applies `change` in one transaction while the checkpoint still belongs to the
+/// `expected` execution, and saves it when `change` answers `true`. A replacement
+/// execution is left untouched.
+async fn update_if_same_execution(
+    s: &Service,
+    run_id: &str,
+    expected: Option<&RunCheckpoint>,
+    change: impl FnOnce(&Db<'_>, &str, &mut RunCheckpoint) -> Result<bool> + Send + 'static,
+) -> Result<()> {
+    let id = run_id.to_owned();
+    let expected = expected.cloned();
+    s.store
+        .transaction(move |db| {
+            let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
+                return Ok(());
+            };
+            if recovery::same_execution(Some(&current), expected.as_ref())
+                && change(db, &id, &mut current)?
+            {
+                current.store_in(db, &id)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Fences the previous execution, then either settles the run from its
 /// checkpoint or clears it for relaunch (`true`).
 async fn recover(s: &Service, run: &Value) -> Result<bool> {
@@ -1417,24 +1443,18 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             ) => receipt,
         }
     {
-        let id = run_id.to_owned();
-        let expected = expected_checkpoint.clone();
-        s.store
-            .transaction(move |db| {
-                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
-                    return Ok(());
-                };
-                if db
-                    .run_state(&id)?
+        update_if_same_execution(
+            s,
+            run_id,
+            expected_checkpoint.as_ref(),
+            move |db, id, current| {
+                Ok(db
+                    .run_state(id)?
                     .is_some_and(|state| state.cancel_requested_at.is_none())
-                    && recovery::same_execution(Some(&current), expected.as_ref())
-                    && current.record_provider_retry_receipt(&receipt)
-                {
-                    current.store_in(db, &id)?;
-                }
-                Ok(())
-            })
-            .await?;
+                    && current.record_provider_retry_receipt(&receipt))
+            },
+        )
+        .await?;
         checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     }
     let state = s.store.run_state(run_id).await?;
@@ -1450,22 +1470,19 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             result = super::execution::observe_codex_failure_close(s, run_id, saved, recovery_deadline) => result,
         }
     {
-        let id = run_id.to_owned();
-        let expected = expected_checkpoint.clone();
-        s.store
-            .transaction(move |db| {
-                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
-                    return Ok(());
-                };
-                if recovery::same_execution(Some(&current), expected.as_ref())
-                    && current.codex_failure_close_attempt() == Some(attempt.as_str())
-                {
-                    current.record_controller_observation(db, &id, &attempt, Some(result))?;
-                    current.store_in(db, &id)?;
+        update_if_same_execution(
+            s,
+            run_id,
+            expected_checkpoint.as_ref(),
+            move |db, id, current| {
+                if current.codex_failure_close_attempt() != Some(attempt.as_str()) {
+                    return Ok(false);
                 }
-                Ok(())
-            })
-            .await?;
+                current.record_controller_observation(db, id, &attempt, Some(result))?;
+                Ok(true)
+            },
+        )
+        .await?;
         checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     }
     let state = s.store.run_state(run_id).await?;
@@ -1631,24 +1648,16 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         recovery_deadline = refresh_recovery_pause(s, run_id, expected).await?;
     }
     if let Some(deadline) = recovery_deadline {
-        let id = run_id.to_owned();
         let expected = if fenced.is_ok() {
-            expected_fenced.clone()
+            expected_fenced.as_ref()
         } else {
-            expected_checkpoint.clone()
+            expected_checkpoint.as_ref()
         };
-        s.store
-            .transaction(move |db| {
-                let mut current = RunCheckpoint::load_in(db, &id)?;
-                if recovery::same_execution(current.as_ref(), expected.as_ref())
-                    && let Some(saved) = &mut current
-                {
-                    saved.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
-                    saved.store_in(db, &id)?;
-                }
-                Ok(())
-            })
-            .await?;
+        update_if_same_execution(s, run_id, expected, move |_, _, current| {
+            current.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
+            Ok(true)
+        })
+        .await?;
     }
     fenced?;
     let current = RunCheckpoint::load(&s.store, run_id).await?;
