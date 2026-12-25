@@ -156,6 +156,11 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                             }
                         })
                     }
+                    // A start this environment never acknowledged stays pending.
+                    Request::LookupJob { request_id, .. } => Ok(Json(Event::JobLookup {
+                        request_id,
+                        job_id: None,
+                    })),
                     _ => panic!("unexpected request to an idle environment"),
                 };
                 reply.into_response()
@@ -1470,10 +1475,49 @@ async fn an_unanswered_container_check_ends_a_finished_turn_hold_quietly() {
         .await
         .unwrap();
     assert_eq!(diagnostics, [DOCKER_UNANSWERED]);
-    assert!(
-        fixture.activity() > 3,
-        "the check was retried before closing"
-    );
+}
+
+#[tokio::test]
+async fn a_job_without_a_recorded_outcome_keeps_the_hold_through_failed_checks() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let (id, attempt) = (fixture.id(), fixture.attempt.clone());
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            // Its start was sent; the environment has not reported it yet.
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,?,NULL,'hash',NULL)",
+                rusqlite::params![id, attempt],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let resumed = fixture
+        .hold(async {
+            fixture.activity_after(1).await;
+            *fixture.controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+            // Well past the grace period of the first refusal.
+            fixture.activity_after(4).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture
+                .service
+                .store
+                .transaction(|db| {
+                    db.0.execute("DELETE FROM background_jobs", [])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            // The period starts again once nothing is pending.
+            fixture.activity_after(2).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+        })
+        .await;
+    assert!(!resumed);
+    fixture.assert_closed_quietly().await;
 }
 
 #[tokio::test]

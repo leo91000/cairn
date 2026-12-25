@@ -48,7 +48,7 @@ use tracing::Instrument;
 /// Exit code reported for processes the worker had to stop.
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
-const DOCKER_UNANSWERED: &str = "Docker in this environment could not report its containers for 30 seconds, so Cairn closed the environment and its containers.";
+const DOCKER_UNANSWERED: &str = "Docker in this environment could not report its containers, so Cairn closed the environment and its containers.";
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -2048,10 +2048,14 @@ impl Execution<'_> {
                         if resting.is_some() {
                             return Err(Error::unavailable(message));
                         }
-                        let since = refused_since.unwrap_or_else(std::time::Instant::now);
                         // A job whose outcome is not recorded yet keeps the hold,
-                        // as it does when the environment answers.
-                        if pending || since.elapsed() < s.worker.activity_refusal_grace() {
+                        // as it does when the environment answers. The period
+                        // starts again once it is recorded.
+                        if pending {
+                            continue;
+                        }
+                        let since = refused_since.unwrap_or_else(std::time::Instant::now);
+                        if since.elapsed() < s.worker.activity_refusal_grace() {
                             activity_refused_since = Some(since);
                             continue;
                         }
