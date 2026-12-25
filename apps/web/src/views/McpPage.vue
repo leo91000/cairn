@@ -96,6 +96,7 @@ import {
   focusPageHeading,
   keepFocusOn,
   useEditorSectionReturn,
+  useSteadyFocus,
 } from '../navigation-focus'
 import { useStickySaveBar } from '../sticky-save-bar'
 import { iconButton } from '../ui'
@@ -490,6 +491,11 @@ function payload(): McpReplacementInput {
   }
 }
 
+// What is wrong leaves the page once the server works again.
+useSteadyFocus(held => held.closest('[data-health-panel]')
+  ? () => health.value === 'connected' ? editorHeading.value : undefined
+  : undefined)
+
 /** An action disables its control, or takes it away: the keyboard stays there, then goes to the title. */
 async function release(held: Element | null) {
   busy.value = ''
@@ -836,6 +842,7 @@ const accountState = computed(() => {
         <section v-if="!section" class="grid min-w-0 gap-4 pb-6 @min-[660px]:col-start-2 @min-[660px]:row-start-1" aria-label="Overview">
           <div
             v-if="health !== 'connected'"
+            data-health-panel
             class="flex flex-wrap items-start gap-3 rounded-xl px-5 py-4 text-sm"
             :class="health === 'error' ? 'bg-coral-soft text-[light-dark(#8a3520,#ffb4a2)]' : health === 'off' ? 'bg-hover text-muted' : 'bg-warning-surface text-warning'"
             role="status"

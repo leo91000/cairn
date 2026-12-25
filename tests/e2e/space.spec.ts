@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test'
 import type { PluginConnection } from '../../apps/web/src/plugins'
+import type { SignIn } from '../../packages/contracts/accounts'
+import type { McpView } from '../../packages/contracts/mcp'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -212,14 +214,15 @@ test('a sign-in tried again, then being verified, keeps the keyboard in its wind
   await useRelayForHttpMocks(page)
   let step: 'failed' | 'code' | 'verifying' = 'failed'
   let refusing = true
-  const signingIn = () => ({
+  const signingIn = (): SignIn => ({
     accountId: 'fixture',
     provider: 'claude',
     state: step === 'failed' ? 'failed' : 'pending',
-    phase: step === 'verifying' ? 'verifying' : 'waiting',
+    phase: step === 'verifying' ? 'verifying' : 'authorizing',
     url: 'https://claude.example.test/authorize',
     code: null,
     acceptsCode: step === 'code',
+    expiresAt: null,
     error: step === 'failed' ? 'The code has expired.' : '',
   })
   await page.route(/\/api\/accounts(?:\/.*)?$/, async (route) => {
@@ -292,7 +295,9 @@ test('a sign-in that could not be cancelled keeps its window and says why', asyn
   await cancel.click()
   await expect(dialog.getByText('The sign-in could not be stopped.', { exact: true })).toBeVisible()
 
+  // Cancelled for good, even when the accounts cannot be read right after.
   refused = false
+  await page.route(/\/api\/accounts$/, route => route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } }))
   await cancel.click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })
@@ -968,7 +973,7 @@ async function mockNotes(page: Page) {
     connected: true,
     asking: true,
     enabled: true,
-    status: 'active' as 'active' | 'gone',
+    status: 'active' as 'active' | 'needs_approval' | 'gone',
     refusal: '',
     down: false,
   }
@@ -1017,6 +1022,8 @@ async function mockNotes(page: Page) {
       ...model,
       id: 'notes',
       builtin: false,
+      status: notes.status,
+      active: notes.status === 'active' ? model.active : null,
       manifest,
       versions: model.versions.map((version: object) => ({ ...version, manifest })),
     }
@@ -1195,4 +1202,69 @@ test('testing and deleting a server from its page keep the keyboard on the page'
   finally {
     await provider.close()
   }
+})
+
+test('a run that ends leaves the keyboard on the conversation of its project', async ({ page, workspace }) => {
+  const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Rebuild the settings page. fixture:chat-hang' })
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
+  const work = card.getByRole('link', { name: /is working on/ })
+  await work.focus({ timeout: 20000 })
+  await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  await expect(work).toHaveCount(0, { timeout: 20000 })
+  await expect(card.getByRole('link').first()).toBeFocused()
+})
+
+test('a server fixed elsewhere keeps the keyboard, in its new place', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await workspace.api('/api/mcps', 'POST', {
+    name: 'Tickets',
+    transport: 'stdio',
+    command: 'node',
+    args: ['tickets.mjs'],
+  })
+  let fixed = false
+  await page.route(/\/api\/mcps$/, async (route) => {
+    const response = await route.fetch()
+    const { mcps }: { mcps: McpView[] } = await response.json()
+    return route.fulfill({ response, json: { mcps: mcps.map(server => fixed ? { ...server, state: 'connected', error: null } : { ...server, state: 'error', error: 'Connection refused' }) } })
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  await page.locator('.mcp-row').getByRole('button', { name: 'Retry', exact: true }).focus()
+  fixed = true
+  // Coming back to the window reads the lists again.
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.locator('.mcp-row')).toContainText('Connected')
+  await expect(page.getByRole('link', { name: 'Tickets', exact: true })).toBeFocused()
+})
+
+test('a request answered elsewhere leaves the keyboard on its connection', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  await page.goto(workspacePath('/plugins/notes'))
+  await signIn(page)
+  const connection = page.getByRole('article', { name: 'Notes', exact: true })
+  const deny = connection.getByRole('button', { name: 'Deny', exact: true })
+  await deny.focus()
+  notes.asking = false
+  await expect(deny).toHaveCount(0, { timeout: 10000 })
+  await expect(connection.getByRole('heading', { name: 'Notes', exact: true })).toBeFocused()
+})
+
+test('a package approved elsewhere keeps the keyboard on its card', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  notes.status = 'needs_approval'
+  await page.clock.install()
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Team notes · Review', exact: true }).focus()
+  notes.status = 'active'
+  await page.clock.runFor(61_000)
+  await expect(page.getByRole('link', { name: /^Team notes/ })).toBeFocused()
 })

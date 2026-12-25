@@ -53,7 +53,7 @@ import {
   fixSection,
   needsAttention,
 } from '../mcp-tools'
-import { keepFocusOn } from '../navigation-focus'
+import { keepFocusOn, useSteadyFocus } from '../navigation-focus'
 
 type Filter = 'all' | 'attention' | 'connected' | 'off'
 
@@ -66,6 +66,11 @@ const error = ref('')
 const adding = ref(false)
 const heading = ref<HTMLElement>()
 const busy = ref<Record<string, 'test' | 'connect'>>({})
+// A server that is fixed, or breaks, gets a new row in another section.
+useSteadyFocus((held) => {
+  const server = held.closest<HTMLElement>('[data-mcp]')?.dataset.mcp
+  return server ? () => document.querySelector<HTMLElement>(`[data-mcp="${CSS.escape(server)}"] a`) ?? heading.value : undefined
+})
 
 const healthLabels: Record<ConnectionHealth, string> = {
   'error': 'Connection error',
@@ -263,7 +268,7 @@ function openFixSettings(item: McpView) {
                   </p>
                   <p v-if="connectionFix(item) !== 'oauth-settings' && item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
                     If the provider stops sign-in, return here and enter its registered client ID in
-                    <button type="button" class="font-semibold text-accent hover:underline" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
+                    <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
                       OAuth settings
                     </button>.
                   </p>

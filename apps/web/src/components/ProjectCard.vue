@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Project } from '../../../../packages/contracts/contracts'
 import type { FilItem } from '../signal'
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { listKnown, relative, state } from '../api'
 import { chatListKnown } from '../chat-list'
@@ -15,6 +15,7 @@ import {
   Pencil,
   Trash2,
 } from '../icons'
+import { useSteadyFocus } from '../navigation-focus'
 import { repositoryLabel } from '../repository-label'
 import { identityColor } from '../signal'
 import { iconButton } from '../ui'
@@ -54,6 +55,12 @@ const agentNames = computed(() => {
     return ''
   return agents.value.length === state.agents.length ? 'Every agent can work here' : `Open to ${agents.value.map(agent => agent.name).join(', ')}`
 })
+// The conversation shown changes with what happens in the project.
+const activity = ref<HTMLElement>()
+useSteadyFocus(held => activity.value?.contains(held)
+  ? () => activity.value?.querySelector('a') ?? activity.value?.closest('article')?.querySelector('a')
+  : undefined)
+
 const repository = computed(() => repositoryLabel(props.project.origin))
 </script>
 
@@ -114,7 +121,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
       </MenuButton>
     </div>
 
-    <p class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
+    <p ref="activity" class="my-3.5 flex min-h-7 min-w-0 items-center gap-2.5 text-[13.5px]">
       <template v-if="working && !urgent">
         <AgentAvatar
           :name="working.agent"

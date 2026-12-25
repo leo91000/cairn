@@ -50,7 +50,7 @@ import {
   fixLabel,
   needsAttention,
 } from '../mcp-tools'
-import { focusAfterAsyncAction, useListFocus, useRecoveredFocus } from '../navigation-focus'
+import { focusAfterAsyncAction, useRecoveredFocus, useSteadyFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
 import {
   accountNeedsOwner,
@@ -242,8 +242,11 @@ const toolsRead = computed(() => plugins.loaded.value && listKnown('mcps'))
 const accountList = ref<HTMLElement>()
 const toolList = ref<HTMLElement>()
 const toolsHeading = ref<HTMLElement>()
-useListFocus(accountList, () => groups.value.flatMap(group => group.items.map(account => account.id)).join(), heading)
-useListFocus(toolList, () => tools.value.map(tool => tool.key).join(), toolsHeading)
+useSteadyFocus((held) => {
+  if (accountList.value?.contains(held))
+    return () => heading.value
+  return toolList.value?.contains(held) ? () => toolsHeading.value : undefined
+})
 const addingMcp = ref(false)
 const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>

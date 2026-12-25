@@ -20,7 +20,12 @@ import {
   Upload,
   Users,
 } from '../icons'
-import { keepFocusOn, restoreUnclaimedFocus, useRecoveredFocus } from '../navigation-focus'
+import {
+  keepFocusOn,
+  restoreUnclaimedFocus,
+  useRecoveredFocus,
+  useSteadyFocus,
+} from '../navigation-focus'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -124,6 +129,12 @@ async function reviewed(id: string) {
   await nextTick()
   restoreUnclaimedFocus(document, document.querySelector<HTMLElement>(`[data-plugin="${CSS.escape(id)}"]`) ?? installedHeading.value)
 }
+
+// An approved package opens its page instead of its review: its card is another element.
+useSteadyFocus((held) => {
+  const plugin = held.closest<HTMLElement>('[data-plugin]')?.dataset.plugin
+  return plugin ? () => document.querySelector<HTMLElement>(`[data-plugin="${CSS.escape(plugin)}"]`) ?? installedHeading.value : undefined
+})
 
 /** A chosen file's path inside the package: its folder's own name is dropped. */
 function packagePath(file: File) {

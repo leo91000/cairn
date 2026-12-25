@@ -2,6 +2,8 @@ import type { Ref } from 'vue'
 import type { FilSection } from './signal'
 import {
   nextTick,
+  onBeforeUpdate,
+  onUpdated,
   ref,
   watch,
   watchPostEffect,
@@ -135,18 +137,21 @@ export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | 
 }
 
 /**
- * A read can put a list in another order, or take a row out: the browser drops the focus of what moves.
- * A control disabled by its own action is left to that action.
+ * What changes elsewhere moves, replaces or removes parts of the page, and the browser drops the focus they held.
+ * A part that only moved keeps it. For one that left, `place` tells before the update where the keyboard goes after it,
+ * or nothing when it does not know the part. Dialogs look after their own focus.
  */
-export function useListFocus(list: Readonly<Ref<HTMLElement | null | undefined>>, order: () => string, fallback: Readonly<Ref<HTMLElement | null | undefined>>) {
-  // Runs before the rows move.
-  watch(order, async () => {
-    const held = document.activeElement
-    if (!held || !list.value?.contains(held))
-      return
-
-    await nextTick()
-    keepFocusOn(held, held.isConnected ? null : fallback.value)
+export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement | null | undefined) | undefined) {
+  let held: HTMLElement | undefined
+  let next: (() => HTMLElement | null | undefined) | undefined
+  onBeforeUpdate(() => {
+    const active = document.activeElement
+    held = active instanceof HTMLElement && !active.closest('dialog') ? active : undefined
+    next = held && place(held)
+  })
+  onUpdated(() => {
+    if (held && next)
+      keepFocusOn(held, held.isConnected ? null : next())
   })
 }
 

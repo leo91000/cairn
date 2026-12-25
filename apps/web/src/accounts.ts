@@ -331,7 +331,12 @@ export function useAccounts() {
       requireCompleted(await submitCodingAgentAccountCode(api, { code }))
       return true
     }),
-    cancel: () => action(async () => requireCompleted(await cancelCodingAgentAccountSignIn(api, {}))),
+    cancel: () => action(async () => {
+      requireCompleted(await cancelCodingAgentAccountSignIn(api, {}))
+      // Known at once, even when the accounts cannot be read right after.
+      signIn.value = null
+      return true
+    }),
     update: (id: string, patch: Partial<Pick<Account, 'name' | 'enabled' | 'maxConcurrentRuns'>>) => action(async () => {
       const account = accounts.value.find(account => account.id === id)
       if (!account)

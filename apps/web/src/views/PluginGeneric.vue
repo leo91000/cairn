@@ -61,7 +61,7 @@ import {
   X,
   Zap,
 } from '../icons'
-import { keepFocusOn, restoreUnclaimedFocus } from '../navigation-focus'
+import { keepFocusOn, restoreUnclaimedFocus, useSteadyFocus } from '../navigation-focus'
 import {
   pluginFieldAnswer,
   pluginFormSecrets,
@@ -254,6 +254,12 @@ function title(connection?: string) {
     || root.value?.querySelector<HTMLElement>('h1')
     || root.value?.querySelector<HTMLElement>('nav a')
 }
+
+// A request, a person or a connection can be handled elsewhere while the page is read again.
+useSteadyFocus((held) => {
+  const connection = held.closest<HTMLElement>('[data-connection]')?.dataset.connection
+  return root.value?.contains(held) ? () => title(connection) : undefined
+})
 
 /** The invitation to review leaves the page with the approval. */
 async function reviewed() {
@@ -788,7 +794,7 @@ onBeforeUnmount(() => {
                 <template v-else>
                   No agent can use it yet.
                 </template>
-                <RouterLink to="/agents" class="ml-1 text-accent hover:underline">
+                <RouterLink to="/agents" class="ml-1 text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
                   Manage on agent pages ›
                 </RouterLink>
               </p>
@@ -1287,7 +1293,7 @@ onBeforeUnmount(() => {
                 </template>
               </p>
               <p class="text-2xs text-muted">
-                Change it from the Secrets &amp; plugins section of each agent. <RouterLink to="/agents" class="text-accent hover:underline">
+                Change it from the Secrets &amp; plugins section of each agent. <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
                   Manage on agent pages ›
                 </RouterLink>
               </p>

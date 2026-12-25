@@ -53,7 +53,7 @@ import {
   Plus,
   Trash2,
 } from '../icons'
-import { useBusyFocus } from '../navigation-focus'
+import { useBusyFocus, useSteadyFocus } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
@@ -250,6 +250,7 @@ async function projectRequest<T>(path: string, options: RequestInit): Promise<T>
 }
 
 useBusyFocus(() => busy.value)
+useSteadyFocus(held => held.closest('.project-card') ? () => heading.value : undefined)
 
 async function save() {
   if (busy.value || (importSource.value && !picked.value))

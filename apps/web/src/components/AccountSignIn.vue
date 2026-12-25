@@ -212,9 +212,8 @@ async function close() {
   // Leaving before the account is verified cancels the sign-in; an account that never
   // connected is removed.
   if (flow.value) {
-    await props.accounts.cancel()
-    // The sign-in still waits: its window stays, with the reason.
-    if (props.accounts.error.value)
+    // A sign-in that still waits keeps its window, with the reason.
+    if (!await props.accounts.cancel())
       return
   }
 
