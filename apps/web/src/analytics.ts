@@ -168,6 +168,8 @@ export function writeStoredAnalyticsPreference(value: boolean) {
   catch { /* Local storage already recorded the choice. */ }
 }
 
+// What follows them in an address names something of the person's: an identifier, or a skill and its place.
+const namedAfter = new Set(['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules', 'conversations', 'artifacts', 'skills'])
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Strip slugs, UUIDs, queries and fragments from URLs before they reach PostHog. */
@@ -176,15 +178,20 @@ export function sanitizeAnalyticsUrl(input: string): string {
     const parsed = new URL(input, 'https://cairn.invalid')
     const segments = parsed.pathname.split('/').filter(Boolean)
     const normalized: string[] = []
+    // An installation may itself be called “skills” or “installations”: its own name announces nothing.
+    const installation = segments.indexOf('installations')
+    const announces = (index: number) => installation >= 0 && index === installation + 1 ? undefined : segments[index]
     for (let index = 0; index < segments.length; index++) {
       const segment = segments[index]!
-      const previous = segments[index - 1]
+      const previous = announces(index - 1)
       if (uuidPattern.test(segment)) {
         normalized.push(':id')
       }
-      else if (previous && ['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules', 'conversations', 'artifacts'].includes(previous)
-        && !['new', 'callback', 'oauth'].includes(segment)) {
-        normalized.push(':id')
+      else if (announces(index - 2) === 'skills') {
+        normalized.push(':name')
+      }
+      else if (previous && namedAfter.has(previous) && (previous === 'skills' || !['new', 'callback', 'oauth'].includes(segment))) {
+        normalized.push(previous === 'skills' ? ':scope' : ':id')
       }
       else {
         normalized.push(segment)
@@ -215,7 +222,7 @@ export function normalizeAnalyticsScreen(
     return 'coding_agent_config'
   if (template === '/projects')
     return 'projects'
-  if (template === '/skills')
+  if (template === '/skills' || template.startsWith('/skills/'))
     return 'skills'
   if (template === '/connections')
     return 'connections'

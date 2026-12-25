@@ -171,7 +171,7 @@ watch(error, async (next) => {
           v-for="step in shownSteps"
           :key="step.key"
           tabindex="-1"
-          class="card outline-none focus-visible:outline-2 focus-visible:outline-accent"
+          class="card focus-visible:outline-2 focus-visible:outline-accent"
           :class="{ 'has-branch': step.branch }"
           :style="{ marginLeft: `${Math.min(step.depth, 3) * 22 + Math.max(0, step.depth - 3) * 10}px` }"
         >

@@ -2,7 +2,9 @@
 
 The authenticated shell fills `100dvh`. The document never scrolls behind it.
 Ordinary screens scroll their main content area; Tasks and individual runs use
-the remaining viewport space for the selected panel instead.
+the remaining viewport space for the selected panel instead. Rules and Skills do
+too: their list and the page beside it each scroll on their own. Phones show one
+of the two at a time, and it is the one that scrolls.
 
 In a run, Activity, Result, and Task brief each own their content scrolling.
 The title, tabs, and controls stay available. Run metadata lives in Task brief

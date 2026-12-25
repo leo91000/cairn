@@ -539,6 +539,38 @@ export function syncManifestName(content: string, name: string) {
   return content.replace(front, next)
 }
 
+/** The header fields of a SKILL.md and the instructions below them. */
+export function manifestParts(content: string) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(content)
+  if (!match)
+    return { fields: [] as [string, string][], body: content }
+
+  const unquoted = (value: string) => value.trim().replace(/^(["'])(.*)\1$/, '$2')
+  const read: { key: string, value: string, kind: 'text' | 'block' | 'parts' }[] = []
+  for (const line of match[1]!.split(/\r?\n/)) {
+    const field = /^([\w-]+):(.*)$/.exec(line)
+    const last = read.at(-1)
+    if (field) {
+      // A block (`>` or `|`) has its text on the lines below.
+      const block = /^\s*[>|][+-]?\s*$/.test(field[2]!)
+      read.push({ key: field[1]!, value: block ? '' : field[2]!.trim(), kind: block ? 'block' : 'text' })
+    }
+    else if (last && /^(?:\s+|-\s)\S/.test(line)) {
+      const item = last.kind !== 'block' && (last.kind === 'parts' || !last.value) && /^\s*(?:-\s|([\w-]+:)\s)(.*)$/.exec(line)
+      if (item) {
+        last.kind = 'parts'
+        last.value += `${last.value && ', '}${item[1] ? `${item[1]} ` : ''}${unquoted(item[2]!)}`
+      }
+      else {
+        last.value += `${last.value && ' '}${line.trim()}`
+      }
+    }
+  }
+
+  const fields = read.map(({ key, value, kind }): [string, string] => [key, kind === 'text' ? unquoted(value) : value])
+  return { fields, body: content.slice(match[0].length) }
+}
+
 export function newSkillManifest(name = 'my-skill') {
   return `---\nname: ${name}\ndescription: Describe when this skill should be used.\n---\n\n# ${name}\n\nDescribe the workflow and how to verify completion.\n`
 }

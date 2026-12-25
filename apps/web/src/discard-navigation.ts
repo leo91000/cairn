@@ -6,7 +6,12 @@ import {
   shallowRef,
 } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
-import { focusAndReveal, focusIsUnclaimed, focusPageHeading } from './navigation-focus'
+import {
+  focusAndReveal,
+  focusIsUnclaimed,
+  focusPageHeading,
+  focusSkillHeading,
+} from './navigation-focus'
 
 export function editorUpdateGuard(confirm: () => true | Promise<boolean>, params: string[]) {
   return (to: RouteParamsGeneric, from: RouteParamsGeneric) =>
@@ -23,7 +28,7 @@ function scheduleEditorArrivalFocus(router: Router, targetFullPath: string) {
           return
 
         const main = document.querySelector('main') ?? undefined
-        if (!focusPageHeading(main))
+        if (!focusSkillHeading(main, destination.path) && !focusPageHeading(main))
           focusAndReveal(main?.querySelector<HTMLElement>('[data-editor-arrival-focus]'))
       })
     }

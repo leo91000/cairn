@@ -137,7 +137,7 @@ defineExpose({ focus: () => textarea.value?.focus() })
           {{ skills.length ? 'No matching skills' : 'No skills available for this conversation' }}
         </p>
         <p class="mt-1 text-xs text-muted">
-          {{ skills.length ? 'Try another skill name.' : 'Manage global and project skills in the Skills library.' }}
+          {{ skills.length ? 'Try another skill name.' : 'The owner adds them in Skills and chooses which agents have them.' }}
         </p>
       </div>
       <ul v-else class="m-0 max-h-64 list-none overflow-auto p-1">

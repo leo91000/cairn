@@ -143,6 +143,31 @@ async fn unusable_visible_files_mark_a_skill_invalid_in_the_library() {
 }
 
 #[tokio::test]
+async fn a_copied_skill_is_listed_under_the_folder_that_opens_it() {
+    let api = Api::new().await;
+    for folder in ["review", "review-copy"] {
+        let directory = api.skill_dir(folder);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("SKILL.md"), SKILL).unwrap();
+    }
+
+    let listed = api.ok("GET", "/skills", None).await;
+    assert_eq!(listed[0]["name"], "review");
+    assert_eq!(listed[0]["valid"], true);
+    let copy = &listed[1];
+    assert_eq!(copy["name"], "review-copy");
+    assert_eq!(copy["valid"], false);
+    assert_eq!(copy["content"], SKILL);
+    let error = copy["error"].as_str().unwrap();
+    assert!(error.contains("“review”") && error.contains("“review-copy”"));
+
+    let bundle = api
+        .ok("GET", "/skills/global/review-copy/bundle", None)
+        .await;
+    assert_eq!(bundle["name"], "review-copy");
+}
+
+#[tokio::test]
 async fn maximum_file_count_folder_moves_fit_the_atomic_batch_transport() {
     use cairn_installation::skills::bundle::Change;
 

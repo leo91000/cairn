@@ -656,6 +656,8 @@ const usableAgents = workspaceList(get => listUsableAgents(get, {}), output => s
 export const usableAgentStatus = usableAgents.status
 export const refreshAgentList = agents.refresh
 export const refreshSkills = skills.refresh
+/** Reads the skills again beside what is shown, or joins the read under way. */
+export const recheckSkills = () => state.installationOnline === false ? Promise.resolve() : skills.join({ quiet: true })
 
 let mcpHistory: {
   scope: string
