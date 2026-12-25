@@ -2070,12 +2070,15 @@ impl Execution<'_> {
                             .close_environment_without_work(Some(DOCKER_UNANSWERED))
                             .await?;
                         if let Some(retirement) = closed {
-                            tracing::warn!(
-                                run_id = self.id,
-                                attempt = held.attempt,
-                                "Closing a held environment that could not report its activity"
-                            );
-                            docker_unanswered = true;
+                            // An expired hold settles as a deadline, not as Docker.
+                            if matches!(retirement, HeldTurn::Close) {
+                                tracing::warn!(
+                                    run_id = self.id,
+                                    attempt = held.attempt,
+                                    "Closing a held environment that could not report its activity"
+                                );
+                                docker_unanswered = true;
+                            }
                             return Ok(retirement);
                         }
                         s.worker.notify();
