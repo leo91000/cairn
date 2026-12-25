@@ -49,8 +49,8 @@ A start may always use 2.25 GiB, so a full disk makes it no worse than before. T
 cache in turn yields to work that lacks space. While the manager keeps a start waiting
 for a node, that node's cache goes down to the floor. It does so without knowing the
 need, so a start that also waits for other runs can cost an archive in vain. Once a
-start is on the node, its preparation can also take the archives below the floor, but
-only if they cover what it lacks. An installed node keeps its native pool on another
+start is on the node, its preparation can also take the archives below the floor. Its
+admission only does so if they cover what it lacks. An installed node keeps its native pool on another
 filesystem, where evicting archives frees the node's disk budget but no pool space.
 
 The last use is stored as file times beside the archives, and a node also records the

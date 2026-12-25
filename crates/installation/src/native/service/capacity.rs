@@ -676,12 +676,17 @@ impl Controller {
             .await?;
         let budget = logical - i128::from(disk::METADATA_RESERVE);
         let headroom = budget.min(physical);
+        let shared = archives_share_pool(&self.data, &self.state);
+        let for_archives = if shared { headroom } else { budget };
+        // Trimming counts this growth too. A preload that did not would fetch again what
+        // the next measurement removes.
+        let growth = self.capacity.lock().await.awaited_growth_bytes();
         let bytes = |value: i128| u64::try_from(value.max(0)).unwrap_or(u64::MAX);
         Ok(disk::StagingSample {
             available_bytes: bytes(headroom),
             used_bytes: Some(used),
             overrun_bytes: bytes(-headroom),
-            budget_bytes: (!archives_share_pool(&self.data, &self.state)).then(|| bytes(budget)),
+            budget_bytes: Some(bytes(for_archives - i128::from(growth))),
         })
     }
 

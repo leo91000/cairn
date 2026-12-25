@@ -450,6 +450,18 @@ impl Capacity {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// Growth that running work still waits for. Unlike the requests of one sample, it
+    /// includes refused requests, which come back a moment later.
+    pub(super) fn awaited_growth_bytes(&self) -> u64 {
+        let waiting = |attempt: &&Allowance| {
+            attempt.requests_ordinary_growth()
+                || attempt.requests_reactive_growth()
+                || attempt.reason == "shared-capacity"
+        };
+        let waiting = self.attempts.values().filter(waiting).count() as u64;
+        waiting.saturating_mul(crate::nodes::disk_capacity::STEP_MIB * MIB)
+    }
+
     pub fn register(&mut self, attempt: &str, run: &str, bytes: u64) {
         self.attempts.insert(
             attempt.into(),

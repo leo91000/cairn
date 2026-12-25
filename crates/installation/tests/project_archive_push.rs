@@ -319,16 +319,32 @@ impl Fixture {
         self.commands().get(command).copied().unwrap_or(0)
     }
 
+    /// The worker prepares nothing ahead of a start on a disk without spare space.
+    fn assert_free_disk(&self) {
+        let path = std::ffi::CString::new(self.root.path().as_os_str().as_encoded_bytes()).unwrap();
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        assert_eq!(
+            unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) },
+            0
+        );
+        let stats = unsafe { stats.assume_init() };
+        assert!(
+            stats.f_bavail > stats.f_blocks / 10,
+            "use a TMPDIR on a disk with more than a tenth free"
+        );
+    }
+
     /// Starts the production worker and waits for its first complete pass. Returns how
     /// long a push may take from here. On an idle host that is less than the minute
     /// between two passes, which would hide a lost push. A slow host gets the time of
     /// a rest and two more builds.
     async fn start(&self) -> Duration {
+        self.assert_free_disk();
         self.s.worker.start(self.s.clone()).await.unwrap();
         let first = self
             .ready(&self.head(), Duration::from_secs(180))
             .await
-            .expect("the first pass prepares the project, with a tenth of the disk free");
+            .expect("the first pass prepares the project");
         Duration::from_secs(40) + first * 5
     }
 }

@@ -734,6 +734,43 @@ async fn a_waiting_start_takes_archives_on_another_disk_only_where_they_help() {
     assert_eq!(cached(), 1);
 }
 
+#[tokio::test]
+async fn preloads_leave_the_room_that_trimming_keeps_for_growth() {
+    // Only the disk budget counts for archives on another disk than the pool.
+    let memory = tempfile::tempdir_in("/dev/shm").unwrap();
+    let (_root, mut controller) = fixture().await;
+    controller.data = memory.path().to_owned();
+    private_dir(&workspace::data_root(&controller.state))
+        .await
+        .unwrap();
+    disk::use_active_allowances(&controller.state)
+        .await
+        .unwrap();
+    let gib = 1024 * disk::MIB;
+    controller.budget.lock().await["limits"]["diskMiB"] = (100 * 1024).into();
+    let mut capacity = controller.capacity.lock().await;
+    capacity.register("growing", "run", 4 * gib);
+    capacity.register("settled", "other", 4 * gib);
+    drop(capacity);
+    let left = async || {
+        let sample = controller.staging_sample(0).await.unwrap();
+        sample.budget_bytes.unwrap() / gib
+    };
+    assert_eq!(left().await, 91);
+    let mut capacity = controller.capacity.lock().await;
+    capacity.attempts.get_mut("growing").unwrap().requested = true;
+    drop(capacity);
+    assert_eq!(left().await, 83);
+    // A refusal withdraws the request until the work is measured again.
+    let refusal = json!({ "grants": [{
+        "attemptId": "growing", "allowanceMiB": 4096, "previousAllowanceMiB": 4096,
+        "reason": "shared-capacity",
+    }] });
+    controller.apply_growth(&refusal).await.unwrap();
+    assert!(!controller.capacity.lock().await.attempts["growing"].requested);
+    assert_eq!(left().await, 83);
+}
+
 #[test]
 fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quarantine() {
     let run = crate::config::id();

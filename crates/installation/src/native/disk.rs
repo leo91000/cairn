@@ -1329,8 +1329,8 @@ pub(crate) struct StagingSample {
     /// any space becomes available. A controller of an earlier version omits it.
     #[serde(default)]
     pub overrun_bytes: u64,
-    /// What the node's budget leaves, when the archives are on another disk than the
-    /// pool. That disk has no free-space target to keep.
+    /// What the archives may count on beside the pool and the growth that running work
+    /// waits for. Their own disk, if it is another one, has no free-space target to keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_bytes: Option<u64>,
 }
