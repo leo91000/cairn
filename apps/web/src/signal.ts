@@ -51,6 +51,8 @@ export interface FilItem {
   chatId: string
   /** A waiting or snoozed conversation's deadline. */
   wakeAt?: number
+  /** A snoozed conversation whose agent works meanwhile. */
+  runs?: boolean
   /** It waits for quota or for someone else, rather than for its own schedule. */
   held?: boolean
   /** It waits for a condition, so it may resume before `wakeAt`. */
@@ -155,6 +157,7 @@ export function filOf(
         kind: 'snoozed',
         subtitle: 'Snoozed',
         wakeAt: snoozedUntil,
+        runs: chat.status === 'running' && !chat.paused && !chat.pendingQuestions && !chat.accountRequired && !isExclusivelySuspended(chat) && !isQuotaWait(chat),
       })
     }
     // A question only those with access to its agent may answer waits for them.

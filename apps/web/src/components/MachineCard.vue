@@ -3,9 +3,9 @@ import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../.
 import {
   computed,
   inject,
-  nextTick,
+  onBeforeUpdate,
+  onUpdated,
   useTemplateRef,
-  watch,
 } from 'vue'
 import {
   formatMiB,
@@ -24,7 +24,13 @@ import {
   MemoryStick,
   Server,
 } from '../icons'
-import { machineAlarm, machineWork, slotState } from '../machine-work'
+import {
+  isWorking,
+  machineAlarm,
+  machineWork,
+  slotState,
+} from '../machine-work'
+import { restoreUnclaimedFocus } from '../navigation-focus'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -80,16 +86,18 @@ const runtime = computed(() => props.node.capabilities.backend === 'native' ? no
 const agents = computed(() => props.node.agents ?? [])
 const agentCount = computed(() => agents.value.length ? `${agents.value.length} ${agents.value.length === 1 ? 'agent' : 'agents'}` : 'No agents')
 const staleDisks = computed(() => live.value && props.node.staleDisks?.count ? formatMiB(props.node.staleDisks.diskMiB) : '')
+const card = useTemplateRef('card')
 const opener = useTemplateRef('opener')
-const cleaner = useTemplateRef('cleaner')
 
-// Freed disks take their button away: the focus it held stays on this machine.
-watch(staleDisks, async (now) => {
-  if (now || document.activeElement !== cleaner.value?.$el)
-    return
-
-  await nextTick()
-  opener.value?.focus()
+// A conversation that leaves its slot takes its link away, freed disks their button: the focus they held stays on this machine.
+let focused: Element | null = null
+onBeforeUpdate(() => {
+  focused = card.value?.contains(document.activeElement) ? document.activeElement : null
+})
+onUpdated(() => {
+  if (focused && !focused.isConnected)
+    restoreUnclaimedFocus(document, opener.value)
+  focused = null
 })
 
 // Said in one breath by a screen reader: the card shows the same around the name.
@@ -108,6 +116,7 @@ const label = computed(() => {
 
 <template>
   <article
+    ref="card"
     class="machine-card group @container relative min-w-0 rounded-[20px] border bg-surface p-5 transition-colors phone:p-4"
     :class="[alarm ? 'border-danger/50' : 'border-line', { 'ring-2 ring-accent/40': selected }]"
     data-testid="machine-card"
@@ -141,71 +150,68 @@ const label = computed(() => {
       <span class="min-w-0 wrap-anywhere">{{ health.detail }}</span>
     </p>
 
-    <template v-if="live">
-      <div v-if="slots" class="mt-4 flex min-w-0 flex-wrap items-center gap-2 text-[13.5px]">
-        <RouterLink
-          v-for="item in named"
-          :key="item.chatId"
-          :to="item.to"
-          class="relative z-1 inline-flex h-9.5 max-w-full min-w-0 items-center gap-2 rounded-[13px] bg-inset pr-3.5 pl-2 font-semibold text-ink hover:text-accent focus-visible:outline-2 focus-visible:outline-accent phone:h-11"
-          :title="slotState(item) ? `${item.title} · ${slotState(item)}` : item.title"
-        >
-          <AgentAvatar
-            :name="item.agent"
-            :identity="item.agentKey"
-            :size="24"
-            :working="item.kind === 'running'"
-          />
-          <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="slotState(item)" class="sr-only">, {{ slotState(item) }}</span></span>
-          <Icon
-            v-if="slotState(item)"
-            :name="Clock"
-            :size="14"
-            class="shrink-0 text-muted"
-          />
-        </RouterLink>
-        <span v-if="others" class="inline-flex h-9.5 items-center rounded-[13px] bg-inset px-3.5 text-muted">{{ others }} {{ named.length ? 'more' : '' }} in use</span>
-        <span class="inline-flex min-w-0 flex-wrap items-center gap-1.5">
-          <span
-            v-for="slot in Math.min(work.free, maxFree)"
-            :key="slot"
-            class="size-9.5 rounded-[13px] border border-dashed border-subtle/60"
-            aria-hidden="true"
-          />
-          <span class="text-[13px] text-muted" :class="{ 'ml-1.5': work.free }">{{ work.free }} of {{ slots }} slots free</span>
-        </span>
-      </div>
+    <div v-if="live && slots" class="mt-4 flex min-w-0 flex-wrap items-center gap-2 text-[13.5px]">
+      <RouterLink
+        v-for="item in named"
+        :key="item.chatId"
+        :to="item.to"
+        class="relative z-1 inline-flex h-9.5 max-w-full min-w-0 items-center gap-2 rounded-[13px] bg-inset pr-3.5 pl-2 font-semibold text-ink hover:text-accent focus-visible:outline-2 focus-visible:outline-accent phone:h-11"
+        :title="slotState(item) ? `${item.title} · ${slotState(item)}` : item.title"
+      >
+        <AgentAvatar
+          :name="item.agent"
+          :identity="item.agentKey"
+          :size="24"
+          :working="isWorking(item)"
+        />
+        <span class="max-w-56 min-w-0 truncate"><span class="sr-only">{{ item.agent }}: </span>{{ item.title }}<span v-if="slotState(item)" class="sr-only">, {{ slotState(item) }}</span></span>
+        <Icon
+          v-if="slotState(item)"
+          :name="Clock"
+          :size="14"
+          class="shrink-0 text-muted"
+        />
+      </RouterLink>
+      <span v-if="others" class="inline-flex h-9.5 items-center rounded-[13px] bg-inset px-3.5 text-muted">{{ others }} {{ named.length ? 'more' : '' }} in use</span>
+      <span class="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+        <span
+          v-for="slot in Math.min(work.free, maxFree)"
+          :key="slot"
+          class="size-9.5 rounded-[13px] border border-dashed border-subtle/60"
+          aria-hidden="true"
+        />
+        <span class="text-[13px] text-muted" :class="{ 'ml-1.5': work.free }">{{ work.free }} of {{ slots }} slots free</span>
+      </span>
+    </div>
 
-      <div class="mt-5 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-x-8 gap-y-4 @max-[560px]:grid-cols-2 @max-[560px]:gap-x-5">
-        <div v-for="resource in resources" :key="resource.name" class="min-w-0 text-[13px]">
-          <p class="mb-2 flex min-w-0 flex-wrap items-center gap-x-2">
-            <Icon :name="resource.icon" :size="15" class="text-subtle @max-[340px]:hidden" /><span class="text-muted">{{ resource.name }}</span>
-            <span class="ml-auto font-semibold tabular-nums" :class="{ 'text-danger': resource.percent >= 90 }">{{ formatMiB(resource.used) }} of {{ formatMiB(resource.limit) }}</span>
-          </p>
-          <NodeMeter :used="resource.percent" :label="`${node.name} ${resource.name.toLowerCase()} in use`" />
-        </div>
-        <p v-if="!resources.length" class="col-span-2 text-[13px] text-muted">
-          Usage unavailable
+    <div class="mt-5 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-x-8 gap-y-4 @max-[560px]:grid-cols-2 @max-[560px]:gap-x-5">
+      <div v-for="resource in resources" :key="resource.name" class="min-w-0 text-[13px]">
+        <p class="mb-2 flex min-w-0 flex-wrap items-center gap-x-2">
+          <Icon :name="resource.icon" :size="15" class="text-subtle @max-[340px]:hidden" /><span class="text-muted">{{ resource.name }}</span>
+          <span class="ml-auto font-semibold tabular-nums" :class="{ 'text-danger': resource.percent >= 90 }">{{ formatMiB(resource.used) }} of {{ formatMiB(resource.limit) }}</span>
         </p>
-        <p class="flex items-center text-[13px] text-muted @max-[560px]:col-span-2">
-          <AgentAvatar
-            v-for="agent in agents.slice(0, 3)"
-            :key="agent.id"
-            :name="agent.name"
-            :identity="agent.id"
-            :size="22"
-            class="-ml-1.5 rounded-[7px] ring-2 ring-surface first:ml-0"
-          />
-          <span :class="{ 'ml-2': agents.length }">{{ agentCount }}</span>
-        </p>
+        <NodeMeter :used="resource.percent" :label="`${node.name} ${resource.name.toLowerCase()} in use`" />
       </div>
-    </template>
+      <p v-if="live && !resources.length" class="col-span-2 text-[13px] text-muted">
+        Usage unavailable
+      </p>
+      <p class="flex items-center text-[13px] text-muted @max-[560px]:col-span-2">
+        <AgentAvatar
+          v-for="agent in agents.slice(0, 3)"
+          :key="agent.id"
+          :name="agent.name"
+          :identity="agent.id"
+          :size="22"
+          class="-ml-1.5 rounded-[7px] ring-2 ring-surface first:ml-0"
+        />
+        <span :class="{ 'ml-2': agents.length }">{{ agentCount }}</span>
+      </p>
+    </div>
 
     <div v-if="staleDisks" class="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2.5 rounded-[14px] bg-inset px-4 py-2.5 text-[13.5px]">
       <Icon :name="HardDrive" :size="16" class="shrink-0 text-muted" />
       <span class="min-w-0 flex-1 basis-48">{{ staleDisks }} belong to conversations deleted or moved elsewhere.</span>
       <UiButton
-        ref="cleaner"
         size="small"
         class="relative z-1"
         :aria-label="`Free ${staleDisks} on ${node.name}`"

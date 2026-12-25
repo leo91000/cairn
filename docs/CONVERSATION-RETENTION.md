@@ -40,8 +40,8 @@ that decision and verifies the conversation's own disk and inode allowances.
 When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
-Set **Free space target per native node (GiB)** on web or **Free space target
-per native node (GiB)** on Android. The default is **64 GiB**. Enter a whole
+Set **Free space target per native machine (GiB)** on web or **Espace libre visé
+par nœud natif (Gio)** on Android. The default is **64 GiB**. Enter a whole
 number from 0 to 65535. Zero turns off preventive cleanup. The target is
 available disk space after active reservations and a minimum preparation.
 It is independent of the number of free execution slots and never blocks

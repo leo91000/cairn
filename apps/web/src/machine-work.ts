@@ -10,9 +10,14 @@ export interface MachineWork {
   free: number
 }
 
+/** Whether a conversation that holds a slot works there, a snooze only hiding it from the Fil. */
+export function isWorking(item: Pick<FilItem, 'kind' | 'runs'>) {
+  return item.kind === 'running' || !!item.runs
+}
+
 /** Why a conversation that holds a slot is not working; empty while it works, or when its line only names its agent. */
-export function slotState(item: Pick<FilItem, 'kind' | 'subtitle' | 'agent'>) {
-  return item.kind === 'running' || item.subtitle.startsWith(item.agent) ? '' : item.subtitle
+export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'agent'>) {
+  return isWorking(item) || item.subtitle.startsWith(item.agent) ? '' : item.subtitle
 }
 
 /** What stops a machine, as short sentences: its state, then the cause unless that already says it. */

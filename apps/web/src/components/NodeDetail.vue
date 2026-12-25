@@ -22,7 +22,7 @@ import {
 import { nodeBackend } from '../agent-access'
 import { state } from '../api'
 import { Server, Settings2 } from '../icons'
-import { machineWork, slotState } from '../machine-work'
+import { isWorking, machineWork, slotState } from '../machine-work'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -81,12 +81,6 @@ async function reviewRequest() {
   nativeHeading.value?.focus()
 }
 
-// A control that did its job disappears (old disks freed, reservation released): keep focus in the panel.
-watch([() => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
-  await nextTick()
-  if (!content.value?.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement?.isConnected))
-    content.value?.focus()
-})
 const sections: { value: Section, label: string }[] = [
   { value: 'overview', label: 'Overview' },
   { value: 'access', label: 'Access' },
@@ -98,6 +92,14 @@ const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? 
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
 const shell = inject(workspaceFilKey, undefined)
 const conversations = computed(() => machineWork(props.node, shell?.fil.value).conversations)
+
+// A control that did its job disappears (old disks freed, reservation released), so does a conversation that leaves its slot: keep focus in the panel.
+watch([() => conversations.value.map(item => item.chatId).join(), () => live.value, () => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
+  await nextTick()
+  if (!content.value?.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement?.isConnected))
+    content.value?.focus()
+})
+
 const diagnostics = computed(() => nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null))
 const native = computed(() => props.node.capabilities.backend === 'native')
 // Placement's capacity; Settings shows the configured count.
@@ -140,7 +142,12 @@ const reserve = computed(() => {
         </span>
       </span>
     </template>
-    <div ref="content" class="flex flex-1 flex-col outline-none" tabindex="-1">
+    <div
+      ref="content"
+      data-machine-panel
+      class="flex flex-1 flex-col outline-none"
+      tabindex="-1"
+    >
       <div v-if="error" class="px-6.5 pt-3 phone:px-5">
         <UiAlert>{{ error }}</UiAlert>
       </div>
@@ -233,7 +240,7 @@ const reserve = computed(() => {
                     :name="item.agent"
                     :identity="item.agentKey"
                     :size="28"
-                    :working="item.kind === 'running'"
+                    :working="isWorking(item)"
                   />
                   <span class="min-w-0 leading-snug">
                     <span class="block font-semibold wrap-anywhere">{{ item.title }}</span>

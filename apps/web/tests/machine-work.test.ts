@@ -56,6 +56,13 @@ describe('what takes the slots of a machine', () => {
   it('says what stops a conversation, and nothing while it works', () => {
     expect(slotState({ kind: 'question', agent: 'Builder', subtitle: 'Needs your answer' })).toBe('Needs your answer')
     expect(slotState({ kind: 'running', agent: 'Builder', subtitle: 'Working' })).toBe('')
+    expect(slotState({ kind: 'snoozed', agent: 'Builder', subtitle: 'Snoozed' })).toBe('Snoozed')
+    expect(slotState({
+      kind: 'snoozed',
+      runs: true,
+      agent: 'Builder',
+      subtitle: 'Snoozed',
+    })).toBe('')
     expect(slotState({ kind: 'recent', agent: 'Builder', subtitle: 'Builder · Atlas' })).toBe('')
   })
 

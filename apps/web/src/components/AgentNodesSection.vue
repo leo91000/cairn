@@ -280,7 +280,7 @@ function exclusiveBlocked(node: ExecutionNode) {
           All machines, including future
         </p>
         <p class="text-xs text-muted">
-          {{ backend !== 'firecracker' ? 'Native machines must also enable execution and trust everyone directing the conversation. Administrator machines require explicit owner review on that machine; access to all machines never silently grants host root.' : 'New machines become usable by this agent as soon as they are enrolled.' }}
+          {{ backend !== 'firecracker' ? 'Native machines must also enable execution and trust everyone directing the conversation. Administrator machines require explicit owner review on that machine; access to all machines never silently grants host root.' : 'New machines that run VMs become usable by this agent as soon as they are enrolled.' }}
         </p>
       </div>
       <UiSwitch v-model="allNodes" label="All machines, including future" />

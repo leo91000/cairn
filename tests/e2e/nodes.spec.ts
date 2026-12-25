@@ -458,7 +458,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(runner).toBeFocused()
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   // Routine local storage stays out of the header; the menu names the node.
-  const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution node/ })
+  const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution machine/ })
   const details = overview
   const nodeAction = runner
   await details.click()
@@ -1379,8 +1379,9 @@ test('a silent built-in runner needs attention, and cards open and return focus 
 
   for (const width of [1280, 800, 390, 320]) {
     await page.setViewportSize({ width, height: 844 })
-    // What a silent machine last measured is not shown as what happens now.
+    // What a silent machine last measured is not shown as what happens now; who may run there still is.
     await expect(runner.locator('[role="progressbar"]')).toHaveCount(0)
+    await expect(runner.getByText(/^(\d+ agents?|No agents)$/)).toBeVisible()
     await expect(row.getByText('1 GiB of 4 GiB')).toBeVisible()
     await expect(row.getByText('28 GiB of 32 GiB')).toBeVisible()
     await expect(row.getByText('VM', { exact: true })).toBeVisible()
@@ -1557,6 +1558,8 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
 })
 
 test('a machine names the conversations on its slots and opens them', async ({ page, workspace }) => {
+  // It waits for several refreshes of the list, ten seconds apart.
+  test.slow()
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}`, 'PUT', { chatId: chat.id, title: 'Rebuild the search index', revision: chat.revision })
@@ -1610,7 +1613,8 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await expect(cleaning).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
-  // Once the disks are freed their button goes: the keyboard stays on this machine.
+  // The list may drop the button before the cleanup ends: the keyboard stays on this machine.
+  let pending = 2
   await page.route('**/api/nodes/*/stale-disks/*', (route) => {
     machine.staleDisks = { count: 0, diskMiB: 0 }
     const operationId = route.request().postDataJSON()?.operationId ?? new URL(route.request().url()).pathname.split('/').at(-1)
@@ -1618,18 +1622,20 @@ test('a machine names the conversations on its slots and opens them', async ({ p
       json: {
         operationId,
         total: 2,
-        pending: 0,
+        pending,
         retrying: 0,
-        freed: 2,
-        freedMiB: 2048,
+        freed: 2 - pending,
+        freedMiB: pending ? 0 : 2048,
         failed: 0,
       },
     })
   })
   await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).press('Enter')
   await cleaning.getByRole('button', { name: 'Delete 2 GiB', exact: true }).click()
+  await expect(card.locator('button', { hasText: /^\s*Free/ })).toHaveCount(0, { timeout: 15000 })
+  await expect(cleaning).toBeVisible()
+  pending = 0
   await expect(cleaning).toHaveCount(0, { timeout: 10000 })
-  await expect(card.getByRole('button', { name: /^Free/ })).toHaveCount(0)
   await expect(nodeButton(page, 'Busy host')).toBeFocused()
 
   const panel = await openNode(page, 'Busy host')
@@ -1638,9 +1644,11 @@ test('a machine names the conversations on its slots and opens them', async ({ p
   await expect(panel).toHaveCount(0)
 
   // An installation that does not say which conversations hold the slots still counts them.
+  await conversation.focus()
   machine.occupiedBy = null
   await expect(card).toContainText('2 in use', { timeout: 15000 })
   await expect(conversation).toHaveCount(0)
+  await expect(nodeButton(page, 'Busy host')).toBeFocused()
 
   machine.occupiedBy = [chat.id]
   await expect(conversation).toBeVisible({ timeout: 15000 })

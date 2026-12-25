@@ -431,6 +431,24 @@ const cleanupSummary = computed(() => {
 let cleanupController: AbortController | undefined
 onBeforeUnmount(() => cleanupController?.abort())
 
+let cleanupOpener: HTMLElement | undefined
+let cleanupNodeId = ''
+
+function askCleanup(node: ExecutionNode) {
+  cleanupOpener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+  cleanupNodeId = node.id
+  cleaning.value = node
+}
+
+/** A refresh may take the button away while its disks are freed: focus then stays on the machine it was about. */
+function cleanupReturnFocus() {
+  if (cleanupOpener?.isConnected)
+    return undefined
+
+  const place = opened.value ? '[data-machine-panel]' : `[data-node-id="${CSS.escape(cleanupNodeId)}"]`
+  return document.querySelector<HTMLElement>(place) ?? machinesHeading.value
+}
+
 function closeCleanup() {
   cleanupController?.abort()
   checkingCleanup.value = false
@@ -706,7 +724,7 @@ function revoke() {
             :unready="unready"
             :selected="node.id === openedId"
             @open="openNode(node)"
-            @clean="cleaning = node"
+            @clean="askCleanup(node)"
           />
         </li>
       </ul>
@@ -743,7 +761,7 @@ function revoke() {
       @changed="load"
       @configure="edit(opened)"
       @grant="grant(opened)"
-      @clean="cleaning = opened"
+      @clean="askCleanup(opened)"
       @release="releaseExclusive(opened)"
       @switch="switchFromPanel(opened)"
       @revoke="revoking = opened"
@@ -839,6 +857,7 @@ function revoke() {
       v-if="cleaning"
       sheet
       :title="`Free old disks on ${cleaning.name}`"
+      :return-focus="cleanupReturnFocus"
       @close="closeCleanup"
     >
       <div

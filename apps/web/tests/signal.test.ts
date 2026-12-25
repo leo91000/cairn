@@ -574,6 +574,13 @@ describe('fil sections', () => {
     expect(titles.sort()).toEqual(filViews(fil).all.map(item => item.title).sort())
     expect(filSections(fil).find(section => section.key === 'waiting')?.items.map(item => item.title)).toEqual(['snoozed'])
   })
+
+  it('remembers that a snoozed conversation still works', () => {
+    const snoozed = (overrides: Parameters<typeof chat>[1]) => filOf([chat('snoozed', { snoozedUntil: 10_000, ...overrides })], {}, 100).waiting[0]
+    expect(snoozed({ status: 'running' })).toMatchObject({ kind: 'snoozed', runs: true })
+    expect(snoozed({ status: 'running', pendingQuestions: 1 })).toMatchObject({ kind: 'snoozed', runs: false })
+    expect(snoozed({ status: 'queued' })).toMatchObject({ kind: 'snoozed', runs: false })
+  })
 })
 
 it('tells a conversation nobody wrote in from one that was stopped', () => {
