@@ -295,8 +295,10 @@ test('a sign-in that ends well leaves no refusal on the page', async ({ page }) 
   await expect(page.getByText('The code could not be sent.', { exact: true })).toHaveCount(0)
 })
 
-test('a sign-in started elsewhere waits for the form in use to close', async ({ page }) => {
+test('a sign-in started elsewhere waits for the form in use to close', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  let removed = false
   let started = false
   let cancelled = 0
   let polls = 0
@@ -315,7 +317,8 @@ test('a sign-in started elsewhere waits for the form in use to close', async ({ 
     if (route.request().method() === 'DELETE')
       cancelled++
     const response = await route.fetch()
-    await route.fulfill({ response, json: { ...await response.json(), signIn: started ? pending : null } })
+    const overview = await response.json()
+    await route.fulfill({ response, json: { ...overview, accounts: removed ? [] : overview.accounts, signIn: started ? pending : null } })
     if (started)
       polls++
   })
@@ -329,8 +332,21 @@ test('a sign-in started elsewhere waits for the form in use to close', async ({ 
   await expect.poll(() => polls, { timeout: 15000 }).toBeGreaterThan(1)
   await expect(form).toHaveCount(1)
   await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog', { name: 'Connect your Claude account' })).toBeVisible()
+  const pendingWindow = page.getByRole('dialog', { name: 'Connect your Claude account' })
+  await expect(pendingWindow).toBeVisible()
   expect(cancelled).toBe(0)
+
+  // The details of an account hold it back too, until that account is gone.
+  started = false
+  await page.reload()
+  await page.getByRole('button', { name: /^Studio,/ }).click()
+  await expect(page.getByRole('dialog', { name: /^Studio/ })).toBeVisible()
+  started = true
+  polls = 0
+  await expect.poll(() => polls, { timeout: 15000 }).toBeGreaterThan(1)
+  await expect(pendingWindow).toHaveCount(0)
+  removed = true
+  await expect(pendingWindow).toBeVisible({ timeout: 15000 })
 })
 
 test('an account that changes place while the page is read again keeps the keyboard', async ({ page, workspace }) => {

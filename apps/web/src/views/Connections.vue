@@ -97,7 +97,7 @@ const missing = computed(() => awaited.value.filter(provider => !groups.value.so
 // A sign-in that is still pending or failed reopens its window, including after a reload.
 // Started elsewhere, it waits until the form in use here is closed: closing its window would cancel it.
 const addingMcp = ref(false)
-const signingIn = computed(() => adding.value !== undefined || (!opened.value && !addingMcp.value && ['pending', 'failed'].includes(accounts.signIn.value?.state ?? '')))
+const signingIn = computed(() => adding.value !== undefined || (!detail.value && !addingMcp.value && ['pending', 'failed'].includes(accounts.signIn.value?.state ?? '')))
 
 // The card of a coding agent without account leaves the page once its sign-in starts.
 // Each window starts and ends without the refusal of the previous one.
