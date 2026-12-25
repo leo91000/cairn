@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import { mcpProvider } from '../fixtures/mcp-provider'
 import { renderedTextContrast } from '../fixtures/text-contrast'
 import {
@@ -301,7 +302,19 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
   await expectUncovered(url)
 })
 
-test('MCP Overview reveals Network when its focused control moves below the viewport', async ({ page, workspace }) => {
+// Holds the agent list so its avatars reach the Overview only after a compact resize has revealed Network.
+async function holdAgents(page: Page) {
+  await useRelayForHttpMocks(page)
+  let release!: () => void
+  const held = new Promise<void>(resolve => release = resolve)
+  await page.route(/\/api\/agents$/, async (route) => {
+    await held
+    await route.continue()
+  })
+  return release
+}
+
+async function revealNetworkAfterResize(page: Page, workspace: Workspace) {
   await page.setViewportSize({ width: 1440, height: 844 })
   const connection = await workspace.api('/api/mcps', 'POST', {
     name: 'Network focus MCP',
@@ -313,11 +326,92 @@ test('MCP Overview reveals Network when its focused control moves below the view
   await authenticateWorkspace(page)
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
+  const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
+  await expect(agentsWithAccess).toContainText('No agent yet')
   await control.focus()
   await expect(control).toBeInViewport({ ratio: 0.99 })
   await page.setViewportSize({ width: 641, height: 720 })
   await expect(control).toBeFocused()
   await expect(control).toBeInViewport({ ratio: 0.99 })
+  return { control, agentsWithAccess }
+}
+
+test('MCP Overview reveals Network when its focused control moves below the viewport', async ({ page, workspace }) => {
+  const releaseAgents = await holdAgents(page)
+  try {
+    const { control, agentsWithAccess } = await revealNetworkAfterResize(page, workspace)
+
+    // The avatars make the Overview taller above the list without resizing it.
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect(control).toBeInViewport({ ratio: 0.99 })
+  }
+  finally {
+    releaseAgents()
+  }
+})
+
+test('MCP Overview keeps a focused section control above the unsaved changes bar when the Overview grows', async ({ page, workspace }) => {
+  const releaseAgents = await holdAgents(page)
+  try {
+    await page.setViewportSize({ width: 1440, height: 844 })
+    const connection = await workspace.api('/api/mcps', 'POST', {
+      name: 'Unsaved Network MCP',
+      transport: 'http',
+      url: 'https://example.com/mcp',
+      auth: 'none',
+    })
+    await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+    await authenticateWorkspace(page)
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Edited Network MCP')
+    const sections = page.getByRole('navigation', { name: 'MCP sections' })
+    await sections.getByRole('button', { name: 'Overview', exact: true }).click()
+    await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
+
+    const control = sections.getByRole('button', { name: /^Network/ })
+    const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
+    await expect(agentsWithAccess).toContainText('No agent yet')
+    await control.focus()
+    await page.setViewportSize({ width: 641, height: 720 })
+    await expect(control).toBeFocused()
+    const clearance = () => page.evaluate(() => {
+      const bar = document.querySelector('[aria-label="Unsaved changes"]')!.getBoundingClientRect()
+      return bar.top - document.querySelector('[data-editor-section="network"]')!.getBoundingClientRect().bottom
+    })
+    await expect.poll(clearance).toBeGreaterThanOrEqual(0)
+
+    // The growth takes about a pixel from the 8px reserved above the bar; the reveal gives it back.
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect(control).toBeInViewport()
+    await expect.poll(clearance).toBeGreaterThanOrEqual(7.5)
+  }
+  finally {
+    releaseAgents()
+  }
+})
+
+test('MCP Overview leaves a focused section control where the person scrolled it', async ({ page, workspace }) => {
+  const releaseAgents = await holdAgents(page)
+  try {
+    const { control, agentsWithAccess } = await revealNetworkAfterResize(page, workspace)
+    const scroller = page.locator('.page')
+    await page.keyboard.press('Home')
+    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0)
+    await expect(control).not.toBeInViewport()
+
+    // The reveal runs in the ResizeObserver callback, before the viewport check below can observe the frame.
+    releaseAgents()
+    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(control).toBeFocused()
+    await expect(control).not.toBeInViewport()
+    expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
+  }
+  finally {
+    releaseAgents()
+  }
 })
 
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }
