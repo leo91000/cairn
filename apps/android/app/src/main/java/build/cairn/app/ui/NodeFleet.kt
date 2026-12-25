@@ -48,34 +48,19 @@ private fun slotsLine(node: ExecutionNode) =
     "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés"
 
 /**
- * By name: the server puts the machine that reported last first, moving the cards at every poll.
+ * By name, as on the web: accents beside their letter, « host 2 » before « host 10 ». The server
+ * puts the machine that reported last first, which would move the cards at every poll.
  */
 internal fun machineOrder(nodes: List<ExecutionNode>): List<ExecutionNode> =
-    nodes.sortedWith(compareBy(machineNames, ExecutionNode::name).thenBy { it.id })
+    nodes.sortedWith(
+        compareBy<ExecutionNode, String>(Collator.getInstance()) { node ->
+                // Numbers of the same length compare by value.
+                numbers.replace(node.name) { it.value.trimStart('0').padStart(20, '0') }
+            }
+            .thenBy { it.id }
+    )
 
-private val nameParts = Regex("\\d+|\\D+")
-
-/**
- * As on the web: « host-2 » before « host-10 »; case and accents only part names otherwise equal.
- */
-private val machineNames =
-    Comparator<String> { a, b ->
-        compareNames(a, b, Collator.PRIMARY).takeIf { it != 0 }
-            ?: compareNames(a, b, Collator.TERTIARY)
-    }
-
-private fun compareNames(a: String, b: String, strength: Int): Int {
-    val letters = Collator.getInstance().apply { this.strength = strength }
-    val left = nameParts.findAll(a).map { it.value }.toList()
-    val right = nameParts.findAll(b).map { it.value }.toList()
-    return left.zip(right).firstNotNullOfOrNull { (one, other) ->
-        val order =
-            if (one[0].isDigit() && other[0].isDigit())
-                one.toBigInteger().compareTo(other.toBigInteger())
-            else letters.compare(one, other)
-        order.takeIf { it != 0 }
-    } ?: left.size.compareTo(right.size)
-}
+private val numbers = Regex("\\d+")
 
 /** The conversations holding a slot of [node] that this account can open, latest first. */
 internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List<Chat> {
