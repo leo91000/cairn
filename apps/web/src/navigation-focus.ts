@@ -238,6 +238,17 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
     fallback()
 }
 
+const scrollKeys = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '])
+
+function scrollsPage(event: Event) {
+  if (!(event instanceof KeyboardEvent))
+    return true
+
+  const target = event.target
+  const editing = target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))
+  return scrollKeys.has(event.key) && !editing
+}
+
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
   const editorRoot = ref<HTMLElement>()
   const sectionList = ref<HTMLElement>()
@@ -262,6 +273,26 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     const editor = editorRoot.value ?? list
     const id = section.value
     const focus = trackLayoutFocus(document)
+
+    // A person who scrolls, or presses elsewhere, leaves the focused control where they put it
+    // until focus moves again.
+    let scrolledAway = false
+    const noticeFocus = () => {
+      scrolledAway = false
+    }
+
+    const noticeScrollIntent = (event: Event) => {
+      if (scrollsPage(event))
+        scrolledAway = true
+    }
+
+    // Content that arrives later, such as the agents listed in the Overview, can push the
+    // focused control out of view without resizing the list or the window.
+    const onContentResize = () => {
+      const active = document.activeElement
+      if (!scrolledAway && active && editor.contains(active))
+        revealClippedFocus(active)
+    }
 
     const onResize = () => {
       const focused = focus.current()
@@ -298,9 +329,19 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
       observer.observe(overview)
     if (back)
       observer.observe(back)
+    const contentObserver = new ResizeObserver(onContentResize)
+    contentObserver.observe(editor)
+    const intents = ['wheel', 'touchmove', 'pointerdown', 'keydown'] as const
+    for (const intent of intents)
+      document.addEventListener(intent, noticeScrollIntent, { capture: true, passive: true })
+    document.addEventListener('focusin', noticeFocus)
     document.defaultView?.addEventListener('resize', onResize)
     onCleanup(() => {
       document.defaultView?.removeEventListener('resize', onResize)
+      document.removeEventListener('focusin', noticeFocus)
+      for (const intent of intents)
+        document.removeEventListener(intent, noticeScrollIntent, { capture: true })
+      contentObserver.disconnect()
       observer.disconnect()
       focus.stop()
     })
