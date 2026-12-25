@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
@@ -397,15 +398,9 @@ internal constructor(
         }
     }
 
-    private val agentReadSequence = AtomicLong()
-    private val agentReadLock = Any()
-    private var lastAgentRead = 0L
-    private val projectReadSequence = AtomicLong()
-    private val skillReadSequence = AtomicLong()
-    private val projectReadLock = Any()
-    private var lastProjectRead = 0L
-    private val skillReadLock = Any()
-    private var lastSkillRead = 0L
+    private val agentReads = LatestRead()
+    private val projectReads = LatestRead()
+    private val skillReads = LatestRead()
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -1314,75 +1309,49 @@ internal constructor(
         return applyMcpList(target, owner, request, items)
     }
 
-    private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) {
-        synchronized(agentReadLock) {
-            if (
-                connection !== target ||
-                    !state.value.session.authenticated ||
-                    request <= lastAgentRead
-            )
-                return
-            lastAgentRead = request
-            mutable.update {
-                if (connection === target && it.session.authenticated)
-                    it.copy(agents = agents, agentsLoaded = true)
-                else it
-            }
+    /** Shows the answer of a list [request] while [target] is still the signed-in installation. */
+    private fun LatestRead.show(
+        target: CairnApi,
+        request: Long,
+        change: (Workspace) -> Workspace,
+    ) {
+        fun current(workspace: Workspace) = connection === target && workspace.session.authenticated
+
+        show(request, { current(state.value) }) {
+            mutable.update { if (current(it)) change(it) else it }
         }
     }
 
+    private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) =
+        agentReads.show(target, request) { it.copy(agents = agents, agentsLoaded = true) }
+
+    private fun applyProjectList(target: CairnApi, request: Long, projects: List<Project>) =
+        projectReads.show(target, request) { it.copy(projects = projects, projectsLoaded = true) }
+
+    private fun applySkillList(target: CairnApi, request: Long, skills: List<Skill>) =
+        skillReads.show(target, request) { it.copy(skills = skills, skillsLoaded = true) }
+
     internal suspend fun refreshAgentList() {
         val target = api
-        val request = agentReadSequence.incrementAndGet()
+        val request = agentReads.start()
         val agents = target.listAgents(build.cairn.contracts.ListAgentsInput()).agents
         applyAgentList(target, request, agents)
     }
 
-    /** An answer older than the one shown, such as from before a deletion, changes nothing. */
-    private fun applyProjectList(target: CairnApi, request: Long, projects: List<Project>) {
-        synchronized(projectReadLock) {
-            if (
-                connection !== target ||
-                    !state.value.session.authenticated ||
-                    request <= lastProjectRead
-            )
-                return
-            lastProjectRead = request
-            mutable.update {
-                if (connection === target && it.session.authenticated)
-                    it.copy(projects = projects, projectsLoaded = true)
-                else it
-            }
-        }
-    }
-
-    /** A slow read never replaces what a later one, or the read after an edit, already showed. */
-    private fun applySkillList(target: CairnApi, request: Long, skills: List<Skill>) {
-        synchronized(skillReadLock) {
-            if (request <= lastSkillRead) return
-            lastSkillRead = request
-            mutable.update {
-                if (connection === target && it.session.authenticated)
-                    it.copy(skills = skills, skillsLoaded = true)
-                else it
-            }
-        }
-    }
-
     internal suspend fun refreshProjects() {
         val target = api
-        val request = projectReadSequence.incrementAndGet()
+        val request = projectReads.start()
         applyProjectList(target, request, target.listProjects(ListProjectsInput()).projects)
     }
 
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
-        val agentRequest = agentReadSequence.incrementAndGet()
+        val agentRequest = agentReads.start()
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
-        val projectRequest = projectReadSequence.incrementAndGet()
+        val projectRequest = projectReads.start()
         val projects = async { target.listProjects(ListProjectsInput()).projects }
-        val skillRequest = skillReadSequence.incrementAndGet()
+        val skillRequest = skillReads.start()
         val skills = async { target.listSkills(ListSkillsInput()) }
         val mcpRequest = mcpReadSequence.incrementAndGet()
         val mcps = async {
@@ -1458,7 +1427,7 @@ internal constructor(
 
     suspend fun refreshSkills() {
         val target = api
-        val request = skillReadSequence.incrementAndGet()
+        val request = skillReads.start()
         applySkillList(target, request, target.listSkills(ListSkillsInput()))
     }
 
@@ -1534,6 +1503,7 @@ internal constructor(
     }
 }
 
+@Serializable
 data class ChatDraft(
     val text: String = "",
     val model: String = "",
@@ -1561,7 +1531,7 @@ data class ChatDraft(
 }
 
 /** Where a conversation starts: an agent, and a project or every project it may use. */
-data class ConversationTarget(val agent: String, val project: String)
+@Serializable data class ConversationTarget(val agent: String, val project: String)
 
 /** A conversation's first message, sent from this device when it opened the conversation. */
 data class FirstMessage(val message: ChatMessage, val openedAt: Long)

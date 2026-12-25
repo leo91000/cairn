@@ -10,12 +10,11 @@ import {
   filThread,
   filViews,
   identityColor,
-  liveElapsed,
-  shortAge,
   tomorrowMorning,
   waitingStep,
   workingStep,
 } from '../src/signal'
+import { liveElapsed, shortAge } from '../src/time'
 import { fixtureEntries } from './timeline-fixture'
 
 function chat(id: string, values: Partial<ChatView> = {}): ChatView {

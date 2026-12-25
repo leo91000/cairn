@@ -25,7 +25,7 @@ import { focusAndReveal } from '../navigation-focus'
 import { pageSession, rulePreview } from '../page-previews'
 import { ruleAgenda } from '../rule-agenda'
 import { typingTarget } from '../shortcuts'
-import { shortAge } from '../signal'
+import { shortAge, upcomingTime } from '../time'
 import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
@@ -189,16 +189,7 @@ onMounted(() => {
 onBeforeUnmount(() => document.removeEventListener('keydown', pick))
 
 const next = computed(() => comingUp(shell.fil.value, rules.value, agentId => state.agents.find(agent => agent.id === agentId)?.name ?? 'Agent', shell.now.value))
-const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-const day = new Intl.DateTimeFormat('en', { weekday: 'short' })
-const date = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short' })
-
-function when(at: number) {
-  const target = new Date(at)
-  if (target.toDateString() === new Date(shell.now.value).toDateString())
-    return time.format(target)
-  return `${at - shell.now.value < 6 * 86_400_000 ? day.format(target) : date.format(target)} ${time.format(target)}`
-}
+const when = (at: number) => upcomingTime(at, shell.now.value)
 </script>
 
 <template>

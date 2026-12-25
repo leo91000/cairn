@@ -185,8 +185,6 @@ fun Mcp.settings(
         removeEnv = removeEnv,
     )
 
-@Serializable data class UrlResult(val url: String)
-
 typealias ConversationWorkspace = build.cairn.contracts.ConversationWorkspace
 
 /**

@@ -82,8 +82,6 @@ export interface Fil {
   recent: FilItem[]
 }
 
-export const outcomeLabels = { blocked: 'Blocked' } as const
-
 /** 9:00 tomorrow, local time: default snooze deadline. */
 export function tomorrowMorning(now = Date.now()) {
   const date = new Date(now)
@@ -427,35 +425,4 @@ export function workingStep(entries: ActivityEntry[], agent: string, fallbackSta
   if (latest.status === 'running')
     return { title: latest.title, detail: latest.command || latest.subtitle, since }
   return { title: `${name} is working`, detail: '', since }
-}
-
-/** Seconds precision for the live indicator: "45s", "2m 04s", "1h 05". */
-export function liveElapsed(start: number | null, now = Date.now()) {
-  if (!start || start <= 0)
-    return ''
-  const seconds = Math.floor(Math.max(0, now - start) / 1000)
-  if (seconds < 60)
-    return `${seconds}s`
-  if (seconds < 3600)
-    return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`
-  return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, '0')}`
-}
-
-/** Compact age for lists: "now", "4m", "3h", "2d", then the date. */
-export function shortAge(at: number, now = Date.now()) {
-  const seconds = Math.max(0, Math.round((now - at) / 1000))
-  if (seconds < 45)
-    return 'now'
-  if (seconds < 3600)
-    return `${Math.round(seconds / 60)}m`
-  if (seconds < 86400)
-    return `${Math.round(seconds / 3600)}h`
-  if (seconds < 7 * 86400)
-    return `${Math.round(seconds / 86400)}d`
-  return new Date(at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-}
-
-export function greeting(date = new Date()) {
-  const hour = date.getHours()
-  return hour < 5 ? 'Good night' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
 }

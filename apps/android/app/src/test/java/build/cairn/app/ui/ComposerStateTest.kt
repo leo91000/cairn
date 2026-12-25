@@ -1,0 +1,480 @@
+package build.cairn.app.ui
+
+import android.app.Application
+import android.os.Looper
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.saveable.SaverScope
+import androidx.compose.ui.text.TextRange
+import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.*
+import build.cairn.contracts.PlanApproval
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/** What a message reached before it failed decides what sending it again repeats. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ComposerStateTest {
+    private val app = ApplicationProvider.getApplicationContext<Application>()
+    private val server = MockWebServer()
+    private val api = "/api/installations/fixture/api"
+    private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
+
+    /** Answers a call before the default one does; null leaves it to the default. */
+    @Volatile private var answer: (method: String, path: String) -> MockResponse? = { _, _ -> null }
+    private lateinit var vm: CairnViewModel
+
+    @Volatile private var open = true
+    private val opened = mutableListOf<String>()
+    private val launched = mutableListOf<String>()
+    private var sent = 0
+    private var planOutdated = 0
+
+    private fun json(body: String, status: Int = 200) =
+        MockResponse()
+            .setHeader("Content-Type", "application/json")
+            .setResponseCode(status)
+            .setBody(body)
+
+    private fun refusal(status: Int) = json("""{"error":"Refusé"}""", status)
+
+    @Before
+    fun connect() {
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
+            app,
+            androidx.work.Configuration.Builder()
+                .setExecutor(androidx.work.testing.SynchronousExecutor())
+                .build(),
+        )
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path!!.substringBefore('?')
+                    val method = request.method!!
+                    if (path.startsWith("$api/chats"))
+                        calls += Triple(method, path.removePrefix(api), request.body.readUtf8())
+                    answer(method, path.removePrefix(api))?.let {
+                        return it
+                    }
+                    return when {
+                        path == "/api/installations" -> json(beaconInstallationsFixture())
+                        path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
+                        path == "$api/projects" -> json("""{"projects":[]}""")
+                        path == "$api/agents" -> json("""{"agents":[]}""")
+                        path == "$api/skills" -> json("[]")
+                        path == "$api/mcps" -> json("""{"mcps":[]}""")
+                        path == "$api/chats" && method == "POST" ->
+                            json(wireJson.encodeToString(Chat(id = CREATED)))
+                        "/attachments/" in path && method == "PUT" ->
+                            json(
+                                wireJson.encodeToString(
+                                    file(path.substringAfterLast('/')).copy(chatId = CREATED)
+                                )
+                            )
+                        "/messages" in path ->
+                            json(wireJson.encodeToString(ChatMessage(id = "accepted")))
+                        path.endsWith("/pause") -> json(wireJson.encodeToString(Chat(id = CREATED)))
+                        else -> json("{}")
+                    }
+                }
+            }
+        server.start()
+        vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+        until { vm.state.value.ready }
+        val scope = CoroutineScope(Dispatchers.Main)
+        val connected = scope.async { vm.connect(server.url("/").toString()) }
+        until { connected.isCompleted }
+        scope.cancel()
+        until { vm.state.value.session.authenticated && !vm.state.value.busy }
+    }
+
+    @After
+    fun close() {
+        server.shutdown()
+        androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+
+    private fun until(done: () -> Boolean) {
+        val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        while (!done()) {
+            check(System.nanoTime() < limit) { "Timed out" }
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+    }
+
+    private fun file(id: String) =
+        ChatAttachment(id = id, name = "$id.txt", mediaType = "text/plain", size = 3)
+
+    private fun staged(id: String) =
+        DraftAttachment(file(id), java.io.File(app.cacheDir, id).apply { writeText("abc") }.path)
+
+    private fun context(chatId: String?, held: Boolean = false, resumes: Boolean = false) =
+        SendContext(
+            chatId = chatId,
+            draftKey = chatId ?: KEY,
+            provider = "claude",
+            knownProjects = emptyList(),
+            planAvailable = true,
+            responding = false,
+            queued = false,
+            held = held,
+            resumesOnSend = resumes,
+            open = { open },
+            launch = { launched += it },
+            planOutdated = { planOutdated++ },
+            sent = { sent++ },
+            openChat = { opened += it },
+        )
+
+    private fun ComposerState.sendAndWait(
+        context: SendContext,
+        mode: String = "queue",
+        plan: Boolean = false,
+        approval: PlanApproval? = null,
+    ) {
+        persist(vm, context.draftKey, vm.draftScope, if (context.chatId == null) PAGE else null)
+        send(vm, context, mode, plan, approval)
+        assertTrue(vm.state.value.busy)
+        until { !vm.state.value.busy }
+    }
+
+    private fun composer(text: String = "Bonjour", files: List<DraftAttachment> = emptyList()) =
+        ComposerState(
+            ChatDraft(
+                text = text,
+                attachments = files,
+                target = ConversationTarget(MAIN_AGENT_ID, ""),
+            )
+        )
+
+    private fun posts(path: String): List<JsonObject> =
+        calls
+            .filter { it.first == "POST" && it.second == path }
+            .map { wireJson.parseToJsonElement(it.third).jsonObject }
+
+    private fun sentIds() =
+        posts("/chats/$CREATED/messages").map { it["id"]!!.jsonPrimitive.content }
+
+    @Test
+    fun `a first message creates its conversation, then opens it on the message`() {
+        val composer = composer()
+
+        composer.sendAndWait(context(null))
+
+        assertEquals(1, posts("/chats").size)
+        assertEquals(listOf(CREATED), opened)
+        assertEquals(1, sent)
+        assertEquals("", composer.text)
+        // The page, back from the back stack, starts another conversation.
+        assertNull(composer.createdId)
+        assertEquals("", composer.submissionId)
+        val handed = vm.firstMessages.getValue(CREATED).message
+        assertEquals("Bonjour", handed.text)
+        assertEquals(sentIds().single(), handed.id)
+        assertEquals(handed, composer.outgoing)
+        assertEquals(handed.id, composer.acceptedMessage)
+        assertEquals("", vm.chatDrafts.getValue(KEY).text)
+    }
+
+    @Test
+    fun `a page closed meanwhile keeps the reader where they went`() {
+        val composer = composer()
+        vm.showDraft(KEY)
+        answer = { method, path ->
+            // The page closes while the message is on its way.
+            if (method == "POST" && path.endsWith("/messages")) open = false
+            null
+        }
+
+        composer.sendAndWait(context(null))
+
+        assertEquals(emptyList<String>(), opened)
+        assertEquals(CREATED, vm.sentDrafts[KEY])
+        assertEquals("", vm.chatDrafts.getValue(KEY).text)
+    }
+
+    @Test
+    fun `a plan request stays on in the conversation it created`() {
+        composer().sendAndWait(context(null), plan = true)
+
+        assertTrue(vm.chatDrafts.getValue(CREATED).plan)
+    }
+
+    @Test
+    fun `a lost response reuses the conversation, the files and the identifier`() {
+        val composer = composer(files = listOf(staged("one")))
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+
+        composer.sendAndWait(context(null))
+
+        assertEquals(CREATED, composer.createdId)
+        assertNull(composer.outgoing)
+        assertEquals("Bonjour", composer.text)
+        val kept = vm.chatDrafts.getValue(KEY)
+        assertEquals(CREATED, kept.created)
+        assertEquals(composer.submissionId, kept.submissionId)
+
+        answer = { _, _ -> null }
+        composer.sendAndWait(context(null))
+
+        assertEquals(1, posts("/chats").size)
+        assertEquals(1, calls.count { it.first == "PUT" })
+        assertEquals(2, sentIds().size)
+        assertEquals(1, sentIds().distinct().size)
+        assertEquals(emptyList<DraftAttachment>(), composer.attachments)
+    }
+
+    @Test
+    fun `a message changed after a failure goes out under another identifier`() {
+        val composer = composer()
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        composer.sendAndWait(context(null))
+        composer.field.setTextAndPlaceCursorAtEnd("Bonsoir")
+        composer.sendAndWait(context(null))
+
+        assertEquals(1, posts("/chats").size)
+        assertEquals(2, sentIds().distinct().size)
+    }
+
+    @Test
+    fun `a file that fails to upload says so and stops the message`() {
+        val composer = composer(files = listOf(staged("one"), staged("two")))
+        answer = { method, path ->
+            if (method == "PUT" && path.endsWith("/two")) refusal(500) else null
+        }
+
+        composer.sendAndWait(context(null))
+
+        assertEquals(setOf("two"), composer.uploadErrors.keys)
+        assertTrue(composer.uploadProgress.isEmpty())
+        assertEquals(emptyList<String>(), sentIds())
+        assertEquals(CREATED, composer.attachments.first().attachment.chatId)
+
+        answer = { _, _ -> null }
+        composer.sendAndWait(context(null))
+
+        // Only the failed one goes up again.
+        assertEquals(
+            listOf("one", "two", "two"),
+            calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
+        )
+        assertEquals(1, sentIds().size)
+    }
+
+    private fun refusedBy(status: Int, reread: () -> MockResponse): ComposerState {
+        val composer = composer()
+        answer = { method, path ->
+            when {
+                method == "POST" && path.endsWith("/messages") -> refusal(status)
+                method == "GET" && path == "/chats/$CREATED" -> reread()
+                else -> null
+            }
+        }
+        composer.sendAndWait(context(null))
+        assertEquals("Bonjour", composer.text)
+        return composer
+    }
+
+    @Test
+    fun `a conversation gone meanwhile is replaced`() {
+        fun replaced(status: Int, reread: () -> MockResponse) {
+            val composer = refusedBy(status, reread)
+            assertNull(composer.createdId)
+            assertEquals("", composer.submissionId)
+            val kept = vm.chatDrafts.getValue(KEY)
+            assertNull(kept.created)
+            assertEquals("", kept.submissionId)
+        }
+        replaced(404) { error("Not read after a 404") }
+        assertEquals(0, calls.count { it.first == "GET" && it.second == "/chats/$CREATED" })
+        replaced(409) { refusal(404) }
+        replaced(409) {
+            json(wireJson.encodeToString(Chat(id = CREATED, lifecycle = "deleted")))
+        }
+    }
+
+    @Test
+    fun `a returned message keeps its conversation but not its identifier`() {
+        val composer =
+            refusedBy(409) {
+                val id = sentIds().last()
+                json(
+                    wireJson.encodeToString(
+                        Chat(
+                            id = CREATED,
+                            lifecycle = "active",
+                            messages =
+                                listOf(
+                                    ChatMessage(id = id, status = "cancelled", returnedTo = "me")
+                                ),
+                        )
+                    )
+                )
+            }
+
+        assertEquals(CREATED, composer.createdId)
+        assertEquals("", composer.submissionId)
+        assertEquals("", vm.chatDrafts.getValue(KEY).submissionId)
+    }
+
+    @Test
+    fun `an unconfirmed message keeps its conversation and its identifier`() {
+        val unread = refusedBy(409) { refusal(500) }
+        assertEquals(CREATED, unread.createdId)
+        assertEquals(sentIds().last(), unread.submissionId)
+
+        val unconfirmed =
+            refusedBy(409) {
+                json(wireJson.encodeToString(Chat(id = CREATED, lifecycle = "active")))
+            }
+        assertEquals(CREATED, unconfirmed.createdId)
+        assertEquals(sentIds().last(), unconfirmed.submissionId)
+    }
+
+    @Test
+    fun `a message joins an idle conversation at once and resumes its queue`() {
+        val composer = composer()
+
+        composer.sendAndWait(context(CREATED, resumes = true))
+
+        assertEquals(sentIds(), launched)
+        assertEquals(
+            listOf("false"),
+            posts("/chats/$CREATED/pause").map { it.getValue("paused").jsonPrimitive.content },
+        )
+        assertEquals(emptyList<String>(), opened)
+        assertTrue(vm.firstMessages.isEmpty())
+    }
+
+    @Test
+    fun `a held message waits without flying to the conversation`() {
+        composer().sendAndWait(context(CREATED, held = true))
+
+        assertEquals(1, sentIds().size)
+        assertEquals(emptyList<String>(), launched)
+    }
+
+    @Test
+    fun `an outdated plan approval starts over and keeps the draft`() {
+        val composer = composer("Gardé")
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(409) else null
+        }
+
+        composer.sendAndWait(
+            context(CREATED),
+            approval = PlanApproval(sourceId = "plan", revision = "3"),
+        )
+
+        assertEquals(1, planOutdated)
+        assertEquals("", composer.submissionId)
+        assertNull(composer.outgoing)
+        assertEquals("Gardé", composer.text)
+        assertEquals(0, sent)
+    }
+
+    @Test
+    fun `an edited message shows no copy of itself while it is saved`() {
+        val composer = composer("")
+        composer.edit(
+            ChatMessage(id = QUEUED, text = "Corrigé", provider = "", model = "opus"),
+            currentProvider = "claude",
+        )
+        assertEquals("claude", composer.provider)
+        assertEquals("opus", composer.model)
+
+        composer.sendAndWait(context(CREATED))
+
+        assertNull(composer.outgoing)
+        assertEquals(emptyList<String>(), sentIds())
+        assertTrue(calls.any { it.second == "/chats/$CREATED/messages/$QUEUED" })
+        assertNull(composer.editing)
+    }
+
+    @Test
+    fun `returned messages come back ahead of the draft with a new identifier`() {
+        val composer =
+            ComposerState(ChatDraft(text = "Suite", model = "haiku", submissionId = "lost"))
+
+        composer.restore(
+            listOf(ChatMessage(id = "lost", text = "Début", model = "opus", plan = true)),
+            currentProvider = "claude",
+        )
+
+        assertEquals("Début\n\nSuite", composer.text)
+        assertEquals("haiku", composer.model)
+        assertTrue(composer.planning)
+        assertEquals("", composer.submissionId)
+    }
+
+    @Test
+    fun `a page restored after its process ended keeps everything a retry needs`() {
+        val draft =
+            ChatDraft(
+                text = "Bonjour",
+                model = "opus",
+                reasoning = "high",
+                attachments = listOf(DraftAttachment(file("one"), "/tmp/one")),
+                editing = "queued",
+                submissionId = "id",
+                submissionKey = "key",
+                provider = "claude",
+                rejected = listOf(RejectedAttachment("two", "two", "text/plain", "Trop lourd")),
+                plan = true,
+                speed = "fast",
+                target = ConversationTarget("agent", "project"),
+                page = PAGE,
+                created = CREATED,
+                agentProposed = true,
+            )
+        val composer = ComposerState(draft)
+        composer.field.edit { selection = TextRange(3) }
+        val saver = ComposerState.saver(null)
+
+        val saved = with(saver) { SaverScope { true }.save(composer) }
+        val restored = checkNotNull(saver.restore(checkNotNull(saved)))
+
+        assertEquals(draft, restored.draft(PAGE))
+        assertEquals(TextRange(3), restored.field.selection)
+    }
+
+    @Test
+    fun `an existing conversation keeps no place to start, and another page's draft stays`() {
+        val composer = composer()
+        assertNull(composer.draft(page = null).target)
+
+        composer.persist(vm, KEY, vm.draftScope, PAGE)
+        composer.field.setTextAndPlaceCursorAtEnd("Ancienne page")
+        composer.persist(vm, KEY, vm.draftScope, "another")
+
+        assertEquals("Bonjour", vm.chatDrafts.getValue(KEY).text)
+    }
+
+    private companion object {
+        const val CREATED = "7da5b743-0a48-5bb1-ae65-2edd832fe2ce"
+        const val QUEUED = "4f0c7c1e-5b0e-4b55-9a57-0d8b7f4f2f11"
+        const val KEY = "new:test"
+        const val PAGE = "page"
+    }
+}

@@ -1,7 +1,7 @@
 import type { Agent } from '../../../packages/contracts/generated/typescript/Agent'
 import type { McpTool, McpView } from '../../../packages/contracts/mcp'
 import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
-import { relative } from './api'
+import { relativeTime } from './time'
 
 // How the MCP pages read a connection: its state, its tools and the agents that may call it.
 // Android follows the same rules (McpModel.kt).
@@ -228,8 +228,7 @@ export function endpointLabel(connection: Pick<McpView, 'transport' | 'url' | 'c
   return connection.url.replace(/^https:\/\//, '')
 }
 
-/** « Checked 3h ago », « Checked just now ». */
+/** « Checked 3 h ago », « Checked just now ». */
 export function checkedLabel(at: number) {
-  const when = relative(at)
-  return `Checked ${when === 'Just now' ? 'just now' : when}`
+  return `Checked ${relativeTime(at)}`
 }

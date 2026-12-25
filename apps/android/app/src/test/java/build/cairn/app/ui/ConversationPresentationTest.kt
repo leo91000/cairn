@@ -413,7 +413,6 @@ class ConversationPresentationTest {
                 "Site",
             ),
         )
-        assertEquals("failed", runPresentationStatus(running.copy(status = "failed")))
     }
 
     @Test

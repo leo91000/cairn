@@ -16,6 +16,15 @@ pub fn for_node(value: &serde_json::Value) -> Result<Policy> {
     Ok(policy)
 }
 
+/// The policy last applied on this node, or `None` before the first one.
+pub(crate) fn read_saved(state: &Path) -> Result<Option<Policy>> {
+    match std::fs::read(state.join("storage-policy.json")) {
+        Ok(bytes) => Ok(Some(saved(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Decode the node's persisted copy of the manager's last policy push.
 pub(crate) fn saved(bytes: &[u8]) -> serde_json::Result<Policy> {
     local(serde_json::from_slice(bytes)?)

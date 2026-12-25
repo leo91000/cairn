@@ -1,6 +1,26 @@
+import { onBeforeUnmount, onMounted } from 'vue'
+
 /** Single-key shortcuts never fire while the user types in a field. */
 export function typingTarget(target: EventTarget | null) {
   return target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || !!target.closest('[role="combobox"], [role="listbox"]'))
+}
+
+export function isSaveShortcut(event: KeyboardEvent) {
+  return (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's'
+}
+
+/** Saves the page from the keyboard. An open dialog keeps its own keys, and a page with nothing to save the browser's. */
+export function useSaveShortcut(canSave: () => boolean, save: () => unknown) {
+  function onKeydown(event: KeyboardEvent) {
+    if (!isSaveShortcut(event) || document.querySelector('dialog:modal') || !canSave())
+      return
+
+    event.preventDefault()
+    void save()
+  }
+
+  onMounted(() => window.addEventListener('keydown', onKeydown))
+  onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 }
 
 export const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'

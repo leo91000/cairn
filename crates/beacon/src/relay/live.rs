@@ -183,22 +183,12 @@ async fn authorize(
     headers: &HeaderMap,
 ) -> Result<(String, Arc<Tunnel>), ApiError> {
     let denied = || ApiError::Http(StatusCode::UNAUTHORIZED, "Invalid installation identity");
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+    let token = crate::bearer_token(headers)
         .filter(|s| !s.is_empty())
         .ok_or_else(denied)?;
     // Pin the generation before the database read. A concurrent detach or
     // rotation cannot switch the request onto the replacement connection.
-    let tunnel = service
-        .relay
-        .connections
-        .lock()
-        .unwrap()
-        .get(installation)
-        .cloned()
-        .ok_or_else(denied)?;
+    let tunnel = service.relay.tunnel(installation).ok_or_else(denied)?;
     let (owner,): (String,) = query_as(
         "SELECT owner_id FROM installations WHERE id = $1 AND token_digest = $2 AND owner_id IS NOT NULL",
     )

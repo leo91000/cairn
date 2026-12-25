@@ -366,7 +366,6 @@ internal fun ModelPicker(
     // Speeds Codex names in this catalog, to label a saved speed the selected model lacks.
     val knownTiers = catalog.models.flatMap { it.serviceTiers.orEmpty() }
     val inheritedSpeed = if (inheriting) inheritedSpeedValue else ""
-    val currentSpeed = effectiveSpeed(speed, inheritedSpeed)
     val speedShown =
         changeSpeed != null && showsSpeed(provider, selected, speed.ifBlank { inheritedSpeed })
     // A speed the model lacks runs at standard speed, so the trigger never claims it.

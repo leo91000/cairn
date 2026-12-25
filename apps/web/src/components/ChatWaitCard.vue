@@ -13,10 +13,8 @@ import {
   githubWaitLinks,
   observedTarget,
   recordedTitle,
-  timeLeft,
   waitCountdown,
   waitDue,
-  waited,
   waitGroup,
   waitMembers,
   waitOutcome,
@@ -38,6 +36,7 @@ import {
   TriangleAlert,
   Workflow,
 } from '../icons'
+import { timeLeft, waited } from '../time'
 import Icon from './Icon.vue'
 import WaitLinks from './WaitLinks.vue'
 import WaitMembers from './WaitMembers.vue'

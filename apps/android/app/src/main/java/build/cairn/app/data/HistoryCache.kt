@@ -1,18 +1,12 @@
 package build.cairn.app.data
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import build.cairn.app.diagnostics.PerfOperation
 import build.cairn.app.diagnostics.Performance
+import build.cairn.app.system.DeviceCipher
 import java.io.File
-import java.security.KeyStore
 import java.security.MessageDigest
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -369,43 +363,11 @@ class HistoryCache(
 
         /** Marks a cache whose run logs are all named apart. */
         fun encrypted(context: Context): HistoryCache {
-            fun key(): SecretKey {
-                val alias = "cairn.history.v1"
-                val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                return (store.getKey(alias, null) as? SecretKey)
-                    ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                        .apply {
-                            init(
-                                KeyGenParameterSpec.Builder(
-                                        alias,
-                                        KeyProperties.PURPOSE_ENCRYPT or
-                                            KeyProperties.PURPOSE_DECRYPT,
-                                    )
-                                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                    .build()
-                            )
-                        }
-                        .generateKey()
-            }
+            val cipher = DeviceCipher("cairn.history.v1")
             return HistoryCache(
                 File(context.noBackupFilesDir, "history-v1"),
-                { scope, bytes ->
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.ENCRYPT_MODE, key())
-                    cipher.updateAAD(scope.toByteArray())
-                    cipher.iv + cipher.doFinal(bytes)
-                },
-                { scope, bytes ->
-                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(
-                        Cipher.DECRYPT_MODE,
-                        key(),
-                        GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
-                    )
-                    cipher.updateAAD(scope.toByteArray())
-                    cipher.doFinal(bytes.copyOfRange(12, bytes.size))
-                },
+                { scope, bytes -> cipher.seal(bytes, scope) },
+                { scope, bytes -> cipher.open(bytes, scope) },
             )
         }
     }

@@ -67,7 +67,7 @@ impl Service {
         let store = Store::open(&config.data_dir)?;
         store
             .transaction(|db| {
-                crate::environment_expiration::restore_interrupted_deletion_fences(db)
+                crate::nodes::capacity_release::restore_interrupted_deletion_fences(db)
             })
             .await?;
         let vault = Vault::new(store.clone(), &config.data_dir)?;

@@ -13,12 +13,14 @@ Compared with that archive, this directory:
 
 - patches four source files: `src/handshaker.rs`, `src/endpoint.rs`,
   `src/conn/mod.rs` and `src/handshake/handshake_cache.rs`;
-- adds `LICENSE-MIT`, `LICENSE-APACHE` and this file;
+- adds `LICENSE-MIT`, `LICENSE-APACHE`, `.gitignore` and this file;
 - omits the archive's packaging metadata, `.cargo_vcs_info.json` and
   `Cargo.lock`. Cargo ignores a path dependency's lockfile: Cairn's Cargo.lock
-  resolves every dependency.
+  resolves every dependency;
+- omits `examples/` and `benches/`. `Cargo.toml` drops the matching targets and
+  the dev-dependencies that the library's unit tests do not use.
 
-Every other file, including `Cargo.toml`, is byte-identical. To verify:
+Every other file is byte-identical. To verify:
 
 ```sh
 curl -sSfLO https://static.crates.io/crates/rtc-dtls/rtc-dtls-0.21.0.crate
@@ -64,6 +66,14 @@ isolating backend launcher:
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=4 pnpm test:backend --test direct_dtls_loss
+```
+
+The upstream library tests need the root lockfile's pinned versions:
+
+```sh
+cp Cargo.lock vendor/rtc-dtls/Cargo.lock
+cargo metadata --manifest-path vendor/rtc-dtls/Cargo.toml --format-version 1 >/dev/null
+pnpm test:backend --manifest-path vendor/rtc-dtls/Cargo.toml -p rtc-dtls --lib
 ```
 
 Remove this patch when an approved pinned release contains the fix, retaining

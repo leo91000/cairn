@@ -1,0 +1,730 @@
+{
+  "parse": [
+    {
+      "name": "empty text",
+      "input": "",
+      "kind": "empty"
+    },
+    {
+      "name": "a server URL is named after its host",
+      "input": "  https://mcp.linear.app/mcp ",
+      "kind": "url",
+      "drafts": [
+        {
+          "name": "Linear",
+          "transport": "http",
+          "url": "https://mcp.linear.app/mcp"
+        }
+      ]
+    },
+    {
+      "name": "a hyphenated host",
+      "input": "https://api.eliah-institut-preview.fr/mcp",
+      "kind": "url",
+      "drafts": [
+        {
+          "name": "Eliah Institut Preview",
+          "transport": "http",
+          "url": "https://api.eliah-institut-preview.fr/mcp"
+        }
+      ]
+    },
+    {
+      "name": "a second-level domain",
+      "input": "https://tools.example.co.uk",
+      "kind": "url",
+      "drafts": [
+        {
+          "name": "Example",
+          "transport": "http",
+          "url": "https://tools.example.co.uk"
+        }
+      ]
+    },
+    {
+      "name": "an address",
+      "input": "http://192.168.1.40:3333/mcp",
+      "kind": "url",
+      "drafts": [
+        {
+          "name": "MCP on 192.168.1.40",
+          "transport": "http",
+          "url": "http://192.168.1.40:3333/mcp"
+        }
+      ]
+    },
+    {
+      "name": "another URL scheme",
+      "input": "ftp://files.example.com",
+      "kind": "invalid"
+    },
+    {
+      "name": "a package",
+      "input": "npx -y @playwright/mcp@latest",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Playwright",
+          "transport": "stdio",
+          "command": "npx",
+          "args": [
+            "-y",
+            "@playwright/mcp@latest"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a container with a placeholder",
+      "input": "GITHUB_TOKEN=<token> docker run -i --rm ghcr.io/github/github-mcp-server:v1",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Github",
+          "transport": "stdio",
+          "command": "docker",
+          "args": [
+            "run",
+            "-i",
+            "--rm",
+            "ghcr.io/github/github-mcp-server:v1"
+          ],
+          "env": [
+            {
+              "key": "GITHUB_TOKEN",
+              "value": "",
+              "missing": true
+            }
+          ],
+          "environmentPlaceholders": {
+            "GITHUB_TOKEN": "<token>"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a quoted argument",
+      "input": "npx -y @modelcontextprotocol/server-filesystem \"/home/me/My Notes\"",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Filesystem",
+          "transport": "stdio",
+          "command": "npx",
+          "args": [
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "/home/me/My Notes"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the placeholder text is kept apart from its value",
+      "input": "SERVICE_KEY=<PROD_TOKEN> node server.js",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Server Js",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "server.js"
+          ],
+          "env": [
+            {
+              "key": "SERVICE_KEY",
+              "value": "",
+              "missing": true
+            }
+          ],
+          "environmentPlaceholders": {
+            "SERVICE_KEY": "<PROD_TOKEN>"
+          }
+        }
+      ]
+    },
+    {
+      "name": "the last assignment of a variable wins",
+      "input": "ENV=first ENV=last node server.js",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Server Js",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "server.js"
+          ],
+          "env": [
+            {
+              "key": "ENV",
+              "value": "last",
+              "missing": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an empty assignment is a value",
+      "input": "EMPTY= node server.js",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Server Js",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "server.js"
+          ],
+          "env": [
+            {
+              "key": "EMPTY",
+              "value": "",
+              "missing": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "assignments without a command",
+      "input": "API_TOKEN=fixture-value SECOND=fixture-value",
+      "kind": "invalid"
+    },
+    {
+      "name": "an escaped final space",
+      "input": "  node example.js --profile Team\\ ",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Example",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "example.js",
+            "--profile",
+            "Team "
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an unfinished double quote",
+      "input": "npx \"example",
+      "kind": "invalid"
+    },
+    {
+      "name": "an unfinished single quote",
+      "input": "npx --config 'some path",
+      "kind": "invalid"
+    },
+    {
+      "name": "an unfinished escape",
+      "input": "node example.js \\",
+      "kind": "invalid"
+    },
+    {
+      "name": "the name ignores Docker environment options",
+      "input": "docker run --env npm_token=fixture-value -e other_token=fixture-value ghcr.io/vendor/mcp-server",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Vendor",
+          "transport": "stdio",
+          "command": "docker",
+          "args": [
+            "run",
+            "--env",
+            "npm_token=fixture-value",
+            "-e",
+            "other_token=fixture-value",
+            "ghcr.io/vendor/mcp-server"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores option values",
+      "input": "node --api-key fixture-value example.js",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Example",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "--api-key",
+            "fixture-value",
+            "example.js"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores a key",
+      "input": "node -- DEMO12345678901234567890",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Node",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "--",
+            "DEMO12345678901234567890"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores a padded Base64 key",
+      "input": "node -- V3dvZGZkbmdwMDM4/x3cN4==",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Node",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "--",
+            "V3dvZGZkbmdwMDM4/x3cN4=="
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores a Base64 key",
+      "input": "node -- AQIDBP///wgJCgsMDQ4PEA",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Node",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "--",
+            "AQIDBP///wgJCgsMDQ4PEA"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores a database address",
+      "input": "node -- jdbc:postgresql://db.example.test/warehouse?user=readonly&password=fixture",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "Node",
+          "transport": "stdio",
+          "command": "node",
+          "args": [
+            "--",
+            "jdbc:postgresql://db.example.test/warehouse?user=readonly&password=fixture"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "the name ignores a key in the executable path",
+      "input": "/tmp/abc123def456ghi789jkl012",
+      "kind": "command",
+      "drafts": [
+        {
+          "name": "MCP",
+          "transport": "stdio",
+          "command": "/tmp/abc123def456ghi789jkl012"
+        }
+      ]
+    },
+    {
+      "name": "every server of a configuration",
+      "input": "{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"-y\",\"@playwright/mcp@latest\"]},\"github\":{\"command\":\"docker\",\"args\":[\"run\",\"-i\",\"ghcr.io/github/github-mcp-server\"],\"env\":{\"GITHUB_PERSONAL_ACCESS_TOKEN\":\"<YOUR_TOKEN>\",\"LOG\":\"info\"}},\"sentry\":{\"url\":\"https://mcp.sentry.dev/mcp\",\"headers\":{\"Authorization\":\"Bearer ${SENTRY_TOKEN}\"}},\"internal-docs\":{\"type\":\"http\",\"url\":\"https://docs.example.com/mcp\",\"headers\":{\"authorization\":\"Bearer real-token\"}},\"broken\":{\"description\":\"no endpoint\"}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "playwright",
+          "name": "Playwright",
+          "transport": "stdio",
+          "command": "npx",
+          "args": [
+            "-y",
+            "@playwright/mcp@latest"
+          ]
+        },
+        {
+          "key": "github",
+          "name": "Github",
+          "transport": "stdio",
+          "command": "docker",
+          "args": [
+            "run",
+            "-i",
+            "ghcr.io/github/github-mcp-server"
+          ],
+          "env": [
+            {
+              "key": "GITHUB_PERSONAL_ACCESS_TOKEN",
+              "value": "",
+              "missing": true
+            },
+            {
+              "key": "LOG",
+              "value": "info",
+              "missing": false
+            }
+          ]
+        },
+        {
+          "key": "sentry",
+          "name": "Sentry",
+          "transport": "http",
+          "url": "https://mcp.sentry.dev/mcp",
+          "tokenMissing": true
+        },
+        {
+          "key": "internal-docs",
+          "name": "Internal Docs",
+          "transport": "http",
+          "url": "https://docs.example.com/mcp",
+          "token": "real-token"
+        }
+      ],
+      "skipped": [
+        "broken"
+      ]
+    },
+    {
+      "name": "numeric environment values",
+      "input": "{\"mcpServers\":{\"x\":{\"command\":\"node\",\"env\":{\"INTERVAL\":1e3,\"LARGE\":1000000000000000100,\"TINY\":5e-324}}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "x",
+          "name": "X",
+          "transport": "stdio",
+          "command": "node",
+          "env": [
+            {
+              "key": "INTERVAL",
+              "value": "1000",
+              "missing": false
+            },
+            {
+              "key": "LARGE",
+              "value": "1000000000000000100",
+              "missing": false
+            },
+            {
+              "key": "TINY",
+              "value": "5e-324",
+              "missing": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "authorization schemes and bare placeholders",
+      "input": "{\"mcpServers\":{\"basic\":{\"url\":\"https://remote.example.test/mcp\",\"headers\":{\"Authorization\":\"Basic ${AUTH_B64}\"}},\"digest\":{\"url\":\"https://remote.example.test/mcp\",\"headers\":{\"Authorization\":\"Digest <AUTH>\"}},\"standalone\":{\"url\":\"https://remote.example.test/mcp\",\"headers\":{\"Authorization\":\"${input:mcpToken}\"}},\"bearer\":{\"url\":\"https://remote.example.test/mcp\",\"headers\":{\"Authorization\":\"Bearer ${TOKEN}\"}}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "basic",
+          "name": "Basic",
+          "transport": "http",
+          "url": "https://remote.example.test/mcp",
+          "unsupportedHeaders": [
+            "Authorization"
+          ]
+        },
+        {
+          "key": "digest",
+          "name": "Digest",
+          "transport": "http",
+          "url": "https://remote.example.test/mcp",
+          "unsupportedHeaders": [
+            "Authorization"
+          ]
+        },
+        {
+          "key": "standalone",
+          "name": "Standalone",
+          "transport": "http",
+          "url": "https://remote.example.test/mcp",
+          "tokenMissing": true
+        },
+        {
+          "key": "bearer",
+          "name": "Bearer",
+          "transport": "http",
+          "url": "https://remote.example.test/mcp",
+          "tokenMissing": true
+        }
+      ]
+    },
+    {
+      "name": "a bearer scheme without a credential",
+      "input": "{\"mcpServers\":{\"remote\":{\"url\":\"https://remote.example.test/mcp\",\"headers\":{\"Authorization\":\"Bearer \"}}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "remote",
+          "name": "Remote",
+          "transport": "http",
+          "url": "https://remote.example.test/mcp",
+          "tokenMissing": true
+        }
+      ]
+    },
+    {
+      "name": "headers Cairn cannot send",
+      "input": "{\"mcpServers\":{\"keyed\":{\"url\":\"https://a.example.com/mcp\",\"headers\":{\"X-API-Key\":\"abc\"}},\"basic\":{\"url\":\"https://b.example.com/mcp\",\"headers\":{\"Authorization\":\"Basic dXNlcg==\"}},\"bearer\":{\"url\":\"https://c.example.com/mcp\",\"headers\":{\"Authorization\":\"Bearer abc\"}}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "keyed",
+          "name": "Keyed",
+          "transport": "http",
+          "url": "https://a.example.com/mcp",
+          "unsupportedHeaders": [
+            "X-API-Key"
+          ]
+        },
+        {
+          "key": "basic",
+          "name": "Basic",
+          "transport": "http",
+          "url": "https://b.example.com/mcp",
+          "unsupportedHeaders": [
+            "Authorization"
+          ]
+        },
+        {
+          "key": "bearer",
+          "name": "Bearer",
+          "transport": "http",
+          "url": "https://c.example.com/mcp",
+          "token": "abc"
+        }
+      ]
+    },
+    {
+      "name": "the legacy SSE transport",
+      "input": "{\"mcpServers\":{\"old\":{\"type\":\"sse\",\"url\":\"https://old.example.com/sse\"},\"new\":{\"type\":\"http\",\"url\":\"https://new.example.com/mcp\"}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "old",
+          "name": "Old",
+          "transport": "http",
+          "url": "https://old.example.com/sse",
+          "legacySse": true
+        },
+        {
+          "key": "new",
+          "name": "New",
+          "transport": "http",
+          "url": "https://new.example.com/mcp"
+        }
+      ]
+    },
+    {
+      "name": "the VS Code shape",
+      "input": "{\"servers\":{\"a\":{\"url\":\"https://a.example.com/mcp\"}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "a",
+          "name": "A",
+          "transport": "http",
+          "url": "https://a.example.com/mcp"
+        }
+      ]
+    },
+    {
+      "name": "a nested shape",
+      "input": "{\"mcp\":{\"servers\":{\"b\":{\"command\":\"uvx\",\"args\":[\"mcp-server-time\"]}}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "b",
+          "name": "B",
+          "transport": "stdio",
+          "command": "uvx",
+          "args": [
+            "mcp-server-time"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a single server",
+      "input": "{\"command\":\"uvx\",\"args\":[\"mcp-server-time\"]}",
+      "kind": "config",
+      "drafts": [
+        {
+          "name": "Time",
+          "transport": "stdio",
+          "command": "uvx",
+          "args": [
+            "mcp-server-time"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "escaped control characters",
+      "input": "{\"mcpServers\":{\"a\":{\"command\":\"npx\",\"args\":[\"before\\nafter\",\"before\\tafter\"]}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "a",
+          "name": "A",
+          "transport": "stdio",
+          "command": "npx",
+          "args": [
+            "before\nafter",
+            "before\tafter"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "fields Cairn ignores",
+      "input": "{\"mcpServers\":{\"a\":{\"command\":\"npx\",\"args\":[\"-y\"],\"timeout\":1.5e3,\"disabled\":false,\"cwd\":null}}}",
+      "kind": "config",
+      "drafts": [
+        {
+          "key": "a",
+          "name": "A",
+          "transport": "stdio",
+          "command": "npx",
+          "args": [
+            "-y"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "truncated JSON",
+      "input": "{\"mcpServers\": {",
+      "kind": "invalid"
+    },
+    {
+      "name": "JSON without servers",
+      "input": "{\"theme\":\"dark\"}",
+      "kind": "invalid"
+    },
+    {
+      "name": "a bare word in JSON",
+      "input": "{\"mcpServers\":{\"a\":{\"command\":\"npx\",\"args\":[\"-y\", pkg]}}}",
+      "kind": "invalid"
+    },
+    {
+      "name": "a bare word before a repeated key",
+      "input": "{\"mcpServers\":{\"a\":{\"command\": BAD, \"command\":\"server\"}}}",
+      "kind": "invalid"
+    },
+    {
+      "name": "a number with a leading zero",
+      "input": "{\"mcpServers\":{\"a\":{\"command\": 01, \"command\":\"server\"}}}",
+      "kind": "invalid"
+    },
+    {
+      "name": "a raw line break in a JSON string",
+      "input": "{\"mcpServers\":{\"a\":{\"command\":\"npx\",\"args\":[\"before\nafter\"]}}}",
+      "kind": "invalid"
+    },
+    {
+      "name": "a raw tab in a JSON string",
+      "input": "{\"mcpServers\":{\"a\":{\"command\":\"npx\",\"args\":[\"before\tafter\"]}}}",
+      "kind": "invalid"
+    }
+  ],
+  "split": [
+    {
+      "line": "node \"server one.js\" --flag='a b' c\\ d \"\"",
+      "parts": [
+        "node",
+        "server one.js",
+        "--flag=a b",
+        "c d",
+        ""
+      ]
+    },
+    {
+      "line": "node \"C:\\work\\server.js\" \"a\\nb\" \"a\\\"b\"",
+      "parts": [
+        "node",
+        "C:\\work\\server.js",
+        "a\\nb",
+        "a\"b"
+      ]
+    },
+    {
+      "line": "node server.js \\\n --stdio",
+      "parts": [
+        "node",
+        "server.js",
+        "--stdio"
+      ]
+    }
+  ],
+  "placeholders": {
+    "matches": [
+      "",
+      "<YOUR_TOKEN>",
+      "${env:TOKEN}",
+      "your-api-key",
+      "paste_here",
+      "xxxxxxxx"
+    ],
+    "others": [
+      "ghp_abc123",
+      "info",
+      "https://example.com"
+    ]
+  },
+  "privateAddresses": {
+    "matches": [
+      "http://example.com/mcp",
+      "https://localhost:8080",
+      "https://nas.local/mcp",
+      "https://10.0.0.4",
+      "https://172.20.1.1",
+      "https://[::1]:3000",
+      "https://[fd00::4]/mcp",
+      "https://[fe80::1]/mcp"
+    ],
+    "others": [
+      "https://mcp.linear.app/mcp",
+      "https://8.8.8.8",
+      "not a url",
+      "https://fcm.example.com/mcp",
+      "https://fd.io/mcp"
+    ]
+  },
+  "lookupVariables": {
+    "matches": [
+      "PATH",
+      " pythonpath ",
+      "NODE_OPTIONS",
+      "UV_INDEX",
+      "DOCKER_HOST",
+      "XDG_CONFIG_HOME",
+      "TSX_TSCONFIG_PATH",
+      "LD_PRELOAD",
+      "RUBYPATH"
+    ],
+    "others": [
+      "SERVICE_KEY",
+      "LOG_LEVEL",
+      "PYTHONUNBUFFERED",
+      "NODE_NO_WARNINGS",
+      "RUBY_GC_HEAP_INIT_SLOTS",
+      "PATHNAME"
+    ]
+  }
+}

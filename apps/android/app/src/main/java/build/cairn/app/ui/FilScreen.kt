@@ -414,28 +414,6 @@ internal val LocalFilSnapshot = compositionLocalOf<FilSnapshot?> { null }
 internal fun rememberFilConversations(vm: CairnViewModel, state: Workspace): LiveSnapshot =
     LocalFilSnapshot.current?.conversations ?: rememberLive(vm, state, "/chats/stream")
 
-internal fun feedSummary(feed: Feed): String {
-    val parts = mutableListOf<String>()
-    if (feed.running.isNotEmpty())
-        parts +=
-            if (feed.running.size == 1) "1 agent au travail"
-            else "${feed.running.size} agents au travail"
-    val need = feed.forYou.count { !it.unread }
-    if (need > 0) parts += if (need == 1) "1 élément pour vous" else "$need éléments pour vous"
-    if (feed.unread.isNotEmpty())
-        parts +=
-            if (feed.unread.size == 1) "1 résultat à lire"
-            else "${feed.unread.size} résultats à lire"
-    if (feed.waiting.isNotEmpty())
-        parts +=
-            if (feed.waiting.size == 1) "1 reprise prévue"
-            else "${feed.waiting.size} reprises prévues"
-    return parts.joinToString(" · ").ifBlank { "Tout est calme." }
-}
-
-internal fun greeting(hour: Int = java.time.LocalTime.now().hour) =
-    if (hour in 5..17) "Bonjour." else "Bonsoir."
-
 @Composable
 fun FilScreen(
     vm: CairnViewModel,

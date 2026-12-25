@@ -2,7 +2,7 @@
 
 Every application CI run, including tag releases, uses
 `node scripts/release/cli-updates.mjs build-versions` to resolve the agent tool versions
-before deciding whether to reuse an image. It prints JSON and, when
+before building the image. It prints JSON and, when
 `GITHUB_OUTPUT` is set, appends the exact `codex`, `gh`, `claude`, `opencode`,
 `antigravity`, `patchright` and `chrome` outputs consumed by `ci.yaml`, plus the
 archives the image installs: `antigravity-url` and `antigravity-sha512`,
@@ -153,16 +153,7 @@ when a deploy is retried. The served release
 runs through the candidate's adapter, while a real rollback runs its own image's
 adapter. When an adapter change needs a newer
 engine release, set that engine's `minimum`: an older served release is then
-skipped, with a warning. Tags can reuse historical evidence only when the served
-versions still match the release production serves.
-
-Historical evidence (`image.json`, schema 3) records resolved versions under
-`tools`, and the served versions the rollback checks used under `served`. An image
-can be reused for the same source tree only when every resolved version matches
-its evidence. Evidence recorded before Claude Code and OpenCode were resolved
-names only Codex and GitHub CLI. It is never reused: such a tree validates a new
-image. The same applies to evidence recorded before Antigravity was resolved.
-A schema 3 record missing `served.codex` also triggers fresh qualification.
+skipped, with a warning.
 Existing served images already store `APP_CODEX_VERSION`, so they can be used
 as rollback targets without rebuilding them.
 Tools never change after image validation:

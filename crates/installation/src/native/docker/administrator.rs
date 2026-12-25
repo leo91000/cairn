@@ -203,7 +203,7 @@ pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
         ));
     }
     let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    if plan["nativeMode"]["mode"] != "administrator" {
+    if !crate::native::administrator(&plan) {
         return Err(Error::forbidden("This is not an administrator attempt."));
     }
     let group = parent(

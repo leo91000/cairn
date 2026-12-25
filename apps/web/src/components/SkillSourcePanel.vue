@@ -4,7 +4,7 @@ import { computed, ref } from 'vue'
 import { forgetSkillSource } from '../../../../packages/contracts/generated/forgetSkillSource'
 import { getSkillSourceStatus } from '../../../../packages/contracts/generated/getSkillSourceStatus'
 import { updateSkillSource } from '../../../../packages/contracts/generated/updateSkillSource'
-import { api, ApiError, date } from '../api'
+import { api, ApiError } from '../api'
 import {
   ArrowUpRight,
   CircleCheck,
@@ -17,6 +17,7 @@ import {
 } from '../icons'
 import { pluginRequest } from '../plugin-operations'
 import { plural, shortVersion } from '../skill-bundle'
+import { date } from '../time'
 import Icon from './Icon.vue'
 import SkillDiff from './SkillDiff.vue'
 import UiAlert from './UiAlert.vue'

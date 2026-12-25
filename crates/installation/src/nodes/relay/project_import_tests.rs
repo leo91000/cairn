@@ -363,11 +363,7 @@ async fn native_import_relay_timeout_cancels_seed_and_removes_partial_staging() 
     let mut fixture = Fixture::new().await;
     let (operation, started) = fixture.import().await;
     fixture.receiving_seed().await;
-    advance_before(
-        started,
-        crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT - Duration::from_secs(1),
-    )
-    .await;
+    advance_before(started, Duration::from_secs(269)).await;
     assert!(!operation.is_finished());
     advance(Duration::from_secs(1)).await;
     ready(operation).await.unwrap().unwrap();
@@ -398,11 +394,7 @@ async fn native_import_relay_controller_uses_remaining_budget_and_control_stays_
     advance(Duration::from_secs(160)).await;
     fixture.state.seed.release.notify_one();
     ready(fixture.state.controller.entered.notified()).await;
-    advance_before(
-        started,
-        crate::nodes::PROJECT_OPEN_RELAY_TIMEOUT - Duration::from_secs(1),
-    )
-    .await;
+    advance_before(started, Duration::from_secs(269)).await;
     assert!(!operation.is_finished());
     advance(Duration::from_secs(1)).await;
     ready(operation).await.unwrap().unwrap();

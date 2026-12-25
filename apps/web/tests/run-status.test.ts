@@ -4,7 +4,6 @@ import {
   exclusiveSuspensionLabel,
   headerStatus,
   isExclusivelySuspended,
-  runDisplayStatus,
 } from '../src/run-status'
 
 const reservation: NonNullable<ConversationExecution['suspendedByExclusive']> = {
@@ -26,9 +25,8 @@ describe('exclusive suspension presentation', () => {
   it('shows a suspended active execution without changing its lifecycle status', () => {
     const run = { status: 'running' as const, suspendedByExclusive: reservation }
     expect(isExclusivelySuspended(run)).toBe(true)
-    expect(runDisplayStatus(run)).toBe('suspended')
     expect(run.status).toBe('running')
-    expect(runDisplayStatus({ status: 'running' })).toBe('running')
+    expect(isExclusivelySuspended({ status: 'running' })).toBe(false)
   })
 
   it.each(['succeeded', 'failed', 'cancelled', 'interrupted', 'queued', 'idle'] as const)(
@@ -36,7 +34,6 @@ describe('exclusive suspension presentation', () => {
     (status) => {
       const run = { status, suspendedByExclusive: reservation }
       expect(isExclusivelySuspended(run)).toBe(false)
-      expect(runDisplayStatus(run)).toBe(status)
     },
   )
 })

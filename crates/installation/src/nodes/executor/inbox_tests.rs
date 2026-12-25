@@ -352,7 +352,7 @@ async fn observer_preserves_invalid_and_oversized_detection() {
         "expectedInboxFile": result["inboxRevision"]["file"],
     });
     let target = inbox.target.join("chat-input");
-    inbox.session.seed(selection, &target).await.unwrap();
+    seed(&inbox.session, selection, &target).await.unwrap();
     let size = std::fs::metadata(target.join("messages.json"))
         .unwrap()
         .len();
@@ -374,7 +374,7 @@ async fn mismatched_seed_cannot_acknowledge_a_replaced_snapshot() {
     std::fs::write(target.join("messages.json"), b"[0]").unwrap();
     for expected in [before["inboxRevision"]["file"].clone(), json!("missing")] {
         let selection = json!({ "kind": "inbox", "expectedInboxFile": expected });
-        assert!(inbox.session.seed(selection, &target).await.is_err());
+        assert!(seed(&inbox.session, selection, &target).await.is_err());
         assert_eq!(std::fs::read(target.join("messages.json")).unwrap(), b"[0]");
     }
 
@@ -382,7 +382,7 @@ async fn mismatched_seed_cannot_acknowledge_a_replaced_snapshot() {
     std::fs::remove_file(&messages).unwrap();
     std::os::unix::fs::symlink("missing-file", &messages).unwrap();
     let selection = json!({ "kind": "inbox", "expectedInboxFile": "missing" });
-    assert!(inbox.session.seed(selection, &target).await.is_err());
+    assert!(seed(&inbox.session, selection, &target).await.is_err());
     assert_eq!(std::fs::read(target.join("messages.json")).unwrap(), b"[0]");
 }
 

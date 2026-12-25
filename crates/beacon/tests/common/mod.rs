@@ -254,15 +254,17 @@ impl Fixture {
             url.clone()
         };
         let mail = Arc::new(Mailbox::default());
-        let (app, push_pool) = cairn_beacon::router_and_push_pool(
-            pool.clone(),
-            mail.clone(),
-            cairn_beacon::InstallationHosts::new(&browser_origin, subdomains).unwrap(),
+        let (app, push_pool) = cairn_beacon::router(cairn_beacon::BeaconConfig {
             oauth,
-            relay.clone(),
-            proxies,
+            relay: relay.clone(),
+            trusted_proxies: proxies,
             push,
-        )
+            ..cairn_beacon::BeaconConfig::new(
+                pool.clone(),
+                mail.clone(),
+                cairn_beacon::InstallationHosts::new(&browser_origin, subdomains).unwrap(),
+            )
+        })
         .await
         .unwrap();
         let app = cairn_beacon::observe_performance_uploads(app);

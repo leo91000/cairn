@@ -1,11 +1,11 @@
 //! Background native disk reclamation for the configured free-space target.
 use super::{Attempt, Db, FRESH_HEARTBEAT_MS, Result, Service, Value, native_default_disk_mib};
 use crate::{
-    environment_expiration::{
+    native::policy::{self, AuthorityProof},
+    nodes::capacity_release::{
         ReclaimState, ScheduledRetirement, pressure_reclaim_state, reclaim_under_pressure,
         scheduled_retirement, usable_capacity_sample,
     },
-    native::policy::{self, AuthorityProof},
     nodes::{self, disk_capacity},
     validation::text,
 };

@@ -11,7 +11,7 @@ describe('pR validation', () => {
     expect(validationPlan([]).map(suite => suite.name)).toEqual(['quality', 'contracts', 'rust', 'backend'])
     expect(() => validationPlan(['quality', 'typo'])).toThrow('Unknown validation suite')
     expect(() => validationPlan(['toString'])).toThrow('Unknown validation suite')
-    expect(validationPlan(['all', 'android']).map(suite => suite.name)).toEqual(['quality', 'contracts', 'rust', 'backend', 'android', 'browser'])
+    expect(validationPlan(['all', 'android']).map(suite => suite.name)).toEqual(['quality', 'contracts', 'rust', 'backend', 'deploy', 'android', 'browser'])
   })
 
   it('stops at the first failed or interrupted command without reporting later suites as passed', () => {

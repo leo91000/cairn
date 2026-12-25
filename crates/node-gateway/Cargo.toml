@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = { workspace = true }
-bytes = { workspace = true }
+cairn-node-transport = { workspace = true }
 cairn-protocol = { workspace = true }
 futures-util = { workspace = true }
 hyper = { workspace = true, features = [
@@ -24,7 +24,6 @@ reqwest = { workspace = true, features = [
   "json",
   "rustls"
 ] }
-rtc = { workspace = true, features = [ "crypto-aws-lc-rs" ] }
 rustls = { workspace = true, features = [
   "aws_lc_rs",
   "std"

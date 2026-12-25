@@ -20,32 +20,12 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
-  resolve:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 47
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      reuse: ${{ steps.resolve.outputs.reuse }}
-      run-id: ${{ steps.resolve.outputs.run-id }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/setup-pnpm
-        with:
-          install: false
-      - id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/android/resolve-android-release.mjs
   check:
     name: check (${{ matrix.task }})
     strategy:
       fail-fast: false
       matrix:
         task: [testDebugUnitTest, lintDebug]
-    needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -75,8 +55,6 @@ jobs:
 
   # Device jobs install these APKs instead of compiling the app again.
   build:
-    needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -100,8 +78,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Pull requests skip @RobolectricTwin classes, whose journeys already run in
-  # testDebugUnitTest; main, tags and manual runs execute every device test.
   # Shards are balanced with apps/android/device-test-timings.json. Under Lavapipe
   # the suite takes about 76 minutes of test time, and some hosted runners are 40%
   # slower: eight shards keep each one near 10 minutes (14 on a slow runner) plus
@@ -110,14 +86,12 @@ jobs:
     name: device (${{ matrix.shard }}/${{ strategy.job-total }})
     # Not gated on build: the system image download and boot overlap with
     # compilation, then the shard waits for the cairn-android-debug artifact.
-    needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     permissions:
       contents: read
       actions: read
     # Set CAIRN_ANDROID_DEVICE_RUNNER to a larger runner label to move device tests
-    # off the free runners; fork pull requests always stay on ubuntu-24.04.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CAIRN_ANDROID_DEVICE_RUNNER || 'ubuntu-24.04' }}
+    # off the free runners.
+    runs-on: ${{ vars.CAIRN_ANDROID_DEVICE_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -140,7 +114,6 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           GH_TOKEN: ${{ github.token }}
-          SKIP_ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' && 'build.cairn.app.ui.RobolectricTwin' || '' }}
           STABILITY_REPETITIONS: ${{ matrix.shard == 1 && inputs.stability-repetitions || '0' }}
         with:
           api-level: 36
@@ -156,7 +129,7 @@ jobs:
           emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim
           script: |
             node scripts/android/android-device-tests.mjs fetch cairn-android-debug --output apks
-            node scripts/android/android-device-tests.mjs run --apk apks/debug/app-debug.apk --test-apk apks/androidTest/debug/app-debug-androidTest.apk --output device-results/shard-${{ matrix.shard }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} --timings apps/android/device-test-timings.json --not-class build.cairn.app.data.DirectTransportDeviceTest ${SKIP_ON_PULL_REQUEST:+--not-annotation "$SKIP_ON_PULL_REQUEST"}
+            node scripts/android/android-device-tests.mjs run --apk apks/debug/app-debug.apk --test-apk apks/androidTest/debug/app-debug-androidTest.apk --output device-results/shard-${{ matrix.shard }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} --timings apps/android/device-test-timings.json --not-class build.cairn.app.data.DirectTransportDeviceTest
             node scripts/android/android-compose-stability.mjs "$STABILITY_REPETITIONS" device-results/stability
       - uses: actions/upload-artifact@v7.0.1
         if: always()
@@ -168,8 +141,8 @@ jobs:
           overwrite: true
 
   device-report:
-    needs: [resolve, device]
-    if: always() && !cancelled() && needs.resolve.outputs.reuse != 'true' && needs.device.result != 'skipped'
+    needs: device
+    if: always() && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -183,7 +156,7 @@ jobs:
           path: device-results
       - name: Combine shard results and check captures
         env:
-          CAPTURES: ${{ github.event_name == 'pull_request' && 'scroll-validation/pinned-stream.png' || 'scroll-validation/pinned-stream.png,model-picker/reasoning.png,conversation-lifecycle/swipe-fil.png,node-screenshots/nodes.png,node-screenshots/storage.png,node-screenshots/execution-sheet.png' }}
+          CAPTURES: 'scroll-validation/pinned-stream.png,model-picker/reasoning.png,conversation-lifecycle/swipe-fil.png,node-screenshots/nodes.png,node-screenshots/storage.png,node-screenshots/execution-sheet.png'
         run: node scripts/android/android-device-tests.mjs report device-results --require "$CAPTURES" --write-timings device-test-timings.json
       - uses: actions/upload-artifact@v7.0.1
         if: always()
@@ -195,8 +168,6 @@ jobs:
           overwrite: true
 
   release:
-    needs: resolve
-    if: needs.resolve.outputs.reuse != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -240,10 +211,8 @@ jobs:
       # The workflow only succeeds when this build and the device checks pass.
       # A tag signs these exact bytes without compiling them again.
       - name: Record the validated unsigned release
-        if: github.event_name != 'pull_request'
         run: node scripts/android/android-build.mjs record apps/android/app/build/outputs/apk/release
       - uses: actions/upload-artifact@v7.0.1
-        if: github.event_name != 'pull_request'
         with:
           name: validated-android-release
           path: |
@@ -254,8 +223,8 @@ jobs:
           retention-days: 90
           overwrite: true
   publish:
-    needs: [resolve, check, device, device-report, release]
-    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.resolve.result == 'success' && (needs.resolve.outputs.reuse == 'true' || (needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'))
+    needs: [check, device, device-report, release]
+    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -278,11 +247,10 @@ jobs:
           name: validated-android-release
           path: validated-apk
           github-token: ${{ github.token }}
-          run-id: ${{ needs.resolve.outputs.run-id || github.run_id }}
+          run-id: ${{ github.run_id }}
       - name: Verify the exact commit, version and APK before signing
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          VALIDATED_RUN_ID: ${{ needs.resolve.outputs.run-id || github.run_id }}
         run: node scripts/android/android-build.mjs verify validated-apk
       - name: Prevent rollback of the stable update channel
         env:

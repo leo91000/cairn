@@ -17,8 +17,8 @@ use axum::{
 };
 use cairn_beacon::html::escape_html;
 use cairn_beacon::{
-    AccountPushSender, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders, PostHog, Relay,
-    TrustedProxies, WebPushSender, router_with_posthog,
+    AccountPushSender, BeaconConfig, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders,
+    PostHog, Relay, TrustedProxies, WebPushSender, router,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -361,7 +361,7 @@ async fn run() -> Result<(), String> {
 
     let commit = env::var("APP_COMMIT").unwrap_or_else(|_| "development".into());
     let runtime_id = env::var("APP_RUNTIME_ID").unwrap_or_else(|_| commit.clone());
-    let shell = hosts.shell_with_posthog(
+    let shell = hosts.shell(
         &tokio::fs::read_to_string(web.join("beacon.html"))
             .await
             .map_err(|_| "Could not read the Beacon browser shell")?,
@@ -380,18 +380,19 @@ async fn run() -> Result<(), String> {
             )
         }
     });
-    let mut app = router_with_posthog(
-        pool.clone(),
-        Arc::new(sender),
-        hosts.clone(),
+    let mut app = router(BeaconConfig {
+        pool: pool.clone(),
+        sender: Arc::new(sender),
+        hosts: hosts.clone(),
         oauth,
-        relay.clone(),
-        proxies,
+        relay: relay.clone(),
+        trusted_proxies: proxies,
         push,
-        posthog.clone(),
-    )
+        posthog: posthog.clone(),
+    })
     .await
     .map_err(|_| "Beacon database migration failed")?
+    .0
     .merge(cairn_beacon::installer::release_router(
         env::var("CAIRN_INSTALLATION_IMAGE").ok(),
     )?)

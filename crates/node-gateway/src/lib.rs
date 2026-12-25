@@ -255,7 +255,7 @@ async fn carry(
     if let Some(channel) = direct.channel().await {
         statistics.direct.fetch_add(1, Ordering::Relaxed);
         tracing::debug!("Connection carried directly");
-        direct::splice(local, channel).await;
+        cairn_node_transport::splice(local, channel).await;
         tracing::debug!("Direct connection ended");
         return;
     }

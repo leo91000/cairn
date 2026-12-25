@@ -1,5 +1,14 @@
 import { ref } from 'vue'
-import { api, ApiError } from './api'
+import { ApiError } from './api'
+
+interface ResourceSave<T extends { id: string }, Creation> {
+  /** The request creating the resource under this identity. Read once, then replayed as it was. */
+  creation: (creationId: string) => Creation
+  create: (creation: Creation) => Promise<T>
+  /** Sends the current form to the saved resource. */
+  update: (id: string) => Promise<T>
+  onCreated?: (saved: T) => void
+}
 
 // Each editor session owns one creation identity. An uncertain response is replayed
 // with its original payload before applying any edits made since that attempt.
@@ -9,7 +18,8 @@ export function useResourceSave(initialId: string | null = null) {
   let creationId = crypto.randomUUID()
   let attemptedCreation = false
   let uncertainCreation = false
-  let pending: { path: string, body: string } | undefined
+  // Serialized, so that later edits to the form cannot reach the submitted creation.
+  let pending: string | undefined
 
   function reset(id: string | null = null) {
     savedId.value = id
@@ -22,40 +32,31 @@ export function useResourceSave(initialId: string | null = null) {
 
   // An editor that confirmed the identity is absent can submit a corrected
   // creation. A second lost reply must recover from that exact submission.
-  function replacePendingCreation(body: { creationId?: string | null }) {
-    if (!pending || body.creationId !== creationId)
+  function replacePendingCreation(creation: { creationId?: string | null }) {
+    if (!pending || creation.creationId !== creationId)
       throw new Error('No matching creation is pending.')
-    pending.body = JSON.stringify(body)
+    pending = JSON.stringify(creation)
   }
 
-  async function save<T extends { id: string }>(path: string, options: {
-    body: () => object
-    createPath?: string
-    createBody?: (creationId: string) => object
-    onCreated?: (saved: T) => void
-    request?: <R>(path: string, options: RequestInit) => Promise<R>
-  }): Promise<T> {
-    const request = options.request ?? api
-    if (savedId.value) {
-      return request<T>(`${path}/${savedId.value}`, {
-        method: 'PUT',
-        body: JSON.stringify(options.body()),
-      })
-    }
+  async function save<T extends { id: string }, Creation>({
+    creation,
+    create,
+    update,
+    onCreated,
+  }: ResourceSave<T, Creation>): Promise<T> {
+    if (savedId.value)
+      return update(savedId.value)
 
     // A rejected retry may clear its payload after an earlier attempt committed.
     // Any later acquired ID must receive the latest editable form.
     const replaying = attemptedCreation
     attemptedCreation = true
-    pending ??= {
-      path: options.createPath ?? path,
-      body: JSON.stringify(options.createBody?.(creationId) ?? { ...options.body(), creationId }),
-    }
+    pending ??= JSON.stringify(creation(creationId))
     pendingCreation.value = true
 
     let saved: T
     try {
-      saved = await request<T>(pending.path, { method: 'POST', body: pending.body })
+      saved = await create(JSON.parse(pending))
       if (typeof saved?.id !== 'string' || !saved.id)
         throw new Error('The save response did not include the resource identity.')
     }
@@ -77,16 +78,9 @@ export function useResourceSave(initialId: string | null = null) {
     pending = undefined
     pendingCreation.value = false
     uncertainCreation = false
-    options.onCreated?.(saved)
+    onCreated?.(saved)
 
-    if (replaying) {
-      return request<T>(`${path}/${saved.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(options.body()),
-      })
-    }
-
-    return saved
+    return replaying ? update(saved.id) : saved
   }
 
   return {

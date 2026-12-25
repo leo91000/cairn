@@ -386,6 +386,8 @@ fn main() {
         POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/compact" => compactChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> ConversationExecution;
+        GET "/chats/{chatId}/coding-agent" => getChatCodingAgentOptions(ChatInput) -> CodingAgentOptions;
+        POST "/chats/{chatId}/coding-agent" => switchChatCodingAgent(SwitchChatCodingAgentInput) -> Chat;
         GET "/chats/{chatId}/history" => readChatHistory(ReadChatHistoryInput) -> HistoryPage, {"query": ["before", "history"]};
         POST "/chats/{chatId}/activity" => readChatActivity(ReadChatActivityInput) -> ChatActivityPage;
         POST "/chats/{chatId}/wait/resume" => resumeChatWait(ResumeChatWaitInput) -> Chat;
@@ -405,6 +407,10 @@ fn main() {
         PUT "/nodes/placement/{chatId}" => configureConversationPlacement(ConfigurePlacementInput) -> ConversationPlacement;
         POST "/nodes/placement/{chatId}/move" => moveConversationToNode(MoveToNodeInput) -> MoveToNodeOutput;
         POST "/nodes/reservations/exclusive/{reservationId}/release" => releaseNodeReservation(ReleaseExclusiveInput) -> ExclusiveReservation;
+        GET "/nodes" => listNodes(ListNodesInput) -> ExecutionNode, {"array": true};
+        GET "/nodes/native-callers" => listNativeCallers(ListNodesInput) -> NativeCaller, {"array": true};
+        PUT "/nodes/{nodeId}" => updateNode(UpdateNodeInput) -> ExecutionNode, {"bodyField": "node"};
+        POST "/nodes/{nodeId}/native-mode" => changeNativeNodeMode(ChangeNativeNodeModeInput) -> NativeModeChangeOutput, {"bodyField": "change"};
         POST "/nodes/enrollments" => createNodeEnrollment(CreateNodeEnrollmentInput) -> NodeEnrollment;
         PUT "/nodes/{nodeId}/storage" => updateNodeStorage(UpdateNodeStorageInput) -> ExecutionNode;
         POST "/nodes/{nodeId}/stale-disks/delete" => deleteStaleDisks(DeleteStaleDisksInput) -> StaleDiskCleanup;

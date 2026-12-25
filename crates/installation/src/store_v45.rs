@@ -471,7 +471,7 @@ pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
             continue;
         }
         entry.attempts.retain(|held| !released.contains(&held.id));
-        let purge = crate::environment_expiration::pending_purge_nodes(db, &entry.run_id)?;
+        let purge = crate::nodes::capacity_release::pending_purge_nodes(db, &entry.run_id)?;
         for node in candidates {
             let key = format!("{}:{node}", entry.run_id);
             let volume = db
@@ -618,7 +618,7 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
         group.push((shipped, entry));
     }
     for (old, mut group) in groups {
-        let purge = crate::environment_expiration::pending_purge_nodes(db, &old)?;
+        let purge = crate::nodes::capacity_release::pending_purge_nodes(db, &old)?;
         let mut covered = std::collections::HashSet::new();
         // Earlier retirements retain priority for their own disks. Of these,
         // at most one still owns the undetached manager directory.

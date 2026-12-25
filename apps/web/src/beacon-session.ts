@@ -42,7 +42,7 @@ export function formatInstallationCommand(claimCode: string) {
 
 export function installationStatus(value: { online: boolean, updateRequired: boolean }) {
   if (value.updateRequired)
-    return 'Mise à jour nécessaire'
+    return 'Update required'
   return value.online ? 'Online' : 'Offline'
 }
 

@@ -4,7 +4,9 @@ use crate::{
     error::{Error, Result},
     nodes::native_mode::Mode,
 };
-use serde::{Deserialize, Serialize};
+use cairn_contracts::NativeModeObserved as Observed;
+pub use cairn_contracts::{NativeModeRequest as Request, NativeObservationStatus as Status};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -13,13 +15,6 @@ use std::{
 
 pub const FILE: &str = "native-mode.json";
 const SUDO_HEADER: &str = "# Cairn native administrator; protected units retain NoNewPrivileges.";
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request {
-    pub mode: Mode,
-    pub generation: Option<String>,
-}
 
 pub fn request(value: Value) -> Result<Request> {
     let request: Request = serde_json::from_value(value)
@@ -34,24 +29,84 @@ pub fn request(value: Value) -> Result<Request> {
     Ok(request)
 }
 
-pub async fn load(state: &Path) -> Result<Value> {
-    match tokio::fs::read(state.join(FILE)).await {
-        Ok(bytes) => {
-            let value: Value = serde_json::from_slice(&bytes)?;
-            request(json!({ "mode": value["mode"], "generation": value["generation"] }))?;
-            if !matches!(
-                value["status"].as_str(),
-                Some("applied" | "pending" | "failed")
-            ) {
-                return Err(Error::bad("Unknown native privilege transition state."));
-            }
-            Ok(value)
+/// The confirmed mode, and the change that a pending or failed one relates to.
+/// Its JSON is both the persisted record and the observation sent to the manager.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct State {
+    #[serde(flatten)]
+    pub confirmed: Request,
+    pub status: Status,
+    #[serde(flatten)]
+    pub change: Option<Change>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Change {
+    /// Absent when reapplying the confirmed mode failed at startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Request>,
+    pub error: Option<String>,
+}
+
+impl State {
+    pub fn applied(confirmed: Request) -> Self {
+        Self {
+            confirmed,
+            status: Status::Applied,
+            change: None,
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(json!({ "mode": "protected", "generation": null, "status": "applied" }))
-        }
-        Err(error) => Err(error.into()),
     }
+
+    pub fn pending(&self, target: Request) -> Self {
+        Self {
+            confirmed: self.confirmed.clone(),
+            status: Status::Pending,
+            change: Some(Change {
+                target: Some(target),
+                error: None,
+            }),
+        }
+    }
+
+    pub fn fail(&mut self, error: String) {
+        self.status = Status::Failed;
+        self.change = Some(Change {
+            target: self.change.take().and_then(|change| change.target),
+            error: Some(error),
+        });
+    }
+
+    pub fn confirms(&self, expected: &Request) -> bool {
+        self.status == Status::Applied && self.confirmed == *expected
+    }
+}
+
+pub async fn load(state: &Path) -> Result<State> {
+    let bytes = match tokio::fs::read(state.join(FILE)).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(State::applied(Request::default()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let value: Value = serde_json::from_slice(&bytes)?;
+    let confirmed = request(json!({
+        "mode": value["mode"],
+        "generation": value["generation"],
+    }))?;
+    let saved: Observed = serde_json::from_value(value)
+        .map_err(|_| Error::bad("Unknown native privilege transition state."))?;
+    let change =
+        (saved.target.is_some() || saved.error.is_some() || saved.status != Status::Applied)
+            .then_some(Change {
+                target: saved.target,
+                error: saved.error,
+            });
+    Ok(State {
+        confirmed,
+        status: saved.status,
+        change,
+    })
 }
 
 pub fn matches(state: &Value, expected: &Value) -> bool {
@@ -60,18 +115,23 @@ pub fn matches(state: &Value, expected: &Value) -> bool {
         && state["generation"] == expected["generation"]
 }
 
-pub fn check_plan(state: &Value, plan: &Value) -> Result<()> {
-    let expected = plan
-        .get("nativeMode")
-        .cloned()
-        .unwrap_or_else(|| json!({ "mode": "protected", "generation": null }));
-    request(expected.clone())?;
-    if !matches(state, &expected) {
+pub fn check_plan(state: &State, plan: &Value) -> Result<()> {
+    let expected = match plan.get("nativeMode") {
+        Some(mode) => request(mode.clone())?,
+        None => Request::default(),
+    };
+    if !state.confirms(&expected) {
         return Err(Error::conflict(
             "Native privilege generation is not confirmed; placement must wait.",
         ));
     }
     Ok(())
+}
+
+/// The single reader of a plan's privilege mode: a mistyped key elsewhere would
+/// silently select protected execution.
+pub fn administrator(plan: &Value) -> bool {
+    plan["nativeMode"]["mode"] == "administrator"
 }
 
 pub fn available() -> bool {
@@ -228,19 +288,76 @@ mod tests {
     fn unknown_modes_and_stale_or_unconfirmed_plans_fail_closed() {
         assert!(request(json!({ "mode": "root", "generation": null })).is_err());
         assert!(request(json!({ "mode": "administrator", "generation": null })).is_err());
-        let protected = json!({ "mode": "protected", "generation": null, "status": "applied" });
+        let protected = State::applied(Request::default());
         check_plan(&protected, &json!({})).unwrap();
         let generation = crate::config::id();
-        let admin =
-            json!({ "mode": "administrator", "generation": generation, "status": "applied" });
+        let target = Request {
+            mode: Mode::Administrator,
+            generation: Some(generation.clone()),
+        };
+        let admin = State::applied(target.clone());
         assert!(check_plan(&admin, &json!({})).is_err());
         let plan = json!({ "nativeMode": { "mode": "administrator", "generation": generation } });
         check_plan(&admin, &plan).unwrap();
-        for status in ["pending", "failed"] {
-            let mut state = admin.clone();
-            state["status"] = status.into();
-            assert!(check_plan(&state, &plan).is_err());
-        }
+        let pending = admin.pending(target);
+        assert!(check_plan(&pending, &plan).is_err());
+        let mut failed = admin;
+        failed.fail("fixture".into());
+        assert!(check_plan(&failed, &plan).is_err());
         assert!(check_plan(&protected, &plan).is_err());
+    }
+
+    #[tokio::test]
+    async fn persisted_transitions_keep_their_json_through_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let generation = crate::config::id();
+        let target = json!({ "mode": "administrator", "generation": generation });
+        let applied = State::applied(Request::default());
+        let pending = applied.pending(request(target.clone()).unwrap());
+        let mut refused = pending.clone();
+        refused.fail("stop unconfirmed".into());
+        let mut unapplied = applied.clone();
+        unapplied.fail("sudo unavailable".into());
+
+        assert_eq!(load(root.path()).await.unwrap(), applied);
+        for (state, expected) in [
+            (
+                applied,
+                json!({ "mode": "protected", "generation": null, "status": "applied" }),
+            ),
+            (
+                pending,
+                json!({
+                    "mode": "protected", "generation": null, "status": "pending",
+                    "target": target, "error": null,
+                }),
+            ),
+            (
+                refused,
+                json!({
+                    "mode": "protected", "generation": null, "status": "failed",
+                    "target": target, "error": "stop unconfirmed",
+                }),
+            ),
+            (
+                unapplied,
+                json!({
+                    "mode": "protected", "generation": null, "status": "failed",
+                    "error": "sudo unavailable",
+                }),
+            ),
+        ] {
+            assert_eq!(json!(state), expected);
+            tokio::fs::write(root.path().join(FILE), expected.to_string())
+                .await
+                .unwrap();
+            assert_eq!(load(root.path()).await.unwrap(), state);
+        }
+
+        let unknown = json!({ "mode": "protected", "generation": null, "status": "done" });
+        tokio::fs::write(root.path().join(FILE), unknown.to_string())
+            .await
+            .unwrap();
+        assert!(load(root.path()).await.is_err());
     }
 }

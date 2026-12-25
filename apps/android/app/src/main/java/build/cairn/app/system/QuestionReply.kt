@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 
 private const val REPLY_TEXT = "reply"
 private const val REPLY_WORK = "cairn-question-reply"
+private const val REPLIES_KEY = "cairn.replies.v1"
 private const val MAX_BUTTONS = 3
 private const val MAX_ATTEMPTS = 6
 
@@ -114,7 +115,11 @@ internal fun questionActions(
 class QuestionReplyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) = receive(context, intent)
 
-    internal fun receive(context: Context, intent: Intent, cipher: DeviceCipher = DeviceCipher()) {
+    internal fun receive(
+        context: Context,
+        intent: Intent,
+        cipher: DeviceCipher = DeviceCipher(REPLIES_KEY),
+    ) {
         fun extra(name: String) = intent.getStringExtra(name).orEmpty()
         val address =
             ChatAddress(extra("origin"), extra("account"), extra("installation"), extra("chat"))
@@ -157,7 +162,7 @@ class QuestionReplyReceiver : BroadcastReceiver() {
                     "field" to extra("field"),
                     "answer" to extra("answer"),
                     "option" to option,
-                    "text" to text.ifEmpty { null }?.let { cipher.seal(it, extra("question")) },
+                    "text" to text.ifEmpty { null }?.let { cipher.sealText(it, extra("question")) },
                 )
             } catch (_: Exception) {
                 // WorkManager holds about 10 KB, and a device may refuse its key.
@@ -201,7 +206,7 @@ internal constructor(
     constructor(
         context: Context,
         parameters: WorkerParameters,
-    ) : this(context, parameters, DeviceCipher(), { QuestionReply(context, it) })
+    ) : this(context, parameters, DeviceCipher(REPLIES_KEY), { QuestionReply(context, it) })
 
     override suspend fun doWork(): Result {
         val address =
@@ -213,7 +218,7 @@ internal constructor(
             )
         val text =
             try {
-                inputData.getString("text")?.let { cipher.open(it, input("question")) }
+                inputData.getString("text")?.let { cipher.openText(it, input("question")) }
             } catch (_: Exception) {
                 showReply(applicationContext, address, input("question"), failure("", null))
                 return Result.success()

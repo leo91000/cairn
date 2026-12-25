@@ -148,14 +148,3 @@ export function dailyRuns(runs: HookRuleRun[], now: number, count = 30) {
     return { date, total: own.length, failed: own.filter(run => run.status === 'failed').length }
   })
 }
-
-/** "40 s", "6 min" or "2 h": how long a run took. */
-export function duration(milliseconds: number) {
-  const seconds = Math.max(1, Math.round(milliseconds / 1000))
-  if (seconds < 60)
-    return `${seconds} s`
-  if (seconds < 3570)
-    return `${Math.round(seconds / 60)} min`
-  const hours = Math.round(seconds / 360) / 10
-  return `${hours} h`
-}

@@ -1080,11 +1080,7 @@ abstract class NodePlacementCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated)
-                        Page {
-                            Status(runPresentationStatus(execution.value))
-                            NodePlacement(vm, execution.value)
-                        }
+                    if (state.session.authenticated) Page { NodePlacement(vm, execution.value) }
                 }
             }
             compose.waitUntil(20000) {
@@ -1093,7 +1089,6 @@ abstract class NodePlacementCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Suspendue (exclusivité)").assertExists()
             compose.onNodeWithText("Node : Runner du master").performClick()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
@@ -1105,8 +1100,6 @@ abstract class NodePlacementCases {
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
             compose.runOnIdle { execution.value = execution.value.copy(status = "failed") }
-            compose.onNodeWithText("Échec").assertExists()
-            compose.onNodeWithText("Suspendue (exclusivité)").assertDoesNotExist()
             compose.onNodeWithText("Suspendue pour une réservation exclusive").assertDoesNotExist()
         }
     }

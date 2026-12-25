@@ -100,25 +100,38 @@ async function navigationSetup() {
     './draft-transfer': { transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' },
     './workspace-drafts': workspaceDrafts,
   }
-  const source = readFileSync(new URL('../src/BeaconApp.vue', import.meta.url), 'utf8')
-  const script = compileScript(parse(source).descriptor, { id: 'installation-navigation-test' }).content
-  const code = ts.transpileModule(script, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText
-  const exports: any = {}
-  vm.runInNewContext(code, {
-    exports,
-    URL,
-    URLSearchParams,
-    Error,
-    AbortController,
-    window,
-    document,
-    fetch,
-    setTimeout,
-    clearTimeout,
-    require: (path: string) => imports[path] ?? {},
-  })
+  const run = (source: string) => {
+    const code = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+    const exports: any = {}
+    vm.runInNewContext(code, {
+      exports,
+      URL,
+      URLSearchParams,
+      Error,
+      AbortController,
+      window,
+      document,
+      fetch,
+      setTimeout,
+      clearTimeout,
+      require: (path: string) => imports[path] ?? {},
+    })
+    return exports
+  }
+
+  const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')
+  const { useInstallationAvailability } = run(read('installation-availability.ts'))
+  let refreshAvailability!: () => Promise<void>
+  imports['./installation-availability'] = {
+    useInstallationAvailability(session: unknown) {
+      const availability = useInstallationAvailability(session)
+      refreshAvailability = availability.refreshAvailability
+      return availability
+    },
+  }
+  const exports = run(compileScript(parse(read('BeaconApp.vue')).descriptor, { id: 'installation-navigation-test' }).content)
   const scope = vue.effectScope()
   const page = scope.run(() => exports.default.setup({}, { expose() {} }))
   await page.loadSession()
@@ -128,6 +141,7 @@ async function navigationSetup() {
   return {
     ...api,
     page,
+    refreshAvailability,
     fetch,
     authorizations,
     availability,
@@ -275,21 +289,21 @@ it('does not drop an online installation on one failed Beacon status check', asy
     await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
     expect(fixture.state.installationOnline).toBe(true)
     fixture.failPolls(true)
-    await fixture.page.refreshAvailability()
+    await fixture.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(true)
     Object.assign(document, { hidden: true })
     fixture.page.session.value = { ...fixture.page.session.value }
     await vi.waitFor(() => expect(fixture.state.redirecting).toBe(false))
     Object.assign(document, { hidden: false })
-    await fixture.page.refreshAvailability()
+    await fixture.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(true)
-    await fixture.page.refreshAvailability()
+    await fixture.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(false)
     fixture.failPolls(false)
-    await fixture.page.refreshAvailability()
+    await fixture.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(true)
     fixture.fetch.mockResolvedValueOnce(Response.json([{ id: 'install', online: false }]))
-    await fixture.page.refreshAvailability()
+    await fixture.refreshAvailability()
     expect(fixture.state.installationOnline).toBe(false)
   }
   finally {
@@ -308,7 +322,7 @@ it('reschedules availability when an unresponsive Beacon poll times out', async 
       signal = args[1].signal
       signal!.addEventListener('abort', () => reject(signal!.reason))
     }))
-    const pending = fixture.page.refreshAvailability()
+    const pending = fixture.refreshAvailability()
     await vi.advanceTimersByTimeAsync(10000)
     expect(signal?.aborted).toBe(true)
     await pending

@@ -2,7 +2,6 @@
 import type { WaitMember, WaitTone } from '../chat-wait'
 import type { IconName } from '../icons'
 import { computed, ref, useId } from 'vue'
-import { timeLeft } from '../chat-wait'
 import {
   ArrowUpRight,
   Check,
@@ -11,6 +10,7 @@ import {
   TriangleAlert,
   X,
 } from '../icons'
+import { timeLeft } from '../time'
 import Icon from './Icon.vue'
 import WaitLinks from './WaitLinks.vue'
 

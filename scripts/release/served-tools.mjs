@@ -77,7 +77,7 @@ export function rollbackTargets(tools) {
   }))
 }
 
-// All three consumers (record, reuse, deploy) must see the same complete set.
+// The rollback targets this run's qualification used, or null when production was unknown.
 export function qualifiedTargets(env) {
   if (env.SERVED_FOUND !== 'true')
     return null
@@ -88,7 +88,7 @@ export function qualifiedTargets(env) {
   })
 }
 
-export function sameTargets(left, right) {
+function sameTargets(left, right) {
   return rollbackEngines.every(tool => left?.[tool] && left[tool] === right?.[tool])
 }
 
@@ -112,7 +112,7 @@ async function currentTargets(publicUrl = process.env.CAIRN_BEACON_ORIGIN, optio
 
 async function printServed() {
   // An unknown served release is never replaced by a guess: CI then skips the
-  // rollback checks, the evidence it records cannot be reused, and a release fails.
+  // rollback checks, and a release fails.
   let targets = null
   let failure = ''
   try {

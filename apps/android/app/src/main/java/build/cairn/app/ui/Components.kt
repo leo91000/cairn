@@ -209,7 +209,6 @@ internal fun ConnectionFeedbackNotice() {
 
 internal fun statusLabel(value: String): String =
     when (value) {
-        "suspended-exclusive" -> "Suspendue (exclusivité)"
         "idle" -> "Pas encore démarrée"
         "running" -> "En cours"
         "queued" -> "En attente"
@@ -221,11 +220,6 @@ internal fun statusLabel(value: String): String =
         else -> value
     }
 
-internal fun runPresentationStatus(execution: ConversationExecution): String =
-    if (execution.status == "running" && execution.suspendedByExclusive != null)
-        "suspended-exclusive"
-    else execution.status
-
 @Composable
 fun Status(value: String) {
     val label = statusLabel(value)
@@ -233,7 +227,6 @@ fun Status(value: String) {
         when (value) {
             "failed",
             "interrupted" -> signal.attentionSoft to signal.attention
-            "suspended-exclusive" -> signal.warning.copy(alpha = 0.14f) to signal.warning
             "running",
             "waiting",
             "queued" ->

@@ -608,7 +608,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await installation.getByRole('button', { name: 'Browser workspace', exact: true }).click()
   const connection = page.getByRole('dialog', { name: 'Connection', exact: true })
   await expect(connection).toContainText('Owner')
-  await expect(connection).toContainText(/Direct|Relais/)
+  await expect(connection).toContainText(/Direct|Relay/)
   await expect(connection.getByText('Agent · project', { exact: true })).toHaveCount(0)
   await connection.getByRole('button', { name: 'Installation settings', exact: true }).click()
   await expect(page).toHaveURL(workspacePath('/settings/installation'))
@@ -616,7 +616,7 @@ test('phone headers carry the installation, its route and the conversation conne
   // The title carries connection information for assistive technology.
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const header = page.locator('.chat-header')
-  await expect(header.locator('h1 button')).toHaveAccessibleDescription(/^Main agent · Latest harness: Codex · Browser workspace · Online · (Direct|Relais)$/)
+  await expect(header.locator('h1 button')).toHaveAccessibleDescription(/^Main agent · Latest harness: Codex · Browser workspace · Online · (Direct|Relay)$/)
   expect(Math.round((await header.boundingBox())!.height)).toBeLessThanOrEqual(70)
   await expect(header.getByRole('button', { name: 'Conversation panel', exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: 'New chat', exact: true })).toBeHidden()

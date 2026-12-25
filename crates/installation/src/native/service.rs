@@ -12,7 +12,7 @@ use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
     background_jobs::protocol::Event as EnvironmentEvent,
     error::{Error, Result},
-    microvm::{plan::Plan, protocol::Event, wire},
+    microvm::{budget::Budget, plan::Plan, protocol::Event, wire},
     skills::private_dir,
     storage,
     validation::{text, uuid},
@@ -252,11 +252,10 @@ impl Drop for PendingDiskRetirement<'_> {
     }
 }
 
-fn build_jobs(plan: &Value, budget: &Value) -> u64 {
+fn build_jobs(plan: &Value, budget: &Budget) -> u64 {
     let allocated = plan["resources"]["cpu"].as_u64().unwrap_or(1);
-    let pool = budget["limits"]["cpu"].as_u64().unwrap_or(1);
-    let slots = budget["slots"].as_u64().unwrap_or(1).max(1);
-    allocated.min(pool / slots).max(1)
+    let pool = u64::from(budget.limits.cpu);
+    allocated.min(pool / budget.slots.max(1) as u64).max(1)
 }
 
 fn disk_admission_deadline(plan: &Value, wait: Duration) -> (tokio::time::Instant, bool) {
@@ -293,14 +292,14 @@ fn supervision_stop_reason(
     None
 }
 
-pub(crate) fn native_budget(value: &Value) -> Result<crate::microvm::budget::Budget> {
+pub(crate) fn native_budget(value: &Value) -> Result<Budget> {
     if value["nativeModeProtocol"] != 1 {
         return Err(Error::bad("Unknown native mode storage protocol."));
     }
     budget_request(value)
 }
 
-fn budget_request(value: &Value) -> Result<crate::microvm::budget::Budget> {
+fn budget_request(value: &Value) -> Result<Budget> {
     let mut value = value.clone();
     if let Some(protocol) = value
         .as_object_mut()
@@ -309,7 +308,7 @@ fn budget_request(value: &Value) -> Result<crate::microvm::budget::Budget> {
     {
         return Err(Error::bad("Unknown native mode storage protocol."));
     }
-    let budget: crate::microvm::budget::Budget = serde_json::from_value(value)?;
+    let budget: Budget = serde_json::from_value(value)?;
     budget.limits.validate().map_err(Error::bad)?;
     if !(1..=4096).contains(&budget.slots) {
         return Err(Error::bad("Use between 1 and 4096 execution slots."));
@@ -317,13 +316,13 @@ fn budget_request(value: &Value) -> Result<crate::microvm::budget::Budget> {
     Ok(budget)
 }
 
-fn budget_record(budget: &Value) -> Value {
-    let mut record = budget.clone();
+fn budget_record(budget: &Budget) -> Value {
+    let mut record = json!(budget);
     record["nativeModeProtocol"] = 1.into();
     record
 }
 
-async fn load_budget(path: &Path) -> Result<crate::microvm::budget::Budget> {
+async fn load_budget(path: &Path) -> Result<Budget> {
     match tokio::fs::read(path).await {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
@@ -512,9 +511,9 @@ struct Controller {
     archives_spent: Arc<Mutex<Option<tokio::time::Instant>>>,
     exclusive: Arc<Mutex<Ledger>>,
     base_warmer: Arc<super::bases_warmer::Warmer>,
-    budget: Arc<Mutex<Value>>,
+    budget: Arc<Mutex<Budget>>,
     storage_policy: crate::storage::policy::Control,
-    mode: Arc<Mutex<Value>>,
+    mode: Arc<Mutex<mode::State>>,
     log_changes: Arc<LogChanges>,
     log_lock: Arc<Mutex<LogState>>,
     telemetry: health::Telemetry,
@@ -1009,31 +1008,26 @@ impl Controller {
         self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false))
     }
 
-    async fn persist_mode(&self, state: &Value) -> Result<()> {
+    async fn persist_mode(&self, state: &mode::State) -> Result<()> {
         let bytes = serde_json::to_vec(state)?;
         if let Err(error) = atomic_write(&self.state.join(mode::FILE), &bytes).await {
             // Keep the last confirmed mode and target, but report the actual
             // failure through health even when the disk cannot record it.
             let mut observed = self.mode.lock().await;
-            observed["status"] = "failed".into();
-            observed["error"] = error.message.clone().into();
+            observed.fail(error.message.clone());
             return Err(error);
         }
         Ok(())
     }
 
-    async fn change_mode(&self, value: Value) -> Result<Value> {
+    async fn change_mode(&self, value: Value) -> Result<mode::State> {
         let request = mode::request(value)?;
-        let expected = serde_json::to_value(&request)?;
         let _admission = self.admission.lock().await;
         let previous = self.mode.lock().await.clone();
-        if mode::matches(&previous, &expected) {
+        if previous.confirms(&request) {
             return Ok(previous);
         }
-        let mut pending = previous.clone();
-        pending["status"] = "pending".into();
-        pending["target"] = expected.clone();
-        pending["error"] = Value::Null;
+        let mut pending = previous.pending(request.clone());
         // Refuse old leased plans even if persisting intent fails. No sudo
         // mutation or applied acknowledgement may precede durable intent.
         *self.mode.lock().await = pending.clone();
@@ -1067,16 +1061,12 @@ impl Controller {
         })
         .await;
         let state = match result {
-            Ok(Ok(())) => {
-                json!({ "mode": request.mode, "generation": request.generation, "status": "applied" })
-            }
+            Ok(Ok(())) => mode::State::applied(request),
             result => {
-                pending["status"] = "failed".into();
-                pending["error"] = match result {
+                pending.fail(match result {
                     Ok(Err(error)) => error.message,
                     _ => "Native privilege transition stop confirmation timed out.".into(),
-                }
-                .into();
+                });
                 pending
             }
         };
@@ -1346,9 +1336,7 @@ impl Controller {
                 "Native execution lease is missing or expired.",
             ));
         }
-        if self.active.lock().await.len() as u64
-            >= self.budget.lock().await["slots"].as_u64().unwrap_or(0)
-        {
+        if self.active.lock().await.len() as u64 >= self.budget.lock().await.slots as u64 {
             return Err(Error::unavailable(
                 crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
             ));
@@ -1361,8 +1349,7 @@ impl Controller {
         mode::check_plan(&*self.mode.lock().await, &plan)?;
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
         super::validate_launch_resources(&resources)?;
-        let budget: crate::nodes::Resources =
-            serde_json::from_value(self.budget.lock().await["limits"].clone())?;
+        let budget = self.budget.lock().await.limits.clone();
         if resources.cpu > budget.cpu
             || resources.memory_mi_b > budget.memory_mi_b
             || resources.disk_mi_b > budget.disk_mi_b
@@ -2211,7 +2198,7 @@ impl Controller {
         super::ingress::write((mounted.clone(), ingress, reservation), async move {
             let _mounted = mounted.mount.lock().await;
             let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-            let limit = controller.disk_limit().await?;
+            let limit = controller.disk_limit().await;
             let admission = super::ingress::Admission::project(
                 &controller.data,
                 &controller.state,
@@ -2279,12 +2266,8 @@ impl Controller {
             )
             .await?;
             let view = directory::view(&controller.state, text(&plan, "runId"))?;
-            let administrator = plan["nativeMode"]["mode"] == "administrator";
-            let docker_data = if administrator {
-                view.docker_data().with_file_name("docker-administrator")
-            } else {
-                view.docker_data()
-            };
+            let administrator = mode::administrator(&plan);
+            let docker_data = view.docker_data(administrator);
             check.lock().map_err(Error::internal)?.admit(5120)?;
             tokio::fs::create_dir_all(&docker_data).await?;
             std::os::unix::fs::lchown(
@@ -2361,7 +2344,7 @@ impl Controller {
         if stop.is_cancelled() {
             return Ok(143);
         }
-        let administrator = plan["nativeMode"]["mode"] == "administrator";
+        let administrator = mode::administrator(plan);
         trace.phase(Phase::IdentityProvision);
         let identity = super::identity::provision(&self.state, text(plan, "runId"), &stop).await;
         if stop.is_cancelled() {
@@ -2440,11 +2423,6 @@ impl Controller {
         };
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
-        let docker_data = if administrator {
-            view.docker_data().with_file_name("docker-administrator")
-        } else {
-            view.docker_data()
-        };
         // Keep the existing prepared-base admission marker. The authoritative
         // ownership mapping is stored inside the local filesystem.
         atomic_write(
@@ -2503,7 +2481,7 @@ impl Controller {
             .await?;
             if from_base || plan.get("nativeProjectBase").is_some() {
                 self.bases()
-                    .trim(super::bases::cache_limit(self.disk_limit().await?), 0, None)
+                    .trim(super::bases::cache_limit(self.disk_limit().await), 0, None)
                     .await?;
             }
         }
@@ -2531,14 +2509,10 @@ impl Controller {
         if administrator {
             plan["nativeDockerGid"] = self.identity.gid.into();
         }
-        plan["guestDataRoot"] = guest_data(&plan, &self.data)
-            .to_string_lossy()
-            .into_owned()
-            .into();
         if !administrator {
             plan["nativeIdentity"] = serde_json::to_value(&identity)?;
         }
-        plan["nativeHomeBindings"] = serde_json::to_value(bindings)?;
+        plan["nativeHomeBindings"] = serde_json::to_value(&bindings)?;
         if plan["chat"]["provider"] == "claude" {
             plan["chat"]["claudeCredentialsDirectory"] = super::home::CLAUDE_AUTH_DIRECTORY.into();
         }
@@ -2551,11 +2525,11 @@ impl Controller {
             let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
             for field in MCP_FIELDS {
                 if let Some(value) = plan["chat"].get_mut(field) {
-                    replace_origin(value, &origin);
+                    crate::microvm::mcp::replace_origin(value, &origin);
                 }
             }
             if let Some(value) = plan.get_mut("args") {
-                replace_origin(value, &origin);
+                crate::microvm::mcp::replace_origin(value, &origin);
             }
             plan["mcpEnv"][crate::plugins::cli::ORIGIN_ENV] = origin.into();
             tokio::spawn(relay(
@@ -2662,11 +2636,7 @@ impl Controller {
             .as_ref()
             .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
-        let docker_data = if idmapped {
-            launch_view.docker_data()
-        } else {
-            docker_data
-        };
+        let docker_data = launch_view.docker_data(administrator);
         let launch = systemd::Launch {
             id,
             plan: &plan,
@@ -2718,8 +2688,6 @@ impl Controller {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| Error::conflict("Environment stopped before admission."))?;
-            let bindings: Vec<super::home::Binding> =
-                serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
             (listener, control, uid)
         };
@@ -2881,7 +2849,7 @@ impl Controller {
                     let conversation_bytes = workspace_bytes.saturating_add(temporary_bytes);
                     let conversation_limit = self.monitor_capacity(id, &plan, workspace_bytes, temporary_bytes, inode_pressure).await?;
                     let node_bytes = disk::actual_used(&self.data, &self.state).await?;
-                    let node_limit = self.disk_limit().await?;
+                    let node_limit = self.disk_limit().await;
                     let reason = supervision_stop_reason(
                         leased,
                         expired,
@@ -3081,9 +3049,8 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     // Ownership recovery only touches metadata, not native consumers.
     recover_preparations(&data, &state).await?;
     let budget_path = state.join(crate::microvm::budget::FILE);
-    let checked = load_budget(&budget_path).await?;
-    let budget = serde_json::to_value(&checked)?;
-    systemd::apply_startup_budget(&checked, &pool).await?;
+    let budget = load_budget(&budget_path).await?;
+    systemd::apply_startup_budget(&budget, &pool).await?;
     let slice =
         Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
     let _sharing = writeback.as_ref().and_then(|bound| {
@@ -3093,11 +3060,14 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     });
     atomic_write(&budget_path, &serde_json::to_vec(&budget_record(&budget))?).await?;
     let mut mode = mode::load(&state).await?;
-    if mode["status"] == "applied"
-        && let Err(error) = mode::sudo(&identity, mode["mode"] == "administrator").await
+    if mode.status == mode::Status::Applied
+        && let Err(error) = mode::sudo(
+            &identity,
+            mode.confirmed.mode == cairn_contracts::NativeMode::Administrator,
+        )
+        .await
     {
-        mode["status"] = "failed".into();
-        mode["error"] = error.message.into();
+        mode.fail(error.message);
         atomic_write(&state.join(mode::FILE), &serde_json::to_vec(&mode)?).await?;
     }
     let capacity = Arc::new(Mutex::new(

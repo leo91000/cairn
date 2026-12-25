@@ -379,17 +379,6 @@ val PluginDeviceFlow.pending
 val PluginDeviceFlow.completed
     get() = state == "completed"
 
-/**
- * What a form call or a save sends for the credential: a completed sign-in replaces a pasted token,
- * and neither is sent when the saved credential stays.
- */
-fun credentialInput(token: String, flow: PluginDeviceFlow?): Pair<String, String>? =
-    when {
-        flow?.completed == true -> "credentialFlow" to flow.id
-        token.isNotBlank() -> "token" to token.trim()
-        else -> null
-    }
-
 /** Why a sign-in ended without a credential, or null while it can still complete. */
 fun signInProblem(flow: PluginDeviceFlow?): String? =
     when (flow?.state) {

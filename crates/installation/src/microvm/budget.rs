@@ -214,7 +214,7 @@ fn disk_usage() -> &'static Mutex<HashMap<PathBuf, DiskUsage>> {
     USAGE.get_or_init(Default::default)
 }
 
-/// Reconcile once a second; admitted writes debit conservative headroom in between.
+/// Scan at most once a second.
 fn sampled_disk_bytes(state: &Path) -> io::Result<(u64, u64)> {
     let mut usage = disk_usage()
         .lock()
@@ -261,6 +261,18 @@ fn sampled_disk_bytes(state: &Path) -> io::Result<(u64, u64)> {
     Ok((bytes, committed))
 }
 
+/// The disk capacity configured for this node; unlimited before the first budget.
+pub(crate) fn configured_disk_bytes(state: &Path) -> Result<u64> {
+    match std::fs::read(state.join(FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Budget>(&bytes)?
+            .limits
+            .disk_mi_b
+            .saturating_mul(1_048_576)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(u64::MAX),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn disk_bytes(state: &Path) -> io::Result<u64> {
     Ok(sampled_disk_bytes(state)?.0)
 }
@@ -274,17 +286,6 @@ pub(crate) fn invalidate_disk_usage(state: &Path) -> io::Result<()> {
         .lock()
         .map_err(|error| io::Error::other(error.to_string()))?
         .remove(state);
-    Ok(())
-}
-
-pub fn charge_disk(state: &Path, bytes: u64) -> io::Result<()> {
-    let mut usage = disk_usage()
-        .lock()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    if let Some(value) = usage.get_mut(state) {
-        value.bytes = value.bytes.saturating_add(bytes);
-        value.committed = value.committed.saturating_add(bytes);
-    }
     Ok(())
 }
 
@@ -441,6 +442,14 @@ pub async fn rebalance(state: &Path, used_mib: u64, limit_mib: u64) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Grow the current sample without writing that much data.
+    fn charge_disk(state: &Path, bytes: u64) {
+        let mut usage = disk_usage().lock().unwrap();
+        let sample = usage.get_mut(state).unwrap();
+        sample.bytes += bytes;
+        sample.committed += bytes;
+    }
 
     #[test]
     fn disk_budget_counts_runtime_images() {
@@ -601,7 +610,7 @@ mod tests {
             std::os::unix::fs::symlink(external.path(), disk.join("external")).unwrap();
         }
         assert_eq!(disk_bytes(root.path()).unwrap(), 2 * 1_048_576);
-        charge_disk(root.path(), 4 * 1_048_576).unwrap();
+        charge_disk(root.path(), 4 * 1_048_576);
         let (total, free) = disk_space(
             &root.path().join("disks/first"),
             128 * 1024 * 1_048_576,
@@ -632,7 +641,7 @@ mod tests {
         let (_, free) = disk_space(root.path(), total, total / 2).unwrap();
         assert_eq!(free - reserve, 5120 * 1_048_576);
         assert_eq!(pressure(0, 32768, free, reserve), None);
-        charge_disk(root.path(), 5120 * 1_048_576).unwrap();
+        charge_disk(root.path(), 5120 * 1_048_576);
         let (_, free) = disk_space(root.path(), total, total / 2).unwrap();
         assert_eq!(pressure(0, 32768, free, reserve), Some("disk"));
         let (_, free) = disk_space(root.path(), total, reserve - 1).unwrap();
@@ -668,7 +677,7 @@ mod tests {
         let (_, free) = disk_space(root.path(), total, total).unwrap();
         let reserve = crate::storage::policy::Policy::default().reserve(total);
         assert!(free > reserve + 511 * 1_048_576 && free <= reserve + 512 * 1_048_576);
-        charge_disk(root.path(), 512 * 1_048_576).unwrap();
+        charge_disk(root.path(), 512 * 1_048_576);
         assert_eq!(disk_space(root.path(), total, total).unwrap().1, reserve);
         for protocol in [
             serde_json::json!(2),

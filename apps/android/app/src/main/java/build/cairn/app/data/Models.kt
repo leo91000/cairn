@@ -34,8 +34,6 @@ data class Installation(
     val slug: String? = null,
 )
 
-const val DRAFT_AGENT_ID = "00000000-0000-4000-8000-000000000000"
-
 const val MAIN_AGENT_ID = "00000000-0000-4000-8000-000000000001"
 
 typealias AccessPolicy = build.cairn.contracts.AccessPolicy

@@ -164,33 +164,10 @@
 }
 .side-question-spin { animation: veille-turn 1.2s linear infinite; }
 
-/* Finished work not read yet: a dot that pops in once and a faint wash of the accent on its card.
-   Read in place, the dot folds away before the card moves to Recent. */
-.unread-dot {
-  flex: none; width: 8px; height: 8px; border-radius: 99px; background: var(--color-accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 18%, transparent);
-  animation: unread-pop 0.5s var(--ease-spring) both;
-  transition: width 0.3s var(--ease-signal), margin 0.3s var(--ease-signal), opacity 0.25s linear, transform 0.3s var(--ease-signal);
-}
-.unread-dot-read { width: 0; margin-right: -8px; opacity: 0; transform: scale(0.2); box-shadow: none; }
-@keyframes unread-pop {
-  from { transform: scale(0); }
-  70% { transform: scale(1.25); }
-  to { transform: scale(1); }
-}
-.fil-unread { background-image: linear-gradient(100deg, color-mix(in srgb, var(--color-accent) 7%, transparent), transparent 60%); }
-
 /* Shared transitions. */
-.fil-row-move, .fil-row-enter-active, .fil-row-leave-active { transition: transform 0.42s var(--ease-signal), opacity 0.3s var(--ease-signal); }
-.fil-row-enter-from { opacity: 0; transform: translateY(-10px) scale(0.98); }
-.fil-row-leave-to { opacity: 0; transform: translateX(-24px); }
-.fil-row-leave-active { position: absolute !important; left: 0; right: 0; }
-
 .signal-pop-enter-active { transition: opacity 0.18s var(--ease-signal), transform 0.26s var(--ease-spring); }
 .signal-pop-leave-active { transition: opacity 0.14s linear, transform 0.14s linear; }
 .signal-pop-enter-from, .signal-pop-leave-to { opacity: 0; transform: scale(0.96) translateY(-6px); }
-.signal-veil-enter-active, .signal-veil-leave-active { transition: opacity 0.2s linear; }
-.signal-veil-enter-from, .signal-veil-leave-to { opacity: 0; }
 
 /* « Signal Pur » auth & OAuth stage: calm paper/obsidian canvas, subtle blue+amber beacon glow, crisp card. */
 .auth-stage {
@@ -224,11 +201,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .souffle-halo::after, .souffle-halo > .souffle-core, .veille-ring::before, .veille-dot, .live-dot, .side-question-spin, .unread-dot, .avatar-orbit, .avatar-orbit::before { animation: none; }
+  .souffle-halo::after, .souffle-halo > .souffle-core, .veille-ring::before, .veille-dot, .live-dot, .side-question-spin, .avatar-orbit, .avatar-orbit::before { animation: none; }
   .souffle-sweep { color: var(--color-ink); background: none; }
   .avatar-orbit { background: none; }
   .avatar-orbit::before { opacity: 0.35; }
-  .lift, .press, .unread-dot, .fil-row-move, .fil-row-enter-active, .fil-row-leave-active, .signal-pop-enter-active, .signal-pop-leave-active { transition: none; }
+  .lift, .press, .signal-pop-enter-active, .signal-pop-leave-active { transition: none; }
   .lift:hover { transform: none; }
 }
 

@@ -495,7 +495,7 @@ fn require_start_before_exec(
     }
 }
 
-fn stopped_startup(timed_out: bool) -> ProcessReceipt {
+pub(super) fn stopped_startup(timed_out: bool) -> ProcessReceipt {
     Receipt {
         exit_code: None,
         signal: None,
