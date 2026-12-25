@@ -327,7 +327,7 @@ async function revealNetworkAfterResize(page: Page, workspace: Workspace) {
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
   const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
-  await expect(agentsWithAccess).toContainText('No agent yet')
+  await expect(agentsWithAccess).toContainText('Not known yet')
   await control.focus()
   await expect(control).toBeInViewport({ ratio: 0.99 })
   await page.setViewportSize({ width: 641, height: 720 })
@@ -343,7 +343,7 @@ test('MCP Overview reveals Network when its focused control moves below the view
 
     // The avatars make the Overview taller above the list without resizing it.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).toBeInViewport({ ratio: 0.99 })
   }
@@ -371,7 +371,7 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
 
     const control = sections.getByRole('button', { name: /^Network/ })
     const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
-    await expect(agentsWithAccess).toContainText('No agent yet')
+    await expect(agentsWithAccess).toContainText('Not known yet')
     await control.focus()
     await page.setViewportSize({ width: 641, height: 720 })
     await expect(control).toBeFocused()
@@ -383,7 +383,7 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
 
     // The growth takes about a pixel from the 8px reserved above the bar; the reveal gives it back.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).toBeInViewport()
     await expect.poll(clearance).toBeGreaterThanOrEqual(7.5)
@@ -404,7 +404,7 @@ test('MCP Overview leaves a focused section control where the person scrolled it
 
     // The reveal runs in the ResizeObserver callback, before the viewport check below can observe the frame.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).not.toBeInViewport()
     expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)

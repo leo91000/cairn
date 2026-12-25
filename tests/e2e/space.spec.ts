@@ -100,6 +100,20 @@ test('adding an account for a coding agent that has none leaves the keyboard on 
   await expect(add).toBeFocused()
 })
 
+test('a finished sign-in gives the focus back to Add account', async ({ page }) => {
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const add = page.getByRole('dialog', { name: 'Add an account' })
+  await add.getByRole('radio', { name: /Claude Code/ }).click()
+  await add.getByRole('button', { name: 'Continue to sign-in' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
+  await dialog.getByLabel('Claude authorization code').fill('fixture-code')
+  await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Add account', exact: true })).toBeFocused()
+})
+
 test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
@@ -220,6 +234,78 @@ test('a list of servers that failed keeps its message and the keyboard while it 
   answer()
   await expect(failure).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Add your first MCP', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeFocused()
+})
+
+for (const [path, heading] of [['/connections', 'Tools'], ['/plugins', 'Plugins']] as const) {
+  test(`reading the plugins again from ${path} leaves the keyboard on the page`, async ({ page }) => {
+    await useRelayForHttpMocks(page)
+    let failing = true
+    await page.route(/\/api\/plugins$/, route => failing
+      ? route.fulfill({ status: 503, json: { error: 'The plugins are out of reach.' } })
+      : route.continue())
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(workspacePath(path))
+    await signIn(page)
+    const failure = page.getByRole('alert').filter({ hasText: 'The plugins are out of reach.' })
+    const retry = failure.getByRole('button', { name: 'Try again', exact: true })
+    await retry.focus()
+
+    failing = false
+    await retry.press('Enter')
+    await expect(failure).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: heading, exact: true })).toBeFocused()
+  })
+}
+
+test('servers do not say that no agent uses them when the agents could not be read', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const tickets = await workspace.api('/api/mcps', 'POST', {
+    name: 'Tickets',
+    transport: 'http',
+    url: 'https://tickets.example.com/mcp',
+    auth: 'none',
+  })
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (route.request().method() !== 'GET')
+      return route.continue()
+    const response = await route.fetch()
+    const output = await response.json() as { mcps: { id: string }[] }
+    return route.fulfill({ response, json: { ...output, mcps: output.mcps.map(server => server.id === tickets.id ? { ...server, state: 'connected' } : server) } })
+  })
+  let failing = true
+  await page.route(/\/api\/agents$/, route => failing
+    ? route.fulfill({ status: 503, json: { error: 'The agents are out of reach.' } })
+    : route.continue())
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  const row = page.locator('.mcp-row').filter({ hasText: 'Tickets' })
+  await expect(row).toContainText('Not known yet')
+  await expect(row).not.toContainText('No agent yet')
+
+  failing = false
+  await page.getByRole('alert').getByRole('button', { name: 'Try again', exact: true }).click()
+  await expect(row).not.toContainText('Not known yet')
+})
+
+test('an account whose usage was read long ago says so', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  let stale = true
+  await page.route(/\/api\/accounts$/, async (route) => {
+    const response = await route.fetch()
+    const value = await response.json()
+    return route.fulfill({ response, json: { ...value, accounts: value.accounts.map((account: object) => ({ ...account, stale })) } })
+  })
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const studio = page.getByRole('button', { name: /^Studio,/ })
+  await expect(studio).toHaveAccessibleDescription(/Out of date.*66% left/)
+  await expect(studio.getByText('Out of date', { exact: true })).toBeVisible()
+
+  stale = false
+  await expect(studio).not.toContainText('Out of date', { timeout: 10000 })
 })
 
 test('a lost connection does not leave the servers said to be missing while they are read again', async ({ page }) => {
