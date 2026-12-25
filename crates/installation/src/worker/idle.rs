@@ -586,6 +586,14 @@ impl Worker {
 
     /// Close the idle environments that `chosen` accepts and wait for their owners.
     async fn release_holds(&self, chosen: impl Fn(&str, &Hold) -> bool) {
+        let chosen = |run: &str, hold: &Hold| hold.is_idle() && chosen(run, hold);
+        // Admission can keep `active` for long. Without an idle environment
+        // there is nothing to wait for.
+        let held = self.held.lock().await;
+        if !held.iter().any(|(run, hold)| chosen(run, hold)) {
+            return;
+        }
+        drop(held);
         let closed = async {
             let mut closing = Vec::new();
             {
@@ -593,7 +601,7 @@ impl Worker {
                 let held = self.held.lock().await;
                 let mut leaving = self.leaving.lock().await;
                 for (run, hold) in held.iter() {
-                    if !hold.is_idle() || !chosen(run, hold) {
+                    if !chosen(run, hold) {
                         continue;
                     }
                     hold.release.cancel();

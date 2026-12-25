@@ -72,7 +72,9 @@ If the connection was lost before an answer, Cairn cannot know, and the message
 is not sent again. The same holds, as for any held turn, until the engine
 confirms that it received the message or reports that its turn failed. From then
 on the turn recovers, retries, resumes after Stop and restarts like one started
-in a new environment.
+in a new environment. When only the answer was lost and the node later proves
+that it refused the message, the turn ends as failed, as for any held turn. The
+message is kept, and the user can resume it.
 
 An environment is compared with the settings it was built with. It does not
 become idle if a later turn it held brought others.
