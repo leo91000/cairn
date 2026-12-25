@@ -1017,9 +1017,10 @@ async fn refresh(s: &Service, project: &Value, state: &mut Maintenance) -> Resul
 
 /// Bring the cache back within what the disk allows. A build only replaces what
 /// it needs, so obsolete archives and lost free space are handled here.
+/// `registered` was read under the cache lock, which the caller holds: a start that
+/// published meanwhile may have used a newer registration.
 async fn tidy(s: &Service, registered: &HashMap<String, String>) -> Result<()> {
     let data = &s.config.data_dir;
-    let _guard = lock().lock().await;
     retention::forget_projects(data, registered).await?;
     // Without an index, nothing on the manager can look these up.
     let inventory = Inventory::of_manager(data).await?;
@@ -1032,6 +1033,7 @@ async fn tidy(s: &Service, registered: &HashMap<String, String>) -> Result<()> {
 
 /// Starts a full pass: tidies the cache, then takes every registered project.
 async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<String>> {
+    let guard = lock().lock().await;
     let mut projects = s
         .store
         .projects()
@@ -1049,6 +1051,7 @@ async fn begin_pass(s: &Service, state: &mut Maintenance) -> Result<VecDeque<Str
     if let Err(error) = tidy(s, &keys).await {
         tracing::warn!(status = error.status, "Project archive cleanup deferred");
     }
+    drop(guard);
 
     // Spare room goes to the projects in use first.
     projects.sort_by_cached_key(|project| {

@@ -39,8 +39,8 @@ No environment expires because such a disk is full.
 Eviction follows use. Superseded archives go first, then the least recently used
 projects. One ninth of the budget is reserved for archives of at most 128 MiB.
 
-Only a start may evict a current archive. Background work replaces superseded ones
-and otherwise leaves the least recently used projects out. This is what prevents
+Of all builds and downloads, only those of a start may evict a current archive.
+Background ones replace superseded archives and otherwise leaves the least recently used projects out. This is what prevents
 rebuild and download loops, whatever the budget.
 
 A start may always use 2.25 GiB, so a full disk makes it no worse than before. The

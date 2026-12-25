@@ -709,10 +709,23 @@ async fn a_node_gives_up_replaced_archives_first_whichever_process_asks() {
     let inventory = cache.inventory().await;
     assert_eq!(inventory.remove_replaced(hours(1)).await.unwrap(), 0);
     let file = std::fs::read_to_string(directory.join("node-catalog")).unwrap();
-    assert!(file.contains(r#""replaced":{"b":{"project":"b""#));
+    assert!(file.contains(r#""b":{"project":"b""#));
     let removed = inventory.remove_replaced(Duration::ZERO).await;
     assert_eq!(removed.unwrap(), GIB);
     assert_eq!(cache.names(), ["a-new"]);
+
+    // A run prepared before the push stages the old revision again, after its eviction.
+    // It takes no other project's place, and gives way to the current one.
+    cache.add("b-new", GIB, hours(1));
+    follow(&[offer("a", "a-new"), offer("b", "b-new")]).await;
+    let (old, new) = (offer("b", "b").archive, offer("b", "b-new").archive);
+    let inventory = Inventory::for_start(cache.data(), &[&old]).await.unwrap();
+    assert_eq!(superseded(&inventory), 0);
+    cache.add("b", GIB, Duration::ZERO);
+    let inventory = Inventory::for_preload(cache.data(), &new).await.unwrap();
+    let old = inventory.entries.iter().find(|entry| entry.superseded);
+    assert_eq!(old.map(|entry| entry.hash.as_str()), Some("b"));
+    assert!(inventory.is_replacement());
 
     // A damaged record proves nothing.
     std::fs::write(directory.join("node-catalog"), b"{").unwrap();

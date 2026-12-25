@@ -17,7 +17,8 @@ use std::{
 pub(super) struct Catalog {
     /// The last archive offered for each project.
     current: BTreeMap<String, Current>,
-    /// Archives that a newer one of their project replaced.
+    /// Archives that a newer one of their project replaced. A run prepared before
+    /// that can still bring one back after its eviction.
     replaced: BTreeMap<String, Replaced>,
 }
 
@@ -58,10 +59,10 @@ impl Catalog {
         }
         let known = Self::load(directory);
         let mut catalog = known.clone().unwrap_or_default();
-        // Remembered while it is cached, so that its successor is recognised.
+        // Remembered while offered or cached, so that its successor is recognised.
         catalog
             .current
-            .retain(|_, last| idle.contains_key(&last.hash));
+            .retain(|_, last| last.offered || idle.contains_key(&last.hash));
         for last in catalog.current.values_mut() {
             last.offered = false;
         }
@@ -80,8 +81,10 @@ impl Catalog {
             }
         }
         let current = &catalog.current;
-        catalog.replaced.retain(|hash, _| {
-            idle.contains_key(hash) && !current.values().any(|current| current.hash == *hash)
+        catalog.replaced.retain(|hash, replaced| {
+            let recent = replaced.at.elapsed().is_ok_and(|age| age < ACTIVE);
+            (recent || idle.contains_key(hash))
+                && !current.values().any(|current| current.hash == *hash)
         });
         if known.as_ref() != Some(&catalog) {
             crate::skills::atomic_write(&Self::path(directory), &serde_json::to_vec(&catalog)?)
@@ -112,9 +115,12 @@ impl Catalog {
     }
 
     /// The current archives of the same projects as `wanted`, which are about to
-    /// be replaced.
+    /// be replaced. A run that wants an earlier revision does not replace them.
     pub(super) fn giving_way_to(&self, wanted: &[&Archive]) -> HashSet<String> {
-        let own = |project: &str| wanted.iter().any(|archive| archive.project_id == project);
+        let own = |project: &str| {
+            let mut wanted = wanted.iter();
+            wanted.any(|next| next.project_id == project && !self.replaced.contains_key(&next.hash))
+        };
         let kept = self
             .current
             .iter()
