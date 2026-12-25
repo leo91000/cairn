@@ -415,17 +415,19 @@ pub(crate) fn tool() -> Value {
     json!({
         "name": "keep_environment",
         "description": format!("Keep this conversation's live environment for durationSeconds (0 to {MAX_SECONDS}; 0 ends the keep), \
-            with a short reason shown to the person, such as \"Postgres and the dev server for the next step\". \
+            with a short reason shown to the person, such as \"Postgres and the app containers for the next step\". \
             Without a keep, Cairn stops running containers and processes shortly after the turn ends (about two minutes, or at once \
             when the environment cannot wait for the next message), unless a managed job (start_job) runs, or containers run while a wait_for is pending. \
-            While kept, the environment, its containers and processes stay up even with nothing running, \
+            While kept, the environment and its running containers stay up even with nothing else running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
             a longer request is shortened to it. An agent time limit can still close the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
             durationSeconds 0 ends it. A person can end it at any time. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
-            but running containers and processes stop and are not restarted: start them again in a later turn. \
+            but running containers and processes stop; Cairn does not restart them: start them again in a later turn. \
             Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
+            A keep preserves containers, not commands launched from the turn's shell: those stop with the turn even with &, setsid or sudo. \
+            Run a service the next message needs as a container (for example docker run -d or docker compose up -d). \
             Use start_job, not this tool, for work that must run to completion in the background."),
         "inputSchema": { "type": "object", "properties": {
             "durationSeconds": { "type": "integer", "minimum": 0, "maximum": MAX_SECONDS },

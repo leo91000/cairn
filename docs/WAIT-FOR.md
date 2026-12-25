@@ -70,11 +70,13 @@ the next turn can start them again. Containers started with `--rm`, and their
 anonymous volumes, are deleted when they stop. Running containers still hold the environment
 while a wait is pending.
 
-When the next message needs a database or development server still running, call
-`keep_environment` before ending the turn:
+When the next message needs a database or development server still running, run
+it as a container (`docker run -d`, `docker compose up -d`) and call
+`keep_environment` before ending the turn. A keep preserves running containers;
+a command launched from the turn's shell still stops with the turn (see above).
 
 ```json
-{ "durationSeconds": 3600, "reason": "Postgres and the dev server for the review" }
+{ "durationSeconds": 3600, "reason": "Postgres and the app containers for the review" }
 ```
 
 The keep lasts at most until the environment's fixed deadline (13 hours from its

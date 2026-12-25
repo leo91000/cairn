@@ -115,6 +115,10 @@ which stops its containers and processes. Jobs keep their meaning. Running
 containers still hold the environment while a wait is pending, so a wait can
 still observe a service it started.
 
+A keep preserves running containers. Commands launched from the turn's shell
+still stop with the turn, as before, so a service needed by the next message
+runs in a container.
+
 An agent that needs its services for the next message asks for it explicitly
 with the `cairn_workspace` tool `keep_environment`:
 
@@ -156,7 +160,7 @@ or running containers with a pending wait still hold it. Ended while a turn runs
 environment when that turn ends, also without the idle window: the owner reads
 the end from the stored keep. A later turn in that environment ends with the
 usual idle window. The agent may keep the environment again afterwards; the
-person sees that new keep and can end it too. Stop still stops those.
+person sees that new keep and can end it too.
 
 The timeline shows each keep and its end through the shared reducer
 (ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
@@ -169,13 +173,14 @@ expose the active keep as `environmentKeep`.
 Closing an environment never deletes its durable storage:
 
 - Native: the workspace, the managed home and the conversation's Docker data
-  (`/docker`: images, build cache, named volumes and stopped containers)
-  remain. The managed `/tmp` is cleared on every attempt.
+  (images, build cache, named volumes and stopped containers) remain. The managed `/tmp` is cleared on every attempt.
 - VM: the retained disk image keeps the workspace and Docker data.
 - Running containers and processes, their memory, network connections, runtime
   sockets and network namespaces do not survive. A native closure asks Docker
   to stop containers before the outer fence. Cairn does not restart them in
-  the next environment: they stay stopped until something starts them.
+  the next environment. Native Docker refuses restart policies; in a VM,
+  Docker may start a container with a restart policy again when it next
+  starts there.
   Containers started with `--rm` are deleted when they stop, with their
   anonymous volumes.
 - Native administrator is the exception: with host sudo an agent can start
@@ -200,7 +205,8 @@ the stored projection.
 ### Consequences
 
 Forgotten containers no longer hold memory and a node slot after a turn. An
-agent that wants a database or dev server for the next message must say so,
+agent that wants a database or dev server for the next message runs it as a
+container and must say so,
 and the person sees it and can end it. Agents told by earlier guidance that
 "useful containers keep the environment" now see the new rule in their
 instructions and tool descriptions, for every provider and backend.

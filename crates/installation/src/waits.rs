@@ -31,7 +31,8 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     at once when it cannot wait for the next message) and stops its containers and processes; \
     workspace files, the managed home and Docker images, named volumes and stopped containers \
     remain, while containers started with --rm and their anonymous volumes are deleted. \
-    When the next message needs a service such as a database or dev server still running, call \
+    When the next message needs a service such as a database still running, run it as a container \
+    (commands launched from the turn's shell stop with the turn) and call \
     cairn_workspace.keep_environment({durationSeconds, reason}) before ending the turn; it lasts \
     across later turns until it ends, so release it with durationSeconds 0 when done. Start \
     services again in a later turn otherwise. Expiration, \

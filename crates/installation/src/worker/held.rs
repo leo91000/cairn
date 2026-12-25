@@ -1657,7 +1657,7 @@ pub(crate) async fn start_job_bound(
 pub(crate) fn tool() -> serde_json::Value {
     serde_json::json!({
         "name": "start_job",
-        "description": "Start background work owned by this run. Give it a short, descriptive name for the wait card, without secrets or commands. Use job_finished with wait_for to end this agent turn while the job keeps running; a running job keeps the environment alive. Completion includes exit status, duration and a bounded log tail. To keep idle services such as a database for the next message, use keep_environment instead of a job that never ends.",
+        "description": "Start background work owned by this run. Give it a short, descriptive name for the wait card, without secrets or commands. Use job_finished with wait_for to end this agent turn while the job keeps running; a running job keeps the environment alive. Completion includes exit status, duration and a bounded log tail. To keep an idle service such as a database for the next message, run it as a container and use keep_environment instead of a job that never ends.",
         "inputSchema": { "type": "object", "properties": {
             "name": { "type": "string", "minLength": 1, "maxLength": 256 },
             "command": { "type": "string", "minLength": 1, "maxLength": 131072 }
