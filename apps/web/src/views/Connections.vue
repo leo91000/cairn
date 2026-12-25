@@ -65,8 +65,8 @@ import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 const router = useRouter()
 const accounts = useAccounts()
 const shareAccounts = shareSpaceRead('accounts')
-watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, accounts.error], () => {
-  shareAccounts(accounts.loaded.value && !accounts.error.value
+watch([accounts.accounts, accounts.signIn, accounts.required, accounts.loaded, accounts.readError], () => {
+  shareAccounts(accounts.loaded.value && !accounts.readError.value
     ? { accounts: accounts.accounts.value, signIn: accounts.signIn.value, required: accounts.required.value }
     : undefined)
 })
@@ -98,6 +98,8 @@ const missing = computed(() => awaited.value.filter(provider => !groups.value.so
 const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
 
 // The card of a coding agent without account leaves the page once its sign-in starts.
+// Each window starts and ends without the refusal of the previous one.
+watch([opened, adding], () => accounts.clearError())
 const heading = ref<HTMLElement>()
 let card: HTMLElement | undefined
 
@@ -316,7 +318,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         </UiButton>
       </span>
     </div>
-    <p v-if="!accounts.loaded.value && !accounts.error.value" class="py-6 text-muted" role="status">
+    <p v-if="!accounts.loaded.value && !accounts.readError.value" class="py-6 text-muted" role="status">
       Loading accounts…
     </p>
     <template v-else-if="accounts.loaded.value">
@@ -387,7 +389,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           </div>
         </section>
       </div>
-      <p v-else-if="!missing.length && !accounts.error.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
+      <p v-else-if="!missing.length && !accounts.readError.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
         No account yet. Your agents work with your own Claude, Codex, OpenCode or Antigravity accounts.
       </p>
     </template>

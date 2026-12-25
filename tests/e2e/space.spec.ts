@@ -81,6 +81,47 @@ test('a project card puts what waits for the person first', async ({ page, works
   await expect(card).toContainText('Failed')
 })
 
+test('a project card puts a question before a later failure, and an unread result before a later conversation', async ({ page, workspace }) => {
+  const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  const start = async (text: string, agentId?: string) => {
+    const chat = await workspace.api('/api/chats', 'POST', { projectId: system.id, agentId })
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
+    return chat
+  }
+
+  const status = (id: string) => expect.poll(async () => (await workspace.api(`/api/chats/${id}`)).execution?.status, { timeout: 20000 })
+  const unread = async (id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
+  // What ends before the first list is not to read.
+  await workspace.api('/api/chats')
+  const result = await start('Name the colours')
+  await status(result.id).toBe('succeeded')
+  const read = await start('Name the icons')
+  await status(read.id).toBe('succeeded')
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath(`/chats/${read.id}`))
+  await signIn(page)
+  await expect.poll(() => unread(read.id)).toBe(false)
+  expect(await unread(result.id)).toBe(true)
+  await page.goto(workspacePath('/projects'))
+  const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
+  const link = card.getByRole('link').first()
+  await expect(link).toHaveText('Name the colours')
+  await expect(card).toContainText('Unread')
+  // Tall enough for a finger.
+  for (const control of [link, card.getByRole('button', { name: 'Design system', exact: true })])
+    expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+
+  await start('Pick a font. fixture:cairn-question')
+  await expect(link).toContainText('Pick a font')
+  // This agent asks for an environment the test installation does not have.
+  const writer = workspace.service.agent({ name: 'Writer', access: { projects: [system.id] } })
+  const failed = await start('Rename the tokens', writer!.id)
+  await status(failed.id).toBe('failed')
+  await page.reload()
+  await expect(link).toContainText('Pick a font')
+})
+
 test('adding an account for a coding agent that has none leaves the keyboard on the page', async ({ page, workspace }) => {
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
   workspace.service.agent({ name: 'Reviewer', provider: 'claude' })
@@ -413,6 +454,100 @@ test('removing an account leaves the keyboard on the page', async ({ page, works
   await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
 })
 
+test('a refused change to an account stays readable while the accounts are read again', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  await page.route(/\/api\/accounts\/[^/]+$/, route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 409, json: { error: 'A run still uses this account.' } })
+    : route.continue())
+  let renamed = 0
+  page.on('request', request => renamed += request.method() === 'PUT' && /\/api\/accounts\/[^/]+$/.test(new URL(request.url()).pathname) ? 1 : 0)
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  await page.getByRole('button', { name: /^Studio,/ }).click()
+  const detail = page.getByRole('dialog', { name: /^Studio/ })
+  await detail.getByRole('button', { name: 'Remove', exact: true }).click()
+  const removal = page.getByRole('dialog', { name: 'Remove Studio?' })
+  await removal.getByRole('button', { name: 'Remove account', exact: true }).click()
+  const refusal = page.getByText('A run still uses this account.', { exact: true })
+  await expect(refusal).toHaveCount(1)
+  for (let read = 0; read < 2; read++)
+    await page.waitForResponse(response => /\/api\/accounts$/.test(new URL(response.url()).pathname))
+  await expect(refusal).toBeVisible()
+  await removal.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(refusal).toHaveCount(0)
+
+  // Enter chooses a word being composed; the name is saved by the next one.
+  const name = detail.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Atelier')
+  await name.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+  await expect(name).toBeEnabled()
+  expect(renamed).toBe(0)
+  await name.press('Enter')
+  await expect(page.getByRole('dialog', { name: /^Atelier/ })).toBeVisible()
+  expect(renamed).toBe(1)
+})
+
+test('a removal asked twice is done once, even when the list cannot be read right after', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let removals = 0
+  let failing = false
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route(/\/api\/projects\/[^/]+$/, async (route) => {
+    if (route.request().method() !== 'DELETE')
+      return route.continue()
+    removals++
+    await held
+    failing = true
+    return route.continue()
+  })
+  await page.route(/\/api\/projects$/, route => failing
+    ? route.fulfill({ status: 503, json: { error: 'The projects are out of reach.' } })
+    : route.continue())
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete Design system', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Remove this item?' })
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).press('Enter')
+  await dialog.getByRole('button', { name: 'Removing…', exact: true }).press('Enter')
+  release()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Design system', exact: true })).toHaveCount(0)
+  await expect(page.getByText('The projects are out of reach.')).toHaveCount(1)
+  await expect(page.getByText(/not found/i)).toHaveCount(0)
+  expect(removals).toBe(1)
+})
+
+test('the first project and the first servers leave the keyboard on their page', async ({ page, workspace }) => {
+  const [system] = (await workspace.api('/api/projects')).projects
+  initializeRepository(workspace.projectPath)
+  await workspace.api(`/api/projects/${system.id}`, 'DELETE')
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add your first project', exact: true }).press('Enter')
+  const editor = page.getByRole('dialog', { name: 'New project' })
+  await editor.getByLabel('Name', { exact: true }).fill('Field notes')
+  await editor.getByLabel('Project directory').fill(workspace.projectPath)
+  await editor.getByLabel('Base branch').fill('main')
+  await editor.getByRole('button', { name: 'Save project', exact: true }).press('Enter')
+  await expect(editor).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Field notes', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeFocused()
+
+  await page.goto(workspacePath('/mcps'))
+  await page.getByRole('button', { name: 'Add your first MCP', exact: true }).press('Enter')
+  const add = page.getByRole('dialog', { name: 'Add MCP' })
+  await add.getByRole('textbox').first().fill(JSON.stringify({ mcpServers: { tickets: { command: 'node', args: ['tickets.mjs'] }, wiki: { command: 'node', args: ['wiki.mjs'] } } }))
+  await add.getByRole('button', { name: /^Add 2/ }).press('Enter')
+  await expect(add).toHaveCount(0)
+  await expect(page.locator('.mcp-row')).toHaveCount(2)
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeFocused()
+})
+
 test('a refused removal is said once, and a removed project leaves the keyboard on the page', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const notes = join(workspace.projectPath, 'field-notes')
@@ -529,10 +664,11 @@ test('an installed package says so even when the list cannot be read right after
     failing = true
     return route.fulfill({
       json: {
-        id: 'notes',
-        manifest: { id: 'notes', name: 'Team notes' },
-        versions: [],
-        status: 'needs_approval',
+        version: '1.0.0',
+        digest: 'a'.repeat(64),
+        files: [],
+        approved: false,
+        manifest: { id: 'notes', name: 'Team notes', version: '1.0.0' },
       },
     })
   })
@@ -553,4 +689,56 @@ test('an installed package says so even when the list cannot be read right after
   failing = false
   await page.getByRole('button', { name: 'Try again', exact: true }).click()
   await expect(failure).toHaveCount(0)
+})
+
+test('an approved package keeps the keyboard on its card, and an uninstalled one leaves it on the list', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let status: 'needs_approval' | 'ready' | 'gone' = 'needs_approval'
+  await page.route(/\/api\/plugins$/, async (route) => {
+    const response = await route.fetch()
+    const catalog = await response.json()
+    const [model] = catalog.packages
+    const version = {
+      ...model.versions[0],
+      version: '1.0.0',
+      digest: 'a'.repeat(64),
+      approved: status === 'ready',
+    }
+    const manifest = {
+      ...model.manifest,
+      id: 'notes',
+      name: 'Team notes',
+      version: '1.0.0',
+    }
+    const notes = {
+      ...model,
+      id: 'notes',
+      builtin: false,
+      status,
+      active: status === 'ready' ? '1.0.0' : null,
+      manifest,
+      versions: [{ ...version, manifest }],
+    }
+    return route.fulfill({ response, json: { ...catalog, packages: status === 'gone' ? catalog.packages : [...catalog.packages, notes] } })
+  })
+  await page.route(/\/api\/plugins\/packages\/notes(?:\/|$)/, (route) => {
+    status = route.request().method() === 'DELETE' ? 'gone' : 'ready'
+    return route.fulfill({ json: {} })
+  })
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Team notes · Review', exact: true }).press('Enter')
+  const review = page.getByRole('dialog', { name: 'Review Team notes' })
+  await review.getByRole('button', { name: /^Approve/ }).press('Enter')
+  await expect(review).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Team notes · Set up', exact: true })).toBeFocused()
+
+  status = 'needs_approval'
+  await page.reload()
+  await page.getByRole('button', { name: 'Team notes · Review', exact: true }).press('Enter')
+  await review.getByRole('button', { name: 'Uninstall', exact: true }).press('Enter')
+  await expect(review.getByRole('button', { name: 'Confirm uninstall', exact: true })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(review).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: /^Installed/ })).toBeFocused()
 })

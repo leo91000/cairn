@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Catalog, PluginEntry } from '../plugins'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { activatePluginPackage } from '../../../../packages/contracts/generated/activatePluginPackage'
 import { approvePluginPackage } from '../../../../packages/contracts/generated/approvePluginPackage'
 import { api, notify } from '../api'
@@ -58,6 +58,14 @@ async function act(operation: 'approve' | 'activate') {
   finally {
     busy.value = false
   }
+}
+
+const confirmation = ref<InstanceType<typeof UiButton>>()
+
+async function askConfirmation() {
+  removing.value = true
+  await nextTick()
+  confirmation.value?.$el.focus()
 }
 
 async function uninstall() {
@@ -173,12 +181,13 @@ async function uninstall() {
           v-if="!removing"
           variant="danger-outline"
           :disabled="busy"
-          @click="removing = true"
+          @click="askConfirmation"
         >
           <Icon :name="Trash2" :size="15" />Uninstall
         </UiButton>
         <UiButton
           v-else
+          ref="confirmation"
           variant="danger"
           :disabled="busy"
           @click="uninstall"

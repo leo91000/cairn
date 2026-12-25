@@ -10,6 +10,7 @@ import type {
 } from '../plugins'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -59,6 +60,7 @@ import {
   X,
   Zap,
 } from '../icons'
+import { focusIsUnclaimed, focusPageHeading } from '../navigation-focus'
 import {
   pluginFieldAnswer,
   pluginFormSecrets,
@@ -125,6 +127,14 @@ const named = ref(false)
 let timer: ReturnType<typeof setInterval> | undefined
 let typing: ReturnType<typeof setTimeout> | undefined
 let asked = 0
+
+/** The invitation to review leaves the page with the approval: the keyboard goes back to its title. */
+async function reviewed() {
+  await load().catch(() => {})
+  await nextTick()
+  if (focusIsUnclaimed(document))
+    focusPageHeading(document.querySelector('main') ?? undefined)
+}
 
 const entry = computed<PluginEntry | undefined>(() => catalog.value.packages.find(item => item.id === id.value))
 const manifest = computed(() => entry.value?.manifest)
@@ -899,7 +909,7 @@ onBeforeUnmount(() => {
       :entry="entry"
       :capabilities="catalog.capabilities"
       @close="reviewing = false"
-      @changed="load"
+      @changed="reviewed"
     />
 
     <Modal

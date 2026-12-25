@@ -9,6 +9,7 @@ import type {
 import type { AccountMutationOutput } from '../../../packages/contracts/generated/typescript/AccountMutationOutput'
 import type { IconName } from './icons'
 import {
+  computed,
   nextTick,
   onBeforeUnmount,
   onMounted,
@@ -199,7 +200,10 @@ export function useAccounts() {
   // Until one read succeeds, an empty list is not the absence of accounts.
   const loaded = ref(false)
   const busy = ref(false)
-  const error = ref('')
+  // A list read again soon after must not wipe out why an action was refused.
+  const readError = ref('')
+  const actionError = ref('')
+  const error = computed(() => actionError.value || readError.value)
   let timer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
@@ -218,10 +222,10 @@ export function useAccounts() {
   async function load() {
     try {
       apply(await listCodingAgentAccounts(api, {}))
-      error.value = ''
+      readError.value = ''
     }
     catch (e) {
-      error.value = (e as Error).message
+      readError.value = (e as Error).message
     }
   }
 
@@ -236,14 +240,14 @@ export function useAccounts() {
     // Every control is disabled meanwhile, which takes the focus from the one just used.
     const held = document.activeElement
     busy.value = true
-    error.value = ''
+    actionError.value = ''
     try {
       const result = await operation()
       await poll()
       return result
     }
     catch (e) {
-      error.value = (e as Error).message
+      actionError.value = (e as Error).message
       return undefined
     }
     finally {
@@ -269,6 +273,10 @@ export function useAccounts() {
     loaded,
     busy,
     error,
+    readError,
+    clearError: () => {
+      actionError.value = ''
+    },
     refresh: () => action(async () => {
       const result = await refreshCodingAgentAccounts(api, {})
       if (result.kind === 'humanRequired')

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 import type { PluginEntry } from '../plugins'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { installPluginPackage } from '../../../../packages/contracts/generated/installPluginPackage'
 import { api, notify } from '../api'
 import Icon from '../components/Icon.vue'
@@ -20,7 +20,7 @@ import {
   Upload,
   Users,
 } from '../icons'
-import { useRecoveredFocus } from '../navigation-focus'
+import { restoreUnclaimedFocus, useRecoveredFocus } from '../navigation-focus'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -41,6 +41,7 @@ const {
 } = usePluginCatalog()
 const error = ref('')
 const failure = ref<HTMLElement>()
+const installedHeading = ref<HTMLElement>()
 useRecoveredFocus(failure, () => !!loadError.value)
 const reviewing = ref<PluginEntry>()
 const installing = ref(false)
@@ -116,6 +117,13 @@ const soon = [
   { id: 'telegram', name: 'Telegram', detail: 'Chat with an agent on the go' },
   { id: 'linear', name: 'Linear', detail: 'Start agent conversations from issues' },
 ]
+
+/** The card just reviewed becomes a link, or leaves with its package: the keyboard stays there. */
+async function reviewed(id: string) {
+  await load().catch(() => {})
+  await nextTick()
+  restoreUnclaimedFocus(document, document.querySelector<HTMLElement>(`[data-plugin="${CSS.escape(id)}"]`) ?? installedHeading.value)
+}
 
 /** A chosen file's path inside the package: its folder's own name is dropped. */
 function packagePath(file: File) {
@@ -203,7 +211,12 @@ async function install() {
     </p>
 
     <section v-if="loaded" aria-labelledby="plugins-installed">
-      <h2 id="plugins-installed" class="mb-3 text-base! font-bold!">
+      <h2
+        id="plugins-installed"
+        ref="installedHeading"
+        tabindex="-1"
+        class="mb-3 outline-none text-base! font-bold!"
+      >
         Installed <span class="ml-1 text-[13px] font-medium text-muted">{{ cards.length }}</span>
       </h2>
       <div class="grid grid-cols-2 gap-3.5 tablet:grid-cols-1">
@@ -212,6 +225,7 @@ async function install() {
           v-for="item in cards"
           :key="item.entry.id"
           :to="item.to"
+          :data-plugin="item.entry.id"
           :aria-label="`${item.entry.manifest?.name ?? item.entry.id} · ${item.action}`"
           class="lift flex flex-col gap-4 rounded-[20px] border border-line bg-surface p-5 text-left text-ink"
           @click="item.to ? undefined : reviewing = item.entry"
@@ -290,7 +304,7 @@ async function install() {
       :entry="reviewing"
       :capabilities="catalog.capabilities"
       @close="reviewing = undefined"
-      @changed="load"
+      @changed="reviewed(reviewing.id)"
     />
 
     <Modal v-if="installing" title="Install a plugin package" @close="installing = false">

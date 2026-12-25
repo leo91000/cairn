@@ -65,7 +65,28 @@ watch(() => running.value.join(), async () => {
   activeChats.value = chats.filter(chat => running.value.includes(chat.id))
 }, { immediate: true })
 
+function renameWithEnter(event: KeyboardEvent) {
+  // This Enter confirms the word being composed.
+  if (event.isComposing)
+    return
+  event.preventDefault()
+  void rename()
+}
+
+function askRemoval() {
+  props.accounts.clearError()
+  removing.value = true
+}
+
+function cancelRemoval() {
+  props.accounts.clearError()
+  removing.value = false
+}
+
 async function rename() {
+  // Saving disables the field, whose change was already sent with Enter.
+  if (busy.value)
+    return
   if (name.value.trim() && name.value.trim() !== props.account.name)
     await props.accounts.update(props.account.id, { name: name.value.trim() })
 }
@@ -119,8 +140,8 @@ const note = computed(() => {
       </span>
     </template>
     <div class="flex flex-1 flex-col">
-      <div v-if="account.state === 'error' || accounts.error.value" class="px-6.5 pt-3 phone:px-5">
-        <UiAlert>{{ accounts.error.value || account.error || 'Reconnect this account to keep using it.' }}</UiAlert>
+      <div v-if="account.state === 'error' || (accounts.error.value && !removing)" class="px-6.5 pt-3 phone:px-5">
+        <UiAlert>{{ (!removing && accounts.error.value) || account.error || 'Reconnect this account to keep using it.' }}</UiAlert>
       </div>
 
       <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="account-usage">
@@ -217,7 +238,7 @@ const note = computed(() => {
             autocomplete="off"
             :disabled="busy"
             @change="rename"
-            @keydown.enter.prevent="rename"
+            @keydown.enter="renameWithEnter"
           >
         </label>
         <div class="flex items-center justify-between gap-4 text-sm">
@@ -265,7 +286,7 @@ const note = computed(() => {
           size="small"
           class="ml-auto border-transparent text-danger"
           :disabled="busy || running.length > 0"
-          @click="removing = true"
+          @click="askRemoval"
         >
           <Icon :name="Trash2" :size="14" />Remove
         </UiButton>
@@ -276,7 +297,7 @@ const note = computed(() => {
     v-if="removing"
     :title="`Remove ${account.name}?`"
     :return-focus="returnFocus"
-    @close="removing = false"
+    @close="cancelRemoval"
   >
     <div class="grid gap-4 p-6">
       <p>Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.</p>
@@ -285,7 +306,7 @@ const note = computed(() => {
       </UiAlert>
     </div>
     <footer class="flex justify-end gap-3 border-t border-line p-4">
-      <UiButton @click="removing = false">
+      <UiButton @click="cancelRemoval">
         Cancel
       </UiButton>
       <UiButton variant="danger" :disabled="busy" @click="remove">

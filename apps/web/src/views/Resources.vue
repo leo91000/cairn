@@ -182,10 +182,18 @@ function selectProject(project: PluginProject) {
 
 const primaryLink = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 
+// The first project replaces the invitation the form was opened from.
+let editOpener: Element | null = null
+
+function focusAfterEdit() {
+  return editOpener && !editOpener.isConnected ? heading.value : undefined
+}
+
 function edit(item?: Project) {
   if (state.installationRole === 'member')
     return
 
+  editOpener = state.projects.length ? null : document.activeElement
   projectMode.value = 'local'
   instance.value = ''
   picked.value = ''
@@ -300,6 +308,8 @@ async function save() {
   }
 }
 
+const removing = ref(false)
+
 function askRemoval(item: Agent | Project) {
   removed = false
   error.value = ''
@@ -307,6 +317,8 @@ function askRemoval(item: Agent | Project) {
 }
 
 function cancelRemoval() {
+  if (removing.value)
+    return
   deleting.value = null
   error.value = ''
 }
@@ -317,28 +329,40 @@ function focusAfterRemoval() {
 }
 
 async function remove() {
-  if (!deleting.value)
+  if (!deleting.value || removing.value)
     return
+  const { id } = deleting.value
+  removing.value = true
   error.value = ''
 
   try {
     if (isAgent.value) {
-      await deleteAgent(api, { agentId: deleting.value.id })
+      await deleteAgent(api, { agentId: id })
       analytics.track('agent_deleted')
     }
     else {
-      await deleteProject(api, { projectId: deleting.value.id })
+      await deleteProject(api, { projectId: id })
       analytics.track('project_deleted')
     }
 
     removed = true
-    await refresh()
-    deleting.value = null
-    notify('Removed')
   }
   catch (e) {
     error.value = (e as Error).message
+    return
   }
+  finally {
+    removing.value = false
+  }
+
+  if (isAgent.value)
+    state.agents = state.agents.filter(agent => agent.id !== id)
+  else
+    state.projects = state.projects.filter(project => project.id !== id)
+  deleting.value = null
+  notify('Removed')
+  // A list that cannot be read now has its own message.
+  await refresh().catch(() => {})
 }
 </script>
 
@@ -472,6 +496,7 @@ async function remove() {
   </Empty><Modal
     v-if="open"
     :title="`${editing ? 'Edit' : 'New'} project`"
+    :return-focus="focusAfterEdit"
     @close="!busy && (open = false)"
   >
     <form @submit.prevent="save">
@@ -556,10 +581,10 @@ async function remove() {
       </UiAlert>
     </div>
     <footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-      <UiButton @click="cancelRemoval">
+      <UiButton :aria-disabled="removing" @click="cancelRemoval">
         Cancel
-      </UiButton><UiButton variant="danger" @click="remove">
-        Remove
+      </UiButton><UiButton variant="danger" :aria-disabled="removing" @click="remove">
+        {{ removing ? 'Removing…' : 'Remove' }}
       </UiButton>
     </footer>
   </Modal>

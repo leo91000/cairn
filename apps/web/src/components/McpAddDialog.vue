@@ -3,6 +3,7 @@ import type { ProbeMcpOutput } from '../../../../packages/contracts/generated/ty
 import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
 import type { PendingMcpCreate } from '../mcp-actions'
 import type { McpDraft, McpVariable } from '../mcp-input'
+import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
@@ -73,6 +74,7 @@ import UiSwitch from './UiSwitch.vue'
 
 type Auth = McpInput['auth']
 
+defineProps<{ returnFocus?: DialogReturnFocus }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
 const stillOnAddPage = useCurrentMcpPage()
@@ -1130,7 +1132,12 @@ function endpoint(server: McpDraft) {
 </script>
 
 <template>
-  <Modal title="Add MCP" wide @close="!busy && emit('close')">
+  <Modal
+    title="Add MCP"
+    wide
+    :return-focus="returnFocus"
+    @close="!busy && emit('close')"
+  >
     <form @submit.prevent="submit">
       <fieldset :disabled="!!busy" aria-label="MCP connection" class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5">
         <UiAlert v-if="error" class="my-0">

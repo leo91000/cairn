@@ -120,6 +120,18 @@ onMounted(() => {
     void router.replace({ query: {} })
 })
 
+// The first server replaces the invitation the dialog was opened from.
+let addOpener: HTMLElement | undefined
+
+function add(event: MouseEvent) {
+  addOpener = event.currentTarget as HTMLElement
+  adding.value = true
+}
+
+function focusAfterAdd() {
+  return addOpener?.isConnected ? undefined : heading.value
+}
+
 async function run(item: McpView, kind: 'test' | 'connect', event: MouseEvent) {
   const button = event.currentTarget as HTMLElement
   busy.value[item.id] = kind
@@ -174,7 +186,7 @@ function openFixSettings(item: McpView) {
         Tools your agents can call. Each agent sees only the servers and tools you grant it.
       </p>
     </div>
-    <UiButton variant="primary" aria-label="Add MCP" @click="adding = true">
+    <UiButton variant="primary" aria-label="Add MCP" @click="add">
       <Icon :name="Plus" :size="16" /><span class="phone:hidden">Add MCP</span>
     </UiButton>
   </div>
@@ -361,10 +373,10 @@ function openFixSettings(item: McpView) {
     <p>
       Paste a server URL, a command or an mcpServers configuration. Then choose which agents can use it.
     </p>
-    <UiButton variant="primary" @click="adding = true">
+    <UiButton variant="primary" @click="add">
       <Icon :name="Plus" :size="16" />Add your first MCP
     </UiButton>
   </Empty>
 
-  <McpAddDialog v-if="adding" @close="adding = false" />
+  <McpAddDialog v-if="adding" :return-focus="focusAfterAdd" @close="adding = false" />
 </template>

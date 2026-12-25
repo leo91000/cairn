@@ -31,14 +31,18 @@ const shell = inject(workspaceFilKey, undefined)
 const owner = computed(() => state.installationRole === 'owner')
 
 const latest = (items: readonly FilItem[]) => items.filter(item => item.projectId === props.project.id).toSorted((a, b) => b.at - a.at)[0]
-// As on Android, what waits for the person comes before what runs.
-const urgent = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind !== 'unread')))
+// As on Android: its questions, what else waits for the person, what runs, then what is to read.
+const urgent = computed(() => {
+  const waiting = shell?.fil.value.forYou.filter(item => item.kind !== 'unread') ?? []
+  return latest(waiting.filter(item => item.kind === 'question')) ?? latest(waiting)
+})
 const working = computed(() => shell && latest(shell.fil.value.live.filter(item => item.kind === 'running')))
+const unread = computed(() => shell && latest(shell.fil.value.forYou.filter(item => item.kind === 'unread')))
 // Queued or suspended: nothing runs yet, and its state says why.
-const held = computed(() => urgent.value ?? (shell && latest(shell.fil.value.live)))
+const held = computed(() => urgent.value ?? (unread.value ? undefined : shell && latest(shell.fil.value.live)))
 const last = computed(() => {
   const fil = shell?.fil.value
-  return fil && latest([...fil.forYou, ...fil.waiting, ...fil.recent])
+  return unread.value ?? (fil && latest([...fil.waiting, ...fil.recent]))
 })
 
 // Agents without a list of projects open them all.
@@ -66,7 +70,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           <button
             v-if="owner"
             type="button"
-            class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            class="block max-w-full truncate text-left hover:text-accent phone:-my-3.5 phone:py-3.5 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             :title="project.name"
             @click="$emit('edit')"
           >
@@ -118,7 +122,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           :size="24"
           working
         />
-        <RouterLink :to="working.to" class="min-w-0 truncate font-semibold text-ink hover:text-accent" :title="working.title">
+        <RouterLink :to="working.to" class="min-w-0 truncate font-semibold text-ink hover:text-accent phone:-my-3.5 phone:py-3.5" :title="working.title">
           <span class="sr-only">{{ working.agent }} is working on </span>{{ working.title }}
         </RouterLink>
       </template>
@@ -130,7 +134,7 @@ const repository = computed(() => repositoryLabel(props.project.origin))
           :class="urgent ? 'text-danger' : 'text-subtle'"
         />
         <span class="min-w-0 leading-snug">
-          <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent" :title="held.title">
+          <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent phone:-my-3.5 phone:py-3.5" :title="held.title">
             {{ held.title }}
           </RouterLink>
           <span class="block truncate text-xs" :class="urgent ? 'font-semibold text-danger' : 'text-muted'" :title="held.subtitle">{{ held.subtitle }}</span>
@@ -138,10 +142,15 @@ const repository = computed(() => repositoryLabel(props.project.origin))
       </template>
       <template v-else-if="last">
         <Icon :name="MessageCircle" :size="16" class="shrink-0 text-subtle" />
-        <RouterLink :to="last.to" class="min-w-0 truncate text-muted hover:text-ink" :title="last.title">
+        <RouterLink
+          :to="last.to"
+          class="min-w-0 truncate phone:-my-3.5 phone:py-3.5"
+          :class="unread ? 'font-semibold text-ink hover:text-accent' : 'text-muted hover:text-ink'"
+          :title="last.title"
+        >
           {{ last.title }}
         </RouterLink>
-        <span class="ml-auto shrink-0 text-xs text-subtle">{{ relative(last.at) }}</span>
+        <span class="ml-auto shrink-0 text-xs text-subtle"><template v-if="unread"><span class="font-semibold text-accent">Unread</span> · </template>{{ relative(last.at) }}</span>
       </template>
       <span v-else class="text-muted">{{ chatListKnown ? 'No recent conversation' : 'Reading its conversations…' }}</span>
     </p>
