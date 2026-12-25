@@ -102,12 +102,18 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
   return focusIsUnclaimed(document) && focusAndReveal(target)
 }
 
-/** After an update: the control that had the focus keeps it when it only moved, and leaves it to `fallback` when it is gone. */
+/**
+ * After an update: the control that had the focus keeps it when it only moved, and leaves it to `fallback` when it is gone.
+ * One that moved does not bring the page back to it: the reader may have scrolled elsewhere.
+ */
 export function keepFocusOn(held: Element | null, fallback: HTMLElement | null | undefined) {
   if (!(held instanceof HTMLElement) || !focusIsUnclaimed(held.ownerDocument))
     return
 
-  if (!held.isConnected || !focusAndReveal(held))
+  if (held.isConnected)
+    held.focus({ preventScroll: true })
+
+  if (focusIsUnclaimed(held.ownerDocument))
     focusAndReveal(fallback)
 }
 

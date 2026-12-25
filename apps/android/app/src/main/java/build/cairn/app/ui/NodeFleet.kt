@@ -46,6 +46,12 @@ private fun NodeHealth.alarms() =
 private fun slotsLine(node: ExecutionNode) =
     "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés"
 
+/**
+ * By name: the server puts the machine that reported last first, moving the cards at every poll.
+ */
+internal fun machineOrder(nodes: List<ExecutionNode>): List<ExecutionNode> =
+    nodes.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER, ExecutionNode::name).thenBy { it.id })
+
 /** The conversations holding a slot of [node] that this account can open, latest first. */
 internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List<Chat> {
     val holding = node.occupiedBy.orEmpty().toSet()

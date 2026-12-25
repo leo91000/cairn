@@ -1557,6 +1557,69 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
 
+test('machines keep their place, and a card that moves does not pull the page to it', async ({ page }) => {
+  // It waits for several refreshes of the list, ten seconds apart.
+  test.slow()
+  await useRelayForHttpMocks(page)
+  const names = ['Attic', 'Basement', 'Cellar', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft']
+  const machines = names.map(name => ({
+    id: randomUUID(),
+    name,
+    revision: 'fixture',
+    local: false,
+    accepting: true,
+    revoked: false,
+    status: 'online',
+    executionReady: true,
+    tags: [],
+    systemTags: [],
+    slots: 4,
+    occupiedSlots: 0,
+    occupiedBy: [],
+    availableSlots: 4,
+    agents: [],
+    exclusiveAgents: [],
+    staleDisks: { count: 0, diskMiB: 0 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    capabilities: {
+      os: 'linux',
+      arch: 'x86_64',
+      backend: 'firecracker',
+      kvm: true,
+      cpu: 4,
+      memoryMiB: 8192,
+      diskMiB: 65536,
+      diskTotalMiB: 65536,
+    },
+  }))
+  const shown = () => page.getByTestId('machine-card').getByRole('heading').evaluateAll(headings => headings.map(heading => heading.querySelector('button span')!.textContent))
+  await page.route('**/api/nodes', route => route.fulfill({ json: machines.map(machine => ({ ...machine, lastSeen: Date.now() })) }))
+  await page.goto(workspacePath('/nodes'))
+  await authenticateWorkspace(page)
+  await expect.poll(shown).toEqual(names)
+
+  await nodeButton(page, 'Attic').focus()
+  const scroller = page.locator('main .page')
+  await scroller.evaluate(element => element.scrollTo(0, element.scrollHeight))
+  const top = await scroller.evaluate(element => element.scrollTop)
+  expect(top).toBeGreaterThan(200)
+
+  // The server lists the machine that reported last first.
+  machines.reverse()
+  const refreshed = () => page.waitForResponse(reply => new URL(reply.url()).pathname.endsWith('/nodes') && reply.request().method() === 'GET', { timeout: 15000 })
+  await refreshed()
+  await refreshed()
+  expect(await shown()).toEqual(names)
+  await expect(nodeButton(page, 'Attic')).toBeFocused()
+
+  // Renamed elsewhere, it takes another place: the keyboard follows it, the page stays.
+  machines.at(-1)!.name = 'Boiler room'
+  await expect.poll(shown, { timeout: 15000 }).toEqual(['Basement', 'Boiler room', 'Cellar', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft'])
+  await expect(nodeButton(page, 'Boiler room')).toBeFocused()
+  expect(await scroller.evaluate(element => element.scrollTop)).toBe(top)
+})
+
 test('a machine names the conversations on its slots and opens them', async ({ page, workspace }) => {
   // It waits for several refreshes of the list, ten seconds apart.
   test.slow()

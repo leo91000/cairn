@@ -4,6 +4,7 @@ import build.cairn.app.ui.accepting
 import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
 import build.cairn.app.ui.machineConversations
+import build.cairn.app.ui.machineOrder
 import build.cairn.app.ui.slotState
 import build.cairn.app.ui.wakeupFixture
 import kotlinx.serialization.json.JsonNull
@@ -32,6 +33,18 @@ class NodesTest {
         )
         assertNull(lastContact(remote, live = false, clock = seen))
         assertNull(lastContact(remote.copy(local = true), live = true, clock = seen))
+    }
+
+    @Test
+    fun machinesKeepTheirPlaceWhicheverReportedLast() {
+        val listed =
+            listOf(
+                node.copy(id = "00000000-0000-4000-8000-000000000003", name = "studio"),
+                node.copy(id = "00000000-0000-4000-8000-000000000002", name = "Attic"),
+                node.copy(id = "00000000-0000-4000-8000-000000000001", name = "Studio"),
+            )
+        assertEquals(listOf("Attic", "Studio", "studio"), machineOrder(listed).map { it.name })
+        assertEquals(machineOrder(listed), machineOrder(listed.reversed()))
     }
 
     @Test

@@ -108,7 +108,7 @@ fun NodesScreen(
         val request = started.incrementAndGet()
         val listed: List<ExecutionNode> = vm.api.get("/nodes")
         if (applied.accumulateAndGet(request) { last, next -> maxOf(last, next) } != request) return
-        nodes = listed
+        nodes = machineOrder(listed)
         loaded = true
         runner = observeRunner(nodes, runner)
         unready = observeUnready(nodes, unready, clock = fleetClock(nodes, runner), runner = runner)

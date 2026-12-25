@@ -26,6 +26,7 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   sends keep their words. Android says “machine” on this page and in its dialogs; its other
   screens still say “node”: an agent's permissions (**Nodes**), a conversation's placement
   and migration, the retention setting and live sessions.
+- Both apps list the machines by name, so a refresh does not move them.
 - **Each machine is a card**: its state, the conversations on its slots, the free slots, the
   memory and disk in use against their limits and the agents allowed there. A machine that
   needs the owner says why at the top of its card. The web card opens each conversation and

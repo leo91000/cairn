@@ -50,6 +50,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
 import { Plus, Settings2 } from '../icons'
+import { machineOrder } from '../machine-work'
 import { shareSpaceRead } from '../space-status'
 
 const nodes = ref<ExecutionNode[]>([])
@@ -174,7 +175,7 @@ async function load() {
     if (request < applied)
       return
     applied = request
-    nodes.value = listed
+    nodes.value = machineOrder(listed)
     share(listed)
     runner.value = observeRunner(nodes.value, runner.value)
     unready.value = observeUnready(nodes.value, unready.value, Date.now(), fleetClock(nodes.value, runner.value), runner.value)
