@@ -112,12 +112,12 @@ Administrator enforcement remains cooperative because root can escape cgroups.
 The controller defaults to one slot and supports configurable concurrent executions.
 All slots share the configured CPU/RAM ceiling through a systemd workload slice,
 and the existing disk budget. Per-conversation limits are ceilings, not reservations.
-Workloads may also use host swap: up to 1.5 times the RAM ceiling for the slice,
-capped at the host's total swap, and 1.5 times its own RAM ceiling for each
-conversation. Without host swap, a slice above 90% of its RAM ceiling stalls every
-workload; see [compressed host swap](DEPLOYMENT.md#compressed-host-swap). Swapped
-memory, including credentials, reaches the host's swap devices: prefer compressed
-or encrypted swap ([ADR-0030](adr/0030-reclaim-before-the-shared-memory-limit.md)).
+Workloads may also use host swap, up to 1.5 times the RAM ceiling in total.
+Without host swap, anonymous memory above 90% of the RAM ceiling stalls every
+workload instead of being swapped out; see
+[compressed host swap](DEPLOYMENT.md#compressed-host-swap). Swapped memory,
+including credentials, reaches the host's swap devices: prefer compressed or
+encrypted swap ([ADR-0030](adr/0030-reclaim-before-the-shared-memory-limit.md)).
 It uses low CPU/I/O priority and conservative default budgets.
 Keep interactive applications running during qualification. Start with a short,
 small GPU workload and inspect memory use and desktop responsiveness before larger

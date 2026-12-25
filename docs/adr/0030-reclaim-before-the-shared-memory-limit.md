@@ -111,29 +111,29 @@ Native execution applied the same `memory.high` threshold to its shared
 workload slice, but also set `MemorySwapMax=0` on the slice and on every
 attempt's unit. On 2026-12-25 a native node with 132 GB of host swap (zram and a
 swap file) reached the slice's threshold with 54.5 GB of anonymous memory:
-about 2 billion `high` events, memory PSI `full` around 74%, no OOM. Every
-attempt on the node stalled for more than two hours, including provider
+about 2 billion `high` events, memory PSI `full` around 74%, no OOM. The six
+conversations running there stalled for 1.5 to 2.5 hours, including provider
 processes that had just started. Reclaim could only drop file cache, exactly
 the state this decision describes for hosts without swap.
 
-The shared slice now allows swap up to one and a half times its RAM budget,
-capped at the host's total swap when the budget is applied (`MemorySwapMax` =
-min(1.5 × `MemoryMax`, `SwapTotal`)). A 64 GiB budget thus allows up to 96 GiB
-of swap on a host that has it, and a host without swap keeps the previous
-behavior. Each attempt's unit allows swap up to one and a half times its own
-RAM ceiling, so one runaway attempt cannot take the whole shared allowance; it
-still meets its own `MemoryMax` and `OOMPolicy=kill`.
+The shared slice now allows swap up to one and a half times its RAM budget
+(`MemorySwapMax` = 1.5 × `MemoryMax`): a 64 GiB budget allows up to 96 GiB of
+swap. The value is only a ceiling. A host with less swap provides less, a host
+without swap keeps the previous behavior, and swap added later takes effect at
+once. Attempt units no longer set `MemorySwapMax`, so they inherit the slice's
+bound. Native placement gives every attempt the node's whole RAM budget, so a
+per-attempt swap ceiling would equal the slice's and is not set.
 
 Consequences:
 
 - Peaks above `memory.high` move to swap and slow down instead of freezing
-  every attempt. Once the slice has used its whole swap allowance, reclaim is
-  again limited to file cache and the stall described above can return;
+  every attempt. Once the slice has used its whole swap allowance, or the host
+  has no free swap left, reclaim is again limited to file cache and the stall
+  described above can return. One runaway attempt can use the whole allowance;
   sustained pressure at that point needs a larger budget or fewer slots.
-- The allowance is relative to the RAM budget, not reserved: the host's swap is
-  shared with the owner's other processes, so workloads can still exhaust it on
-  a host whose swap is smaller than the allowance plus its own needs. The cap
-  only prevents workloads from asking for more swap than the host has.
+- The allowance is relative to the RAM budget, not reserved. The host's swap is
+  shared with the owner's other processes, and workloads can exhaust it on a
+  host whose swap is smaller than the allowance.
 - Confidentiality: native attempts' memory, including credentials of the
   trusted people who run them, can now be written to the host's swap. With a
   plain swap file or partition it can persist on disk after the attempt ends.
