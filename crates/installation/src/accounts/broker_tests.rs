@@ -202,6 +202,62 @@ pub(crate) async fn active_codex() -> ActiveCodex {
 }
 
 #[tokio::test]
+async fn current_claude_credentials_do_not_wait_for_a_usage_check() {
+    use crate::accounts::claude;
+    let fixture = Fixture::new(Provider::Claude).await;
+    let s = &fixture.service;
+    let lease = &fixture.lease;
+    let home = claude::account_home(&s.config, &lease.account_id);
+    private_dir(&home).await.unwrap();
+    let store = async |token: &str, expires_in: i64| {
+        let credentials = json!({ "claudeAiOauth": {
+            "accessToken": token,
+            "expiresAt": crate::config::now() + expires_in,
+            "scopes": ["user:inference"],
+        } });
+        crate::skills::atomic_write(
+            &home.join(".credentials.json"),
+            credentials.to_string().as_bytes(),
+        )
+        .await
+        .unwrap();
+    };
+    let request = json!({});
+
+    // A usage check holds the account lock after it rotated the login.
+    let usage_check = s.accounts.lock(&lease.account_id).await;
+    store("rotated-access", 3_600_000).await;
+    let current = tokio::time::timeout(
+        Duration::from_secs(5),
+        s.accounts.access(s, lease, &request),
+    )
+    .await
+    .expect("current credentials must not wait for the account lock")
+    .unwrap();
+    assert_eq!(current["claudeAiOauth"]["accessToken"], "rotated-access");
+
+    // A login due for rotation waits: its token may already be revoked. The replacement is
+    // served once stored, although the usage check still holds the lock.
+    store("due-access", 60_000).await;
+    let mut due = Box::pin(s.accounts.access(s, lease, &request));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), due.as_mut())
+            .await
+            .is_err()
+    );
+    store("replacement-access", 3_600_000).await;
+    let replaced = tokio::time::timeout(Duration::from_secs(5), due)
+        .await
+        .expect("a stored replacement must not wait for the account lock")
+        .unwrap();
+    assert_eq!(
+        replaced["claudeAiOauth"]["accessToken"],
+        "replacement-access"
+    );
+    drop(usage_check);
+}
+
+#[tokio::test]
 async fn legacy_rotation_persists_before_account_reuse_even_if_close_waiter_disappears() {
     use crate::accounts::claude;
     for abandon_close in [false, true] {

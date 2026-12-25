@@ -13,7 +13,15 @@ use cairn_installation::{
 };
 use common::eventually;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -595,6 +603,262 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                     && messages.contains("Continue in the same session")
             }),
         "The follow-up request did not include the first turn"
+    );
+}
+
+const HOUR: i64 = 3_600_000;
+
+/// Serves a run's credential requests with each access token in turn, then with the last.
+/// The first token expires after `first_lifetime`. Answers how many requests it served.
+fn serve_tokens(
+    directory: &Path,
+    tokens: &'static [&'static str],
+    first_lifetime: i64,
+) -> Arc<AtomicUsize> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::UnixListener::bind(directory.join("cairn-auth.sock")).unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let first_expiry = now() + first_lifetime;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            let request = count.fetch_add(1, Ordering::SeqCst);
+            let snapshot = json!({
+                "claudeAiOauth": {
+                    "accessToken": tokens[request.min(tokens.len() - 1)],
+                    "expiresAt": if request == 0 { first_expiry } else { now() + HOUR },
+                    "scopes": ["user:inference"],
+                    "subscriptionType": "team",
+                },
+            });
+            stream
+                .get_mut()
+                .write_all(format!("{snapshot}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    served
+}
+
+fn refusals(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| event["type"] == "engine.retry" && event["status"] == 401)
+        .count()
+}
+
+/// The manager rotated the login after this run's last sync, so Anthropic refuses the
+/// token the run still holds.
+#[tokio::test]
+async fn a_refused_token_is_replaced_before_claude_code_gives_up() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked", "rotated"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    // A loaded host may only be ready for the second retry.
+    assert!((1..=2).contains(&refusals(&events)), "{events:#?}");
+    assert!(served.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Continued with the replaced token"
+    );
+}
+
+/// A foreground subagent's refusal is only reported in its tool progress, and is not shown.
+#[tokio::test]
+async fn a_token_refused_to_a_foreground_subagent_is_replaced() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked", "rotated"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token foreground-subagent");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 0);
+    assert!(served.load(Ordering::SeqCst) >= 2);
+}
+
+/// A login that is really revoked still fails, with Claude Code's own message.
+#[tokio::test]
+async fn a_token_the_manager_cannot_replace_still_fails_the_turn() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    assert_eq!(
+        result.unwrap_err().message,
+        "Failed to authenticate: OAuth token revoked. Log in again."
+    );
+    assert!(!completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 2);
+    // Refusals read together share one request.
+    assert!((2..=3).contains(&served.load(Ordering::SeqCst)));
+}
+
+/// Claude Code does not report a background subagent's refused requests, so a run replaces its
+/// token as soon as the manager can rotate the login, without waiting for a refusal.
+#[tokio::test]
+async fn a_token_is_replaced_as_soon_as_its_login_is_due() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    // The manager rotates a login five minutes before its token expires.
+    let served = serve_tokens(
+        &c.home.join(".claude"),
+        &["due", "rotated"],
+        5 * 60_000 + 5_000,
+    );
+    let mut p = plan(&root, "fixture:silent-token-refusal");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 0);
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
+
+/// Optional native qualification: the real Claude Code release reads the credentials the
+/// adapter replaced after Anthropic refused the token of the agent, then of its foreground
+/// subagent only. A local Messages API stands in for Anthropic and every token is synthetic.
+/// Run with CLAUDE_NATIVE_BIN set via the credential-isolated backend launcher.
+#[tokio::test]
+#[ignore = "requires a native Claude Code binary"]
+async fn native_cli_continues_with_a_replaced_token() {
+    let binary = std::env::var("CLAUDE_NATIVE_BIN").expect("set CLAUDE_NATIVE_BIN");
+    for subagent in [false, true] {
+        continue_with_a_replaced_token(&binary, subagent).await;
+    }
+}
+
+async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::post};
+    const REPLY: &str = "Continued with the replaced token.";
+    const AGENT: &str = "Reply with the local model result.";
+    const SUBAGENT: &str = "Answer the delegated question.";
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    let messages = move |headers: HeaderMap, body: String| {
+        let count = count.clone();
+        async move {
+            let delegated = !body.contains(AGENT);
+            if delegated == subagent && headers["authorization"] != "Bearer sk-ant-oat01-rotated" {
+                count.fetch_add(1, Ordering::SeqCst);
+                let error = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "OAuth access token has been revoked.",
+                        "details": { "error_code": "oauth_token_revoked" },
+                    },
+                });
+                return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(error)).into_response();
+            }
+            // The agent delegates first, then replies once it has the subagent's result.
+            let delegates = subagent && !delegated && !body.contains("tool_result");
+            let (block, delta, stop) = if delegates {
+                let input = json!({
+                    "description": "Delegate",
+                    "prompt": SUBAGENT,
+                    "subagent_type": "general-purpose",
+                    "run_in_background": false,
+                });
+                (
+                    json!({ "type": "tool_use", "id": "toolu_local", "name": "Agent", "input": {} }),
+                    json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
+                    "tool_use",
+                )
+            } else {
+                (
+                    json!({ "type": "text", "text": "" }),
+                    json!({ "type": "text_delta", "text": REPLY }),
+                    "end_turn",
+                )
+            };
+            let body = [
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": format!("msg_{delegated}_{delegates}"),
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-local",
+                        "content": [],
+                        "stop_reason": null,
+                        "usage": { "input_tokens": 10, "output_tokens": 0 },
+                    },
+                }),
+                json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+                json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": stop },
+                    "usage": { "output_tokens": 8 },
+                }),
+                json!({ "type": "message_stop" }),
+            ]
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>();
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+    };
+    let router = Router::new().route("/v1/messages", post(messages));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let root = TempDir::new().unwrap();
+    let mut c = setup(&root);
+    let launcher = root.path().join("claude-local");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexport ANTHROPIC_BASE_URL=http://{address} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec '{binary}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &launcher,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    c.claude_bin = launcher.to_string_lossy().into_owned();
+    let served = serve_tokens(
+        &c.home.join(".claude"),
+        &["sk-ant-oat01-revoked", "sk-ant-oat01-rotated"],
+        HOUR,
+    );
+    let mut p = plan(&root, AGENT);
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
+        .await
+        .expect("native execution timed out");
+    server.abort();
+    result.unwrap();
+    assert!(completes(&events), "{events:?}");
+    assert!(refused.load(Ordering::SeqCst) >= 1);
+    // Only the agent's own retries are shown.
+    assert_eq!(refusals(&events) == 0, subagent, "{events:?}");
+    assert!(served.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        REPLY
     );
 }
 
