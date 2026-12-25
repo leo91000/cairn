@@ -34,7 +34,12 @@ import UiButton from './UiButton.vue'
 
 // Adds an account or signs one in again, with the same steps for every coding agent: the
 // beacon page opens in a new tab and this window follows until the account is verified.
-const props = defineProps<{ accounts: AccountsState, provider?: Provider, account?: Account }>()
+const props = defineProps<{
+  accounts: AccountsState
+  form?: boolean
+  provider?: Provider
+  account?: Account
+}>()
 const emit = defineEmits<{ close: [] }>()
 const chosen = ref<Provider>(props.provider ?? 'codex')
 const name = ref(props.account?.name ?? '')
@@ -70,13 +75,12 @@ const submitted = ref(false)
 const copied = ref(false)
 const copyError = ref('')
 const waits = (signIn: SignIn | null) => signIn?.state === 'pending' || signIn?.state === 'failed'
-// Opened for a sign-in that already waits, this window follows whichever is current. Opened to add an account, it
+// Opened for a sign-in that already waits, this window follows whichever is current. Opened with its form, it
 // follows only the one it starts: another, started elsewhere, must neither replace the form nor be cancelled with it.
-const followsAny = waits(props.accounts.signIn.value)
 const started = ref<string>()
 const followed = computed(() => {
   const signIn = props.accounts.signIn.value
-  return signIn && (followsAny || signIn.accountId === started.value) ? signIn : null
+  return signIn && (!props.form || signIn.accountId === started.value) ? signIn : null
 })
 const flow = computed(() => waits(followed.value) ? followed.value : null)
 const busy = computed(() => props.accounts.busy.value)

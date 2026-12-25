@@ -484,6 +484,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
   <AccountSignIn
     v-if="signingIn"
     :key="adding === undefined ? 'waiting' : 'form'"
+    :form="adding !== undefined"
     :accounts="accounts"
     :provider="adding === 'any' ? undefined : adding"
     :account="replacing"

@@ -406,10 +406,11 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     // the editor, can push the focused control out of view without resizing the list or the
     // window. Input events rather than scroll positions tell a person's scroll apart: the
     // scroll offset clamped by that same layout change arrives before the resize callback.
-    // Fields keep their caret in view themselves.
+    // Fields keep their caret in view themselves, and a section that holds the keyboard as a whole
+    // has no single place to come back to.
     const onContentResize = () => {
       const active = document.activeElement
-      if (!scrolledAway && active && editor.contains(active) && !isEditable(active as HTMLElement))
+      if (!scrolledAway && active && !active.matches('section[tabindex="-1"]') && editor.contains(active) && !isEditable(active as HTMLElement))
         revealClippedFocus(active, { scrollPadding: true })
     }
 
