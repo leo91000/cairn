@@ -168,7 +168,7 @@ it('summarizes an agent for the list and places server errors in their section',
     access: { projects: ['p1', 'p2', 'p3'], nodes: [LOCAL_NODE_ID, 'gpu'] },
     plugins: ['prod'],
   } as unknown as Agent
-  expect(accessSummary(agent, context)).toBe('3 projects · 2 nodes · 1Password')
+  expect(accessSummary(agent, context)).toBe('3 projects · 2 machines · 1Password')
   expect(errorSection('A selected plugin instance no longer exists.')).toBe('plugins')
   // Two instances of a package whose runs use its credentials: GitHub accounts are plugin grants.
   expect(errorSection('Grant one GitHub instance per agent: its runs use that instance\'s credentials.')).toBe('plugins')
@@ -345,7 +345,7 @@ it('treats live grants the server omits as none, so a loaded agent is not change
   expect(changes(raw, loaded)).toEqual([])
   expect(reviewLines(raw, loaded, context)).toEqual([])
   expect(issues(raw, context, false)).toEqual([])
-  expect(accessSummary(agent, context)).toBe('All projects · 1 node')
+  expect(accessSummary(agent, context)).toBe('All projects · 1 machine')
 })
 
 it('rebases the owner\'s edits onto a newer agent, like Android', () => {
@@ -395,7 +395,7 @@ it('keeps the live grants out of the access policy sent to the server', () => {
   // Live grants come from the agent profile.
   const legacy = draftOf({ id: 'a', name: 'Agent', access: { ...newAgentDraft().access, exclusiveNodes: ['gpu'], plugins: ['prod'] } } as unknown as Agent)
   expect(legacy).toMatchObject({ exclusiveNodes: [], plugins: [] })
-  expect(accessSummary(agent, context)).toBe('All projects · 2 nodes · 1Password · Exclusive reservation')
+  expect(accessSummary(agent, context)).toBe('All projects · 2 machines · 1Password · Exclusive reservation')
 
   // A grant on another agent's page or window, made meanwhile, is kept when rebasing.
   const mine = structuredClone(draft)
@@ -497,7 +497,7 @@ it('lists every addition and removal of powers and grants', () => {
   revoked.access.installation = false
   revoked.access.nodes = [LOCAL_NODE_ID]
   expect(reviewLines(granted, revoked, context).map(line => line.text)).toEqual([
-    'Removed: node gpu-box, exclusive reservation on gpu-box, 1Password “Production”, installation management.',
+    'Removed: machine gpu-box, exclusive reservation on gpu-box, 1Password “Production”, installation management.',
   ])
 })
 
@@ -661,11 +661,11 @@ it('matches agents to nodes allowed by their configured backend', () => {
   expect(reviewLines(saved, native, withNodes)[0]).toEqual({
     kind: 'power',
     section: 'nodes',
-    text: 'Added: native execution. Uses the host GPU and OS tools with weaker isolation. Each native node must enable execution and authorize the people directing this agent.',
+    text: 'Added: native execution. Uses the host GPU and OS tools with weaker isolation. Each native machine must enable execution and authorize the people directing this agent.',
   })
-  expect(reviewLines(native, saved, withNodes).map(line => line.text)).toEqual(['Removed: node Native desktop, native execution.'])
+  expect(reviewLines(native, saved, withNodes).map(line => line.text)).toEqual(['Removed: machine Native desktop, native execution.'])
   const agent = { id: 'a', name: 'Agent', access: { projects: [], backend: 'native', nodes: ['desktop'] } } as unknown as Agent
-  expect(accessSummary(agent, context)).toBe('No projects · 1 node · Native process')
+  expect(accessSummary(agent, context)).toBe('No projects · 1 machine · Native process')
 })
 
 it('always offers the current runner to Firecracker agents, with an unknown state when unreported', () => {
@@ -796,7 +796,7 @@ it('flags run permissions on removed nodes or nodes of the other backend', () =>
   draft.access.nodes = [LOCAL_NODE_ID, 'gpu', 'gone', 'desktop']
   draft.access.backend = 'firecracker'
   expect(issues(draft, { ...context, nodes: [gpu, desktop] }, false).map(issue => issue.text)).toEqual([
-    'A node this agent can run on no longer exists.',
+    'A machine this agent can run on no longer exists.',
     'Native desktop uses another execution backend: this agent cannot run there.',
   ])
   draft.access.backend = 'native'
@@ -809,7 +809,7 @@ it('flags run permissions on removed nodes or nodes of the other backend', () =>
 
 it('describes execution modes for what is known', () => {
   expect(sandboxOptionsFor('firecracker')[0]!.description).toBe('Private VM with sudo and Docker. Default.')
-  expect(sandboxOptionsFor('native')[0]!.description).toBe('Native process under a managed account. Host privileges follow the node’s confirmed protected or administrator mode. Default.')
+  expect(sandboxOptionsFor('native')[0]!.description).toBe('Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.')
 })
 
 it('never sends tool choices of deleted MCP connections', () => {
@@ -858,8 +858,8 @@ it('names plugin grants it cannot resolve by count, and claims reservations only
     exclusiveNodes: ['gpu'],
   } as unknown as Agent
   // A member sees no catalogue nor nodes.
-  expect(accessSummary(agent, { packages: [], connections: [] })).toBe('No projects · 1 node · 2 plugins')
-  expect(accessSummary(agent, context)).toBe('No projects · 1 node · 1Password · 1 other plugin · Exclusive reservation')
+  expect(accessSummary(agent, { packages: [], connections: [] })).toBe('No projects · 1 machine · 2 plugins')
+  expect(accessSummary(agent, context)).toBe('No projects · 1 machine · 1Password · 1 other plugin · Exclusive reservation')
 })
 
 it('never reports the current runner missing when the node list omits it', () => {

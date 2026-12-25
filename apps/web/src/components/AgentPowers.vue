@@ -54,7 +54,7 @@ const powers = computed<Power[]>(() => [
     icon: Globe,
     title: 'Use a browser',
     summary: 'Its sign-ins are encrypted and kept between tasks.',
-    detail: 'Provides the managed cairn_browser MCP server (Patchright Chrome) as the default browser in Firecracker VMs and native nodes, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.',
+    detail: 'Provides the managed cairn_browser MCP server (Patchright Chrome) as the default browser in Firecracker VMs and native machines, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.',
   },
   {
     key: 'installation',
@@ -142,7 +142,7 @@ const powers = computed<Power[]>(() => [
           class="press min-h-8.5 shrink-0 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
           @click="emit('openNodes')"
         >
-          Set per node
+          Set per machine
         </button>
       </li>
     </ul>

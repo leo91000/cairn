@@ -2,6 +2,7 @@
 import type { ExecutionNode, RunnerObservation, UnreadyObservations } from '../../../../packages/contracts/nodes'
 import {
   computed,
+  inject,
   nextTick,
   ref,
   watch,
@@ -21,6 +22,8 @@ import {
 import { nodeBackend } from '../agent-access'
 import { state } from '../api'
 import { Server, Settings2 } from '../icons'
+import { machineWork } from '../machine-work'
+import { workspaceFilKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -93,6 +96,8 @@ const sections: { value: Section, label: string }[] = [
 const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? null, props.runner ?? null, props.unready ?? null))
 // Offline or silent machines show their last report.
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
+const shell = inject(workspaceFilKey, undefined)
+const conversations = computed(() => machineWork(props.node, shell?.fil.value).conversations)
 const diagnostics = computed(() => nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null))
 const native = computed(() => props.node.capabilities.backend === 'native')
 // Placement's capacity; Settings shows the configured count.
@@ -154,7 +159,7 @@ const reserve = computed(() => {
         <div class="border-b border-line px-6.5 py-3 phone:px-5">
           <UiSegments
             v-model="section"
-            label="Node sections"
+            label="Machine sections"
             :options="sections"
             stretch
           />
@@ -215,6 +220,28 @@ const reserve = computed(() => {
                 </UiButton>
               </div>
             </div>
+          </section>
+
+          <section v-if="live && conversations.length" class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-work">
+            <h3 id="node-work" class="eyebrow mb-2">
+              Working here
+            </h3>
+            <ul class="-mx-2 grid grid-cols-1" aria-labelledby="node-work">
+              <li v-for="item in conversations" :key="item.chatId" class="min-w-0">
+                <RouterLink :to="item.to" class="flex min-h-11 min-w-0 items-center gap-3 rounded-xl px-2 py-1.5 text-sm text-ink hover:bg-hover/60 focus-visible:outline-2 focus-visible:outline-accent">
+                  <AgentAvatar
+                    :name="item.agent"
+                    :identity="item.agentKey"
+                    :size="28"
+                    :working="item.kind === 'running'"
+                  />
+                  <span class="min-w-0 leading-snug">
+                    <span class="block font-semibold wrap-anywhere">{{ item.title }}</span>
+                    <span class="block text-xs wrap-anywhere text-muted">{{ item.agent }}{{ item.project ? ` · ${item.project}` : '' }}</span>
+                  </span>
+                </RouterLink>
+              </li>
+            </ul>
           </section>
 
           <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-capacity">
@@ -366,7 +393,7 @@ const reserve = computed(() => {
                   :size="22"
                   class="rounded-full"
                 />
-                {{ agent.name }}<span v-if="agent.allNodes" class="text-muted">· all nodes</span>
+                {{ agent.name }}<span v-if="agent.allNodes" class="text-muted">· all machines</span>
               </li>
             </ul>
             <p v-else class="text-sm text-muted">
@@ -432,7 +459,7 @@ const reserve = computed(() => {
               </dd>
               <template v-if="node.diskAccounting.deduplicatedBytes != null">
                 <dt class="text-muted">
-                  Deduplicated since node start
+                  Deduplicated since machine start
                 </dt>
                 <dd class="text-right tabular-nums">
                   {{ formatBytes(node.diskAccounting.deduplicatedBytes) }}
@@ -448,7 +475,7 @@ const reserve = computed(() => {
               </template>
             </dl>
             <p class="mt-3 text-xs text-muted">
-              These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.
+              These figures overlap. Disks remain on this machine. Environment expiration and deletion release space; waiting conversations take priority over further growth.
             </p>
           </section>
           <section v-if="node.staleDisks?.count" class="flex items-center justify-between gap-3 border-b border-line px-6.5 py-4 text-sm phone:px-5">

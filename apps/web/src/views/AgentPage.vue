@@ -320,7 +320,7 @@ const modelText = computed(() => [
 ].filter(Boolean).join(', '))
 const pluginNames = computed(() => grants.value.grants.map(item => ({ id: item.instanceId, name: connectionName(item.instanceId).replace(/ “.*$/, '') })))
 const exclusiveText = computed(() => nodesError.value
-  ? 'Not loaded: nodes could not be loaded.'
+  ? 'Not loaded: machines could not be loaded.'
   : exclusiveNodes.value.length
     ? `It can take ${names(exclusiveNodes.value, node => nodeName(nodes.value.find(item => item.id === node), node), 5)} for itself for up to 15 minutes; other conversations there wait.`
     : 'It cannot take a machine for itself.')
@@ -390,7 +390,7 @@ const cards = computed(() => {
         ? {
             summary: 'Not loaded',
             names: [],
-            detail: 'Nodes could not be loaded',
+            detail: 'Machines could not be loaded',
             chip: unavailable,
           }
         : {
@@ -531,7 +531,7 @@ async function loadNodes() {
     return nodeList
   }
   catch (e) {
-    nodesError.value = (e as Error).message || 'Nodes could not be loaded.'
+    nodesError.value = (e as Error).message || 'Machines could not be loaded.'
     return null
   }
 }
@@ -1566,20 +1566,20 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           <template v-else-if="detail === 'nodes'">
             <div v-if="nodesError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
               <p class="text-sm">
-                Nodes could not be loaded, so this agent’s node access cannot be shown or changed. {{ nodesError }}
+                Machines could not be loaded, so this agent’s machine access cannot be shown or changed. {{ nodesError }}
               </p>
-              <ul class="grid gap-1 text-sm text-muted" aria-label="Held node access">
+              <ul class="grid gap-1 text-sm text-muted" aria-label="Held machine access">
                 <li v-if="access.nodes === null">
-                  Can run on all nodes, including future
+                  Can run on all machines, including future
                 </li>
                 <li v-for="node in access.nodes ?? []" :key="`run-${node}`">
-                  Can run on {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }}
+                  Can run on {{ node === LOCAL_NODE_ID ? 'the current runner' : `machine ${node.slice(0, 8)}…` }}
                 </li>
                 <li v-if="access.nodes?.length === 0">
-                  Cannot run on any node
+                  Cannot run on any machine
                 </li>
                 <li v-for="node in draft.exclusiveNodes" :key="`exclusive-${node}`">
-                  Can reserve {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }} exclusively
+                  Can reserve {{ node === LOCAL_NODE_ID ? 'the current runner' : `machine ${node.slice(0, 8)}…` }} exclusively
                 </li>
               </ul>
               <div>

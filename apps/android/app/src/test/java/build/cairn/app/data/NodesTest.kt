@@ -3,6 +3,7 @@ package build.cairn.app.data
 import build.cairn.app.ui.accepting
 import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
+import build.cairn.app.ui.machineConversations
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -29,6 +30,21 @@ class NodesTest {
         )
         assertNull(lastContact(remote, live = false, clock = seen))
         assertNull(lastContact(remote.copy(local = true), live = true, clock = seen))
+    }
+
+    @Test
+    fun aMachineNamesTheConversationsOnItsSlots() {
+        val chats =
+            listOf(
+                Chat(id = "asks", status = "waiting", lastActivityAt = 10),
+                Chat(id = "elsewhere", status = "running", lastActivityAt = 30),
+                Chat(id = "runs", status = "running", lastActivityAt = 20),
+            )
+        val busy = node.copy(occupiedSlots = 3, occupiedBy = listOf("asks", "gone", "runs"))
+        assertEquals(listOf("runs", "asks"), machineConversations(busy, chats).map { it.id })
+        // Neither an older installation nor a list not read yet names any.
+        assertTrue(machineConversations(busy.copy(occupiedBy = null), chats).isEmpty())
+        assertTrue(machineConversations(busy, null).isEmpty())
     }
 
     @Test

@@ -46,12 +46,19 @@ private fun NodeHealth.alarms() =
 private fun slotsLine(node: ExecutionNode) =
     "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés"
 
-/** One machine of the fleet: its state, what it has left and who may use it. */
+/** The conversations holding a slot of [node] that this account can open, latest first. */
+internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List<Chat> {
+    val holding = node.occupiedBy.orEmpty().toSet()
+    return chats.orEmpty().filter { it.id in holding }.sortedByDescending { it.lastActivityAt ?: 0 }
+}
+
+/** One machine of the fleet: its state, what runs on it, what it has left and who may use it. */
 @Composable
 internal fun MachineCard(
     node: ExecutionNode,
     health: NodeHealth,
     live: Boolean,
+    conversations: List<Chat> = emptyList(),
     open: () -> Unit,
 ) {
     SignalCard(
@@ -89,6 +96,7 @@ internal fun MachineCard(
                 }
             }
             HealthDetail(node, health, live)
+            if (live) MachineWork(conversations)
             if (live)
                 node.usage?.let { usage ->
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -114,6 +122,28 @@ internal fun MachineCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
         }
+    }
+}
+
+/** What runs on the machine, in one line of its card: its page lists every conversation. */
+@Composable
+private fun MachineWork(conversations: List<Chat>) {
+    val latest = conversations.firstOrNull() ?: return
+    val others = conversations.size - 1
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        AgentAvatar(latest.agentName, latest.agentId, size = 26.dp)
+        Text(
+            when (others) {
+                0 -> latest.title
+                1 -> "${latest.title} et 1 autre"
+                else -> "${latest.title} et $others autres"
+            },
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
 
@@ -178,6 +208,7 @@ internal fun MachinePage(
     live: Boolean,
     clock: Long?,
     diagnostics: List<String>,
+    conversations: List<Chat>,
     actions: MachineActions,
     back: () -> Unit,
 ) {
@@ -228,6 +259,22 @@ internal fun MachinePage(
         node.exclusiveReservation?.let {
             Spacer(Modifier.height(12.dp))
             ReservationCard(it, state.busy, actions)
+        }
+
+        // A machine out of contact no longer says what runs on it.
+        if (live && conversations.isNotEmpty()) {
+            SignalSection("En cours ici", conversations.size)
+            conversations.forEachIndexed { index, chat ->
+                key(chat.id) {
+                    if (index > 0) RowDivider()
+                    SignalRow(
+                        chat.title,
+                        listOfNotNull(chat.agentName, chat.projectName).joinToString(" · "),
+                        leading = { AgentAvatar(chat.agentName, chat.agentId, size = 40.dp) },
+                        onClick = { actions.openChat(chat.id) },
+                    )
+                }
+            }
         }
 
         SignalSection("Réglages")

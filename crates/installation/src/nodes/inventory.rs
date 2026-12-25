@@ -140,6 +140,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
         status: NodeStatus::Offline,
         exclusive_agents: vec![],
         occupied_slots: 0,
+        occupied_by: None,
         available_slots: 0,
         agents: vec![],
         stale_disks: StaleDisks::default(),

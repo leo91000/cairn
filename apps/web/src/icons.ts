@@ -36,6 +36,7 @@ export const CornerDownRight = 'i-lucide-corner-down-right' as const
 export const Globe = 'i-lucide-globe' as const
 export const GripVertical = 'i-lucide-grip-vertical' as const
 export const HardDrive = 'i-lucide-hard-drive' as const
+export const MemoryStick = 'i-lucide-memory-stick' as const
 export const Hourglass = 'i-lucide-hourglass' as const
 export const Shield = 'i-lucide-shield' as const
 export const Settings2 = 'i-lucide-settings-2' as const

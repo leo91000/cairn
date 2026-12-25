@@ -58,6 +58,10 @@ export interface ExecutionNode {
   retainedRuns?: Array<string> | null
   diskCapacity?: NodeDiskObservation | null
   occupiedSlots: number
+  /**
+   * Conversations holding those slots, including one waiting with its environment open. Absent from an older installation.
+   */
+  occupiedBy?: Array<string> | null
   availableSlots: number
   agents: Array<NodeAgent>
   staleDisks: StaleDisks

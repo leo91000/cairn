@@ -41,20 +41,15 @@ import {
   refresh,
   state,
 } from '../api'
+import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
+import MachineCard from '../components/MachineCard.vue'
 import Modal from '../components/Modal.vue'
 import NodeDetail from '../components/NodeDetail.vue'
-import NodeRow from '../components/NodeRow.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
-import {
-  CircleAlert,
-  Layers,
-  Plus,
-  Server,
-  Settings2,
-} from '../icons'
+import { Plus, Settings2 } from '../icons'
 import { shareSpaceRead } from '../space-status'
 
 const nodes = ref<ExecutionNode[]>([])
@@ -132,6 +127,18 @@ const clock = computed(() => fleetClock(nodes.value, runner.value))
 // How long each machine has stayed unready without a reported error, across successful listings.
 const unready = ref<UnreadyObservations>({})
 const summary = computed(() => fleetSummary(nodes.value, Date.now(), clock.value, runner.value, unready.value))
+const fleetLine = computed(() => {
+  const {
+    connected,
+    machines,
+    usedSlots,
+    totalSlots,
+  } = summary.value
+  const parts = [connected === machines ? `${machines} connected` : `${connected} of ${machines} connected`]
+  if (totalSlots)
+    parts.push(`${usedSlots} of ${totalSlots} slots in use`)
+  return parts.join(' · ')
+})
 let timer: ReturnType<typeof setInterval> | undefined
 
 // A machine that leaves the listing while its panel is open closes it; focus returns to the list.
@@ -351,7 +358,7 @@ function save() {
     }
     await api(`/nodes/${node.id}`, { method: 'PUT', body: JSON.stringify(configuration) })
     editing.value = null
-    notify('Node saved')
+    notify('Machine saved')
     if (grantAfterConfigure === node.id) {
       grantAfterConfigure = null
       grant(node)
@@ -505,7 +512,7 @@ async function freeStaleDisks() {
     }
   }
   catch (cause) {
-    error.value = (cause as Error).message || 'Could not confirm cleanup. Refresh the node to check its disks.'
+    error.value = (cause as Error).message || 'Could not confirm cleanup. Refresh the machine to check its disks.'
     errorNodeId.value = node.id
   }
   finally {
@@ -522,7 +529,7 @@ function mismatch(agentId: string) {
   const native = granting.value?.capabilities.backend === 'native'
   if (!agent || agent.access?.backend === 'auto' || (agent.access?.backend === 'native') === native)
     return ''
-  return native ? 'Runs in a Firecracker VM: set it to native execution on its page first' : 'Uses native execution: only native nodes can run it'
+  return native ? 'Runs in a Firecracker VM: set it to native execution on its page first' : 'Uses native execution: only native machines can run it'
 }
 
 function allNodes(agentId: string) {
@@ -579,59 +586,23 @@ function revoke() {
 </script>
 
 <template>
-  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-1 phone:py-4">
-    <header class="page-heading mb-6 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
-      <div class="min-w-0 phone:flex-1!">
-        <h1>Nodes</h1>
-        <p class="mt-2 text-[13px] text-muted phone:hidden">
-          Machines that run your agents’ conversations.
+  <div>
+    <header class="page-heading mb-[27px] flex items-center justify-between gap-5 phone:mb-[21px] phone:flex-wrap phone:gap-2.5">
+      <div>
+        <h1>Machines</h1>
+        <p class="mt-2 text-sm! text-muted">
+          <span class="phone:hidden">Where your agents work. </span><span v-if="loaded" data-testid="fleet-summary">{{ fleetLine }}<strong v-if="summary.attention" class="font-semibold text-danger phone:whitespace-nowrap"> · {{ summary.attention }} {{ summary.attention === 1 ? 'needs' : 'need' }} attention</strong></span>
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2 phone:flex-none!">
-        <UiButton aria-label="Runtime settings" title="Runtime settings" @click="configureRecovery">
-          <Icon :name="Settings2" :size="15" /><span class="phone:hidden">Runtime settings</span>
+      <div class="flex items-center gap-2.5 phone:w-full">
+        <UiButton class="phone:flex-1" @click="configureRecovery">
+          <Icon :name="Settings2" :size="16" />Runtime settings
         </UiButton>
-        <UiButton variant="primary" aria-label="Add a machine" @click="addMachine">
-          <Icon :name="Plus" :size="16" /><span class="phone:hidden">Add a machine</span>
+        <UiButton variant="primary" class="phone:flex-1" @click="addMachine">
+          <Icon :name="Plus" :size="17" />Add a machine
         </UiButton>
       </div>
     </header>
-    <section v-if="loaded" aria-label="Fleet summary">
-      <dl class="mb-5 grid grid-cols-3 gap-3 phone:gap-2">
-        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5">
-          <dt class="text-xs text-muted">
-            connected
-          </dt>
-          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl">
-            {{ summary.connected }}<span class="text-sm font-normal text-muted"> / {{ summary.machines }}</span>
-          </dd>
-          <Icon :name="Server" :size="17" class="mb-1.5 text-accent" />
-        </div>
-        <div class="rounded-xl border border-line bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5">
-          <dt class="text-xs text-muted">
-            slots in use
-          </dt>
-          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl">
-            {{ summary.usedSlots }}<span class="text-sm font-normal text-muted"> / {{ summary.totalSlots }}</span>
-          </dd>
-          <Icon :name="Layers" :size="17" class="mb-1.5 text-accent" />
-        </div>
-        <div class="rounded-xl border bg-surface flex flex-col-reverse justify-end px-4 py-3 phone:px-2.5" :class="summary.attention ? 'border-coral/40' : 'border-line'">
-          <dt class="text-xs text-muted">
-            {{ summary.attention === 1 ? 'needs attention' : 'need attention' }}
-          </dt>
-          <dd class="font-heading text-2xl font-bold tabular-nums phone:text-xl" :class="{ 'text-danger': summary.attention }">
-            {{ summary.attention }}
-          </dd>
-          <Icon
-            :name="CircleAlert"
-            :size="17"
-            class="mb-1.5"
-            :class="summary.attention ? 'text-danger' : 'text-muted'"
-          />
-        </div>
-      </dl>
-    </section>
     <UiAlert v-if="pageError && !adding" class="mb-4">
       {{ pageError }}
     </UiAlert>
@@ -643,7 +614,7 @@ function revoke() {
     >
       <section class="node-form">
         <p v-if="replacing" class="text-sm text-muted">
-          Install the {{ backendNames[enrollmentBackend] }} runtime on the machine running {{ replacing.name }}. It enrolls as a new node; once it connects and is set up, Cairn offers to revoke {{ replacing.name }}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.
+          Install the {{ backendNames[enrollmentBackend] }} runtime on the machine running {{ replacing.name }}. It appears here beside {{ replacing.name }}; once it connects and is set up, Cairn offers to revoke {{ replacing.name }}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.
         </p>
         <p v-else class="text-sm text-muted">
           Connect a trusted Linux machine, then choose its execution backend and authorized agents.
@@ -684,7 +655,7 @@ function revoke() {
               aria-describedby="node-manager-address-help"
             ></label>
             <p id="node-manager-address-help" class="mt-1 text-muted">
-              Optional. A LAN or VPN address keeps node traffic off Cairn’s servers even when the networks prevent a direct connection. Use HTTPS with a certificate trusted by the node; HTTP is allowed only on loopback for local tests. This is the manager’s address, not the beacon app’s address.
+              Optional. A LAN or VPN address keeps machine traffic off Cairn’s servers even when the networks prevent a direct connection. Use HTTPS with a certificate trusted by the machine; HTTP is allowed only on loopback for local tests. This is the manager’s address, not the beacon app’s address.
             </p>
           </details>
           <UiButton type="submit" :disabled="busy">
@@ -694,14 +665,14 @@ function revoke() {
         <div v-if="enrollment" class="mt-4 grid gap-2">
           <template v-if="enrollment.installCommand">
             <p><strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
-            <code class="block break-all select-all" aria-label="Node installation command">{{ enrollment.installCommand }}</code>
+            <code class="block break-all select-all" aria-label="Machine installation command">{{ enrollment.installCommand }}</code>
             <p><strong>2.</strong> When prompted, enter this single-use code. It expires {{ new Date(enrollment.expiresAt).toLocaleString() }}.</p>
           </template>
           <template v-else>
-            <p>Assisted installation is unavailable: the manager has no pinned node image. Set <code>CAIRN_NODE_IMAGE</code> on the manager to the deployed image with its digest (<code>image@sha256:…</code>) and create a new code.</p>
+            <p>Assisted installation is unavailable: the manager has no pinned image for machines. Set <code>CAIRN_NODE_IMAGE</code> on the manager to the deployed image with its digest (<code>image@sha256:…</code>) and create a new code.</p>
             <template v-if="enrollmentCommand">
               <p>Meanwhile, on a machine with the matching <code>cairn</code> binary, run:</p>
-              <code class="block break-all select-all" aria-label="Node enrollment command">{{ enrollmentCommand }}</code>
+              <code class="block break-all select-all" aria-label="Machine enrollment command">{{ enrollmentCommand }}</code>
               <p>Paste this single-use code, press Enter, then Ctrl+D to finish standard input. It expires {{ new Date(enrollment.expiresAt).toLocaleString() }}:</p>
             </template>
           </template>
@@ -717,36 +688,36 @@ function revoke() {
         </div>
       </section>
     </Modal>
-    <h2
-      id="machines-heading"
-      ref="machinesHeading"
-      class="eyebrow mb-3 rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-      tabindex="-1"
-    >
-      Machines
-    </h2>
-    <section class="@container/machines overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade" aria-labelledby="machines-heading">
-      <div class="node-grid node-grid-heading bg-inset py-2 text-[10.5px] tracking-[.06em] text-muted uppercase" aria-hidden="true">
-        <span>Machine</span><span>Runtime</span><span>Slots</span><span class="node-usage">Usage</span><span class="node-agents">Agents</span><span />
-      </div>
-      <ul aria-label="Machines" class="[&>li:first-child>button]:border-t-0">
-        <li v-for="node in visible" :key="node.id">
-          <NodeRow
+    <section aria-labelledby="machines-heading">
+      <h2
+        id="machines-heading"
+        ref="machinesHeading"
+        class="sr-only"
+        tabindex="-1"
+      >
+        Your machines
+      </h2>
+      <ul v-if="visible.length" aria-label="Machines" class="grid grid-cols-1 gap-4">
+        <li v-for="node in visible" :key="node.id" class="min-w-0">
+          <MachineCard
             :node="node"
             :clock="clock"
             :runner="runner"
             :unready="unready"
             :selected="node.id === openedId"
             @open="openNode(node)"
+            @clean="cleaning = node"
           />
         </li>
       </ul>
-      <p v-if="!loaded && !shownError" class="px-4.5 py-6 text-sm text-muted" role="status">
+      <p v-else-if="!loaded && !shownError" class="py-6 text-muted" role="status">
         Loading machines…
       </p>
-      <p v-else-if="loaded && !visible.length" class="px-4.5 py-6 text-sm text-muted">
-        {{ revoked.length ? 'No active machine. Revoked machines are hidden.' : 'No machine yet. Add one to run your agents’ conversations on it.' }}
-      </p>
+      <Empty
+        v-else-if="loaded"
+        :title="revoked.length ? 'No active machine' : 'No machine yet'"
+        :description="revoked.length ? 'Revoked machines are hidden.' : 'Add one to run your agents’ conversations on it.'"
+      />
     </section>
     <UiButton
       v-if="revoked.length"
@@ -780,12 +751,12 @@ function revoke() {
     <Modal
       v-if="recovery"
       sheet
-      title="Node runtime delays"
+      title="Machine runtime delays"
       @close="recovery = null"
     >
       <form class="node-form" @submit.prevent="saveRecovery">
         <p class="text-sm text-muted">
-          How long a node may continue after losing contact, and how long it has to stop. Working files stay on their node.
+          How long a machine may continue after losing contact, and how long it has to stop. Working files stay on their machine.
         </p>
         <fieldset class="form-section">
           <legend>Timing &amp; capacity</legend><div class="form-grid">
@@ -846,7 +817,7 @@ function revoke() {
             type="checkbox"
             :value="agent.id"
           >
-          <span class="min-w-0">{{ agent.name }}<span v-if="mismatch(agent.id)" class="block text-xs text-muted">{{ mismatch(agent.id) }}</span><span v-else-if="allNodes(agent.id)" class="block text-xs text-muted">Allowed on all nodes</span><span v-else-if="allowed(agent.id)" class="block text-xs text-muted">Already allowed on this machine</span></span>
+          <span class="min-w-0">{{ agent.name }}<span v-if="mismatch(agent.id)" class="block text-xs text-muted">{{ mismatch(agent.id) }}</span><span v-else-if="allNodes(agent.id)" class="block text-xs text-muted">Allowed on all machines</span><span v-else-if="allowed(agent.id)" class="block text-xs text-muted">Already allowed on this machine</span></span>
         </label>
         <p class="text-xs text-muted">
           You can change this later on each agent’s page.
@@ -909,7 +880,7 @@ function revoke() {
     <Modal
       v-if="editing"
       sheet
-      title="Configure node"
+      title="Configure machine"
       @close="closeEditor"
     >
       <form class="node-form" @submit.prevent="save">
@@ -1018,14 +989,14 @@ function revoke() {
     <Modal
       v-if="revoking"
       sheet
-      title="Revoke node"
+      title="Revoke machine"
       :return-focus="opened ? undefined : machinesHeading"
       @close="revoking = null"
     >
       <div class="node-form">
         <p>{{ revoking.name }} will immediately lose access to the master, and agents lose their permission to use it.</p>
-        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on this node.</p>
-        <p>Their environments expire. The next message starts an empty environment on an authorized node. Conversations fixed to this node wait until their placement changes.</p>
+        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on this machine.</p>
+        <p>Their environments expire. The next message starts an empty environment on an authorized machine. Conversations fixed to this machine wait until their placement changes.</p>
         <p>Files stored on the machine are not deleted. To uninstall it, run on the machine:</p>
         <code class="block break-all select-all">{{ uninstallCommands[nodeBackend(revoking)] }}</code>
         <p class="text-sm text-muted">
@@ -1039,7 +1010,7 @@ function revoke() {
         </UiAlert>
         <div>
           <UiButton variant="danger" :disabled="busy" @click="revoke">
-            Revoke node
+            Revoke machine
           </UiButton>
         </div>
       </div>
@@ -1047,24 +1018,24 @@ function revoke() {
     <Modal
       v-if="retiring"
       sheet
-      :title="`Retire the previous ${backendNames[nodeBackend(retiring.previous)]} node?`"
+      :title="`Retire the previous ${backendNames[nodeBackend(retiring.previous)]} runtime?`"
       @close="retiring = null"
     >
       <div class="node-form">
-        <p>{{ retiring.next.name }} now runs as a {{ backendNames[nodeBackend(retiring.next)] }} node. Revoke the previous {{ backendNames[nodeBackend(retiring.previous)] }} node, {{ retiring.previous.name }}, to finish the switch: it loses access to the master, and agents lose their permission to use it.</p>
+        <p>{{ retiring.next.name }} now runs with the {{ backendNames[nodeBackend(retiring.next)] }} runtime. Revoke {{ retiring.previous.name }}, its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.</p>
         <p v-if="retiring.previous.agents?.some(agent => !agent.allNodes)">
-          Agents allowed on the previous node: {{ retiring.previous.agents.filter(agent => !agent.allNodes).map(agent => agent.name).join(', ') }}. To run them on the new node, set them to {{ backendNames[nodeBackend(retiring.next)] }} on their page and allow it.
+          Agents allowed on the previous runtime: {{ retiring.previous.agents.filter(agent => !agent.allNodes).map(agent => agent.name).join(', ') }}. To run them on the new one, set them to {{ backendNames[nodeBackend(retiring.next)] }} on their page and allow it.
           <RouterLink to="/agents" class="text-accent hover:underline">
             Open agents ›
           </RouterLink>
         </p>
-        <p>Conversations fixed to or preferring the previous node return to automatic placement. Conversations keep their execution backend: their next environments start on other {{ backendNames[nodeBackend(retiring.previous)] }} nodes.</p>
-        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on the previous node.</p>
+        <p>Conversations fixed to or preferring the previous runtime return to automatic placement. Conversations keep their execution backend: their next environments start on other {{ backendNames[nodeBackend(retiring.previous)] }} machines.</p>
+        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on the previous runtime.</p>
         <p>Their environments expire. The next message starts an empty environment.</p>
         <p>Then uninstall the previous runtime on the machine:</p>
         <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommands[nodeBackend(retiring.previous)] }}</code>
         <p class="text-sm text-muted">
-          Removing these directories also deletes the local conversation disks kept for the previous node.
+          Removing these directories also deletes the local conversation disks kept for the previous runtime.
         </p>
         <p v-if="nodeBackend(retiring.previous) === 'native'" class="text-sm text-muted">
           If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
@@ -1077,7 +1048,7 @@ function revoke() {
             Keep both for now
           </UiButton>
           <UiButton variant="danger" :disabled="busy" @click="retire">
-            Revoke previous node
+            Revoke previous runtime
           </UiButton>
         </div>
       </div>

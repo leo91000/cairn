@@ -18,6 +18,25 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, fifth step: machines (2026-12-25)
+
+- The web page is named **Machines**, as on Android, and says “machine” wherever it said
+  “node”: agent permissions, placement of a conversation, storage and settings. Its address
+  stays `/nodes`, and the API and MCP tools keep their names.
+- **Each machine is a card**: its state, the conversations on its slots, the free slots, the
+  memory and disk in use against their limits and the agents allowed there. A machine that
+  needs the owner says why at the top of its card. The web card opens each conversation and
+  frees old disks directly; Android's card names the latest conversation and counts the
+  others, and its page does both. Android gives the memory and disk in use as percentages on
+  the card, and in amounts on the page.
+- **What runs on a machine** comes from `occupiedBy`, new in `list_nodes` for HTTP, public MCP
+  and `cairn_installation`: the conversations holding `occupiedSlots`, including one that waits
+  with its environment open. Web lists them under **Working here** in the machine's panel,
+  Android under **En cours ici** on its page. A slot held by a conversation missing from the
+  person's list is only counted. An installation not updated yet does not send the field: the
+  web card says how many slots are in use, and Android keeps that number in the state line.
+- A machine out of contact shows neither its measures nor its conversations on the card.
+
 ## Web redesign, fourth step: projects and connections (2026-12-25)
 
 - **The list of the Space** says under each name how that place is doing: the projects
@@ -182,7 +201,7 @@ phone.
   A skill opens on its rendered instructions; its files and, for an owner, the agents
   that receive it are in two other tabs. Unsaved edits keep a bar with **Enregistrer** on
   screen. The web keeps its list beside the editor.
-- **Machines** is the web's **Nodes**. See *Node health and fleet summary*.
+- **Machines** is the web's page of the same name. See *Node health and fleet summary*.
 - **Réglages** opens from **Espace** and the **Connexion** sheet, for members too.
   It holds the account, the installation, this device and, for an owner, one page
   each for coding agents, storage, web address, server, assistants and tokens, and
@@ -547,11 +566,11 @@ conversation and its attachments remain accessible.
 
 ## Conversations without a run log (2026-12-11)
 
-The run log (`RunsScreen`, `/runs`, `/run/{id}`) and the “Clean up worktree” / « Nettoyer le worktree » action (`cleanupRun`, `workspaceCleanedAt`) are removed from web and Android: runs are now an integral part of conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` with `ReadChatActivityInput` / `ChatActivityPage`, and local cache format 5 on Android). The “Run log” / « Journal des exécutions » entries disappear from **Settings** / **Réglages** and settings search, as do “View run” / « Voir l’exécution » from a conversation’s menu. Execution technical details (account used, duration and timestamps, access/isolation/time-limit mode, starting commits, pinned skills, usage, workspace path, conversation and session IDs) move into the conversation details: web opens them in a dedicated sheet (**Technical details**), while Android presents them natively in a collapsible **Détails techniques** section inside **Détails de la conversation**. Active accounts (**Connections** / **Connexions**) and exclusive reservations (**Nodes** / **Machines**) open the corresponding conversation directly (`activeChatIds`, `ownerChatId`, `pausedChatIds`), and wait cards keep only `task_finished` (without `run_finished`). The public MCP and `cairn_installation` expose the matching conversation-centered operations with the same authorization checks.
+The run log (`RunsScreen`, `/runs`, `/run/{id}`) and the “Clean up worktree” / « Nettoyer le worktree » action (`cleanupRun`, `workspaceCleanedAt`) are removed from web and Android: runs are now an integral part of conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` with `ReadChatActivityInput` / `ChatActivityPage`, and local cache format 5 on Android). The “Run log” / « Journal des exécutions » entries disappear from **Settings** / **Réglages** and settings search, as do “View run” / « Voir l’exécution » from a conversation’s menu. Execution technical details (account used, duration and timestamps, access/isolation/time-limit mode, starting commits, pinned skills, usage, workspace path, conversation and session IDs) move into the conversation details: web opens them in a dedicated sheet (**Technical details**), while Android presents them natively in a collapsible **Détails techniques** section inside **Détails de la conversation**. Active accounts (**Connections** / **Connexions**) and exclusive reservations (**Machines** on both) open the corresponding conversation directly (`activeChatIds`, `ownerChatId`, `pausedChatIds`), and wait cards keep only `task_finished` (without `run_finished`). The public MCP and `cairn_installation` expose the matching conversation-centered operations with the same authorization checks.
 
 ## Incompatible native supervisor (2026-12-11)
 
-In **Nodes** (Android **Machines**), the web row and the Android card directly indicate that the
+In **Machines**, the card of each app directly indicate that the
 supervisor cannot install the proposed version. The instruction is in English on
 web and in French on Android. Re-run the installation command shown by the
 manager, then restart `cairn-native-node` when the node is idle. An offline
@@ -1512,12 +1531,11 @@ diagnostics list keeps its reasons, gains the stale-runner one and dates offline
 machines with the same server-time reference when one exists (an online machine,
 or a runner contact that changed while watched), and with the device clock
 otherwise. Free slots and slot totals follow the runtime pool, as placement does.
-Both lists show the runtime, the agents (identities on web, their number on Android)
-and the reported RAM and disk
-usage as percentages with meters, including on phones. Offline machines and
+Both lists show the runtime, the agents (identities and number on web, their number on Android)
+and the reported RAM and disk usage with meters, in amounts on web and percentages on Android,
+including on phones. Offline machines and
 silent runners show their last measurements only in the details, marked as
-historical. Web rows reflow below the table heading breakpoint and open a side
-panel (Overview, Access, Storage, Settings). Android calls the page **Machines**: a
+historical. Web cards open a side panel (Overview, Access, Storage, Settings). Android has a
 card per machine, then **Capacité** (slots free now, machines in contact, delays) and
 **Révoquées**. A card opens the machine's page: its state with slots, memory and disk
 against their limits, its reservation, **Réglages** (new work, configuration, storage,

@@ -79,7 +79,7 @@ onMounted(load)
         :disabled="busy"
       ></label>
       <p class="text-xs text-muted">
-        Choose 32–1,024 GiB. New installations default to 150 GiB. Node budgets and host reserves still apply.
+        Choose 32–1,024 GiB. New installations default to 150 GiB. Machine budgets and host reserves still apply.
       </p>
       <UiButton type="submit" :disabled="busy || !valid || !changed">
         {{ busy ? 'Saving…' : 'Save task storage limit' }}

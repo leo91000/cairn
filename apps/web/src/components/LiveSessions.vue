@@ -26,7 +26,7 @@ const names = {
   web: 'Web preview',
   android: 'Android emulator',
   browser: 'Private browser on Beacon',
-  nodeBrowser: 'Test browser on the node',
+  nodeBrowser: 'Test browser on the machine',
 }
 
 async function run(action: 'list' | 'open' | 'stop' | 'share' | 'revoke', session?: Session) {
@@ -89,7 +89,7 @@ onMounted(() => run('list'))
         Live is unavailable on this Beacon. Contact the Beacon operator to enable it.
       </p>
       <p v-else-if="!sessions.length && !error" role="status" class="text-muted">
-        {{ busy ? 'Checking sessions…' : 'Ask the agent to start a web preview, private browser, node test browser or Android emulator.' }}
+        {{ busy ? 'Checking sessions…' : 'Ask the agent to start a web preview, private browser, test browser on the machine or Android emulator.' }}
       </p>
       <section v-for="session in sessions" :key="session.id" class="grid gap-3 rounded-xl border border-line p-4">
         <div>
@@ -151,7 +151,7 @@ onMounted(() => run('list'))
         >
       </label>
       <p v-if="sessions.length" class="text-xs text-muted">
-        Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Nodes can see test browsers, web previews and emulators.
+        Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Machines can see test browsers, web previews and emulators.
       </p>
       <UiButton size="small" :disabled="busy" @click="run('list')">
         Refresh

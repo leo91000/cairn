@@ -414,14 +414,18 @@ impl Usage<'_> {
     }
 
     fn describe(&self, mut node: ExecutionNode) -> Result<ExecutionNode> {
-        let used = self
+        let id = node.id.to_string();
+        let occupied_by: Vec<_> = self
             .attempts
             .iter()
-            .filter(|a| a.node_id == node.id.to_string() && is_active_attempt(a))
-            .count() as u32;
+            .filter(|a| a.node_id == id && is_active_attempt(a))
+            .map(|a| a.run_id.clone())
+            .collect();
+        let used = occupied_by.len() as u32;
         let capacity = node.slots();
         node.slots = Some(capacity);
         node.occupied_slots = used;
+        node.occupied_by = Some(occupied_by);
         node.available_slots = capacity.saturating_sub(used);
         node.stale_disks = self.stale_summary(&node);
         node.agents = self.granted_agents(&node)?;

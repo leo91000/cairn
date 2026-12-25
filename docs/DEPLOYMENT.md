@@ -13,7 +13,7 @@ incoming ports), see [One-command installation](INSTALLATION.md).
 
 ## Additional execution nodes
 
-In the beacon app, open the installation’s **Nodes → Add a machine** screen,
+In the beacon app, open the installation’s **Machines → Add a machine** screen,
 name the machine and choose **Create enrollment code**. Copy the command onto a
 trusted Linux x86-64 machine and enter the single-use code when asked:
 

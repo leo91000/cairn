@@ -1826,7 +1826,7 @@ isolatedWorkspaceTest('conversation panel navigates prompts beside the chat and 
   const expand = panel.getByRole('button', { name: 'Messages', exact: true })
   await expect(panel.getByRole('link', { name: 'Open Design system on GitHub' })).toHaveAttribute('href', 'https://github.com/example/design')
   await expect(panel.getByRole('link', { name: 'VS Code Web' })).toHaveCount(0)
-  await expect(panel.getByText('Unknown node')).toHaveCount(0)
+  await expect(panel.getByText('Unknown machine')).toHaveCount(0)
   await page.screenshot({ animations: 'disabled', path: isolatedWorkspaceTest.info().outputPath('conversation-overview.png') })
   await expand.click()
   const items = panel.getByTestId('panel-prompts').getByRole('button')

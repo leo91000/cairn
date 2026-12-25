@@ -47,6 +47,7 @@ fun NodesScreen(
     openAgents: () -> Unit = {},
     back: () -> Unit = {},
 ) {
+    val chats = LocalFilSnapshot.current?.conversations?.state?.chats
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     // When the built-in runner's contact last changed, as seen by this device: an unchanged
@@ -213,6 +214,7 @@ fun NodesScreen(
             live(opened),
             clock,
             nodeDiagnostics(opened, clock = clock, runner = runner),
+            machineConversations(opened, chats),
             MachineActions(
                 configure = { editing = opened },
                 accept = { accepting ->
@@ -282,7 +284,14 @@ fun NodesScreen(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 active.forEach { node ->
                     key(node.id) {
-                        MachineCard(node, health(node), live(node)) { openedId = node.id }
+                        MachineCard(
+                            node,
+                            health(node),
+                            live(node),
+                            machineConversations(node, chats),
+                        ) {
+                            openedId = node.id
+                        }
                     }
                 }
             }

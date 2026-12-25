@@ -132,7 +132,7 @@ pub fn configure(root: &Path, beacon: &str, installation: &str, pin: &str) -> io
     };
     if !installation_id(&config.installation_id) || !cairn_protocol::nodes::valid_pin(&config.pin) {
         return Err(invalid(
-            "Copy the complete command from Nodes → Add a machine.",
+            "Copy the complete command from Machines → Add a machine.",
         ));
     }
     let path = root.join("config.json");

@@ -70,6 +70,8 @@ async fn inventory_reports_disks_whose_conversation_runs_elsewhere() {
     assert_eq!(node.stale_disks.count, 2);
     assert_eq!(node.stale_disks.disk_mi_b, 400);
     assert_eq!(node.occupied_slots, 1);
+    // The slot is told by its conversation: neither one running elsewhere nor a kept disk takes it.
+    assert_eq!(node.occupied_by, Some(vec!["executing".to_owned()]));
     service.shutdown.cancel();
 }
 

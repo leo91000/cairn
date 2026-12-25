@@ -47,8 +47,8 @@ const emit = defineEmits<{ relevance: [relevant: boolean] }>()
 const nodes = ref<ExecutionNode[]>([])
 const nodeOptions = computed(() => nodes.value.map(node => ({ value: node.id, label: node.name })))
 const labels: Record<string, string> = {
-  'waiting-for-node': 'Waiting for a compatible node',
-  'updating': 'Updating the node',
+  'waiting-for-node': 'Waiting for a compatible machine',
+  'updating': 'Updating the machine',
 }
 const storageLabels: Record<string, string> = {
   'disk-space': 'Paused until disk space is available',
@@ -58,20 +58,20 @@ const storageShort: Record<string, string> = {
   'disk-space': 'Disk full',
   'storage-observation': 'Checking storage',
 }
-const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a node' }, { value: 'fixed', label: 'Fix to a node' }]
-const modeHelp: Record<Mode, string> = { automatic: 'Picks an authorized node with a free slot and shared resource headroom.', preferred: 'Uses this node when it is available, otherwise fails over to another.', fixed: 'Waits for this machine; no automatic failover.' }
+const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a machine' }, { value: 'fixed', label: 'Fix to a machine' }]
+const modeHelp: Record<Mode, string> = { automatic: 'Picks an authorized machine with a free slot and shared resource headroom.', preferred: 'Uses this machine when it is available, otherwise fails over to another.', fixed: 'Waits for this machine; no automatic failover.' }
 const node = computed(() => nodes.value.find(node => node.id === props.run.nodeId))
 const privilegeError = ref('')
 const privilegeNotice = computed(() => {
   if (node.value?.nativeModeStatus === 'failed')
-    return 'Node privilege change failed; current privileges are unconfirmed. New placements are blocked.'
+    return 'Machine privilege change failed; current privileges are unconfirmed. New placements are blocked.'
   if (node.value?.nativeModeStatus === 'pending')
-    return 'Node privilege change in progress; current privileges are unconfirmed. New placements are blocked.'
+    return 'Machine privilege change in progress; current privileges are unconfirmed. New placements are blocked.'
   if (node.value?.nativeModeStatus === 'applied')
-    return `Confirmed node mode: ${nativeModeLabel(node.value.nativeModeObserved?.mode ?? node.value.nativeModeRequest?.mode ?? 'protected')}`
+    return `Confirmed machine mode: ${nativeModeLabel(node.value.nativeModeObserved?.mode ?? node.value.nativeModeRequest?.mode ?? 'protected')}`
   return ''
 })
-const nodeName = computed(() => node.value?.name || (props.run.nodeId === LOCAL_NODE_ID ? 'Master runner' : 'Unknown node'))
+const nodeName = computed(() => node.value?.name || (props.run.nodeId === LOCAL_NODE_ID ? 'Master runner' : 'Unknown machine'))
 const selection = ref('')
 const mode = ref<Mode>('automatic')
 const savedPlacement = ref({ mode: 'automatic' as Mode, selection: '' })
@@ -194,7 +194,7 @@ watch([open, () => props.run.chatId, () => props.run.executionBackend], ([isOpen
     }
     catch {
       if (!cancelled)
-        privilegeError.value = 'Unable to confirm the node’s current privilege state.'
+        privilegeError.value = 'Unable to confirm the machine’s current privilege state.'
     }
 
     if (!cancelled)
@@ -355,7 +355,7 @@ onUnmounted(() => {
       :class="chipTone[status.tone]"
       aria-haspopup="dialog"
       :aria-expanded="open"
-      :aria-label="variant === 'attention' ? `Execution node: ${status.label}` : 'Execution node'"
+      :aria-label="variant === 'attention' ? `Execution machine: ${status.label}` : 'Execution machine'"
       @click="toggle"
     >
       <Icon :name="Server" :size="13" class="shrink-0" />
@@ -390,7 +390,7 @@ onUnmounted(() => {
         v-if="open"
         ref="panel"
         :style="host ? undefined : position"
-        aria-label="Execution node"
+        aria-label="Execution machine"
         tabindex="-1"
         class="text-xs text-muted outline-none"
         :class="host ? 'wrap-anywhere' : ['fixed m-0 max-h-[calc(100dvh-160px)] w-[min(400px,calc(100vw-32px))] overflow-auto border border-control bg-raised p-4 shadow-lift', sheet ? 'rounded-t-card border-b-0 pb-[max(16px,env(safe-area-inset-bottom))]' : 'rounded-card']"
@@ -414,7 +414,7 @@ onUnmounted(() => {
               {{ privilegeError || privilegeNotice }}
             </p>
             <p v-if="savedPlacement.mode === 'fixed'" class="m-0! mt-0.5!">
-              Fixed node; automatic failover disabled
+              Fixed machine; automatic failover disabled
             </p>
           </div>
           <div class="flex items-center gap-1">
@@ -446,7 +446,7 @@ onUnmounted(() => {
             <span v-if="status.label" :class="status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
           </div>
           <p v-if="localBytes !== undefined" class="m-0! mt-1.5!">
-            {{ formatBytes(localBytes) }} on this node
+            {{ formatBytes(localBytes) }} on this machine
           </p>
           <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5! text-warning">
             {{ storageLabels[run.storage.waitingFor] || run.storage.waitingFor }}.
@@ -506,9 +506,9 @@ onUnmounted(() => {
           <VirtualSelect
             v-if="mode !== 'automatic'"
             v-model="selection"
-            label="Node"
+            label="Machine"
             :options="nodeOptions"
-            placeholder="Select a node"
+            placeholder="Select a machine"
             :disabled="busy || !loaded"
             compact
             hide-label
@@ -539,20 +539,20 @@ onUnmounted(() => {
         </p>
       </component>
     </Teleport>
-    <Modal v-if="moving && destinations.length" title="Move to another node" @close="moving = false">
+    <Modal v-if="moving && destinations.length" title="Move to another machine" @close="moving = false">
       <form class="p-6 grid gap-4" @submit.prevent="move">
         <VirtualSelect
           v-model="destination"
           label="Destination"
           :options="destinationOptions"
-          placeholder="Select a node"
+          placeholder="Select a machine"
           :disabled="busy"
         />
         <p v-if="!run.environmentExpired" class="m-0! mt-2!">
           This conversation's working files will be lost. Its history, attachments and artifacts are kept.
         </p>
         <p v-if="run.environmentExpired">
-          The previous environment expired. Choose the node for its first admission.
+          The previous environment expired. Choose the machine for its first admission.
         </p>
         <p v-else>
           The current turn stops and open questions close. The next environment waits for capacity on this destination. A completed turn’s scheduled wait can resume there. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
