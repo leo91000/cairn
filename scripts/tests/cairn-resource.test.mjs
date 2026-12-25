@@ -160,6 +160,19 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
     expect(await job.closed).toBe(1)
   })
 
+  it('keeps the queued mbx worker bound to the supervisor even on SIGKILL', async () => {
+    scheduler(`
+if test "$MBX_RESERVE_WORKER" = 1; then
+  echo waiting >&2
+  exec sleep 60
+fi
+sleep 60 & echo waiting >&2; wait`)
+    const job = start(interactive)
+    await job.wait('waiting')
+    job.child.kill('SIGKILL')
+    expect(await job.closed).toBeNull()
+  })
+
   it('preserves test failure when the service shuts down just after it', async () => {
     const job = start([
       '--',
@@ -172,6 +185,26 @@ runpy.run_path("bin/cairn-resource", run_name="__main__")
       'touch done; exit 19',
     ])
     expect(await job.closed).toBe(19)
+  })
+
+  it('cannot report a pass when both children have already exited', async () => {
+    const command = (name, code) => [
+      'sh',
+      '-c',
+      `echo $$ > ${name}; while ! test -f go; do sleep .01; done; exit ${code}`,
+    ]
+    const job = start(['--', ...command('service', 42), ':::', ...command('test', 0)])
+    const markers = ['service', 'test'].map(name => join(root, name))
+    await vi.waitFor(() => expect(markers.every(existsSync)).toBe(true))
+    job.child.kill('SIGSTOP')
+    writeFileSync(join(root, 'go'), '')
+    for (const file of markers) {
+      const pid = readFileSync(file, 'utf8').trim()
+      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, 'utf8')).toContain(') Z '))
+    }
+
+    job.child.kill('SIGCONT')
+    expect(await job.closed).toBe(1)
   })
 
   it('closes both inherited output streams when the supervisor is killed', async () => {

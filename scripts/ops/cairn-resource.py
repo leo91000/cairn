@@ -54,6 +54,10 @@ def configuration(memory):
         "MBX_CACHE_DIR": str(directory),
         "MBX_SCHEDULER": "true",
         "MBX_SCHEDULER_PRESSURE": "true",
+        # With pinned mbx 2.5.1, run the reservation worker directly.
+        # Otherwise a second mbx can outlive a killed supervisor while
+        # queued, before the pipe holder starts and can see EOF.
+        "MBX_RESERVE_WORKER": "1",
         "MBX_SCHEDULER_CPUS": str(pool["cpus"]),
         "MBX_SCHEDULER_MEMORY": f"{pool['memoryMiB']}MiB",
     }
@@ -216,6 +220,11 @@ def supervise(args, service_command, test_command, policy, env):
                 return 1
             if test_fd in events:
                 code = test.wait()
+                # If both exited between wakeups, keep the test failure but
+                # never claim a pass with an already-dead service.
+                if code == 0 and service.poll() is not None:
+                    log("Service exited before test success could be confirmed.")
+                    return 1
                 return code if code >= 0 else 128 - code
             if service_fd in events:
                 log("Service exited early.")

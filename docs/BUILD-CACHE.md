@@ -131,9 +131,16 @@ This is a fixed estimate. Leave space for concurrent builds and avoid waiting
 for nested work that needs the same capacity. The reservation lasts through
 service shutdown. No bucket credentials are required.
 
+The helper uses the internal `MBX_RESERVE_WORKER=1` switch in the pinned
+mbx 2.5.1 so a queued worker receives the Linux parent death signal directly.
+Before upgrading mbx, hold capacity with one reservation, kill the supervisor
+of a second queued request and verify its worker and output streams close
+while the first reservation is still active.
+
 The command after `:::` owns the service for its entire lifetime, including
 silent tests. Wait for readiness inside that command and join any parallel
-work before returning. Its exit status propagates. An early service exit or
+work before returning. Its failure status propagates. Success requires a
+live service when the helper observes test completion. An early service exit or
 loss of the reservation fails the run and cancels the consumer. Use one
 foreground process per command that handles shutdown of its own children.
 Avoid daemonization, external container daemons and persistent databases.
