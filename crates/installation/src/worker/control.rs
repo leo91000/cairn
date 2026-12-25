@@ -444,14 +444,36 @@ pub(crate) fn resume_chat_wait_in(
 }
 
 fn can_cancel(db: &Db<'_>, run: &ExecutionState, executing: bool) -> Result<bool> {
-    if run.status.is_active() || native_cleanup_pending_in(db, run)? {
+    if run.status.is_active() || stoppable_native_cleanup_in(db, run)? {
         return Ok(true);
     }
+    executing_background_work(db, &run.chat_id, executing)
+}
+
+/// An environment that only waits for a possible next message runs nothing to stop.
+pub(crate) fn executing_background_work(
+    db: &Db<'_>,
+    chat_id: &str,
+    executing: bool,
+) -> Result<bool> {
     if !executing {
         return Ok(false);
     }
-    Ok(RunCheckpoint::load_in(db, &run.chat_id)?
-        .is_some_and(|saved| saved.held_environment.is_some()))
+    let Some(saved) = RunCheckpoint::load_in(db, chat_id)? else {
+        return Ok(false);
+    };
+    Ok(saved.held_environment.is_some() && !super::idle::resting(db, chat_id, &saved)?)
+}
+
+/// Whether a person can still stop the retirement of a completed native turn.
+pub(crate) fn stoppable_native_cleanup_in(db: &Db<'_>, run: &ExecutionState) -> Result<bool> {
+    if !native_cleanup_pending_in(db, run)? {
+        return Ok(false);
+    }
+    match RunCheckpoint::load_in(db, &run.chat_id)? {
+        Some(saved) => Ok(!super::idle::resting(db, &run.chat_id, &saved)?),
+        None => Ok(true),
+    }
 }
 
 /// The retiring attempt can still accept Stop while placement shows a new destination.

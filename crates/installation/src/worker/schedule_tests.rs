@@ -682,13 +682,136 @@ async fn retained_and_fresh_turns_share_a_tree_slot_even_across_a_parked_parent(
             .lock()
             .await
             .insert(id.clone(), CancellationToken::new());
-        worker.held.lock().await.insert(id.clone());
+        worker.held.lock().await.insert(id.clone(), Arc::default());
     }
     let (a, b) = tokio::join!(
         worker.reserve_resume(&service, &child),
         worker.reserve_resume(&service, &leaf)
     );
     assert_ne!(a.unwrap(), b.unwrap());
+}
+
+#[tokio::test]
+async fn a_queued_message_wakes_the_owner_of_its_environment() {
+    let (_root, service, queued, _, _) = fixture().await;
+    let worker = &service.worker;
+    let hold = Arc::<super::super::idle::Hold>::default();
+    worker
+        .active
+        .lock()
+        .await
+        .insert(queued.clone(), CancellationToken::new());
+    worker
+        .held
+        .lock()
+        .await
+        .insert(queued.clone(), hold.clone());
+    let run = service.store.run(&queued).await.unwrap();
+    let state = service.store.run_state(&queued).await.unwrap();
+    worker
+        .try_launch(&service, background(run, state), &mut Pass::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), hold.wake.notified())
+        .await
+        .expect("the owner kept waiting for its next poll");
+}
+
+#[tokio::test]
+async fn work_refused_for_capacity_closes_idle_environments_on_that_node_only() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+    let (_root, service, queued, _, _) = fixture().await;
+    let worker = &service.worker;
+    let (full, other) = (crate::config::id(), crate::config::id());
+    let hold_on = async |node: &str| {
+        let hold = Arc::<super::super::idle::Hold>::default();
+        hold.set_idle(Some(node.to_owned()));
+        worker
+            .held
+            .lock()
+            .await
+            .insert(crate::config::id(), hold.clone());
+        hold
+    };
+    let refused = hold_on(&full).await;
+    let kept = hold_on(&other).await;
+    let (id, node) = (queued.clone(), full.clone());
+    service
+        .store
+        .transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "accepting": true, "executionReady": true, "slots": 1,
+                "runtimeId": crate::nodes::component_runtime(), "lastSeen": now(),
+                "capabilities": { "backend": "firecracker", "kvm": true },
+            }))?;
+            db.put_attempt_fixture(&json!({ "nodeId": node }))?;
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            agent.settings.access.backend = serde_json::from_value(json!("firecracker"))?;
+            agent.settings.access.nodes = Some(vec![node]);
+            db.save_agent(&agent)?;
+            let mut run = db.run(&id)?.unwrap();
+            run["snapshot"]["agent"] = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            db.change_run(
+                &id,
+                crate::runs::RunChanges::snapshot(serde_json::from_value(run["snapshot"].clone())?),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let launch = async || {
+        let run = service.store.run(&queued).await.unwrap();
+        let state = service.store.run_state(&queued).await.unwrap();
+        worker
+            .try_launch(&service, background(run, state), &mut Pass::default())
+            .await
+            .unwrap();
+    };
+    launch().await;
+    let waiting = service.store.run_state(&queued).await.unwrap();
+    let reason = waiting.account_wait_reason.unwrap();
+    assert!(reason.contains("0 free slots"), "{reason}");
+    assert!(refused.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
+
+    // An offline node is no candidate, so closing environments cannot help.
+    let node = full.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let mut current = db.node_boundary(&node)?.unwrap();
+            current["lastSeen"] = 1.into();
+            db.save_node_boundary(&current)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let elsewhere = hold_on(&full).await;
+    launch().await;
+    assert!(!elsewhere.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
+
+    // A refused preparation without a list still names the node it selected.
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.node_id = Some(Some(full.clone()));
+    let (id, stored) = (queued.clone(), saved.clone());
+    service
+        .store
+        .transaction(move |db| stored.store_in(db, &id))
+        .await
+        .unwrap();
+    super::super::execution::record_failure_fixture(
+        &service,
+        &super::super::checkpoint::Checkpoint::new(service.store.clone(), queued.clone(), saved),
+        &CancellationToken::new(),
+        &Error::unavailable(format!("{}.", crate::nodes::placement::NO_CAPACITY)),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(elsewhere.release.is_cancelled());
+    assert!(!kept.release.is_cancelled());
 }
 
 #[tokio::test]
@@ -1252,6 +1375,118 @@ async fn check_interrupted_cleanup_retry(status: RunStatus, resume: bool) {
     assert_eq!(ready["workspace"], workspace.to_string_lossy().as_ref());
     assert_eq!(stops.load(Ordering::Relaxed), usize::from(resume));
     server.abort();
+}
+
+/// Nothing reported the state of that disk before the message was accepted.
+#[tokio::test]
+async fn a_message_returned_by_an_idle_environment_waits_for_its_disk() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::Mutex;
+
+    for flushed in [true, false] {
+        let attempt = crate::config::id();
+        let disk = Arc::new(Mutex::new((false, false)));
+        let receipt = json!({
+            "NativeCleanup": {
+                "attemptId": attempt, "workloadFenced": true, "message": "Disk pending.",
+            },
+        });
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}",
+                axum::routing::delete(move || async move { Json(receipt) }),
+            )
+            .route(
+                "/runs/{attempt}/cleanup-status",
+                get({
+                    let (disk, attempt) = (disk.clone(), attempt.clone());
+                    move || async move {
+                        let (flushed, reusable) = *disk.lock().unwrap();
+                        Json(json!({
+                            "attemptId": attempt, "flushed": flushed, "reusable": reusable,
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_root, service, _chat, run, workspace) =
+            fixture_with_runner(format!("http://{address}")).await;
+        tokio::fs::create_dir_all(&service.config.home)
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction({
+                let id = run.clone();
+                let workspace = workspace.to_string_lossy().into_owned();
+                move |db| {
+                    let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                    crate::run_fixture::change_run_fixture(
+                        db,
+                        &id,
+                        &json!({
+                            "status": RunStatus::Queued, "sessionId": "saved-session",
+                            "workspace": workspace, "resumeAvailable": true,
+                            "recoveryPending": true, "snapshot": { "agent": agent },
+                            "chatExecution": { "messageId": "next-message", "text": "Next" },
+                        }),
+                    )?;
+                    db.set(
+                        &format!("idle-environment:{id}"),
+                        &json!({ "attempt": attempt }),
+                        None,
+                    )?;
+                    RunCheckpoint::from_value(json!({
+                        "runnerId": attempt, "launched": true, "turnPending": true,
+                        "prepared": { "backend": "native", "isolated": true },
+                    }))?
+                    .store_in(db, &id)
+                }
+            })
+            .await
+            .unwrap();
+
+        // The owner of the idle environment fences it after returning the message.
+        let queued = service.store.run(&run).await.unwrap();
+        recovery::fence(&service, &queued).await.unwrap();
+        let waiting = service.store.run(&run).await.unwrap();
+        assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
+        assert_eq!(waiting["recoveryPending"], true);
+        assert!(recover(&service, &waiting).await.is_err());
+
+        let observe = async || {
+            observe_native_cleanup(&service).await.unwrap();
+            while service
+                .worker
+                .deferred_cleanup_observers
+                .lock()
+                .await
+                .is_observing()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        observe().await;
+        assert!(recover(&service, &waiting).await.is_err());
+
+        *disk.lock().unwrap() = (flushed, true);
+        observe().await;
+        let ready = service.store.run(&run).await.unwrap();
+        assert_eq!(recover(&service, &ready).await.unwrap(), flushed);
+        let settled = service.store.run_state(&run).await.unwrap();
+        assert!(!settled.recovery_pending);
+        if flushed {
+            assert_eq!(settled.status, RunStatus::Queued);
+            assert!(settled.error.is_none());
+        } else {
+            assert_eq!(settled.status, RunStatus::Failed);
+            assert!(settled.error.unwrap().contains("could not be flushed"));
+        }
+        server.abort();
+        service.shutdown.cancel();
+    }
 }
 
 #[tokio::test]

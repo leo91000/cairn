@@ -74,6 +74,8 @@ impl Service {
         }
         let id = id.to_owned();
 
+        // Compaction starts its own environment, so an idle one is not a reason to refuse it.
+        self.worker.release_idle(&id).await;
         // A succeeded execution's worker may still be saving its checkpoint: the compaction resets
         // it, so it waits for that worker to release the conversation, like resuming does.
         let active = self.worker.active.lock().await;

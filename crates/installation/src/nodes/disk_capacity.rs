@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const MIB: u64 = 1_048_576;
 pub(crate) const STEP_MIB: u64 = 8192;
+const SHARED_CAPACITY: &str = "shared-capacity";
 /// Bound both the controller measurement and the published sample to this
 /// age so a destructive claim uses retained evidence at most 30 seconds old.
 pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
@@ -2103,11 +2104,20 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             } else if current >= task_limit_mib {
                 "task-limit"
             } else {
-                "shared-capacity"
+                SHARED_CAPACITY
             },
         }));
     }
     disk_growth_reply(db, text(node, "id"), task_limit_mib, &grants)
+}
+
+/// Whether running work needs disk that other allowances on its node use.
+pub(super) fn refused_shared_growth(reply: &Value) -> bool {
+    reply["grants"].as_array().is_some_and(|grants| {
+        grants
+            .iter()
+            .any(|grant| grant["reason"] == SHARED_CAPACITY)
+    })
 }
 
 fn disk_growth_reply(

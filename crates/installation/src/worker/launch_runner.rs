@@ -202,7 +202,7 @@ impl Execution<'_> {
 
         use crate::background_jobs::protocol::{
             Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_DEADLINE_ELAPSED,
-            RESUME_PAUSED_BY_STORAGE, Request,
+            RESUME_PAUSED_BY_STORAGE, RESUME_STAGING_FAILED, Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -534,6 +534,12 @@ impl Execution<'_> {
                         "Cairn could not prepare the attachments. The message was not sent.",
                     ));
                 }
+                if native && code == Some(RESUME_STAGING_FAILED) {
+                    *attempted = false;
+                    return Err(Error::conflict(
+                        "Cairn could not prepare the environment. The message was not sent.",
+                    ));
+                }
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
                     *attempted = false;
                     record_refusal(*pending_wait).await?;
@@ -553,6 +559,13 @@ impl Execution<'_> {
                 // The controller refused before forwarding this request. A
                 // timeout or ambiguous reply never authorizes another dispatch.
                 *attempted = false;
+                if self.checkpoint.took_idle() {
+                    // Pressure can no longer release this place. An ordinary
+                    // start waits for storage without one.
+                    return Err(Error::conflict(
+                        "The idle environment has no usable storage for this message.",
+                    ));
+                }
                 if let Some(observed) = observed_cutoff
                     && let Some((sample, received_at)) = &window.clock
                 {
@@ -1424,12 +1437,15 @@ impl Execution<'_> {
         let message = text(&self.run["chatExecution"], "messageId").to_owned();
 
         let retry_attempt = self.run["retry"]["attempt"].as_u64();
+        let construction = Arc::new(std::sync::OnceLock::new());
+        let built = construction.clone();
         let claim = self
             .checkpoint
             .decide(move |c, db| {
                 if !retained {
                     let current = crate::error::required(db.run(&run_id)?, "Run not found")?;
                     crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                    let _ = built.set(super::super::idle::identity(&current));
                     authorization.authorize_in(db)?;
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before launch."));
@@ -1553,6 +1569,9 @@ impl Execution<'_> {
             .await?;
         if let Some(error) = claim {
             return Err(error);
+        }
+        if let Some(built) = construction.get() {
+            self.construction = Some(built.clone());
         }
         if self.run["chatExecution"].is_object() {
             self.run["chatExecution"]["recovery"] = true.into();
@@ -2329,6 +2348,17 @@ impl Execution<'_> {
                 db.event(&id, &EventKind::Status, &message, None)
             })
             .await
+    }
+
+    /// Take an account that is free now. Never wait in an environment's place.
+    pub(super) async fn lease_account(&mut self, model: &str) -> Result<()> {
+        let speed = text(&self.run["snapshot"]["agent"], "speed");
+        *self.account = self
+            .s
+            .accounts
+            .acquire_for(self.s, &self.id, self.provider, model, speed)
+            .await?;
+        Ok(())
     }
 
     pub(super) async fn wait_for_account(

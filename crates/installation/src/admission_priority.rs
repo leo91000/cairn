@@ -371,14 +371,17 @@ fn person_started_last(db: &Db<'_>, node: &str, attempts: &[Attempt]) -> Result<
     }
 }
 
-/// Active attempts of background turns on each node.
+/// Active attempts of background turns on each node. An idle environment has no turn,
+/// and gives way to any that needs its slot.
 fn background_attempts(db: &Db<'_>, attempts: &[Attempt]) -> Result<HashMap<String, u64>> {
     let mut nodes = HashMap::new();
     for attempt in attempts
         .iter()
         .filter(|attempt| crate::nodes::is_active_attempt(attempt))
     {
-        if !Turn::of(db, &attempt.run_id)?.person {
+        if !Turn::of(db, &attempt.run_id)?.person
+            && !crate::worker::idle::rests_in(db, &attempt.run_id, &attempt.id)?
+        {
             *nodes.entry(attempt.node_id.clone()).or_default() += 1;
         }
     }
@@ -650,6 +653,39 @@ mod tests {
                 db.put_node_fixture(&nodes[0])?;
                 db.put_attempt_fixture(&json!({ "runId": "chat", "nodeId": ids[0] }))?;
                 assert_eq!(behind(db, "chat")?, [1, 1]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_environment_is_no_background_turn() {
+        use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (node, attempt) = (crate::config::id(), crate::config::id());
+                db.put_node_fixture(&json!({ "id": node }))?;
+                db.add_run_fixture(&json!({ "chatId": "task", "status": "succeeded" }))?;
+                db.put_attempt_fixture(&json!({
+                    "id": attempt, "runId": "task", "nodeId": node,
+                }))?;
+                let held = |db: &Db<'_>| {
+                    Ok::<_, crate::error::Error>(
+                        background_attempts(db, &db.attempts()?)?
+                            .get(&node)
+                            .copied(),
+                    )
+                };
+                assert_eq!(held(db)?, Some(1));
+                let marker = crate::worker::idle::marker("task");
+                db.set(&marker, &json!({ "attempt": attempt }), None)?;
+                assert_eq!(held(db)?, None);
+                // The environment took another message, so it works again.
+                db.set(&marker, &json!({ "message": "next" }), None)?;
+                assert_eq!(held(db)?, Some(1));
                 Ok(())
             })
             .await
