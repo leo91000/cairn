@@ -3451,6 +3451,9 @@ async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
     assert_eq!(saved.launched_turn.as_deref(), Some("first"));
     assert!(saved.native_codex_turn.is_none());
     assert_eq!(saved.initial_native_input(), Some("wire"));
+    // Without this record the environment would always close with its turn.
+    let launched = service.store.run(&id).await.unwrap();
+    assert_eq!(execution.construction, Some(idle::identity(&launched)));
     service.shutdown.cancel();
 }
 
