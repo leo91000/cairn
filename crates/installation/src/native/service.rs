@@ -2267,11 +2267,7 @@ impl Controller {
             .await?;
             let view = directory::view(&controller.state, text(&plan, "runId"))?;
             let administrator = mode::administrator(&plan);
-            let docker_data = if administrator {
-                view.docker_data().with_file_name("docker-administrator")
-            } else {
-                view.docker_data()
-            };
+            let docker_data = view.docker_data(administrator);
             check.lock().map_err(Error::internal)?.admit(5120)?;
             tokio::fs::create_dir_all(&docker_data).await?;
             std::os::unix::fs::lchown(
@@ -2427,11 +2423,6 @@ impl Controller {
         };
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
-        let docker_data = if administrator {
-            view.docker_data().with_file_name("docker-administrator")
-        } else {
-            view.docker_data()
-        };
         // Keep the existing prepared-base admission marker. The authoritative
         // ownership mapping is stored inside the local filesystem.
         atomic_write(
@@ -2518,14 +2509,10 @@ impl Controller {
         if administrator {
             plan["nativeDockerGid"] = self.identity.gid.into();
         }
-        plan["guestDataRoot"] = guest_data(&plan, &self.data)
-            .to_string_lossy()
-            .into_owned()
-            .into();
         if !administrator {
             plan["nativeIdentity"] = serde_json::to_value(&identity)?;
         }
-        plan["nativeHomeBindings"] = serde_json::to_value(bindings)?;
+        plan["nativeHomeBindings"] = serde_json::to_value(&bindings)?;
         if plan["chat"]["provider"] == "claude" {
             plan["chat"]["claudeCredentialsDirectory"] = super::home::CLAUDE_AUTH_DIRECTORY.into();
         }
@@ -2649,11 +2636,7 @@ impl Controller {
             .as_ref()
             .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
-        let docker_data = if idmapped {
-            launch_view.docker_data()
-        } else {
-            docker_data
-        };
+        let docker_data = launch_view.docker_data(administrator);
         let launch = systemd::Launch {
             id,
             plan: &plan,
@@ -2705,8 +2688,6 @@ impl Controller {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| Error::conflict("Environment stopped before admission."))?;
-            let bindings: Vec<super::home::Binding> =
-                serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
             (listener, control, uid)
         };

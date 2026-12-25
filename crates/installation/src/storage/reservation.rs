@@ -273,14 +273,7 @@ pub(crate) async fn reserve_cancellable(
         {
             return Err(Error::conflict("VM disk admission filesystem changed."));
         }
-        let configured = match fs::read(state.join(budget::FILE)) {
-            Ok(bytes) => serde_json::from_slice::<budget::Budget>(&bytes)?
-                .limits
-                .disk_mi_b
-                .saturating_mul(1_048_576),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => u64::MAX,
-            Err(error) => return Err(error.into()),
-        };
+        let configured = budget::configured_disk_bytes(&state)?;
         let added = size
             .saturating_sub(raw_bytes(&directory)?)
             .saturating_add(MARGIN);

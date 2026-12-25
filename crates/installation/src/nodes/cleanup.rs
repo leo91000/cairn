@@ -162,8 +162,8 @@ mod tests {
     use crate::{
         attempt_fixture::DbAttemptFixture,
         config::id,
-        environment_expiration::{ScheduledRetirement, scheduled_retirement},
         node_fixture::DbNodeFixture,
+        nodes::capacity_release::{ScheduledRetirement, scheduled_retirement},
     };
 
     #[tokio::test]

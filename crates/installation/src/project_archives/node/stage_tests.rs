@@ -669,10 +669,10 @@ async fn cold_archive_child() -> Result<()> {
             }
             available.store(1024 * disk::MIB, Ordering::Relaxed);
             crate::nodes::workspace::seed(
-                &session.client,
-                &session.master,
-                &session.token,
-                &crate::config::id(),
+                &Session {
+                    attempt: crate::config::id(),
+                    ..session.clone()
+                },
                 serde_json::json!({ "kind": "initial" }),
                 &run(),
             )

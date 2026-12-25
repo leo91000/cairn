@@ -32,31 +32,11 @@ impl OAuthProvider {
         client: &reqwest::Client,
         access_token: &str,
     ) -> Result<VerifiedIdentity, ApiError> {
-        let identity: Value = client
-            .get(&self.userinfo_url)
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|_| unavailable())?
-            .error_for_status()
-            .map_err(|_| unavailable())?
-            .json()
-            .await
-            .map_err(|_| unavailable())?;
+        let identity: Value = fetch(client, &self.userinfo_url, access_token).await?;
 
-        let (subject, email) = if self.emails_url.is_some() {
+        let (subject, email) = if let Some(emails_url) = &self.emails_url {
             let subject = identity["id"].as_u64().ok_or_else(rejected)?.to_string();
-            let emails: Vec<Value> = client
-                .get(self.emails_url.as_ref().ok_or_else(unavailable)?)
-                .bearer_auth(access_token)
-                .send()
-                .await
-                .map_err(|_| unavailable())?
-                .error_for_status()
-                .map_err(|_| unavailable())?
-                .json()
-                .await
-                .map_err(|_| unavailable())?;
+            let emails: Vec<Value> = fetch(client, emails_url, access_token).await?;
             let email = emails
                 .iter()
                 .find(|item| item["verified"] == true && item["primary"] == true)
@@ -123,6 +103,24 @@ impl OAuthProvider {
 
         Ok(())
     }
+}
+
+async fn fetch<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+) -> Result<T, ApiError> {
+    client
+        .get(url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?
+        .error_for_status()
+        .map_err(|_| unavailable())?
+        .json()
+        .await
+        .map_err(|_| unavailable())
 }
 
 #[derive(Clone, Default)]
