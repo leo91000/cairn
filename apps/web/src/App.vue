@@ -119,7 +119,7 @@ import {
   restoreAccountDrafts,
   validAccountDraftReturn,
 } from './workspace-drafts'
-import { workspaceSection } from './workspace-section'
+import { fullWidthPage, workspaceSection } from './workspace-section'
 
 const emit = defineEmits<{ newComposer: [] }>()
 
@@ -289,9 +289,9 @@ const installation = inject(installationKey, null)
 const settingsMode = computed(() => settingsPage(route.path))
 const settingsScope = computed(() => workspaceSection(route.path) === 'settings' ? 'settings' : workspaceSection(route.path) === 'agents' ? 'agents' : 'space')
 // The Rules page fills this list itself. Its editor takes the whole width instead.
-const rulesList = computed(() => route.path === '/rules')
 const rulesPage = computed(() => workspaceSection(route.path) === 'rules')
-const listHidden = computed(() => route.path.startsWith('/rules/'))
+const listHidden = computed(() => fullWidthPage(route.path))
+const rulesList = computed(() => rulesPage.value && !listHidden.value)
 const integrations = computed(() => [
   { to: '/connections', label: 'Connections' },
   { to: '/plugins', label: 'Plugins' },

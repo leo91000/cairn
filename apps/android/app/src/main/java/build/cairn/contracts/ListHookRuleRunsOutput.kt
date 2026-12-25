@@ -7,8 +7,9 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ListHookRuleRunsOutput(
     val runs: List<HookRuleRun>,
-    val truncated: Boolean,
+    val runsTruncated: Boolean,
     val upcoming: List<HookRuleOccurrence>,
+    val upcomingTruncated: Boolean,
 ) {
     init {}
 }

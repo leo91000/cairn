@@ -1142,9 +1142,11 @@ pub struct ListHookRuleRunsOutput {
     pub runs: Vec<HookRuleRun>,
     /// What the active clock rules still have to run in the period, soonest first.
     pub upcoming: Vec<HookRuleOccurrence>,
-    /// The period had more: Cairn keeps the 200 newest triggerings of each rule, and
-    /// returns at most 200 upcoming runs per rule.
-    pub truncated: bool,
+    /// Runs of the period may be missing: Cairn keeps the 200 newest triggerings of
+    /// each rule.
+    pub runs_truncated: bool,
+    /// The period has more occurrences than the first 200 returned for each rule.
+    pub upcoming_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

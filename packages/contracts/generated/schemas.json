@@ -16496,8 +16496,8 @@
           },
           "type": "array"
         },
-        "truncated": {
-          "description": "The period had more: Cairn keeps the 200 newest triggerings of each rule, and\nreturns at most 200 upcoming runs per rule.",
+        "runsTruncated": {
+          "description": "Runs of the period may be missing: Cairn keeps the 200 newest triggerings of\neach rule.",
           "type": "boolean"
         },
         "upcoming": {
@@ -16506,12 +16506,17 @@
             "$ref": "#/definitions/HookRuleOccurrence"
           },
           "type": "array"
+        },
+        "upcomingTruncated": {
+          "description": "The period has more occurrences than the first 200 returned for each rule.",
+          "type": "boolean"
         }
       },
       "required": [
         "runs",
         "upcoming",
-        "truncated"
+        "runsTruncated",
+        "upcomingTruncated"
       ],
       "type": "object"
     },

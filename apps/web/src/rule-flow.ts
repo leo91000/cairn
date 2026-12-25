@@ -166,18 +166,32 @@ function treeSteps(nodes: RuleNode[], names: Names, depth: number, branch?: Flow
   })
 }
 
+const calls = ['startAgent', 'callTool', 'steerConversation', 'answerQuestion', 'cancelConversation', 'storeValue', 'wait']
+
+/** The helpers this JavaScript may call. In doubt it names too many: a missing one would hide what the rule can do. */
+function namedCalls(code: string) {
+  // Only whole lines of comment go: "//" also appears inside addresses.
+  const source = code.replace(/^\s*\/\*[\s\S]*?\*\//gm, '').replace(/^\s*\/\/.*$/gm, '')
+  const direct = Array.from(source.matchAll(/\bcairn\s*(?:\?\.|\.)\s*(\w+)/g), match => match[1]!)
+  if (direct.length === Array.from(source.matchAll(/\bcairn\b/g)).length)
+    return new Set(direct)
+  // The helpers also travel under another name: any word that names one counts.
+  const words = calls.filter(call => new RegExp(`\\b${call}\\b`).test(source))
+  return new Set(/\bcairn\s*(?:\?\.\s*)?\[/.test(source) ? calls : words)
+}
+
 /** What JavaScript may do, read from the calls it names. Its own conditions stay in the code. */
 function handlerSteps(definition: HookRuleDefinition, names: Names): FlowStep[] {
-  const calls = new Set(Array.from((definition.code ?? '').matchAll(/\bcairn\.(\w+)\s*\(/g), match => match[1]!))
+  const named = namedCalls(definition.code ?? '')
   const agentId = definition.handler!.startAgentId ?? definition.executionAgentId
-  const tools = calls.has('callTool') ? definition.handler!.tools : []
+  const tools = named.has('callTool') ? definition.handler!.tools : []
   const also = [
     ['steerConversation', 'send a message to a conversation'],
     ['answerQuestion', 'answer a question'],
     ['cancelConversation', 'stop a conversation'],
     ['storeValue', 'remember a value'],
     ['wait', 'wait'],
-  ].filter(([call]) => calls.has(call!)).map(([, text]) => text)
+  ].filter(([call]) => named.has(call!)).map(([, text]) => text)
 
   return [
     {
@@ -188,7 +202,7 @@ function handlerSteps(definition: HookRuleDefinition, names: Names): FlowStep[] 
       detail: also.length ? `It may also ${also.length > 1 ? `${also.slice(0, -1).join(', ')} or ${also.at(-1)}` : also[0]}` : 'Read the code for its conditions',
       depth: 0,
     },
-    ...(calls.has('startAgent')
+    ...(named.has('startAgent')
       ? [{
           key: 'agent',
           kind: 'agent' as const,

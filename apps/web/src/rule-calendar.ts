@@ -48,17 +48,6 @@ export function nextDay(day: Date, count = 1) {
   return next
 }
 
-/** How many runs of each rule the installation keeps. */
-const KEPT_RUNS = 200
-
-/** Whether runs that started since `from` were already forgotten: a rule keeps only its latest ones. */
-export function missesRuns({ runs, truncated }: { runs: HookRuleRun[], truncated: boolean }, from: number) {
-  if (!truncated)
-    return false
-  const kept = Map.groupBy(runs, run => run.ruleId)
-  return [...kept.values()].some(own => own.length >= KEPT_RUNS && own[0]!.createdAt > from)
-}
-
 export function runState(status: HookRuleRun['status']): RunState {
   if (status === 'completed')
     return 'done'

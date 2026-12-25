@@ -24,7 +24,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   that took place, their result and the next planned ones. Rules that run many times a
   day are gathered above the hours. Phones on the web keep the agenda, as Android does.
   The calendar reads the new `list_hook_rule_runs` operation, also in the public MCP and
-  `cairn_installation`; Android does not use it yet.
+  `cairn_installation`. It is a presentation for wide windows: on a phone, the runs of a
+  rule stay in its history, on Android as on the web.
 - **The list beside the page** groups the rules that are on and the stopped ones, marks a
   failed latest run and finds a rule with `/`, then the arrows.
 - **A rule's page** has four tabs: Overview, History, Code and Versions. Overview reads

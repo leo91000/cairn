@@ -39,7 +39,7 @@ import UiButton from '../components/UiButton.vue'
 import { CalendarClock, Plus, Search } from '../icons'
 import { focusAndReveal, restoreUnclaimedFocus } from '../navigation-focus'
 import { pageSession, rulePreview } from '../page-previews'
-import { missesRuns, nextDay, startOfWeek } from '../rule-calendar'
+import { nextDay, startOfWeek } from '../rule-calendar'
 import { captureRuleDetailFocus, findRuleDetailFocus } from '../rule-detail-focus'
 import { useRuleRuns } from '../rule-runs'
 import { phoneLayoutKey } from '../settings-paths'
@@ -54,6 +54,7 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = shallowRef<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
+const shownError = ref('')
 const listConfirmed = ref(false)
 const catalogError = ref('')
 const catalogLoading = ref(false)
@@ -219,12 +220,14 @@ async function loadShown() {
 
   try {
     const rule = await getHookRule(api, { ruleId: id })
-    if (current())
-      shownRule.value = rule
+    if (!current())
+      return
+    shownRule.value = rule
+    shownError.value = ''
   }
   catch (e) {
     if (current())
-      error.value = (e as Error).message
+      shownError.value = (e as Error).message
   }
 }
 
@@ -242,34 +245,38 @@ const thisWeek = computed(() => startOfWeek(new Date(now.value)).getTime())
 const monday = ref(new Date(thisWeek.value))
 const currentWeek = computed(() => monday.value.getTime() === thisWeek.value)
 
-// The week before tells whether the latest run of a rule failed.
-const recent = useRuleRuns(() => wide.value && rules.value.length
-  ? { from: startOfWeek(new Date(thisWeek.value), -1).getTime(), to: nextDay(new Date(thisWeek.value), 7).getTime() }
-  : undefined)
-const other = useRuleRuns(() => wide.value && rules.value.length && !currentWeek.value
-  ? { from: monday.value.getTime(), to: nextDay(monday.value, 7).getTime() }
-  : undefined)
+// Each week is read alone, so that what the answer misses is missing from that week.
+function weekFrom(from: Date) {
+  return wide.value && rules.value.length
+    ? { from: from.getTime(), to: nextDay(from, 7).getTime() }
+    : undefined
+}
+
+const recent = useRuleRuns(() => weekFrom(new Date(thisWeek.value)))
+const before = useRuleRuns(() => weekFrom(startOfWeek(new Date(thisWeek.value), -1)))
+const other = useRuleRuns(() => currentWeek.value ? undefined : weekFrom(monday.value))
 const week = computed(() => currentWeek.value ? recent : other)
 const weekRuns = computed(() => week.value.runs.value)
 // Without the runs, the list still knows when each rule runs next.
 const upcoming = computed(() => weekRuns.value?.upcoming
   ?? rules.value.filter(rule => !rule.blocks.length && rule.nextRun != null).map(rule => ({ ruleId: rule.id, at: rule.nextRun! })))
-const weekTruncated = computed(() => !!weekRuns.value && missesRuns(weekRuns.value, monday.value.getTime()))
 const weekCount = computed(() => {
   const output = recent.runs.value
   if (!output)
     return undefined
   const known = new Set(calendarRules.value.map(rule => rule.id))
-  const count = output.runs.filter(run => run.createdAt >= thisWeek.value && known.has(run.ruleId)).length
-  return `${count}${missesRuns(output, thisWeek.value) ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
+  const count = output.runs.filter(run => known.has(run.ruleId)).length
+  return `${count}${output.runsTruncated ? '+' : ''} ${count === 1 ? 'run' : 'runs'}`
 })
+// The week before tells whether the latest run of a rule that has not run since failed.
 const failed = computed(() => {
-  const latest = new Map((recent.runs.value?.runs ?? []).map(run => [run.ruleId, run.status]))
+  const latest = new Map([before, recent].flatMap(source => source.runs.value?.runs ?? []).map(run => [run.ruleId, run.status]))
   return new Set([...latest].filter(([, status]) => status === 'failed').map(([id]) => id))
 })
 
 function loadRuns() {
   void recent.load()
+  void before.load()
   if (!currentWeek.value)
     void other.load()
 }
@@ -328,8 +335,11 @@ async function changed(rule: HookRule | null) {
     closeSheet()
   }
   else {
-    if (chosenId.value === rule.id)
+    if (chosenId.value === rule.id) {
       shownRule.value = rule
+      shownError.value = ''
+    }
+
     rules.value = rules.value.map(entry => entry.id === rule.id
       ? {
           ...entry,
@@ -369,6 +379,7 @@ watch([chosenId, listScope], () => {
   detailScrollTop = 0
   sheetFocus = undefined
   shownRule.value = null
+  shownError.value = ''
   void loadShown()
 }, { immediate: true })
 
@@ -547,8 +558,8 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
       <h1 ref="rulesHeading" tabindex="-1" class="sr-only">
         Rules
       </h1>
-      <UiAlert v-if="error" class="mx-4 mt-4">
-        {{ error }}
+      <UiAlert v-if="error || shownError" class="mx-4 mt-4">
+        {{ shownError || error }}
       </UiAlert>
       <template v-if="!chosenId">
         <div v-if="!rules.length && !loading" class="grid min-h-0 flex-1 place-items-center overflow-y-auto px-6 pt-6 pb-24">
@@ -567,7 +578,8 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
           :now="now"
           :loaded="!!weekRuns"
           :error="week.error.value"
-          :truncated="weekTruncated"
+          :runs-truncated="!!weekRuns?.runsTruncated"
+          :upcoming-truncated="!!weekRuns?.upcomingTruncated"
           :agent-name="agentName"
           @retry="loadRuns"
         />
@@ -580,14 +592,14 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
           />
         </div>
       </template>
-      <p v-else-if="!shownRule && !error" role="status" class="px-12 pt-20 text-sm text-muted tablet:px-6">
+      <p v-else-if="!shownRule && !shownError" role="status" class="px-12 pt-20 text-sm text-muted tablet:px-6">
         Loading the rule…
       </p>
     </template>
 
     <section v-else class="flex min-h-0 flex-1 flex-col" aria-label="Rule list">
-      <UiAlert v-if="error">
-        {{ error }}
+      <UiAlert v-if="error || shownError">
+        {{ shownError || error }}
       </UiAlert>
       <header class="flex flex-wrap items-center gap-2">
         <h1 ref="rulesHeading" tabindex="-1" class="mr-auto! font-heading text-[32px] leading-10 font-bold tracking-[-0.8px] outline-none">

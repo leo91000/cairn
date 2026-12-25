@@ -232,7 +232,8 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
             { "ruleId": recurring["id"], "at": next + 2 * HOUR },
         ])
     );
-    assert_eq!(listed["truncated"], false);
+    assert_eq!(listed["runsTruncated"], false);
+    assert_eq!(listed["upcomingTruncated"], false);
 
     // Members read the same states, and no detail reaches anyone here.
     let (status, seen) = period(&app.member, start, next + 3 * HOUR, "").await;
@@ -265,7 +266,8 @@ async fn a_period_lists_past_runs_and_coming_occurrences_to_every_member() {
     let only = format!("&ruleId={}", text(&minutes, "id"));
     let (_, cut) = period(&app.owner, start, now() + 7 * DAY, &only).await;
     assert_eq!(cut["upcoming"].as_array().unwrap().len(), 200);
-    assert_eq!(cut["truncated"], true);
+    assert_eq!(cut["upcomingTruncated"], true);
+    assert_eq!(cut["runsTruncated"], false);
 
     for (from, to) in [
         (start, start),

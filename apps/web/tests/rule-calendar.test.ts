@@ -7,7 +7,6 @@ import {
   duration,
   ENTRY_HEIGHT,
   HOUR_HEIGHT,
-  missesRuns,
   nextDay,
   startOfWeek,
 } from '../src/rule-calendar'
@@ -90,14 +89,6 @@ describe('rule calendar', () => {
   it('counts runs a day, today included', () => {
     const days = dailyRuns([run('a', at(23, 1)), run('a', at(23, 2), 'failed'), run('a', at(20, 2))], at(23, 12), 3)
     expect(days.map(day => [day.total, day.failed])).toEqual([[0, 0], [0, 0], [2, 1]])
-  })
-
-  it('only says runs are missing for the rule and the period that lost some', () => {
-    const many = Array.from({ length: 200 }, (_, index) => run('queue', at(23, 0, index)))
-    expect(missesRuns({ runs: many, truncated: true }, at(21, 0))).toBe(true)
-    expect(missesRuns({ runs: many, truncated: false }, at(21, 0))).toBe(false)
-    expect(missesRuns({ runs: many, truncated: true }, at(23, 1))).toBe(false)
-    expect(missesRuns({ runs: many.slice(1), truncated: true }, at(21, 0))).toBe(false)
   })
 
   it('says a duration in the unit that fits', () => {

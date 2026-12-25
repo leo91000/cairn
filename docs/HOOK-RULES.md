@@ -243,9 +243,10 @@ history, and lifting an exhausted budget gives subsequent triggerings a fresh wi
 `list_hook_rule_runs` answers for a period instead of a rule: the retained
 triggerings created between `from` and `to` (Unix milliseconds, at most 42 days
 apart), with only their rule, state and times, and the next runs of the enabled Clock
-rules, at most 200 for each. `ruleId` narrows both to one rule, and `truncated` says
-that some of the period is missing. Every member may read it, like the states above. The web week
-calendar and the 30 days shown on a rule come from it.
+rules, at most 200 for each. `ruleId` narrows both to one rule. `runsTruncated`
+says that runs of the period may be gone from the history, and `upcomingTruncated` that
+more are planned than returned. Every member may read it, like the states above. The web
+week calendar and the 30 days shown on a rule come from it.
 
 Both history operations include `overlap` for the last launch skipped by
 `unlessRuleWorking` or when a positive working check ends without any action.

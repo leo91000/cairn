@@ -327,7 +327,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
     <div
       ref="tabList"
       data-rule-detail-tabs
-      class="flex w-fit max-w-full gap-0.5 rounded-[15px] bg-variant p-1 phone:w-full"
+      class="flex max-w-full gap-0.5 rounded-[15px] bg-variant p-1 @min-[430px]:w-fit"
       role="group"
       aria-label="Rule sections"
     >
@@ -335,7 +335,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
         v-for="item in tabs"
         :key="item.value"
         type="button"
-        class="flex h-8.5 items-center justify-center rounded-xl px-4.5 text-[13px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent phone:h-10 phone:flex-1 phone:px-1.5"
+        class="flex h-8.5 items-center justify-center flex-1 rounded-xl px-1.5 text-[13px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent phone:h-10 @min-[430px]:px-4.5"
         :class="tab === item.value ? 'bg-surface text-ink shadow-card' : 'text-muted hover:text-ink'"
         :aria-pressed="tab === item.value"
         @click="tab = item.value"

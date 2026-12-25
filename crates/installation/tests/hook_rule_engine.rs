@@ -691,6 +691,8 @@ async fn slow_tools_do_not_hold_up_new_hook_intake_or_other_executor_slots() {
 
 #[tokio::test]
 async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
+    const DAY: i64 = 86_400_000;
+
     let f = granted().await;
     let rule = rule(
         &f,
@@ -712,6 +714,7 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
             db.0.execute("INSERT INTO hook_rule_receipts VALUES(?1,?2,?3)", rusqlite::params![id, event, at])?;
         }
         db.0.execute("INSERT INTO hook_rule_quiet_hours(rule_id,hour,count) VALUES(?1,?2,1)", rusqlite::params![id, at / 3_600_000 - 24 * 8])?;
+        db.0.execute("UPDATE hook_rules SET created_at=?2 WHERE id=?1", rusqlite::params![id, at - 10 * DAY])?;
         Ok(())
     }).await.unwrap();
     engine::tick(&f.s).await.unwrap();
@@ -733,14 +736,19 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
             .await
             .unwrap();
     assert_eq!(retained, (200, 250, 0));
-    // The calendar shows what remains and admits that this period had more.
-    let start = cairn_installation::config::now() - 86_400_000;
-    for (from, truncated) in [(start, true), (start + 90_000_000, false)] {
-        let path = format!("/api/hook-rules/runs?from={from}&to={}", from + 90_000_000);
+    // The calendar shows what remains and admits which periods may have had more: the one of
+    // the oldest run kept and those before it, back to the creation of the rule.
+    let today = cairn_installation::config::now() - DAY / 2;
+    for (from, kept, truncated) in [
+        (today, 200, true),
+        (today + DAY, 0, false),
+        (today - 5 * DAY, 0, true),
+        (today - 20 * DAY, 0, false),
+    ] {
+        let path = format!("/api/hook-rules/runs?from={from}&to={}", from + DAY);
         let (_, listed) = f.get(OWNER, &path).await;
-        let kept = if truncated { 200 } else { 0 };
         assert_eq!(listed["runs"].as_array().unwrap().len(), kept);
-        assert_eq!(listed["truncated"], truncated);
+        assert_eq!(listed["runsTruncated"], truncated);
     }
     support_message(&f, "over-cap", "alice").await;
     engine::tick(&f.s).await.unwrap();

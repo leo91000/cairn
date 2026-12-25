@@ -12,6 +12,7 @@ import {
 } from 'vue'
 import { useRoute } from 'vue-router'
 import { ChevronLeft, ChevronRight } from '../icons'
+import { restoreUnclaimedFocus } from '../navigation-focus'
 import {
   calendarOffset,
   calendarWeek,
@@ -33,13 +34,16 @@ const props = defineProps<{
   now: number
   loaded: boolean
   error: string
-  truncated: boolean
+  /** Runs of the week that the history may have forgotten, and planned ones left out. */
+  runsTruncated: boolean
+  upcomingTruncated: boolean
   agentName: (id: string) => string
 }>()
 const emit = defineEmits<{ retry: [] }>()
 const monday = defineModel<Date>('monday', { required: true })
 const route = useRoute()
 const scroller = ref<HTMLElement>()
+const heading = ref<HTMLElement>()
 
 const byId = computed(() => new Map(props.rules.map(rule => [rule.id, rule])))
 const week = computed(() => calendarWeek(
@@ -92,6 +96,14 @@ async function show(next: Date) {
   reveal()
 }
 
+// The button that asked again leaves with the error.
+watch(() => props.error, async (error) => {
+  const retried = !error && document.activeElement?.closest('[data-runs-retry]')
+  await nextTick()
+  if (retried)
+    restoreUnclaimedFocus(document, heading.value)
+})
+
 onMounted(reveal)
 watch(() => props.loaded, async (loaded) => {
   if (!loaded || scroller.value?.contains(document.activeElement))
@@ -114,7 +126,12 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
         >
           <Icon :name="ChevronLeft" :size="18" />
         </button>
-        <h2 class="min-w-0 truncate px-2 font-sans text-[15px]! font-semibold!" aria-live="polite">
+        <h2
+          ref="heading"
+          tabindex="-1"
+          class="min-w-0 truncate rounded-lg px-2 font-sans text-[15px]! font-semibold!"
+          aria-live="polite"
+        >
           {{ title }}
         </h2>
         <button
@@ -140,7 +157,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
       <div class="calendar relative min-w-180">
         <div class="sticky top-0 z-10 bg-canvas pt-17 pb-2.5">
           <div class="columns text-[13px] text-muted" aria-hidden="true">
-            <span class="pr-2 text-right text-2xs" :title="zone">{{ offset }}</span>
+            <span class="hour-column text-2xs" :title="zone">{{ offset }}</span>
             <span
               v-for="{ date } in week.days"
               :key="date.getTime()"
@@ -151,22 +168,30 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
               <span :class="{ 'rounded-lg bg-primary px-1.75 py-0.5 text-on-primary': date.toDateString() === today }">{{ date.getDate() }}</span>
             </span>
           </div>
-          <p v-if="truncated" role="note" class="mt-2 text-center text-xs text-muted">
-            This week had more runs than shown: Cairn keeps the 200 latest of each rule.
+          <p v-if="runsTruncated" role="note" class="message text-xs text-muted">
+            Some runs of this week may be missing: Cairn keeps the 200 latest of each rule.
           </p>
-          <p v-if="error" role="alert" class="mt-2 text-center text-[13px] text-danger">
+          <p v-if="upcomingTruncated" role="note" class="message text-xs text-muted">
+            More runs are planned this week: only the next 200 of each rule are shown.
+          </p>
+          <p v-if="error" role="alert" class="message text-[13px] text-danger">
             The runs could not be loaded. {{ error }}
-            <button type="button" class="ml-1 font-semibold underline focus-visible:outline-2 focus-visible:outline-accent" @click="emit('retry')">
+            <button
+              type="button"
+              data-runs-retry
+              class="ml-1 font-semibold underline focus-visible:outline-2 focus-visible:outline-accent"
+              @click="emit('retry')"
+            >
               Try again
             </button>
           </p>
-          <p v-else-if="empty" role="status" class="mt-2 text-center text-[13px] text-muted">
+          <p v-else-if="empty && !runsTruncated" role="status" class="message text-[13px] text-muted">
             {{ loaded ? 'Nothing ran and nothing is planned this week.' : 'Loading the week…' }}
           </p>
         </div>
 
         <div v-if="hasOften" class="columns pb-3">
-          <span aria-hidden="true" class="pt-2 pr-2 text-right text-2xs text-muted">Often</span>
+          <span aria-hidden="true" class="hour-column pt-2 text-2xs text-muted">Often</span>
           <ul
             v-for="day in week.days"
             :key="day.date.getTime()"
@@ -191,7 +216,7 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
         </div>
 
         <div class="columns relative" :style="{ height: `${week.height}px` }">
-          <div aria-hidden="true" class="relative text-right text-[13px] text-muted tabular-nums">
+          <div aria-hidden="true" class="hour-column text-[13px] text-muted tabular-nums">
             <span
               v-for="hour in hours.filter(hour => hour % 2 === 0)"
               :key="hour"
@@ -252,6 +277,23 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
 
 <style scoped>
 .columns { display: grid; grid-template-columns: 56px repeat(7, minmax(0, 1fr)); }
+/* The hours stay beside the days when a narrow pane scrolls sideways. */
+.hour-column {
+  position: sticky;
+  left: -1rem;
+  z-index: 5;
+  background: var(--color-canvas);
+  padding-right: 8px;
+  text-align: right;
+}
+.message {
+  position: sticky;
+  left: 0;
+  width: calc(100cqw - 2rem);
+  max-width: 100%;
+  margin-top: 0.5rem;
+  text-align: center;
+}
 .entry {
   display: flex;
   height: 34px;

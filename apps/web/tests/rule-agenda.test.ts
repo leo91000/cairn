@@ -45,6 +45,10 @@ describe('rule agenda', () => {
     expect(say('*/15 * * * *')).toBe('Every 15 minutes')
     expect(say('* * * * *')).toBe('Every minute')
     expect(say('5 * * * *')).toBe('Every hour at :05')
+    expect(say('5 * * * *', 'Asia/Kolkata')).toBe('Every hour at :05 (Europe/Paris)')
+    // These start again with the hour, so their gaps are not equal.
+    expect(say('*/45 * * * *')).toBe('On a schedule: */45 * * * *')
+    expect(say('*/7 * * * *')).toBe('On a schedule: */7 * * * *')
     expect(say('0 9 1 * *')).toBe('On a schedule: 0 9 1 * *')
     expect(say('0 9 * * *', 'UTC')).toBe('Every day at 9:00 (Europe/Paris)')
     expect(scheduleSentence({ type: 'clock', at: new Date(2026, 11, 24, 9, 5).getTime(), timezone: 'UTC' })).toBe('Once, 24 Dec at 9:05')

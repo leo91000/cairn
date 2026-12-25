@@ -80,4 +80,15 @@ describe('what a rule does, in words', () => {
     // A tool the rule is allowed to call is not a step while the code never calls one.
     expect(steps).toHaveLength(2)
   })
+
+  it.each([
+    ['taken apart', 'const { startAgent, callTool } = cairn\nawait startAgent({ prompt: "Go" })', ['code', 'agent', 'tool']],
+    ['split across lines', 'await cairn\n  .callTool({ tool: "send_reply" })', ['code', 'tool']],
+    ['chosen while it runs', 'await cairn[payload.action]()', ['code', 'agent', 'tool']],
+    ['only in a comment', '// await cairn.startAgent({})\n/* cairn.callTool() */\nawait cairn.storeValue("a", 1)', ['code']],
+    ['beside an address', 'const url = "https://example.test"; await cairn.startAgent({ prompt: url })', ['code', 'agent']],
+  ])('finds the helpers of a handler %s', (_name, code, kinds) => {
+    const steps = flowSteps(definition({ handler: { tools: [{ instanceId: 'mail', tool: 'send_reply' }] }, code }), names)
+    expect(steps.map(step => step.kind)).toEqual(kinds)
+  })
 })

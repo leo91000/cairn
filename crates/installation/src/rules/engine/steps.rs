@@ -1474,7 +1474,7 @@ pub(crate) fn list(
 /// already have been forgotten.
 pub(crate) fn runs(
     db: &Db<'_>,
-    rule: &str,
+    rule: &RuleRow,
     from: i64,
     to: i64,
     found: &mut Vec<cairn_contracts::HookRuleRun>,
@@ -1483,7 +1483,7 @@ pub(crate) fn runs(
         "SELECT id,rule_id,status,created_at,finished_at FROM hook_rule_triggerings \
          WHERE rule_id=?1 AND created_at>=?2 AND created_at<?3",
     )?;
-    let mut rows = statement.query(params![rule, from, to])?;
+    let mut rows = statement.query(params![rule.id, from, to])?;
     while let Some(row) = rows.next()? {
         let run = || -> rusqlite::Result<_> {
             Ok(cairn_contracts::HookRuleRun {
@@ -1497,19 +1497,20 @@ pub(crate) fn runs(
         match run() {
             Ok(run) => found.push(run),
             Err(error) if unreadable_field(&error) => {
-                tracing::warn!(%rule, "Skipping unreadable rule history entry");
+                tracing::warn!(rule = %rule.id, "Skipping unreadable rule history entry");
             }
             Err(error) => return Err(error.into()),
         }
     }
 
-    // A full history whose oldest entry is inside the period can have lost some of it.
+    // A full history can have lost what the rule ran before its oldest entry.
+    let from = from.max(rule.created_at);
     let (kept, oldest): (i64, Option<i64>) =
         db.0.prepare_cached(
             "SELECT count(*),min(created_at) FROM hook_rule_triggerings WHERE rule_id=?",
         )?
-        .query_row([rule], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(kept >= super::KEPT && oldest.is_some_and(|oldest| oldest > from))
+        .query_row([&rule.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(kept >= super::KEPT && from < to && oldest.is_some_and(|oldest| oldest > from))
 }
 
 pub(crate) fn get(

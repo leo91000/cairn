@@ -12,9 +12,13 @@ export interface ListHookRuleRunsOutput {
    */
   upcoming: Array<HookRuleOccurrence>
   /**
-   * The period had more: Cairn keeps the 200 newest triggerings of each rule, and
-   * returns at most 200 upcoming runs per rule.
+   * Runs of the period may be missing: Cairn keeps the 200 newest triggerings of
+   * each rule.
    */
-  truncated: boolean
+  runsTruncated: boolean
+  /**
+   * The period has more occurrences than the first 200 returned for each rule.
+   */
+  upcomingTruncated: boolean
 
 }

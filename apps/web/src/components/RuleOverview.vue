@@ -6,9 +6,11 @@ import type { FlowStep } from '../rule-flow'
 import {
   computed,
   inject,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
+  watch,
 } from 'vue'
 import {
   catalogHook,
@@ -27,6 +29,7 @@ import {
   Wrench,
   Zap,
 } from '../icons'
+import { focusAndReveal, restoreUnclaimedFocus } from '../navigation-focus'
 import { scheduleSentence } from '../rule-agenda'
 import {
   dailyRuns,
@@ -117,6 +120,22 @@ const nextRunText = computed(() => props.rule.nextRun == null ? '' : new Date(pr
 
 const more = ref(false)
 const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0, LIMIT))
+const flow = ref<HTMLElement>()
+const lately = ref<HTMLElement>()
+
+// These two buttons leave once they did their work: the reader goes on from what they brought.
+async function showMore() {
+  more.value = true
+  await nextTick()
+  focusAndReveal(flow.value?.querySelectorAll<HTMLElement>('.card')[LIMIT + 1])
+}
+
+watch(error, async (next) => {
+  const retried = !next && document.activeElement?.closest('[data-runs-retry]')
+  await nextTick()
+  if (retried)
+    restoreUnclaimedFocus(document, lately.value?.querySelector<HTMLElement>('#rule-lately'))
+})
 </script>
 
 <template>
@@ -125,7 +144,7 @@ const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0
       <component :is="heading" id="rule-flow" class="mb-3 text-lg! font-bold!">
         What happens
       </component>
-      <ol class="flow grid grid-cols-1">
+      <ol ref="flow" class="flow grid grid-cols-1">
         <li class="card">
           <PluginMark
             v-if="hook?.pluginId"
@@ -155,7 +174,8 @@ const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0
         <li
           v-for="step in shownSteps"
           :key="step.key"
-          class="card"
+          tabindex="-1"
+          class="card outline-none focus-visible:outline-2 focus-visible:outline-accent"
           :class="{ 'has-branch': step.branch }"
           :style="{ marginLeft: `${Math.min(step.depth, 3) * 22}px` }"
         >
@@ -188,7 +208,7 @@ const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0
           </div>
         </li>
       </ol>
-      <UiButton v-if="steps.length > LIMIT && !more" class="mt-4" @click="more = true">
+      <UiButton v-if="steps.length > LIMIT && !more" class="mt-4" @click="showMore">
         Show {{ steps.length - LIMIT }} more steps
       </UiButton>
       <p class="mt-4 flex min-w-0 items-center gap-2 text-[13px] text-muted">
@@ -198,13 +218,18 @@ const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0
     </section>
 
     <div class="grid min-w-0 content-start gap-9">
-      <section aria-labelledby="rule-lately" class="min-w-0">
-        <component :is="heading" id="rule-lately" class="mb-3 text-lg! font-bold!">
+      <section ref="lately" aria-labelledby="rule-lately" class="min-w-0">
+        <component
+          :is="heading"
+          id="rule-lately"
+          tabindex="-1"
+          class="mb-3 text-lg! font-bold!"
+        >
           Last {{ DAYS }} days
         </component>
         <div v-if="error" class="grid justify-items-start gap-2 text-[13px] text-muted" role="alert">
           The runs could not be loaded. {{ error }}
-          <UiButton size="small" @click="load">
+          <UiButton size="small" data-runs-retry @click="load">
             Try again
           </UiButton>
         </div>
@@ -225,8 +250,8 @@ const shownSteps = computed(() => more.value ? steps.value : steps.value.slice(0
           <p class="mt-2.5 text-[13px] text-muted">
             <span class="font-semibold text-ink">{{ summary.total }} {{ summary.total === 1 ? 'run' : 'runs' }}</span>{{ summaryDetail }}
           </p>
-          <p v-if="runs.truncated" class="mt-1 text-xs text-muted">
-            Only its 200 latest runs are kept.
+          <p v-if="runs.runsTruncated" class="mt-1 text-xs text-muted">
+            Some may be missing: Cairn keeps the 200 latest runs of a rule.
           </p>
           <ul v-if="recent.length" class="mt-3 divide-y divide-line border-y border-line">
             <li v-for="run in recent" :key="run.id" class="flex min-h-10 items-center gap-2.5 text-[13px]">

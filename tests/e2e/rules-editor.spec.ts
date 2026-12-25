@@ -541,6 +541,10 @@ test('the settings fields save with the code and Discard returns to the saved ve
   await expect(page.getByLabel('Runs an hour', { exact: true })).not.toHaveValue('7')
   await expect(page.locator('[data-changed-lines]')).toHaveCount(0)
 
+  await page.getByLabel('Runs an hour', { exact: true }).fill('')
+  await expect(page.getByRole('alert')).toHaveText('Enter whole numbers for the hourly limits.')
+  await expect(page.getByLabel('Runs an hour', { exact: true })).toHaveValue('')
+  await expect(page.getByRole('button', { name: 'Save version 2', exact: true })).toBeDisabled()
   await page.getByLabel('Runs an hour', { exact: true }).fill('7')
   await page.getByRole('combobox', { name: 'When', exact: true }).selectOption('clock')
   await page.getByRole('button', { name: 'Save version 2', exact: true }).click()

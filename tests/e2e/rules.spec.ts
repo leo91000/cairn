@@ -554,8 +554,9 @@ test('the week calendar shows real and planned runs, opens a rule and recovers f
   await week.getByRole('button', { name: 'Next week', exact: true }).click()
   await expect(week.getByRole('alert')).toContainText('The runs could not be loaded.')
   refused = false
-  await week.getByRole('button', { name: 'Try again', exact: true }).click()
+  await week.getByRole('button', { name: 'Try again', exact: true }).press('Enter')
   await expect(week.getByRole('alert')).toHaveCount(0)
+  await expect(week.getByRole('heading', { level: 2 })).toBeFocused()
   await expect(week.getByRole('status')).toHaveText('Nothing ran and nothing is planned this week.')
   await week.getByRole('button', { name: 'Today', exact: true }).click()
   await expect(entry).toHaveCount(1)
@@ -582,4 +583,91 @@ test('slash finds a rule, then the arrows and Enter open it', async ({ page, wor
   await page.keyboard.press('Enter')
   await expect(page.getByRole('region', { name: 'Selected rule', exact: true }).getByRole('heading', { name: 'Weekly audit', exact: true })).toBeVisible()
   await expect(audit).toHaveAttribute('aria-current', 'page')
+})
+
+test('narrow windows keep the hours of the week and every section of a rule in sight', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning triage', fixture.agent.id, 'Work.'), enabled: true })
+  await page.setViewportSize({ width: 700, height: 800 })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const pane = page.locator('[data-rule-calendar]')
+  const week = page.getByRole('region', { name: 'Week', exact: true })
+  await expect(week.getByRole('link', { name: /Morning triage/ }).first()).toBeVisible()
+  await pane.evaluate((element) => {
+    element.scrollLeft = element.scrollWidth
+  })
+  const [frame, hour] = await Promise.all([pane.boundingBox(), pane.getByText('10:00', { exact: true }).boundingBox()])
+  expect(hour!.x).toBeGreaterThanOrEqual(frame!.x)
+  expect(hour!.x + hour!.width).toBeLessThan(frame!.x + 60)
+
+  await page.setViewportSize({ width: 641, height: 800 })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  const detail = page.getByRole('region', { name: 'Selected rule', exact: true })
+  await expect(detail.getByRole('button', { name: 'Versions', exact: true })).toBeVisible()
+  expect(await detail.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+})
+
+test('a link to a rule that is gone says so instead of loading for ever', async ({ page, workspace }) => {
+  await rulesFixture(workspace)
+  await useRelayForHttpMocks(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/rules?rule=${crypto.randomUUID()}`))
+  await signIn(page)
+  const alert = page.getByRole('main').getByRole('alert')
+  await expect(alert).toContainText('Rule not found')
+  await page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/hook-rules') && response.ok(), { timeout: 20000 })
+  await expect(alert).toContainText('Rule not found')
+  await expect(page.getByText('Loading the rule…', { exact: true })).toHaveCount(0)
+})
+
+test('showing the rest of a long rule goes on from its next step', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const definition = {
+    ...scheduleDefinition('Long rule', fixture.agent.id, 'Work.'),
+    steps: Array.from({ length: 45 }, (_, index) => ({
+      id: `value_${index}`,
+      type: 'action',
+      action: {
+        type: 'storeValue',
+        scope: 'rule',
+        name: `value${index}`,
+        value: { type: 'literal', value: index },
+      },
+    })),
+  }
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Show 5 more steps', exact: true }).press('Enter')
+  await expect(page.getByRole('listitem').filter({ hasText: 'value40' })).toBeFocused()
+})
+
+test('Discard returns to the version the draft was last put over, not to an older one', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: { ...fixture.definition, name: 'First name' }, enabled: true })
+  await useRelayForHttpMocks(page)
+  let refused = false
+  await page.route(`**/api/hook-rules/${rule.id}`, route => refused && route.request().method() === 'PUT'
+    ? route.fulfill({ status: 503, json: { error: 'Saving is unavailable.' } })
+    : route.fallback())
+  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await editor.fill((await editor.inputValue()).replace('First name', 'My draft'))
+  await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', { ruleId: rule.id, revision: rule.revision, definition: { ...fixture.definition, name: 'Their version' } })
+  await page.getByRole('button', { name: 'Save version 2', exact: true }).click()
+  await expect(page.getByText('Your draft is preserved.', { exact: false })).toBeVisible()
+
+  refused = true
+  await page.getByRole('button', { name: 'Save my draft as the next version', exact: true }).click()
+  await expect(page.getByText('Saving is unavailable.', { exact: true })).toBeVisible()
+  await expect(editor).toHaveValue(/My draft/)
+  await page.getByRole('button', { name: 'Discard', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Discard your unsaved changes?' }).getByRole('button', { name: 'Discard changes', exact: true }).click()
+  await expect(editor).toHaveValue(/Their version/)
+  await expect(editor).not.toHaveValue(/First name|My draft/)
+  await expect(page.getByText('Version 2', { exact: true })).toBeVisible()
 })

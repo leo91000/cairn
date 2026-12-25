@@ -60,10 +60,12 @@ export function scheduleSentence(trigger: Extract<HookRuleSummary['trigger'], { 
   const any = day === '*' && month === '*' && weekday === '*'
   if (any && hour === '*') {
     const step = /^\*(?:\/(\d{1,2}))?$/.exec(minute!)
-    if (step)
-      return !step[1] || step[1] === '1' ? 'Every minute' : `Every ${Number(step[1])} minutes`
+    // A step that does not divide the hour starts again at its beginning: its gaps are not equal.
+    const every = Number(step?.[1] ?? 1)
+    if (step && 60 % every === 0)
+      return every === 1 ? 'Every minute' : every === 60 ? `Every hour at :00${away}` : `Every ${every} minutes`
     if (/^\d{1,2}$/.test(minute!))
-      return `Every hour at :${minute!.padStart(2, '0')}`
+      return `Every hour at :${minute!.padStart(2, '0')}${away}`
   }
 
   const repeats = recurrence(trigger.cron)

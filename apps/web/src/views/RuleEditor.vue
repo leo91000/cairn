@@ -73,7 +73,12 @@ const code = ref('')
 const original = ref('')
 const fields = ref<ReturnType<typeof handlerFields> | null>(null)
 const draft = computed(() => JSON.stringify([fields.value, code.value]))
-const dirty = computed(() => !!original.value && draft.value !== original.value)
+
+// What a limit field holds while it is not a whole number: the settings keep their last valid one.
+type LimitName = 'triggeringsPerHour' | 'conversationsPerHour'
+
+const unreadLimits = ref<Partial<Record<LimitName, string>>>({})
+const dirty = computed(() => !!original.value && (draft.value !== original.value || !!Object.keys(unreadLimits.value).length))
 
 const savedCode = computed(() => original.value ? JSON.parse(original.value)[1] as string : '')
 
@@ -121,10 +126,18 @@ watch(() => fields.value?.trigger, (value) => {
 const limits = computed(() => fields.value ? optionLimits(fields.value.options) : undefined)
 const description = computed(() => fields.value ? optionDescription(fields.value.options) : undefined)
 
-function setLimit(name: 'triggeringsPerHour' | 'conversationsPerHour', event: Event) {
+function setLimit(name: LimitName, event: Event) {
   const { value, valueAsNumber } = event.target as HTMLInputElement
-  if (fields.value && value && Number.isInteger(valueAsNumber))
+  const { [name]: _unread, ...others } = unreadLimits.value
+  if (!fields.value)
+    return
+  if (Number.isInteger(valueAsNumber)) {
+    unreadLimits.value = others
     fields.value.options = withOptions(fields.value.options, { limits: { [name]: valueAsNumber } })
+  }
+  else {
+    unreadLimits.value = { ...others, [name]: value }
+  }
 }
 
 function setDescription(event: Event) {
@@ -156,10 +169,19 @@ const editor = ref<HTMLElement>()
 async function discard() {
   if (!await confirmLeave())
     return
+  const problem = rule.value && ruleCode(rule.value.definition).problem
+  if (problem) {
+    error.value = problem
+    return
+  }
+
   const [savedFields, source] = JSON.parse(original.value)
   fields.value = savedFields
   code.value = source
+  unreadLimits.value = {}
   error.value = ''
+  if (conflict.value?.version === rule.value?.version)
+    conflict.value = null
   await nextTick()
   focusAndReveal(editor.value?.querySelector<HTMLElement>('textarea[aria-label="Rule code"]'))
 }
@@ -176,6 +198,15 @@ const compiledHtml = computed(() => {
   const json = JSON.stringify({ ...definition.value, code: undefined }, null, 2)
   return highlight(json, 'json')
 })
+
+/** A later version becomes the one the draft is compared with, and the one Discard returns to. */
+function follow(saved: HookRule) {
+  rule.value = saved
+  original.value = JSON.stringify([
+    saved.definition.handler ? handlerFields(saved.definition) : null,
+    ruleCode(saved.definition).source,
+  ])
+}
 
 async function load() {
   error.value = ''
@@ -231,6 +262,12 @@ function check(delay = 0) {
     return
   }
 
+  if (Object.keys(unreadLimits.value).length) {
+    checking.value = false
+    validationError.value = 'Enter whole numbers for the hourly limits.'
+    return
+  }
+
   if (fields.value && !fields.value.executionAgentId) {
     checking.value = false
     validationError.value = 'Choose the execution agent: the rule acts with its rights.'
@@ -262,7 +299,7 @@ function check(delay = 0) {
   }, delay)
 }
 
-watch([draft, targetRuleId], () => check(450), { flush: 'sync' })
+watch([draft, targetRuleId, unreadLimits], () => check(450), { flush: 'sync' })
 
 async function save() {
   if (!definition.value || saving.value || !ready.value)
@@ -286,7 +323,7 @@ async function save() {
         }
         else {
           if (!latest.allowed.edit) {
-            rule.value = latest
+            follow(latest)
             throw new Error('You can no longer edit this rule. Your draft is still here.')
           }
 
@@ -312,7 +349,7 @@ async function save() {
     if (typeof saved.id !== 'string' || !saved.id || !saved.definition || typeof saved.allowed?.edit !== 'boolean')
       throw new Error('The save response was incomplete. Your draft is still here; retry saving.')
     if (draft.value !== submittedDraft || !sameRuleDefinition(saved.definition, submitted)) {
-      rule.value = saved
+      follow(saved)
       conflict.value = saved.allowed.edit ? saved : null
       error.value = 'Your save succeeded. Your later edits are preserved; save them as the next version.'
       return
@@ -349,6 +386,7 @@ function useLatest() {
   fields.value = rule.value.definition.handler ? handlerFields(rule.value.definition) : null
   code.value = source
   original.value = draft.value
+  unreadLimits.value = {}
   error.value = ''
   conflict.value = null
   comparingConflict.value = false
@@ -357,7 +395,7 @@ function useLatest() {
 async function saveDraftOverLatest() {
   if (!conflict.value)
     return
-  rule.value = conflict.value
+  follow(conflict.value)
   conflict.value = null
   await save()
 }
@@ -511,7 +549,8 @@ onBeforeUnmount(() => {
                 type="number"
                 min="1"
                 :max="catalog.limits.maxTriggeringsPerHour"
-                :value="limits.triggeringsPerHour"
+                :value="unreadLimits.triggeringsPerHour ?? limits.triggeringsPerHour"
+                :aria-invalid="unreadLimits.triggeringsPerHour != null || undefined"
                 class="w-full"
                 @input="setLimit('triggeringsPerHour', $event)"
               >
@@ -521,7 +560,8 @@ onBeforeUnmount(() => {
                 type="number"
                 min="1"
                 :max="catalog.limits.maxConversationsPerHour"
-                :value="limits.conversationsPerHour"
+                :value="unreadLimits.conversationsPerHour ?? limits.conversationsPerHour"
+                :aria-invalid="unreadLimits.conversationsPerHour != null || undefined"
                 class="w-full"
                 @input="setLimit('conversationsPerHour', $event)"
               >
@@ -544,6 +584,7 @@ onBeforeUnmount(() => {
                   rows="10"
                   class="w-full font-mono text-xs"
                   spellcheck="false"
+                  @input="unreadLimits = {}"
                 />
               </label>
             </div>
