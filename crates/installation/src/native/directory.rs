@@ -1614,6 +1614,15 @@ mod tests {
                     .starts_with(".probe-")),
             "the probe leaves no files behind"
         );
+        let later = fixture.path().join("later");
+        assert!(!super::super::bases::reflink_supported(&later));
+        std::fs::create_dir(&later).unwrap();
+        assert_eq!(
+            super::super::bases::reflink_supported(&later),
+            supported,
+            "a probe that could not run is repeated"
+        );
+        std::fs::remove_dir(&later).unwrap();
         if Path::new("/dev/shm").is_dir() {
             let memory = tempfile::tempdir_in("/dev/shm").unwrap();
             assert!(

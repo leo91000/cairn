@@ -148,7 +148,7 @@ async fn fingerprint(file: std::fs::File) -> Result<(String, u64)> {
 
 async fn extract(file: std::fs::File, target: &Path, budget: u64) -> Result<u64> {
     let target = target.to_owned();
-    tokio::task::spawn_blocking(move || archive::extract(file, &target, budget))
+    tokio::task::spawn_blocking(move || archive::extract(&file, &target, budget))
         .await
         .map_err(Error::internal)?
 }
@@ -192,7 +192,16 @@ pub(crate) async fn extract_cached(
     target: &Path,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    extract_cached_checked(root, descriptor, target, stop, 4096, |_| Ok(())).await
+    extract_cached_checked(
+        root,
+        descriptor,
+        target,
+        stop,
+        4096,
+        |_| Ok(()),
+        std::sync::Arc::new(crate::parallel::Foreground),
+    )
+    .await
 }
 
 pub(crate) async fn extract_cached_checked(
@@ -201,7 +210,8 @@ pub(crate) async fn extract_cached_checked(
     target: &Path,
     stop: &tokio_util::sync::CancellationToken,
     allocation_unit: u64,
-    mut admit: impl FnMut(u64) -> Result<()> + Send + 'static,
+    admit: impl Fn(u64) -> Result<()> + Send + Sync + 'static,
+    pace: std::sync::Arc<dyn crate::parallel::Pace>,
 ) -> Result<()> {
     let file = cached(root, descriptor)
         .await?
@@ -209,7 +219,7 @@ pub(crate) async fn extract_cached_checked(
     let (file, target, descriptor, stop) =
         (file, target.to_owned(), descriptor.clone(), stop.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
-        use std::io::{Read, Seek};
+        use std::io::Read;
         let mut file = file;
         let mut hash = blake3::Hasher::new();
         let mut buffer = vec![0; 1024 * 1024];
@@ -218,6 +228,7 @@ pub(crate) async fn extract_cached_checked(
             if stop.is_cancelled() {
                 return Err(Error::unavailable("Native base preparation stopped."));
             }
+            pace.advance();
             let count = file.read(&mut buffer)?;
             if count == 0 {
                 break;
@@ -228,14 +239,16 @@ pub(crate) async fn extract_cached_checked(
         if bytes != descriptor.bytes || hash.finalize().to_hex().as_str() != descriptor.hash {
             return Err(Error::bad("Project archive checksum mismatch."));
         }
-        file.rewind()?;
         archive::extract_checked(
-            file,
+            &file,
             &target,
-            descriptor.logical_bytes,
-            &stop,
-            allocation_unit,
-            &mut admit,
+            &archive::Extraction {
+                budget: descriptor.logical_bytes,
+                allocation_unit,
+                stop: &stop,
+                admit: &admit,
+                pace: &*pace,
+            },
         )?;
         Ok(())
     })
@@ -448,12 +461,15 @@ where
         let check = admit.clone();
         let used = tokio::task::spawn_blocking(move || {
             archive::extract_checked(
-                file,
+                &file,
                 &target,
-                remaining,
-                &tokio_util::sync::CancellationToken::new(),
-                4096,
-                &mut |bytes| check.lock().map_err(Error::internal)?(bytes),
+                &archive::Extraction {
+                    budget: remaining,
+                    allocation_unit: 4096,
+                    stop: &tokio_util::sync::CancellationToken::new(),
+                    admit: &|bytes| check.lock().map_err(Error::internal)?(bytes),
+                    pace: &crate::parallel::Foreground,
+                },
             )
         })
         .await
