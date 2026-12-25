@@ -1289,14 +1289,13 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
             "{removed}"
         );
     }
-    let public: Value =
-        serde_json::from_str(include_str!("../../schemas/mcp-operations.json")).unwrap();
-    let mut public_names: std::collections::BTreeSet<_> = public
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
+    let mut public_names = std::collections::BTreeSet::from([
+        "list_chat_attachments",
+        "read_chat_attachment",
+        "get_chat_backend_migration",
+        "migrate_chat_backend",
+        "manage_live_session",
+    ]);
     let installed_names: std::collections::BTreeSet<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())

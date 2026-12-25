@@ -58,12 +58,10 @@ impl Actor {
     }
 
     pub(crate) fn require_scope(&self, scope: &str) -> Result<()> {
-        if let Self::Public(scopes, _) = self
-            && !scopes.iter().any(|held| held == scope)
-        {
-            return Err(Error::forbidden(format!("The {scope} scope is required.")));
+        match self {
+            Self::Public(scopes, _) => crate::capabilities::require_scope(scopes, scope),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub(crate) async fn recheck(&self) -> Result<()> {

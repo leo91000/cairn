@@ -97,9 +97,9 @@ production, the CLIs may still contact their vendors' public endpoints:
   the history it stored. The local model calls the native `todowrite` tool and
   Cairn must publish the resulting agent plan. The test also checks MCP
   permissions and shell environments for the main agent and a subagent. Sessions created by the oldest supported release resume
-  on the resolved one. A separate [migration test](AGENT-ACCOUNTS.md#session-upgrades-and-rollback)
+  on the resolved one. A separate [migration test](AGENT-ACCOUNTS.md#session-upgrades)
   runs the legacy HTTP protocol with the served v1 binary (or 1.19.6 after
-  cutover). It exercises import, rollback of conversational text and re-upgrade.
+  cutover) and imports the sessions it creates.
 - Claude Code ships the OAuth client and token endpoint that account token
   rotation uses (`accounts/claude.rs`). It answers the `initialize` and
   `get_usage` control requests that model

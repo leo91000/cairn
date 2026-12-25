@@ -372,7 +372,7 @@ jobs:
           npm install --global --prefix "$RUNNER_TEMP/opencode-v1" --allow-scripts=opencode-ai "opencode-ai@$legacy"
           previous="$RUNNER_TEMP/opencode-v1/bin/opencode"
           test "$("$previous" --version)" = "$legacy"
-          OPENCODE_NATIVE_BIN="$resolved" OPENCODE_V1_BIN="$previous" native native_cli_migrates_v1_and_rolls_back
+          OPENCODE_NATIVE_BIN="$resolved" OPENCODE_V1_BIN="$previous" native native_cli_imports_v1_sessions
           if test "$minimum" != "$OPENCODE_VERSION" && test "$minimum" != "$served"; then
             oldest=$(install "$minimum")
             qualify "$oldest" "$resolved"

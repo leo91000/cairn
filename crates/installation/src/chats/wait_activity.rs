@@ -56,17 +56,6 @@ pub(super) struct Activity {
     pub open_tool: bool,
 }
 
-pub(crate) fn backfill(db: &Db<'_>) -> Result<()> {
-    let chats =
-        db.0.prepare("SELECT chat_id FROM durable_wakeups")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-    for chat in chats {
-        bind(db, &chat, db.wakeup(&chat)?.as_ref())?;
-    }
-    Ok(())
-}
-
 pub(super) fn activity(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<Option<Activity>> {
     Ok(db
         .0

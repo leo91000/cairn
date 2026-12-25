@@ -28,6 +28,7 @@ const outcomes = {
   [-4]: 'skipped',
 }
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const stalledRun = 'INSTRUMENTATION_FAILED: No test output'
 
 /**
  * Reads `am instrument -r` output. Each line is `{ text, time }`, so the host
@@ -176,20 +177,95 @@ function adb(args, options = {}) {
   return exec(binary, args, { maxBuffer: 64 * 1024 * 1024, encoding: options.encoding ?? 'utf8', timeout: options.timeout ?? 120000 })
 }
 
-export function instrument(args, onLine) {
+/**
+ * Runs `am instrument`. With `stallMs`, a run that prints nothing for that
+ * long is stopped: the runner prints a status line as each test starts and
+ * ends, so the silence bounds a single test. The stop is recorded as an
+ * INSTRUMENTATION_FAILED line, which reports the running test as an error.
+ * Once the final INSTRUMENTATION_CODE arrives the run is complete and is no
+ * longer watched. An adb client that ignores SIGTERM is killed after
+ * `killGraceMs`.
+ */
+export function instrument(args, onLine, {
+  stallMs = 0,
+  killGraceMs = 10000,
+  start = spawn,
+  now = Date.now,
+} = {}) {
   const binary = process.env.ANDROID_HOME ? path.join(process.env.ANDROID_HOME, 'platform-tools/adb') : 'adb'
-  const child = spawn(binary, ['shell', 'am', 'instrument', '-r', '-w', ...args, runner], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = start(binary, ['shell', 'am', 'instrument', '-r', '-w', ...args, runner], { stdio: ['ignore', 'pipe', 'inherit'] })
   const lines = []
+  let watchdog = null
+  let complete = false
+  let stopping = false
+  const watch = () => {
+    // Lines still draining after the stop must not cancel the forced kill.
+    if (stopping)
+      return
+    clearTimeout(watchdog)
+    if (!stallMs || complete)
+      return
+    watchdog = setTimeout(() => {
+      stopping = true
+      lines.push({ text: `${stalledRun} for ${Math.round(stallMs / 1000)}s; stopped the run`, time: now() })
+      child.kill()
+      watchdog = setTimeout(() => child.kill('SIGKILL'), killGraceMs)
+    }, stallMs)
+  }
+
   const reader = createInterface({ input: child.stdout })
   reader.on('line', (text) => {
-    const line = { text: text.replace(/\r$/, ''), time: Date.now() }
+    const line = { text: text.replace(/\r$/, ''), time: now() }
     lines.push(line)
+    complete ||= line.text.startsWith('INSTRUMENTATION_CODE: ')
+    watch()
     onLine?.(line)
   })
+  watch()
   return new Promise((resolve, reject) => {
-    child.once('error', reject)
-    child.once('close', () => resolve(lines))
+    child.once('error', (error) => {
+      clearTimeout(watchdog)
+      reject(error)
+    })
+    child.once('close', () => {
+      clearTimeout(watchdog)
+      resolve(lines)
+    })
   })
+}
+
+/**
+ * Prints each test as it ends, so a long or stuck shard shows where it is
+ * instead of staying silent until the whole run returns.
+ */
+export function progressPrinter(total, log = console.log) {
+  let bundle = {}
+  let startedAt = null
+  let finished = 0
+  return ({ text, time }) => {
+    const field = /^INSTRUMENTATION_STATUS: (class|test)=(.*)$/.exec(text)
+    if (field) {
+      bundle[field[1]] = field[2]
+      return
+    }
+
+    if (!text.startsWith('INSTRUMENTATION_STATUS_CODE: '))
+      return
+    const status = Number(text.slice('INSTRUMENTATION_STATUS_CODE: '.length))
+    const name = `${bundle.class?.split('.').at(-1)}#${bundle.test}`
+    bundle = {}
+    if (status === started) {
+      startedAt = time
+      return
+    }
+
+    if (!Object.hasOwn(outcomes, status))
+      return
+    finished++
+    const seconds = startedAt === null ? 0 : (time - startedAt) / 1000
+    startedAt = null
+    log(`[${finished}/${total}] ${outcomes[status].padEnd(7)} ${seconds.toFixed(1).padStart(6)}s  ${name}`)
+  }
 }
 
 function filterArguments({ notClass = [], notAnnotation = [] }) {
@@ -256,6 +332,9 @@ export function parseArguments(argv) {
 }
 
 const artifactTimeoutMs = 20 * 60 * 1000
+
+// The slowest device test takes about 90 s on the hosted emulator.
+export const testStallMs = 5 * 60 * 1000
 
 /**
  * Device jobs boot their emulator while the build job compiles, then wait here
@@ -375,19 +454,22 @@ async function run(options) {
   if (!selected.length)
     throw new Error('This shard selected no tests')
 
-  const lines = await instrument(['-e', 'class', selected.join(',')], ({ text }) => {
-    if (text.startsWith('INSTRUMENTATION_STATUS_CODE: ') || text.startsWith('INSTRUMENTATION_RESULT: ') || text.startsWith('INSTRUMENTATION_CODE: '))
-      return
-    if (/^(?:Time: |OK \(|FAILURES!!!|Tests run:)/.test(text))
-      console.log(text)
-  })
+  const progress = progressPrinter(selected.length)
+  const lines = await instrument(['-e', 'class', selected.join(',')], (line) => {
+    progress(line)
+    if (/^(?:Time: |OK \(|FAILURES!!!|Tests run:)/.test(line.text))
+      console.log(line.text)
+  }, { stallMs: testStallMs })
   const report = parseInstrumentation(lines)
+
+  // A stopped adb client leaves the instrumentation running on the device.
+  if (lines.some(line => line.text.startsWith(stalledRun)))
+    await adb(['shell', 'am', 'force-stop', appPackage]).catch(() => {})
+
   const name = `device-shard-${shard.index}-of-${shard.count}`
   await writeFile(path.join(options.output, 'instrumentation.txt'), `${lines.map(line => line.text).join('\n')}\n`)
   await writeFile(path.join(options.output, `TEST-${name}.xml`), junitXml(report.tests, name))
   await writeFile(path.join(options.output, 'results.json'), `${JSON.stringify({ shard, ...report }, null, 2)}\n`)
-  for (const test of report.tests)
-    console.log(`${test.status.padEnd(7)} ${test.seconds.toFixed(1).padStart(6)}s  ${test.className.split('.').at(-1)}#${test.name}`)
 
   const missing = selected.filter(id => !report.tests.some(test => `${test.className}#${test.name}` === id))
   if (missing.length)

@@ -697,7 +697,7 @@ async fn streamed_limits_report_safe_distinct_failures() {
 }
 
 #[tokio::test]
-async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_rollback() {
+async fn output_limit_continuation_keeps_both_fragments_in_receipt_and_output() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
@@ -717,19 +717,6 @@ async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_ro
         .map(|e| text(&e["item"], "text"))
         .collect::<String>();
     assert_eq!(fragments, answer);
-    let path = Provider::Opencode
-        .driver()
-        .home(&s, "protocol-test")
-        .join("data/opencode/opencode.db");
-    let db = rusqlite::Connection::open(path).unwrap();
-    let projected: String = db
-        .query_row(
-            "SELECT json_extract(data, '$.text') FROM part ORDER BY rowid DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(projected, answer);
 }
 
 // Model a server exit between durable session updates and Cairn's completion
@@ -940,21 +927,6 @@ async fn restart_continues_pending_work_before_completing_the_original_request()
         let history = std::fs::read_to_string(path).unwrap();
         assert_eq!(history.matches("Run this once").count(), 1);
         assert_eq!(history.matches("Continued.").count(), 1);
-        if matches!(phase, "interrupted" | "refused") {
-            let path = Provider::Opencode
-                .driver()
-                .home(&s, "protocol-test")
-                .join("data/opencode/opencode.db");
-            let db = rusqlite::Connection::open(path).unwrap();
-            let projected: String = db
-                .query_row(
-                    "SELECT json_extract(data, '$.text') FROM part ORDER BY rowid DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(projected, expected);
-        }
     }
 }
 
@@ -2032,28 +2004,21 @@ async fn native_cli_lists_providers_and_models() {
 #[tokio::test]
 #[ignore = "requires a native OpenCode binary"]
 async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
-    native_round_trip(None, None).await;
+    native_round_trip(None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires OPENCODE_NATIVE_BIN (v2) and OPENCODE_V1_BIN (1.19.6)"]
-async fn native_cli_migrates_v1_and_rolls_back() {
+async fn native_cli_imports_v1_sessions() {
     let v1 = std::env::var("OPENCODE_V1_BIN").unwrap();
-    native_round_trip(Some(&v1), Some("Original V1 prompt.")).await;
+    native_round_trip(Some((&v1, "Original V1 prompt."))).await;
     // The v1 adapter published the session ID before submitting any input.
-    native_round_trip(Some(&v1), Some("")).await;
-    native_round_trip(Some(&v1), None).await;
+    native_round_trip(Some((&v1, ""))).await;
 }
 
 /// Drive the old image's actual HTTP contract. No V1 code or executable is
 /// needed in a deployed V2 image.
-async fn legacy_turn(
-    binary: &str,
-    home: &Path,
-    plan: &Value,
-    id: Option<&str>,
-    prompt: &str,
-) -> String {
+async fn legacy_turn(binary: &str, home: &Path, plan: &Value, prompt: &str) -> String {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut command = tokio::process::Command::new(binary);
     let mut native = plan["opencodeConfig"].clone();
@@ -2103,10 +2068,7 @@ async fn legacy_turn(
             .await
             .unwrap()
     };
-    let session = match id {
-        Some(id) => id.to_owned(),
-        None => text(&send("/session".into(), json!({})).await, "id").to_owned(),
-    };
+    let session = text(&send("/session".into(), json!({})).await, "id").to_owned();
     if prompt.is_empty() {
         server.kill().await.unwrap();
         return session;
@@ -2145,7 +2107,8 @@ async fn interrupt_at_session_start(config: &Config, input: Value) -> String {
     .unwrap()
 }
 
-async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
+/// `v1` holds the V1 executable and the prompt of the session it creates first.
+async fn native_round_trip(v1: Option<(&str, &str)>) {
     use axum::{Router, http::HeaderMap, routing::post};
     let binary = std::env::var("OPENCODE_NATIVE_BIN").expect("set OPENCODE_NATIVE_BIN");
     let root = TempDir::new().unwrap();
@@ -2304,10 +2267,10 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
             "models": { "fixture-model": { "name": "Local test", "limit": { "context": 32000, "output": 4000 } } },
         } },
     });
-    if let Some((binary, original)) = v1.zip(upgrade) {
+    if let Some((binary, original)) = v1 {
         let session = tokio::time::timeout(
             Duration::from_secs(60),
-            legacy_turn(binary, &lease.home, &input, None, original),
+            legacy_turn(binary, &lease.home, &input, original),
         )
         .await
         .unwrap();
@@ -2389,7 +2352,7 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
                 && event["item"]["exit_code"] == 0
                 && text(&event["item"], "aggregated_output").contains("shell-isolated"))
     );
-    if upgrade.is_some() {
+    if v1.is_some() {
         assert_eq!(input["sessionId"], session);
         assert!(
             lease
@@ -2418,7 +2381,7 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
                 .contains("Managed instruction for native test.")
         );
         assert!(!main.to_string().contains(KEY));
-        if upgrade.is_some_and(|prompt| !prompt.is_empty()) {
+        if v1.is_some_and(|(_, prompt)| !prompt.is_empty()) {
             assert!(main["messages"].to_string().contains("Original V1 prompt."));
         }
         assert!(
@@ -2442,29 +2405,6 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
                 .any(|event| event["item"]["tool"] == "probe_allowed"
                     && event["type"] == "item.completed")
         );
-    }
-    if let Some(binary) = v1 {
-        let start = requests.lock().unwrap().len();
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            legacy_turn(
-                binary,
-                &lease.home,
-                &input,
-                Some(&session),
-                "Rollback prompt.",
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(requests.lock().unwrap()[start..].iter().any(|request| {
-            let messages = request["messages"].to_string();
-            messages.contains("Reply with the local model result")
-                && messages.contains("Native OpenCode local model passed.")
-                && messages.contains("Rollback prompt.")
-                && messages.contains("Current legacy instructions.")
-                && !messages.contains("Managed instruction for native test.")
-        }));
     }
     if let Ok(binary) = std::env::var("OPENCODE_NATIVE_RESUME_BIN") {
         config.opencode_bin = binary;
@@ -2515,70 +2455,10 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
                 messages.contains("Reply with the local model result")
                     && messages.contains("Native OpenCode local model passed.")
                     && messages.contains("Continue in the same session")
-                    && (v1.is_none() || messages.contains("Rollback prompt."))
             }),
         "The follow-up request did not include the first turn"
     );
 
-    if let Some(binary) = v1.filter(|_| upgrade.is_none()) {
-        // A v1 thread created after a rollback can be empty, even when
-        // earlier messages have already been imported and mirrored.
-        let empty = tokio::time::timeout(
-            Duration::from_secs(60),
-            legacy_turn(binary, &lease.home, &input, None, ""),
-        )
-        .await
-        .unwrap();
-        input["execution"]["messageId"] = "empty-legacy".into();
-        input["sessionId"] = empty.clone().into();
-        assert_eq!(
-            interrupt_at_session_start(&config, input.clone()).await,
-            empty
-        );
-
-        input["execution"]["messageId"] = "interrupted".into();
-        input["sessionId"] = Value::Null;
-        let interrupted = interrupt_at_session_start(&config, input.clone()).await;
-        assert_ne!(interrupted, empty);
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            legacy_turn(
-                binary,
-                &lease.home,
-                &input,
-                Some(&interrupted),
-                "Resume after interruption.",
-            ),
-        )
-        .await
-        .unwrap();
-
-        // The v1 adapter resubmits the initial request after a refusal.
-        // Verify the real downgraded model input also includes the restriction
-        // already acknowledged by v2, even if the manager cleared its inbox.
-        let blocked = TempDir::new().unwrap();
-        let service = service(&blocked).await;
-        let (_, steered) = blocked_steered_turn(&blocked, &service).await;
-        let home = Provider::Opencode.driver().home(&service, "protocol-test");
-        std::fs::remove_file(blocked.path().join("inbox/messages.json")).unwrap();
-        let start = requests.lock().unwrap().len();
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            legacy_turn(
-                binary,
-                &home,
-                &input,
-                Some(steered.as_str().unwrap()),
-                "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\nImplement the change",
-            ),
-        )
-        .await
-        .unwrap();
-        let recorded = requests.lock().unwrap();
-        let messages = recorded[start]["messages"].to_string();
-        assert!(messages.contains("Continue the interrupted request."));
-        assert_eq!(messages.matches("Inspect only").count(), 1);
-    }
     server.abort();
 }
 

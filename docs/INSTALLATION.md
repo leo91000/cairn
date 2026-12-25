@@ -103,9 +103,9 @@ candidate pending for repair and retry. The supervisor does not start a previous
 binary against the data. The replacement's stop, readiness and verification
 bounds remain within the twenty-minute lease.
 
-The current database uses schema 45. Installations on schemas 39, 40, 41, 42, 43 and 44
-upgrade directly. An older installation needs an intermediate release that can
-open its database and bring it to schema 39 or later. Follow the
+The current database uses schema 50, the only schema this release opens. An
+installation on schemas 39 to 49 must run Cairn v0.99.0 once first; an older one
+needs an earlier intermediate release that brings it to schema 39 or later. Follow the
 [data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades)
 and retain a consistent database/WAL backup. Automatic updates create no backups.
 

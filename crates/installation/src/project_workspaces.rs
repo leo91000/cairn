@@ -2,8 +2,6 @@
 use crate::{
     error::{Error, Result},
     mcp_server::{ToolResult, empty_listing},
-    mcps::grant_key,
-    run_status::RunStatus,
     service::{Service, covers, run_projects},
     validation::{text, uuid},
 };
@@ -31,15 +29,10 @@ pub fn catalog(run: &Value) -> Vec<Value> {
 
 pub fn authorize_in(db: &crate::store::Db<'_>, bearer: &str) -> Result<Value> {
     let denied = || Error::unauthorized("Workspace access expired or was revoked.");
-    let grant = db.mcp_run_grant(&grant_key(bearer))?.ok_or_else(denied)?;
-    let run = db.run(&grant.run_id)?.ok_or_else(denied)?;
-    let revoked = grant.message_id.as_deref() != crate::waits::execution_id(&run).as_str()
-        || !grant.workspace
-        || run["status"] != RunStatus::Running
-        || !run["cancelRequestedAt"].is_null();
-    if revoked {
-        return Err(denied());
-    }
+    let (_, run) = db
+        .live_run_grant(bearer)?
+        .filter(|(grant, _)| grant.workspace)
+        .ok_or_else(denied)?;
     let agent = &run["snapshot"]["agent"];
     let current = db.agent_snapshot(text(agent, "id"))?.ok_or_else(denied)?;
     if !covers(&current, agent) {

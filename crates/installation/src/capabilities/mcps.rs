@@ -9,26 +9,26 @@ use cairn_contracts::*;
 use serde_json::{Value, json};
 
 crate::capabilities::operations! {
-    McpOperation, MCP_OPERATIONS, mcp_operation;
-    "list_mcps", "read", ListMcpsInput => ListMcpsOutput,
+    McpOperation, McpOperationId, MCP_OPERATIONS, mcp_operation;
+    ListMcps = "list_mcps", "read" [outside], ListMcpsInput => ListMcpsOutput,
         "List external MCP connections without credentials.";
-    "create_mcp", "manage", McpInput => McpView,
+    CreateMcp = "create_mcp", "manage" [outside], McpInput => McpView,
         "Create an external MCP connection. Credentials are encrypted separately.";
-    "update_mcp", "manage", UpdateMcpInput => McpView,
+    UpdateMcp = "update_mcp", "manage" [outside], UpdateMcpInput => McpView,
         "Replace connection settings using the current revision.";
-    "probe_mcp", "manage", ProbeMcpInput => ProbeMcpOutput,
+    ProbeMcp = "probe_mcp", "manage" [outside], ProbeMcpInput => ProbeMcpOutput,
         "Inspect an unsaved HTTP endpoint without credentials: whether it answers, the sign-in it asks for and its name. Records an audit entry and creates no connection.";
-    "test_mcp", "manage", TestMcpInput => McpView,
+    TestMcp = "test_mcp", "manage" [outside], TestMcpInput => McpView,
         "Discover tools using the connection's current credentials. Specify a revision to test only that saved configuration.";
-    "disconnect_mcp", "manage", McpIdInput => McpMutationOutput,
+    DisconnectMcp = "disconnect_mcp", "manage" [outside], McpIdInput => McpMutationOutput,
         "Remove connection credentials and invalidate its active grants.";
-    "delete_mcp", "manage", McpIdInput => McpMutationOutput,
+    DeleteMcp = "delete_mcp", "manage" [outside], McpIdInput => McpMutationOutput,
         "Delete a connection and revoke agent selections.";
-    "begin_mcp_connection", "manage", BeginMcpInput => BeginMcpOutput,
+    BeginMcpConnection = "begin_mcp_connection", "manage" [outside], BeginMcpInput => BeginMcpOutput,
         "Begin OAuth sign-in for the current configuration or the specified revision. Agents receive the human management URL; only an authenticated human session can authorize.";
-    "mcp_connection_status", "manage", McpIdInput => McpConnectionStatus,
+    McpConnectionStatus = "mcp_connection_status", "manage" [outside], McpIdInput => McpConnectionStatus,
         "Read OAuth sign-in status. Only the initiating human session can complete its native callback.";
-    "cancel_mcp_connection", "manage", McpIdInput => McpMutationOutput,
+    CancelMcpConnection = "cancel_mcp_connection", "manage" [outside], McpIdInput => McpMutationOutput,
         "Cancel pending OAuth sign-in without removing existing credentials.";
 }
 
@@ -56,26 +56,9 @@ impl McpOperation {
         context: ResumeContext,
         binding: Option<String>,
     ) -> Result<Value> {
-        let bearer = match context {
-            ResumeContext::Human(_) => None,
-            ResumeContext::Public(scopes, _) => {
-                if !scopes.iter().any(|scope| scope == self.scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {} scope is required.",
-                        self.scope
-                    )));
-                }
-                None
-            }
-            ResumeContext::Installation(bearer) => {
-                crate::installation_mcp::authorize(s, &bearer).await?;
-                Some(bearer)
-            }
-        };
-        let authorize =
-            crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
-        match self.name {
-            "list_mcps" => {
+        let (_, authorize) = context.management(s, self.scope).await?;
+        match self.id {
+            McpOperationId::ListMcps => {
                 let _: ListMcpsInput = decode(input)?;
                 s.store
                     .read({
@@ -88,13 +71,13 @@ impl McpOperation {
                 s.store.read(move |db| authorize.authorize(db)).await?;
                 Ok(json!({"mcps":mcps}))
             }
-            "create_mcp" => {
+            McpOperationId::CreateMcp => {
                 let input: McpInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.mcps.save_live(s, input, None, None, authorize).await?,
                 )?)
             }
-            "update_mcp" => {
+            McpOperationId::UpdateMcp => {
                 let input: UpdateMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 Ok(serde_json::to_value(
@@ -109,13 +92,13 @@ impl McpOperation {
                         .await?,
                 )?)
             }
-            "probe_mcp" => {
+            McpOperationId::ProbeMcp => {
                 let input: ProbeMcpInput = decode(input)?;
                 Ok(serde_json::to_value(
                     s.mcps.probe_live(s, input, authorize).await?,
                 )?)
             }
-            "test_mcp" => {
+            McpOperationId::TestMcp => {
                 let input: TestMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 Ok(serde_json::to_value(
@@ -124,7 +107,7 @@ impl McpOperation {
                         .await?,
                 )?)
             }
-            "begin_mcp_connection" => {
+            McpOperationId::BeginMcpConnection => {
                 let input: BeginMcpInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
                 if let Some(binding) = binding {
@@ -150,15 +133,13 @@ impl McpOperation {
                     .to_owned();
                 Ok(serde_json::to_value(BeginMcpOutput { url })?)
             }
-            _ => {
+            McpOperationId::McpConnectionStatus => {
                 let input: McpIdInput = decode(input)?;
                 s.mcps.assert_management(s, &input.id).await?;
-                match self.name {
-                    "mcp_connection_status" => {
-                        if let Some(binding) = binding {
-                            return s.mcps.finish_native_callback(s, &input.id, &binding).await;
-                        }
-                        let status = s
+                if let Some(binding) = binding {
+                    return s.mcps.finish_native_callback(s, &input.id, &binding).await;
+                }
+                let status = s
                             .store
                             .read(move |db| {
                                 authorize.authorize(db)?;
@@ -180,42 +161,49 @@ impl McpOperation {
                                 })
                             })
                             .await?;
-                        Ok(serde_json::to_value(status)?)
-                    }
-                    "cancel_mcp_connection" => {
-                        let _guard = s.mcps.lock(&input.id).await;
-                        let mut secrets = s.mcps.server_secrets(s, &input.id).await?;
-                        secrets.verifier = None;
-                        let ciphertext = s
-                            .vault
-                            .encrypt_bytes(&input.id, &serde_json::to_vec(&secrets)?)?;
-                        s.store
-                            .transaction(move |db| {
-                                authorize.authorize(db)?;
-                                crate::error::required(
-                                    db.mcp_server(&input.id)?,
-                                    "MCP connection not found.",
-                                )?;
-                                db.cancel_mcp_oauth(&input.id)?;
-                                db.save_mcp_credentials(&input.id, &ciphertext)
-                            })
-                            .await?;
-                        Ok(serde_json::to_value(McpMutationOutput {
-                            completed: true,
-                            revision: None,
-                        })?)
-                    }
-                    _ => {
-                        let revision = s
-                            .mcps
-                            .disconnect_live(s, &input.id, self.name == "delete_mcp", authorize)
-                            .await?;
-                        Ok(serde_json::to_value(McpMutationOutput {
-                            completed: true,
-                            revision,
-                        })?)
-                    }
-                }
+                Ok(serde_json::to_value(status)?)
+            }
+            McpOperationId::CancelMcpConnection => {
+                let input: McpIdInput = decode(input)?;
+                s.mcps.assert_management(s, &input.id).await?;
+                let _guard = s.mcps.lock(&input.id).await;
+                let mut secrets = s.mcps.server_secrets(s, &input.id).await?;
+                secrets.verifier = None;
+                let ciphertext = s
+                    .vault
+                    .encrypt_bytes(&input.id, &serde_json::to_vec(&secrets)?)?;
+                s.store
+                    .transaction(move |db| {
+                        authorize.authorize(db)?;
+                        crate::error::required(
+                            db.mcp_server(&input.id)?,
+                            "MCP connection not found.",
+                        )?;
+                        db.cancel_mcp_oauth(&input.id)?;
+                        db.save_mcp_credentials(&input.id, &ciphertext)
+                    })
+                    .await?;
+                Ok(serde_json::to_value(McpMutationOutput {
+                    completed: true,
+                    revision: None,
+                })?)
+            }
+            McpOperationId::DisconnectMcp | McpOperationId::DeleteMcp => {
+                let input: McpIdInput = decode(input)?;
+                s.mcps.assert_management(s, &input.id).await?;
+                let revision = s
+                    .mcps
+                    .disconnect_live(
+                        s,
+                        &input.id,
+                        self.id == McpOperationId::DeleteMcp,
+                        authorize,
+                    )
+                    .await?;
+                Ok(serde_json::to_value(McpMutationOutput {
+                    completed: true,
+                    revision,
+                })?)
             }
         }
     }

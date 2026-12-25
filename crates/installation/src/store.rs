@@ -38,7 +38,20 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
+/// The only schema this release opens. To change it, bump this version, accept
+/// the previous one in `Store::open`, and upgrade it in the transaction there.
 pub(crate) const DATABASE_VERSION: i64 = 50;
+
+fn unsupported_version(version: i64) -> Error {
+    if version > DATABASE_VERSION {
+        return Error::bad(format!(
+            "Installation database schema {version} is newer than schema {DATABASE_VERSION}, the one this release supports. Update Cairn before opening it."
+        ));
+    }
+    Error::bad(format!(
+        "Installation database schema {version} is not supported. This release requires schema {DATABASE_VERSION}. Start Cairn v0.99.0 once to upgrade a database on schema 39 to 49, then retry."
+    ))
+}
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -108,36 +121,28 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 39..=DATABASE_VERSION) && !(fresh && version == 0) {
-            return Err(Error::bad("Unsupported installation database version."));
+        if version != DATABASE_VERSION && !(fresh && version == 0) {
+            return Err(unsupported_version(version));
         }
         writer.set_prepared_statement_cache_capacity(128);
         enable_wal(&writer, Duration::from_secs(5))?;
         // Allow durable writes on a slow disk to finish under contention.
         writer.busy_timeout(Duration::from_secs(30))?;
+        writer.pragma_update(None, "foreign_keys", true)?;
         if version != DATABASE_VERSION {
-            // Rebuilding tables requires foreign keys to be off on this connection.
-            // Check the resulting database before committing the upgrade.
-            writer.pragma_update(None, "foreign_keys", !matches!(version, 39..=44))?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let empty = fresh
-                && version == 0
-                && !tx
-                    .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
-                    .exists([])?;
-            // The steps below read nodes with the current columns.
-            if version != 0 && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('nodes') WHERE name='browser_gpu_disabled')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )? {
-                tx.execute_batch(
-                    "ALTER TABLE nodes ADD COLUMN browser_gpu_disabled INTEGER NOT NULL DEFAULT 0 CHECK(browser_gpu_disabled IN (0,1))",
-                )?;
-            }
 
-            if empty {
+            // Another process can finish creating the database first.
+            if version != DATABASE_VERSION {
+                let empty = version == 0
+                    && !tx
+                        .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
+                        .exists([])?;
+                if !empty {
+                    return Err(unsupported_version(version));
+                }
+
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
@@ -188,100 +193,14 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
                 tx.execute_batch(crate::chats::wait_activity::SCHEMA)?;
-            } else if matches!(version, 39..=44) {
-                if version == 39 {
-                    tx.execute_batch(include_str!("schema_v40.sql"))?;
-                }
-                if version <= 40 {
-                    tx.execute_batch(include_str!("schema_v41.sql"))?;
-                }
-                if version <= 41 {
-                    tx.execute_batch(include_str!("schema_v42.sql"))?;
-                }
-                if version <= 42 {
-                    tx.execute_batch(include_str!("schema_v43.sql"))?;
-                }
-                if version <= 43 {
-                    tx.execute_batch(include_str!("schema_v44.sql"))?;
-                }
-                crate::store_v45::prepare(&Db(&tx))?;
-                tx.execute_batch(include_str!("schema_v45.sql"))?;
-                crate::store_v45::release_unpublished(&Db(&tx))?;
-                if version <= 42 {
-                    crate::chats::wait_activity::backfill(&Db(&tx))?;
-                }
-                if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
-                    return Err(Error::bad(
-                        "Installation database upgrade failed its foreign key check.",
-                    ));
-                }
-            } else if version == 45 {
-                crate::store_v45::repair(&Db(&tx))?;
-                crate::store_v45::release_unpublished(&Db(&tx))?;
-            } else if !matches!(version, 46..=DATABASE_VERSION) {
-                return Err(Error::bad("Unsupported installation database version."));
+                tx.execute_batch(crate::agent_administration::SCHEMA)?;
+                tx.execute_batch(include_str!("wait_history_authority.sql"))?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
-
-            if (39..=46).contains(&version) {
-                // v40 imported finished conversations without an interpreter checkpoint.
-                let cursor = crate::rules::interpreter::Cursor::default();
-                tx.execute(
-                    "UPDATE hook_rule_triggerings SET cursor=? \
-                     WHERE status IN ('completed','failed','stopped') AND cursor='{}'",
-                    [serde_json::to_string(&cursor)?],
-                )?;
-            }
-
-            if (39..=47).contains(&version) {
-                let has_browser: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_permissions') WHERE name='browser')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let browser_expr = if has_browser { "browser" } else { "0" };
-                tx.execute_batch(&format!(
-                    "ALTER TABLE agent_permissions RENAME TO agent_permissions_v47;\n\
-CREATE TABLE agent_permissions(\n\
- agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents(id) ON DELETE CASCADE,\n\
- backend TEXT NOT NULL CHECK(backend IN ('auto','firecracker','native')),\n\
- sandbox TEXT NOT NULL CHECK(sandbox IN ('yolo','workspace-write','read-only')),\n\
- installation INTEGER NOT NULL CHECK(installation IN (0,1)),\n\
- delegation INTEGER NOT NULL CHECK(delegation IN (0,1)),\n\
- browser INTEGER NOT NULL DEFAULT 0 CHECK(browser IN (0,1)),\n\
- all_projects INTEGER NOT NULL CHECK(all_projects IN (0,1)),\n\
- all_skills INTEGER NOT NULL CHECK(all_skills IN (0,1)),\n\
- all_nodes INTEGER NOT NULL CHECK(all_nodes IN (0,1)),\n\
- all_mcps INTEGER NOT NULL CHECK(all_mcps IN (0,1))\n\
-) WITHOUT ROWID;\n\
-INSERT INTO agent_permissions(\n\
- agent_id, backend, sandbox, installation, delegation, browser,\n\
- all_projects, all_skills, all_nodes, all_mcps\n\
-) SELECT agent_id, backend, sandbox, installation, delegation, {browser_expr},\n\
- all_projects, all_skills, all_nodes, all_mcps FROM agent_permissions_v47;\n\
-DROP TABLE agent_permissions_v47;"
-                ))?;
-                tx.execute_batch(crate::browser_profiles::SCHEMA)?;
-            }
-
-            if version != 0 && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_permissions') WHERE name='agent_administration')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )? {
-                tx.execute_batch(
-                    "ALTER TABLE agent_permissions ADD COLUMN agent_administration INTEGER NOT NULL DEFAULT 0 CHECK(agent_administration IN (0,1))",
-                )?;
-            }
-
-            tx.execute_batch(crate::agent_administration::SCHEMA)?;
-            tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            tx.execute_batch(include_str!("wait_history_authority.sql"))?;
             tx.commit()?;
         }
-        writer.pragma_update(None, "foreign_keys", true)?;
 
-        // Older readers can still use the same schema. Include existing v47
-        // databases as well as fresh and upgraded stores.
+        // Also refuse a file that carries the current version without its tables.
         crate::worker::jobs::ensure_unsettled_index(&writer)?;
 
         // total_changes also counts rows undone by a transition savepoint. Keep
@@ -1283,13 +1202,6 @@ WHERE e.chat_id=? AND e.id>? AND e.id<? AND (
             .exists([id])?)
     }
 
-    pub fn require_run(&self, id: &str) -> Result<()> {
-        if !self.has_run(id)? {
-            return Err(Error::not_found("Conversation execution not found."));
-        }
-        Ok(())
-    }
-
     pub fn audit(&self, action: &str, detail: &Value) -> Result<()> {
         self.0
             .prepare_cached("INSERT INTO audit(created_at,action,detail) VALUES(?,?,?)")?
@@ -1778,75 +1690,54 @@ mod schema_tests {
         }
     }
 
+    /// The schema objects, in creation order.
+    fn schema(root: &Path) -> Vec<(String, String, Option<String>)> {
+        let db = Connection::open(root.join("manager.db")).unwrap();
+        db.prepare("SELECT type,name,sql FROM sqlite_schema ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn v42_upgrade_preserves_waits_and_indexes_their_open_tools() {
+    async fn an_existing_current_database_reopens_with_its_schema_and_data() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("manager.db");
-        {
-            let mut db = Connection::open(&path).unwrap();
-            db.execute_batch(include_str!("../tests/fixtures/v39-schema.sql"))
-                .unwrap();
-            db.pragma_update(None, "foreign_keys", false).unwrap();
-            let tx = db.transaction().unwrap();
-            tx.execute_batch(include_str!("schema_v40.sql")).unwrap();
-            tx.execute_batch(include_str!("schema_v41.sql")).unwrap();
-            tx.execute_batch(include_str!("schema_v42.sql")).unwrap();
-            tx.execute_batch(
-                r#"
-                INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary)
-                VALUES ('chat','chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}'),
-                       ('masked-chat','masked-chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}');
-                INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at)
-                VALUES ('chat','chat','Chat','agent','chat',0,'active',1,1,'r1',0,0,1),
-                       ('masked-chat','masked-chat','Masked','agent','masked-chat',0,'active',1,1,'r1',0,0,1);
-                INSERT INTO events(run_id,created_at,type,text,payload)
-                VALUES ('chat',1,'item.started','','{"item":{"id":"tool","type":"command_execution"}}'),
-                       ('masked-chat',1,'item.started','','{"item":{"id":"tool","type":"[redacted]"}}');
-                INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at)
-                VALUES ('chat','wait','turn','Wait',1,1,1001),
-                       ('masked-chat','masked-wait','turn','Wait',1,1,1001);
-                "#,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
-        let upgraded = Store::open(root.path()).unwrap();
-        upgraded
-            .read(|db| {
-                assert_eq!(db.wakeup("chat")?.unwrap().id, "wait");
-                assert!(db.0.prepare(
-                    "SELECT 1 FROM wait_turn_items WHERE chat_id='chat' AND item_id='tool' AND open=1",
-                )?.exists([])?);
-                assert!(db.0.prepare(
-                    "SELECT 1 FROM wait_turn_activity WHERE chat_id='masked-chat' AND tool_structure_lost=1",
-                )?.exists([])?);
-                assert!(db.0.prepare(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
-                )?.exists([])?);
-                assert!(db.0.prepare(
-                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='wait_history_plugin_instances_update'",
-                )?.exists([])?);
-                Ok(())
-            })
-            .await
-            .unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.set("kept", json!(1), None).await.unwrap();
+        drop(store);
+        let created = schema(root.path());
+        assert!(!created.is_empty());
+
+        let reopened = Store::open(root.path()).unwrap();
+        assert_eq!(reopened.kv("kept").await.unwrap(), Some(json!(1)));
+        assert_eq!(schema(root.path()), created);
     }
 
     #[test]
-    fn existing_other_versions_fail_without_changing_the_database() {
-        let unsupported_versions = (0..39).chain([DATABASE_VERSION + 1, 99]);
-        for version in unsupported_versions {
+    fn other_versions_are_refused_without_changing_the_database() {
+        for version in [0, 39, DATABASE_VERSION - 1, DATABASE_VERSION + 1, 99] {
             let root = tempfile::tempdir().unwrap();
-            let db = Connection::open(root.path().join("manager.db")).unwrap();
+            let file = root.path().join("manager.db");
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(
+                "CREATE TABLE retained(value TEXT); INSERT INTO retained VALUES('original');",
+            )
+            .unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
+            let original = std::fs::read(&file).unwrap();
+
             let error = Store::open(root.path()).err().unwrap();
-            assert_eq!(error.message, "Unsupported installation database version.");
+            assert!(error.message.contains(&format!("schema {version} ")));
             assert_eq!(
-                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                version
+                error.message.contains("v0.99.0"),
+                version < DATABASE_VERSION,
+                "{}",
+                error.message
             );
-            assert!(!db.table_exists(None, "records").unwrap());
+            assert_eq!(std::fs::read(&file).unwrap(), original);
         }
     }
 

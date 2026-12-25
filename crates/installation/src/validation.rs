@@ -5,11 +5,6 @@ use std::{collections::HashMap, sync::LazyLock};
 
 static SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
     let mut schemas = serde_json::json!({});
-    let catalog: Value = serde_json::from_str(include_str!("../schemas/mcp-operations.json"))
-        .expect("checked MCP schemas");
-    for tool in catalog.as_array().unwrap() {
-        schemas[format!("mcp:{}", text(tool, "name"))] = tool["inputSchema"].clone();
-    }
     let tools: Value = serde_json::from_str(include_str!("../schemas/mcp-tools.json"))
         .expect("checked MCP tool schemas");
     for tool in tools.as_array().unwrap() {
@@ -93,11 +88,6 @@ pub fn parse(kind: &str, mut value: Value) -> Result<Value> {
         return Err(Error::bad(format!("{}: {}", error.instance_path(), error)));
     }
     Ok(value)
-}
-
-/// Parses a validated input into its typed shape (see [`parse`]).
-pub fn parse_as<T: serde::de::DeserializeOwned>(kind: &str, value: Value) -> Result<T> {
-    Ok(serde_json::from_value(parse(kind, value)?)?)
 }
 
 pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {

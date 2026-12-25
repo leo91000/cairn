@@ -9,27 +9,23 @@ use cairn_contracts::*;
 use serde_json::Value;
 
 crate::capabilities::operations! {
-    PersonalOperation, PERSONAL_OPERATIONS, personal_operation;
-    "mark_read", "manage", MarkReadInput => MarkReadOutput,
+    PersonalOperation, PersonalOperationId, PERSONAL_OPERATIONS, personal_operation;
+    MarkRead = "mark_read", "manage", MarkReadInput => MarkReadOutput,
         "Acknowledge conversation questions, finished turns (including errors), or blocked outcomes for the Cairn account that authorized this connection. Pass the conversation readAt or finishedAt; later work stays unread. Reading does not answer a question or change execution status. Executions have no account delegation and are refused.";
-    "snooze_chat", "manage", SetConversationSnoozeInput => SetConversationSnoozeOutput,
+    SnoozeChat = "snooze_chat", "manage", SetConversationSnoozeInput => SetConversationSnoozeOutput,
         "Snooze any conversation until a later time (up to 30 days) or restore it early, for the Cairn account that authorized this connection. For a new snooze, pass the later of lastActivityAt and readAt (falling back to the conversation finishedAt, then updatedAt) as finishedAt. Newer activity cancels the snooze. Executions have no account delegation and are refused.";
 }
 
 /// The verified account whose personal state a request changes. A public grant
 /// is bound to the account that authorized it; an execution is bound to none.
 pub(crate) async fn reader(s: &Service, context: ResumeContext, scope: &str) -> Result<String> {
+    context.require_scope(scope)?;
     match context {
         ResumeContext::Human(account) if !account.is_empty() => Ok(account),
         ResumeContext::Human(_) => Err(Error::unauthorized("Access through the Beacon.")),
-        ResumeContext::Public(scopes, _) => {
-            if !scopes.iter().any(|granted| granted == scope) {
-                return Err(Error::forbidden(format!("The {scope} scope is required.")));
-            }
-            crate::auth::public_account()
-                .or_else(crate::native::policy::caller)
-                .ok_or_else(|| Error::forbidden("This connection is not bound to a Cairn account."))
-        }
+        ResumeContext::Public(..) => crate::auth::public_account()
+            .or_else(crate::native::policy::caller)
+            .ok_or_else(|| Error::forbidden("This connection is not bound to a Cairn account.")),
         ResumeContext::Installation(bearer) => {
             crate::installation_mcp::authorize(s, &bearer).await?;
             Err(Error::forbidden(
@@ -67,11 +63,11 @@ impl PersonalOperation {
         context: ResumeContext,
     ) -> Result<Value> {
         let account = reader(s, context, "manage").await?;
-        match self.name {
-            "mark_read" => Ok(serde_json::to_value(
+        match self.id {
+            PersonalOperationId::MarkRead => Ok(serde_json::to_value(
                 crate::reads::mark(s, &account, decode(input)?).await?,
             )?),
-            _ => Ok(serde_json::to_value(
+            PersonalOperationId::SnoozeChat => Ok(serde_json::to_value(
                 crate::reads::snooze(s, &account, decode(input)?).await?,
             )?),
         }

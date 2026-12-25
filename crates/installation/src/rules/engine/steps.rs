@@ -1,6 +1,8 @@
 use super::*;
 use crate::store::columns;
-use cairn_contracts::{HookRuleOverlap, HookRuleTriggering};
+use cairn_contracts::{
+    HookRuleOverlap, HookRuleStepStatus, HookRuleTriggering, HookRuleTriggeringStatus,
+};
 
 /// This path is only for preparation failures, before invocation can have effects.
 pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
@@ -157,11 +159,18 @@ pub(super) fn tool_outcome(result: &Json) -> ToolOutcome<'_> {
     )
 }
 
-pub(super) fn retry_after(result: &Json) -> Option<f64> {
-    match tool_outcome(result) {
-        ToolOutcome::Retry(delay) => Some(delay),
-        _ => None,
+/// What a tool's answer means for its action, with the part of it the step's history
+/// keeps. Deciding what follows, a retry included, belongs to the caller.
+fn classify(answer: &Result<Json>) -> (Option<&Json>, ToolOutcome<'_>) {
+    let result = match answer {
+        Ok(result) => result,
+        Err(error) => return (None, ToolOutcome::Failed(&error.message)),
+    };
+    if serde_json::to_vec(result).map_or(true, |bytes| bytes.len() > evaluate::MAX_BYTES) {
+        let error = "The tool's result is larger than 256 KiB.";
+        return (None, ToolOutcome::Failed(error));
     }
+    (Some(result), tool_outcome(result))
 }
 
 pub(super) fn node<'a>(steps: &'a [RuleNode], id: &str) -> Option<&'a RuleNode> {
@@ -446,7 +455,7 @@ pub(super) fn guard(db: &Db<'_>, t: &Triggering) -> Result<bool> {
     let Some(current) = db.hook_triggering(&t.id)? else {
         return Ok(true);
     };
-    if current.status != "running" {
+    if current.status != HookRuleTriggeringStatus::Running {
         return Ok(true);
     }
     let Some(row) = db.hook_rule(&t.rule_id)? else {
@@ -458,7 +467,12 @@ pub(super) fn guard(db: &Db<'_>, t: &Triggering) -> Result<bool> {
             "Rule version not found",
         )?;
         if let Some(reason) = blocked(db, &row, &version)? {
-            db.save_hook_triggering(&current, "stopped", None, Some(&reason))?;
+            db.save_hook_triggering(
+                &current,
+                HookRuleTriggeringStatus::Stopped,
+                None,
+                Some(&reason),
+            )?;
             return Ok(true);
         }
     }
@@ -475,47 +489,20 @@ pub(super) fn record_late_tool_result(
     attempts: u32,
     answer: &Result<Json>,
 ) -> Result<()> {
-    let record = match answer {
-        Ok(result)
-            if serde_json::to_vec(result)
-                .map_or(true, |bytes| bytes.len() > evaluate::MAX_BYTES) =>
-        {
-            StepRecord {
-                status: "failed",
-                input: None,
-                result: None,
-                error: Some("The tool's result is larger than 256 KiB."),
-            }
-        }
-        Ok(result) if retry_after(result).is_some() => StepRecord {
-            status: "failed",
-            input: None,
-            result: Some(result),
-            error: Some("The triggering stopped before this action could be retried."),
-        },
-        Ok(result) if matches!(tool_outcome(result), ToolOutcome::Failed(_)) => {
-            let ToolOutcome::Failed(error) = tool_outcome(result) else {
-                unreachable!()
-            };
-            StepRecord {
-                status: "failed",
-                input: None,
-                result: Some(result),
-                error: Some(error),
-            }
-        }
-        Ok(result) => StepRecord {
-            status: "completed",
-            input: None,
-            result: Some(result),
-            error: None,
-        },
-        Err(error) => StepRecord {
-            status: "failed",
-            input: None,
-            result: None,
-            error: Some(&error.message),
-        },
+    let (result, outcome) = classify(answer);
+    let (status, error) = match outcome {
+        ToolOutcome::Success => (HookRuleStepStatus::Completed, None),
+        ToolOutcome::Retry(_) => (
+            HookRuleStepStatus::Failed,
+            Some("The triggering stopped before this action could be retried."),
+        ),
+        ToolOutcome::Failed(error) => (HookRuleStepStatus::Failed, Some(error)),
+    };
+    let record = StepRecord {
+        status,
+        input: None,
+        result,
+        error,
     };
     db.record_step(&t.id, position, node, attempts, record)?;
     db.0.execute(
@@ -527,7 +514,7 @@ pub(super) fn record_late_tool_result(
 
 /// Fails a triggering before an effect, without recording one.
 pub(super) fn refuse(db: &Db<'_>, t: &Triggering, error: &str) -> Result<Step> {
-    db.save_hook_triggering(t, "failed", None, Some(error))?;
+    db.save_hook_triggering(t, HookRuleTriggeringStatus::Failed, None, Some(error))?;
     Ok(Step::Done)
 }
 
@@ -542,7 +529,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
     else {
         return Ok(Step::Done);
     };
-    if triggering.status != "running" {
+    if triggering.status != HookRuleTriggeringStatus::Running {
         return Ok(Step::Done);
     }
     let reason = {
@@ -550,7 +537,13 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         s.store.read(move |db| blocked(db, &row, &version)).await?
     };
     if let Some(reason) = reason {
-        finish(s, triggering, "stopped", Some(reason)).await?;
+        finish(
+            s,
+            triggering,
+            HookRuleTriggeringStatus::Stopped,
+            Some(reason),
+        )
+        .await?;
         return Ok(Step::Done);
     }
 
@@ -592,7 +585,13 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
     let (node, input, cursor) = match planned {
         Err(_) => {
             let error = "Evaluating this step took more than 10 seconds.";
-            finish(s, triggering, "failed", Some(error.into())).await?;
+            finish(
+                s,
+                triggering,
+                HookRuleTriggeringStatus::Failed,
+                Some(error.into()),
+            )
+            .await?;
             return Ok(Step::Done);
         }
         Ok(Err(error)) => return Err(Error::internal(error)),
@@ -600,15 +599,15 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             if triggering.actions == 0 {
                 triggering.cursor.overlap = Some(chat);
             }
-            finish(s, triggering, "completed", None).await?;
+            finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
         Ok(Ok(Plan::Done)) => {
-            finish(s, triggering, "completed", None).await?;
+            finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
         Ok(Ok(Plan::Fail(error))) => {
-            finish(s, triggering, "failed", Some(error)).await?;
+            finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
             return Ok(Step::Done);
         }
         Ok(Ok(Plan::Act(acting))) => {
@@ -635,7 +634,13 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             let since = *triggering.verify_since.get_or_insert_with(now);
             if now() - since > MEMBERSHIP_PATIENCE {
                 let error = "Its creator's membership could not be verified for seven days.";
-                finish(s, triggering, "failed", Some(error.into())).await?;
+                finish(
+                    s,
+                    triggering,
+                    HookRuleTriggeringStatus::Failed,
+                    Some(error.into()),
+                )
+                .await?;
             } else {
                 let at = now() + 60_000;
                 let note = "Waiting to verify its creator's membership.";
@@ -644,7 +649,12 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                         if guard(db, &triggering)? {
                             return Ok(());
                         }
-                        db.save_hook_triggering(&triggering, "waiting", Some(at), Some(note))
+                        db.save_hook_triggering(
+                            &triggering,
+                            HookRuleTriggeringStatus::Waiting,
+                            Some(at),
+                            Some(note),
+                        )
                     })
                     .await?;
             }
@@ -729,13 +739,18 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     }
                     conversations::record_authors(db, &prepared)?;
                     let running = StepRecord {
-                        status: "running",
+                        status: HookRuleStepStatus::Running,
                         input: Some(&recorded_input),
                         result: None,
                         error: None,
                     };
                     db.record_step(&prepared.id, position, &record, attempts, running)?;
-                    db.save_hook_triggering(&prepared, "running", None, None)?;
+                    db.save_hook_triggering(
+                        &prepared,
+                        HookRuleTriggeringStatus::Running,
+                        None,
+                        None,
+                    )?;
                     Ok(Some(prepared))
                 })
                 .await?;
@@ -756,120 +771,77 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     let Some(current) = db.hook_triggering(&prepared.id)? else {
                         return Ok(Step::Done);
                     };
-                    if current.status != "running" || !current.in_flight {
+                    if current.status != HookRuleTriggeringStatus::Running || !current.in_flight {
                         record_late_tool_result(db, &current, &node, position, attempts, &result)?;
                         return Ok(Step::Done);
                     }
                     prepared.in_flight = false;
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            let failed = StepRecord {
-                                status: "failed",
+                    let (kept, outcome) = classify(&result);
+                    let fail = |error: &str| {
+                        let failed = StepRecord {
+                            status: HookRuleStepStatus::Failed,
+                            input: None,
+                            result: kept,
+                            error: Some(error),
+                        };
+                        db.record_step(&prepared.id, position, &node, attempts, failed)?;
+                        refuse(db, &prepared, error)
+                    };
+                    match outcome {
+                        ToolOutcome::Success => {}
+                        ToolOutcome::Failed(error) => return fail(error),
+                        ToolOutcome::Retry(seconds) => {
+                            if attempts >= MAX_ATTEMPTS {
+                                return fail(&format!(
+                                    "The service refused this action {attempts} times."
+                                ));
+                            }
+                            let backoff = 2f64.powi(attempts as i32).min(3600.0);
+                            let at = now();
+                            let delay = (seconds.max(backoff) * 1000.0).ceil();
+                            if !delay.is_finite()
+                                || delay > f64::from(validation::MAX_WAIT_SECONDS) * 1000.0
+                            {
+                                return fail(
+                                    "The service requested a retry more than seven days away.",
+                                );
+                            }
+                            if waiting_count(db, &prepared.rule_id, &prepared.id)? >= MAX_WAITING {
+                                return fail("This rule already has 20 triggerings waiting.");
+                            }
+                            prepared.verify = true;
+                            let resumes_at = at + delay as i64;
+                            let retrying = StepRecord {
+                                status: HookRuleStepStatus::Retrying,
                                 input: None,
-                                result: None,
-                                error: Some(&error.message),
+                                result: kept,
+                                error: None,
                             };
-                            db.record_step(&prepared.id, position, &node, attempts, failed)?;
+                            db.record_step(&prepared.id, position, &node, attempts, retrying)?;
                             db.save_hook_triggering(
                                 &prepared,
-                                "failed",
+                                HookRuleTriggeringStatus::Retrying,
+                                Some(resumes_at),
                                 None,
-                                Some(&error.message),
                             )?;
                             return Ok(Step::Done);
                         }
-                    };
-                    if serde_json::to_vec(&result)
-                        .map_or(true, |bytes| bytes.len() > evaluate::MAX_BYTES)
-                    {
-                        let error = "The tool's result is larger than 256 KiB.";
-                        let failed = StepRecord {
-                            status: "failed",
-                            input: None,
-                            result: None,
-                            error: Some(error),
-                        };
-                        db.record_step(&prepared.id, position, &node, attempts, failed)?;
-                        db.save_hook_triggering(&prepared, "failed", None, Some(error))?;
-                        return Ok(Step::Done);
-                    }
-                    if let ToolOutcome::Failed(error) = tool_outcome(&result) {
-                        let failed = StepRecord {
-                            status: "failed",
-                            input: None,
-                            result: Some(&result),
-                            error: Some(error),
-                        };
-                        db.record_step(&prepared.id, position, &node, attempts, failed)?;
-                        db.save_hook_triggering(&prepared, "failed", None, Some(error))?;
-                        return Ok(Step::Done);
-                    }
-                    if let Some(seconds) = retry_after(&result) {
-                        if attempts >= MAX_ATTEMPTS {
-                            let error =
-                                format!("The service refused this action {attempts} times.");
-                            let failed = StepRecord {
-                                status: "failed",
-                                input: None,
-                                result: Some(&result),
-                                error: Some(&error),
-                            };
-                            db.record_step(&prepared.id, position, &node, attempts, failed)?;
-                            db.save_hook_triggering(&prepared, "failed", None, Some(&error))?;
-                            return Ok(Step::Done);
-                        }
-                        let backoff = 2f64.powi(attempts as i32).min(3600.0);
-                        let at = now();
-                        let delay = (seconds.max(backoff) * 1000.0).ceil();
-                        if !delay.is_finite()
-                            || delay > f64::from(validation::MAX_WAIT_SECONDS) * 1000.0
-                        {
-                            let error = "The service requested a retry more than seven days away.";
-                            let failed = StepRecord {
-                                status: "failed",
-                                input: None,
-                                result: Some(&result),
-                                error: Some(error),
-                            };
-                            db.record_step(&prepared.id, position, &node, attempts, failed)?;
-                            db.save_hook_triggering(&prepared, "failed", None, Some(error))?;
-                            return Ok(Step::Done);
-                        }
-                        if waiting_count(db, &prepared.rule_id, &prepared.id)? >= MAX_WAITING {
-                            let error = "This rule already has 20 triggerings waiting.";
-                            let failed = StepRecord {
-                                status: "failed",
-                                input: None,
-                                result: Some(&result),
-                                error: Some(error),
-                            };
-                            db.record_step(&prepared.id, position, &node, attempts, failed)?;
-                            db.save_hook_triggering(&prepared, "failed", None, Some(error))?;
-                            return Ok(Step::Done);
-                        }
-                        prepared.verify = true;
-                        let resumes_at = at + delay as i64;
-                        let retrying = StepRecord {
-                            status: "retrying",
-                            input: None,
-                            result: Some(&result),
-                            error: None,
-                        };
-                        db.record_step(&prepared.id, position, &node, attempts, retrying)?;
-                        db.save_hook_triggering(&prepared, "retrying", Some(resumes_at), None)?;
-                        return Ok(Step::Done);
                     }
                     let completed = StepRecord {
-                        status: "completed",
+                        status: HookRuleStepStatus::Completed,
                         input: None,
-                        result: Some(&result),
+                        result: kept,
                         error: None,
                     };
                     db.record_step(&prepared.id, position, &node, attempts, completed)?;
-                    prepared.cursor.steps.insert(node.id().to_owned(), result);
+                    prepared.cursor.steps.insert(node.id().to_owned(), result?);
                     prepared.pending = None;
-                    db.save_hook_triggering(&prepared, "running", None, None)?;
+                    db.save_hook_triggering(
+                        &prepared,
+                        HookRuleTriggeringStatus::Running,
+                        None,
+                        None,
+                    )?;
                     Ok(Step::Continue)
                 })
                 .await
@@ -877,7 +849,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         RuleAction::StoreValue { name, .. } => {
             if serde_json::to_vec(&input).map_or(true, |bytes| bytes.len() > 65_536) {
                 let error = format!("{}: a remembered value has at most 64 KiB.", node.id());
-                finish(s, triggering, "failed", Some(error)).await?;
+                finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
                 return Ok(Step::Done);
             }
             let name = name.clone();
@@ -918,14 +890,14 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     )?
                     .execute(params![row.id, name, input.to_string(), now()])?;
                     let completed = StepRecord {
-                        status: "completed",
+                        status: HookRuleStepStatus::Completed,
                         input: Some(&input),
                         result: Some(&input),
                         error: None,
                     };
                     db.record_step(&stored.id, position, &node, 1, completed)?;
                     stored.cursor.steps.insert(node.id().to_owned(), input.clone());
-                    db.save_hook_triggering(&stored, "running", None, None)?;
+                    db.save_hook_triggering(&stored, HookRuleTriggeringStatus::Running, None, None)?;
                     Ok(Step::Continue)
                 })
                 .await
@@ -936,7 +908,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
             });
             let Some(seconds) = seconds else {
                 let error = format!("{}: wait from 1 second to 7 days.", node.id());
-                finish(s, triggering, "failed", Some(error)).await?;
+                finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
                 return Ok(Step::Done);
             };
             s.store
@@ -964,7 +936,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     let resumes = now() + (seconds * 1000.0) as i64;
                     let result = json!({ "resumesAt": resumes });
                     let completed = StepRecord {
-                        status: "completed",
+                        status: HookRuleStepStatus::Completed,
                         input: None,
                         result: Some(&result),
                         error: None,
@@ -972,7 +944,12 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     db.record_step(&waiting.id, position, &node, 1, completed)?;
                     waiting.cursor.steps.insert(node.id().to_owned(), result);
                     waiting.verify = true;
-                    db.save_hook_triggering(&waiting, "waiting", Some(resumes), None)?;
+                    db.save_hook_triggering(
+                        &waiting,
+                        HookRuleTriggeringStatus::Waiting,
+                        Some(resumes),
+                        None,
+                    )?;
                     Ok(Step::Done)
                 })
                 .await
@@ -1040,7 +1017,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
     let action = action.clone();
     if let Err(error) = conversations::prepare(s, &row, &action, &input).await {
         let error = format!("{}: {}", node.id(), error.message);
-        finish(s, triggering, "failed", Some(error)).await?;
+        finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
         return Ok(Step::Done);
     }
     // Cancelling stops a turn: it follows the worker's lock, like Stop from a person.
@@ -1080,7 +1057,12 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 acting.cursor = cursor;
                 acting.cursor.overlap = Some(chat);
                 if guard_working {
-                    db.save_hook_triggering(&acting, "completed", None, None)?;
+                    db.save_hook_triggering(
+                        &acting,
+                        HookRuleTriggeringStatus::Completed,
+                        None,
+                        None,
+                    )?;
                     return Ok((Step::Done, None));
                 }
 
@@ -1090,14 +1072,14 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 acting.cursor.skipped += 1;
                 let result = json!({ "started": false, "skipped": true });
                 let skipped = StepRecord {
-                    status: "completed",
+                    status: HookRuleStepStatus::Completed,
                     input: Some(&input),
                     result: Some(&result),
                     error: None,
                 };
                 db.record_step(&acting.id, position, &node, 1, skipped)?;
                 acting.cursor.steps.insert(node.id().to_owned(), result);
-                db.save_hook_triggering(&acting, "running", None, None)?;
+                db.save_hook_triggering(&acting, HookRuleTriggeringStatus::Running, None, None)?;
                 return Ok((Step::Continue, None));
             }
             let mut acting = triggering.clone();
@@ -1138,7 +1120,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                         conversations::record_conversation(db, &acting, position)?;
                     }
                     let completed = StepRecord {
-                        status: "completed",
+                        status: HookRuleStepStatus::Completed,
                         input: Some(&input),
                         result: Some(&result),
                         error: None,
@@ -1148,20 +1130,30 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                         .cursor
                         .steps
                         .insert(node.id().to_owned(), result.clone());
-                    db.save_hook_triggering(&acting, "running", None, None)?;
+                    db.save_hook_triggering(
+                        &acting,
+                        HookRuleTriggeringStatus::Running,
+                        None,
+                        None,
+                    )?;
                     Ok((Step::Continue, Some((result, stopped))))
                 }
                 Err(error) => {
                     db.0.execute_batch("ROLLBACK TO rule_action; RELEASE rule_action")?;
                     let error = format!("{}: {}", node.id(), error.message);
                     let failed = StepRecord {
-                        status: "failed",
+                        status: HookRuleStepStatus::Failed,
                         input: Some(&input),
                         result: None,
                         error: Some(&error),
                     };
                     db.record_step(&acting.id, position, &node, 1, failed)?;
-                    db.save_hook_triggering(&acting, "failed", None, Some(&error))?;
+                    db.save_hook_triggering(
+                        &acting,
+                        HookRuleTriggeringStatus::Failed,
+                        None,
+                        Some(&error),
+                    )?;
                     Ok((Step::Done, None))
                 }
             }
@@ -1749,12 +1741,12 @@ mod tests {
                 let current = db.hook_triggering(&triggering)?;
                 if !unless_rule_working {
                     let current = current.unwrap();
-                    assert_eq!(current.status, "completed");
+                    assert_eq!(current.status, HookRuleTriggeringStatus::Completed);
                     assert!(current.cursor.overlap.is_some());
                     return Ok((rule, None));
                 }
                 let current = current.unwrap();
-                assert_eq!(current.status, "running");
+                assert_eq!(current.status, HookRuleTriggeringStatus::Running);
                 assert_eq!((current.actions, current.cursor.skipped), (1, 1));
                 assert!(current.counted_at.is_none());
                 let result: String = db.0.query_row(
@@ -1773,8 +1765,10 @@ mod tests {
             let overlap = current.cursor.overlap.clone().unwrap();
             let expected = match end {
                 End::Complete => {
-                    finish(&service, current, "completed", None).await.unwrap();
-                    "completed"
+                    finish(&service, current, HookRuleTriggeringStatus::Completed, None)
+                        .await
+                        .unwrap();
+                    HookRuleTriggeringStatus::Completed
                 }
                 End::Stop => {
                     let rule = rule.clone();
@@ -1783,7 +1777,7 @@ mod tests {
                         .transaction(move |db| super::super::stop_rule(db, &rule, "Disabled."))
                         .await
                         .unwrap();
-                    "stopped"
+                    HookRuleTriggeringStatus::Stopped
                 }
                 End::InterruptedTool => {
                     service.store.transaction(move |db| {
@@ -1799,7 +1793,7 @@ mod tests {
                             .unwrap()
                             .is_empty()
                     );
-                    "failed"
+                    HookRuleTriggeringStatus::Failed
                 }
             };
             service
