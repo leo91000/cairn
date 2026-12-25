@@ -396,6 +396,15 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
     Ok(0)
 }
 
+fn add_resource_instructions(prompt: &mut Value, cache: &Value, launcher: &Path) {
+    if cache["client"] == "administrator" && cache["pool"].is_object() && launcher.is_file() {
+        let instructions = text(prompt, "instructions");
+        prompt["instructions"] = format!(
+            "{instructions}\n\nFor temporary foreground VMs, emulators or servers you start, use cairn-resource run --memory-mib N -- SERVICE ARGS ::: TEST ARGS. Budget peak MiB including overhead. Have TEST wait for readiness and stay running until all work finishes. For manual use run cairn-resource run --interactive --memory-mib N -- SERVICE ARGS and keep stdin open. Reply keep or stop to its prompts. Never daemonize, attach existing processes or use this for persistent services."
+        ).into();
+    }
+}
+
 async fn provider_launch(
     plan: &Value,
     environment_ready: bool,
@@ -452,6 +461,13 @@ async fn provider_launch(
         prompt["instructions"] = format!(
             "{instructions}\n\nFor Rust builds, preserve the Cairn cargo launcher first on PATH and keep CAIRN_BUILD_CACHE and the default job count. Use CAIRN_CARGO_UNCACHED=1 for a single diagnostic build only. After compiling, run cargo cairn-stats and include the conversation's cache hits, downloads and estimated compiler work avoided in your summary."
         ).into();
+    }
+    if env.contains_key("CAIRN_BUILD_CACHE") {
+        add_resource_instructions(
+            &mut prompt,
+            &plan["buildCache"],
+            Path::new("/opt/cairn-mbx/bin/cairn-resource"),
+        );
     }
     if plan["backend"] == "native" {
         prompt["backend"] = "native".into();
@@ -803,6 +819,28 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_provisioned_administrator_pools_advertise_temporary_resources() {
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = directory.path().join("cairn-resource");
+        let guidance = |cache: Value| {
+            let mut prompt = json!({"instructions": "original"});
+            add_resource_instructions(&mut prompt, &cache, &launcher);
+            text(&prompt, "instructions").to_owned()
+        };
+        let pool = json!({"client": "administrator", "pool": {"cpus": 4, "memoryMiB": 8192}});
+        assert_eq!(guidance(pool.clone()), "original");
+
+        std::fs::write(&launcher, "").unwrap();
+        assert_eq!(guidance(json!({"client": "administrator"})), "original");
+        for client in ["protected", "firecracker"] {
+            assert_eq!(guidance(json!({"client": client, "pool": {}})), "original");
+        }
+        let instructions = guidance(pool);
+        assert!(instructions.starts_with("original"));
+        assert!(instructions.contains("cairn-resource run --memory-mib N"));
+    }
 
     #[test]
     fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
