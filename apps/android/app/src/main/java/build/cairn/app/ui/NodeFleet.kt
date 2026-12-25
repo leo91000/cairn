@@ -53,16 +53,23 @@ internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List
 }
 
 /** Why a conversation that holds a slot is not working, or null while it works. */
-internal fun slotState(chat: Chat): String? =
-    when {
+internal fun slotState(chat: Chat): String? {
+    val account = chat.accountRequired?.ifBlank { null }
+    return when {
         chat.pendingQuestions == 1L -> "Une question vous attend"
         chat.pendingQuestions > 1 -> "${chat.pendingQuestions} questions vous attendent"
-        chat.exclusiveSuspended -> "Suspendue"
+        chat.status in setOf("running", "queued") && account != null ->
+            "Compte ${providerLabel(account)} requis pour continuer"
         chat.paused -> "En pause"
+        chat.exclusiveSuspended -> "Suspendue"
+        isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
+        chat.status == "succeeded" && chat.outcome?.status == "blocked" ->
+            "Bloquée · ${chat.outcome.reason}"
         chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
         else -> statusLabel(chat.status)
     }
+}
 
 /** One machine of the fleet: its state, what runs on it, what it has left and who may use it. */
 @Composable

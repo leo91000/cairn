@@ -46,6 +46,20 @@ class NodesTest {
         assertNull(slotState(chats[2]))
         assertEquals("Une question vous attend", slotState(chats[0].copy(pendingQuestions = 1)))
         assertEquals("En pause", slotState(chats[2].copy(paused = true)))
+        assertEquals("En attente", slotState(chats[2].copy(status = "queued")))
+        assertEquals(
+            "Compte Claude Code requis pour continuer",
+            slotState(chats[2].copy(accountRequired = "claude")),
+        )
+        assertEquals(
+            "Bloquée · En attente de la CI",
+            slotState(
+                chats[2].copy(
+                    status = "succeeded",
+                    outcome = TaskOutcome(status = "blocked", reason = "En attente de la CI"),
+                )
+            ),
+        )
         // Neither an older installation nor a list not read yet names any.
         assertTrue(machineConversations(busy.copy(occupiedBy = null), chats).isEmpty())
         assertTrue(machineConversations(busy, null).isEmpty())

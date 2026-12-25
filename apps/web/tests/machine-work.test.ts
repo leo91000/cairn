@@ -63,6 +63,8 @@ describe('what takes the slots of a machine', () => {
       runs: true,
       subtitle: 'Snoozed',
     })).toBe('')
+    // The Fil says it needs a runner, which it has here.
+    expect(slotState({ kind: 'queued', subtitle: 'Needs a free runner' })).toBe('Queued')
     // A resting line names its agent and project: its state is said instead.
     expect(slotState({ kind: 'recent', subtitle: 'Builder · Atlas' })).toBe('Stopped')
     expect(slotState({ kind: 'recent', parked: true, subtitle: 'Builder · Atlas' })).toBe('Waiting')

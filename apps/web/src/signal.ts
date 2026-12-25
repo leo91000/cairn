@@ -53,7 +53,7 @@ export interface FilItem {
   wakeAt?: number
   /** A resting conversation whose turn waits for its schedule, rather than being stopped. */
   parked?: boolean
-  /** A snoozed conversation whose agent works meanwhile. */
+  /** A conversation listed for its snooze, whose agent works meanwhile. */
   runs?: boolean
   /** It waits for quota or for someone else, rather than for its own schedule. */
   held?: boolean
@@ -153,13 +153,14 @@ export function filOf(
       requester,
       originRule: chat.originRule ?? undefined,
     }
+    const runs = chat.status === 'running' && !chat.paused && !chat.pendingQuestions && !chat.accountRequired && !isExclusivelySuspended(chat) && !isQuotaWait(chat)
     if (isSnoozed) {
       waiting.push({
         ...base,
         kind: 'snoozed',
         subtitle: 'Snoozed',
         wakeAt: snoozedUntil,
-        runs: chat.status === 'running' && !chat.paused && !chat.pendingQuestions && !chat.accountRequired && !isExclusivelySuspended(chat) && !isQuotaWait(chat),
+        runs,
       })
     }
     // A question only those with access to its agent may answer waits for them.
@@ -203,6 +204,7 @@ export function filOf(
         kind: 'unread',
         at: readTimestamp,
         subtitle: 'Snooze ended',
+        runs,
       })
     }
     else if (chat.paused) {

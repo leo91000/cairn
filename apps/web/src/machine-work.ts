@@ -20,6 +20,10 @@ export function slotState(item: Pick<FilItem, 'kind' | 'runs' | 'subtitle' | 'fi
   if (isWorking(item))
     return ''
 
+  // It already has its slot: only its next turn is waiting.
+  if (item.kind === 'queued')
+    return 'Queued'
+
   // A resting conversation's line names its agent and project instead of its state.
   if (item.kind === 'recent' && !item.finished && !item.outcome)
     return item.untouched ? 'Not started' : item.parked ? 'Waiting' : 'Stopped'

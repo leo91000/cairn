@@ -540,7 +540,7 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
         && run["chatId"].is_string()
     {
         return Err(Error::conflict(
-            "Execution backend changed. Migrate this conversation from its execution-node details before continuing.",
+            "Execution backend changed. Migrate this conversation from its execution machine details before continuing.",
         ));
     }
     // An automatic profile follows the concrete environment of this conversation.

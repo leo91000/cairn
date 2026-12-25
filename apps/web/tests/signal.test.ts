@@ -580,6 +580,14 @@ describe('fil sections', () => {
     expect(snoozed({ status: 'running' })).toMatchObject({ kind: 'snoozed', runs: true })
     expect(snoozed({ status: 'running', pendingQuestions: 1 })).toMatchObject({ kind: 'snoozed', runs: false })
     expect(snoozed({ status: 'queued' })).toMatchObject({ kind: 'snoozed', runs: false })
+
+    const ended = filOf([chat('ended', {
+      status: 'running',
+      snoozedUntil: 50,
+      unread: true,
+      readAt: 60,
+    })], {}, 100).forYou[0]
+    expect(ended).toMatchObject({ subtitle: 'Snooze ended', runs: true })
   })
 })
 
