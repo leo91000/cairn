@@ -366,11 +366,12 @@ const enabledCount = computed(() => connection.value ? enabledToolCount({ enable
 const access = computed(() => connection.value
   ? agentsWithAccess(state.agents, { ...connection.value, enabled: draft.value.enabled, enabledTools: draft.value.enabledTools })
   : [])
+const accessKnown = computed(() => access.value.length > 0 || listKnown('agents'))
 const summaries = computed<Record<Section, string>>(() => ({
   'server': draft.value.transport === 'http' ? 'Remote' : 'Agent VM',
   'sign-in': authLabels[draft.value.auth],
   'tools': connection.value ? `${enabledCount.value} / ${connection.value.tools.length}` : '',
-  'agents': String(access.value.length),
+  'agents': accessKnown.value ? String(access.value.length) : '',
   'network': draft.value.allowPrivateNetwork ? 'Private allowed' : 'Public',
 }))
 
@@ -813,7 +814,7 @@ const accountState = computed(() => {
       </UiButton>
     </UiAlert>
     <div v-else-if="loaded && !connection" class="rounded-xl border border-dashed border-line p-6 text-sm text-muted">
-      This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline">
+      This MCP no longer exists. <RouterLink to="/mcps" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
         Back to MCP servers
       </RouterLink>
     </div>
@@ -851,7 +852,7 @@ const accountState = computed(() => {
               </template>
               <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
                 If the provider stops sign-in, return here and enter its registered client ID in
-                <button type="button" class="font-semibold text-accent hover:underline" @click="open('sign-in', true)">
+                <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="open('sign-in', true)">
                   OAuth settings
                 </button>.
               </span>
@@ -889,8 +890,8 @@ const accountState = computed(() => {
               <span class="text-xs text-muted">tools enabled</span>
             </button>
             <button type="button" class="grid gap-0.5 px-5 py-4 text-left hover:bg-hover" @click="open('agents')">
-              <span class="font-heading text-xl font-extrabold">{{ access.length }}</span>
-              <span class="text-xs text-muted">{{ access.length === 1 ? 'agent' : 'agents' }} with access</span>
+              <span class="font-heading text-xl font-extrabold">{{ accessKnown ? access.length : '—' }}</span>
+              <span class="text-xs text-muted">{{ !accessKnown ? 'agents not known yet' : access.length === 1 ? 'agent with access' : 'agents with access' }}</span>
             </button>
           </div>
 
@@ -941,7 +942,7 @@ const accountState = computed(() => {
                     /></span>
                     <span class="truncate">{{ access.map(entry => entry.agent.name).join(', ') }}</span>
                   </template>
-                  <span v-else class="text-muted">{{ listKnown('agents') ? 'No agent yet' : 'Not known yet' }}</span>
+                  <span v-else class="text-muted">{{ accessKnown ? 'No agent yet' : 'Not known yet' }}</span>
                 </span>
               </span>
               <Icon :name="ChevronRight" :size="16" class="text-subtle" />
@@ -1164,7 +1165,7 @@ const accountState = computed(() => {
                   </p>
                   <p v-else-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
                     If the provider stops sign-in, enter its registered client ID in
-                    <button type="button" class="font-semibold text-accent hover:underline" @click="oauthSettingsOpen = true">
+                    <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="oauthSettingsOpen = true">
                       OAuth settings
                     </button>.
                   </p>
@@ -1355,18 +1356,18 @@ const accountState = computed(() => {
                     v-else
                     :to="{ path: `/agents/${entry.agent.id}`, query: { section: 'mcps' } }"
                     :aria-label="`Edit access for ${entry.agent.name}`"
-                    class="inline-flex min-h-9 shrink-0 items-center gap-1 text-xs font-semibold text-accent hover:underline"
+                    class="inline-flex min-h-9 shrink-0 items-center gap-1 text-xs font-semibold text-accent hover:underline phone:min-h-11"
                   >
                     Edit access<Icon :name="ChevronRight" :size="14" />
                   </RouterLink>
                 </div>
                 <p v-if="!access.length" class="px-5 py-4 text-sm text-muted">
-                  {{ listKnown('agents') ? 'No agent can use this MCP yet.' : 'The agents are not known yet.' }}
+                  {{ accessKnown ? 'No agent can use this MCP yet.' : 'The agents are not known yet.' }}
                 </p>
               </div>
               <p class="flex items-start gap-2 text-xs leading-relaxed text-muted">
                 <Icon :name="Info" :size="15" class="mt-px shrink-0" />Give another agent access from its page, under MCP &amp; tools.
-                <RouterLink to="/agents" class="shrink-0 font-semibold text-accent hover:underline">
+                <RouterLink to="/agents" class="shrink-0 font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                   Agents
                 </RouterLink>
               </p>

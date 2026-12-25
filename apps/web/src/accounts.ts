@@ -243,14 +243,17 @@ export function useAccounts() {
       timer = setTimeout(poll, signIn.value?.state === 'pending' ? 1500 : 5000)
   }
 
-  async function action<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  /** `awaitRead` keeps the controls disabled until the accounts are read again. */
+  async function action<T>(operation: () => Promise<T>, awaitRead = true): Promise<T | undefined> {
     // Every control is disabled meanwhile, which takes the focus from the one just used.
     const held = document.activeElement
     busy.value = true
     actionError.value = ''
     try {
       const result = await operation()
-      await poll()
+      const read = poll()
+      if (awaitRead)
+        await read
       return result
     }
     catch (e) {
@@ -336,7 +339,7 @@ export function useAccounts() {
       // Known at once, even when the accounts cannot be read right after.
       signIn.value = null
       return true
-    }),
+    }, false),
     update: (id: string, patch: Partial<Pick<Account, 'name' | 'enabled' | 'maxConcurrentRuns'>>) => action(async () => {
       const account = accounts.value.find(account => account.id === id)
       if (!account)

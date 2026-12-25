@@ -24,8 +24,13 @@ export function displayPluginValue(value: unknown) {
   return value === undefined || value === null || value === '' ? '—' : String(value)
 }
 
-export function agentDisplayNames(connection: PluginConnection, agents: Agent[]) {
-  return (connection.agentIds ?? []).map(agent => agents.find(item => item.id === agent)?.name ?? 'Removed agent')
+/** An agent absent from the list was removed only when the list is `known`. */
+export function agentDisplayNames(connection: PluginConnection, agents: Agent[], known: boolean) {
+  const names = (connection.agentIds ?? []).map(agent => agents.find(item => item.id === agent)?.name)
+  if (!known && names.includes(undefined))
+    return [`${names.length}, not known by name yet`]
+
+  return names.map(name => name ?? 'Removed agent')
 }
 
 /** Fields the current step shows besides its presets' switches. */

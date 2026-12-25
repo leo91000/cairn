@@ -19,7 +19,12 @@ import {
 import { useRoute } from 'vue-router'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { analytics } from '../analytics'
-import { api, notify, state } from '../api'
+import {
+  api,
+  listKnown,
+  notify,
+  state,
+} from '../api'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import PersonAvatar from '../components/PersonAvatar.vue'
@@ -106,6 +111,7 @@ const error = ref('')
 const loadError = ref('')
 const root = ref<HTMLElement>()
 let started = 0
+let reading = false
 let disposed = false
 const reviewing = ref(false)
 const editing = ref<PluginConnection | null>()
@@ -208,6 +214,7 @@ const share = shareSpaceRead('plugins')
 /** Reads the plugin again; a failure has its own message until a read succeeds. */
 async function load() {
   const request = ++started
+  reading = true
   try {
     const value = await listPluginPackages(api, {})
     if (request !== started)
@@ -222,6 +229,10 @@ async function load() {
       return
     loadError.value = (e as Error).message
     share(undefined)
+  }
+  finally {
+    if (request === started)
+      reading = false
   }
 }
 
@@ -277,7 +288,7 @@ function cancelRemoval() {
 }
 
 function agentNames(connection: PluginConnection) {
-  return agentDisplayNames(connection, state.agents)
+  return agentDisplayNames(connection, state.agents, listKnown('agents'))
 }
 
 function edit(connection: PluginConnection | null) {
@@ -609,8 +620,9 @@ onMounted(async () => {
   await load()
   if (disposed)
     return
+  // A read slower than the interval is left to answer: another one would drop its answer.
   timer = setInterval(() => {
-    if (!busy.value && editing.value === undefined)
+    if (!busy.value && !reading && editing.value === undefined)
       void load()
   }, 5000)
 })
@@ -758,8 +770,8 @@ onBeforeUnmount(() => {
                     Answers as
                   </dt>
                   <dd class="mt-1 truncate text-xs font-semibold">
-                    {{ state.agents.find(agent => agent.id === connection.agentId)?.name ?? 'Missing agent' }}<template v-if="connection.projectId">
-                      · {{ state.projects.find(project => project.id === connection.projectId)?.name ?? 'Missing project' }}
+                    {{ state.agents.find(agent => agent.id === connection.agentId)?.name ?? (listKnown('agents') ? 'Missing agent' : 'Agent not known yet') }}<template v-if="connection.projectId">
+                      · {{ state.projects.find(project => project.id === connection.projectId)?.name ?? (listKnown('projects') ? 'Missing project' : 'Project not known yet') }}
                     </template>
                   </dd>
                 </div>
@@ -973,7 +985,7 @@ onBeforeUnmount(() => {
             <li v-for="(item, index) in steps" :key="item.id" class="phone:shrink-0">
               <button
                 type="button"
-                class="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs enabled:hover:bg-hover disabled:opacity-50"
+                class="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs enabled:hover:bg-hover disabled:opacity-50 phone:min-h-11"
                 :class="index === step ? 'bg-surface font-semibold shadow-arcade' : ''"
                 :aria-current="index === step ? 'step' : undefined"
                 :disabled="!reachable(index)"

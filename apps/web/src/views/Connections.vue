@@ -329,7 +329,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     <p v-if="!accounts.loaded.value && !accounts.readError.value" class="py-6 text-muted" role="status">
       Loading accounts…
     </p>
-    <template v-else-if="accounts.loaded.value">
+    <div v-else-if="accounts.loaded.value" ref="accountList">
       <section
         v-for="provider in missing"
         :key="provider"
@@ -349,7 +349,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           <Icon :name="Plus" :size="14" />Add {{ providers[provider].label }} account
         </UiButton>
       </section>
-      <div v-if="groups.length" ref="accountList" class="accounts divide-y divide-line overflow-hidden rounded-[20px] border border-line bg-surface">
+      <div v-if="groups.length" class="accounts divide-y divide-line overflow-hidden rounded-[20px] border border-line bg-surface">
         <section
           v-for="group in groups"
           :key="group.provider"
@@ -400,7 +400,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
       <p v-else-if="!missing.length && !accounts.readError.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
         No account yet. Your agents work with your own Claude, Codex, OpenCode or Antigravity accounts.
       </p>
-    </template>
+    </div>
   </section>
 
   <section class="mt-9" aria-labelledby="tools-title">

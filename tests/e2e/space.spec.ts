@@ -194,6 +194,18 @@ test('adding an account for a coding agent that has none leaves the keyboard on 
   await expect(add).toBeFocused()
 })
 
+test('an account added elsewhere for a coding agent that had none leaves the keyboard on the page', async ({ page, workspace }) => {
+  workspace.service.agent({ name: 'Reviewer', provider: 'codex' })
+  workspace.service.store.set('codex-accounts-enabled', true)
+  await page.goto(workspacePath('/connections'))
+  await signIn(page)
+  const add = page.getByRole('button', { name: 'Add Codex account', exact: true })
+  await add.focus()
+  await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  await expect(add).toHaveCount(0, { timeout: 10000 })
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
+})
+
 test('a finished sign-in gives the focus back to Add account', async ({ page }) => {
   await page.goto(workspacePath('/connections'))
   await signIn(page)
@@ -295,10 +307,17 @@ test('a sign-in that could not be cancelled keeps its window and says why', asyn
   await cancel.click()
   await expect(dialog.getByText('The sign-in could not be stopped.', { exact: true })).toBeVisible()
 
-  // Cancelled for good, even when the accounts cannot be read right after.
+  // Cancelled for good, without waiting for the accounts, which cannot be read right after.
   refused = false
-  await page.route(/\/api\/accounts$/, route => route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } }))
+  const answer = Promise.withResolvers<void>()
+  await page.route(/\/api\/accounts$/, async (route) => {
+    await answer.promise
+    await route.fulfill({ status: 503, json: { error: 'The accounts are out of reach.' } })
+  })
   await cancel.click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  answer.resolve()
+  await expect(page.getByText('The accounts are out of reach.')).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
@@ -471,6 +490,12 @@ test('servers do not say that no agent uses them when the agents could not be re
   const row = page.locator('.mcp-row').filter({ hasText: 'Tickets' })
   await expect(row).toContainText('Not known yet')
   await expect(row).not.toContainText('No agent yet')
+
+  await page.goto(workspacePath(`/mcps/${tickets.id}`))
+  await expect(page.getByRole('button', { name: /agents not known yet/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^0\s*agents/ })).toHaveCount(0)
+  await page.goto(workspacePath('/mcps'))
+  await expect(row).toContainText('Not known yet')
 
   failing = false
   await page.getByRole('alert').getByRole('button', { name: 'Try again', exact: true }).click()
@@ -1160,6 +1185,35 @@ test('a plugin that could not be read says so until it is, and its card describe
   notes.down = false
   await expect(page.getByRole('heading', { name: 'Team notes', level: 1, exact: true })).toBeVisible()
   await expect(failure).toHaveCount(0)
+})
+
+test('a plugin read slower than its interval still updates the page', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const notes = await mockNotes(page)
+  await page.goto(workspacePath('/plugins'))
+  await signIn(page)
+  await page.clock.install()
+  await page.goto(workspacePath('/plugins/notes'))
+  const connection = page.getByRole('article', { name: 'Notes', exact: true })
+  const deny = connection.getByRole('button', { name: 'Deny', exact: true })
+  await expect(deny).toBeVisible()
+
+  // Only the first of the next reads is answered.
+  const answer = Promise.withResolvers<void>()
+  let reads = 0
+  await page.route(/\/api\/plugins$/, async (route) => {
+    reads++
+    if (reads > 1)
+      return
+    await answer.promise
+    await route.fallback()
+  })
+  await page.clock.runFor(5000)
+  await expect.poll(() => reads).toBe(1)
+  await page.clock.runFor(5000)
+  notes.asking = false
+  answer.resolve()
+  await expect(deny).toHaveCount(0)
 })
 
 test('testing and deleting a server from its page keep the keyboard on the page', async ({ page, workspace }) => {
