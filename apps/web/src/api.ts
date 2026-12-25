@@ -754,9 +754,9 @@ export const listStatus = reactive({
   mcps: resourceStatus('mcps'),
 })
 
-/** Whether a list says what the installation holds: it was read and its latest read did not fail. */
+/** Whether a list says what the installation holds, also while it is read again. An empty one says nothing once the installation is out of reach. */
 export function listKnown(kind: keyof typeof resources) {
-  return resources[kind].loaded.value && listStatus[kind].phase !== 'error'
+  return resources[kind].loaded.value && listStatus[kind].phase !== 'error' && (state[kind].length > 0 || state.installationOnline !== false)
 }
 
 // A tab can miss a whole outage while asleep. Recheck a cached empty

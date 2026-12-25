@@ -25,6 +25,7 @@ import {
   observeRunner,
   observeUnready,
 } from '../../../packages/contracts/nodes'
+import { connectsWithKey } from './accounts'
 import {
   api,
   checkResourceList,
@@ -58,12 +59,16 @@ const refreshEvery = 60_000
 
 /** Lends the reads of a page to the list beside it, for as long as the page is open. */
 export function shareSpaceRead<K extends SpaceRead>(kind: K) {
+  let open = true
   owned[kind]++
   onBeforeUnmount(() => {
+    open = false
     owned[kind]--
   })
   return (value: SpaceReads[K]) => {
-    reads[kind] = value
+    // An answer that arrives after the page closed can be another installation's.
+    if (open)
+      reads[kind] = value
   }
 }
 
@@ -152,7 +157,7 @@ export function pluginNeedsOwner(entry: PluginEntry, connections: Catalog['conne
 const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
 
 export function projectsNote(projects: readonly unknown[], fil: Fil): SpaceNote {
-  const working = new Set(fil.live.map(item => item.projectId).filter(Boolean)).size
+  const working = new Set(fil.live.filter(item => item.kind === 'running').map(item => item.projectId).filter(Boolean)).size
   return { text: working ? `${projects.length}, ${working} at work` : String(projects.length) }
 }
 
@@ -174,8 +179,9 @@ export function connectionsNote(
   const tools = (plugins?.packages.filter(entry => pluginNeedsOwner(entry, plugins.connections)).length ?? 0)
     + (mcps?.filter(needsAttention).length ?? 0)
   const waiting = signIns.length + missing.length + tools
-  if (waiting && waiting === signIns.length)
-    return { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} a new sign-in`, tone: 'danger' }
+  // A key to replace is not a sign-in.
+  if (waiting && waiting === signIns.length && !signIns.some(account => connectsWithKey(account.provider, account.modelProvider)))
+    return { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} a sign-in`, tone: 'danger' }
   if (waiting)
     return { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} you`, tone: 'danger' }
   // A part that could not be read is not a part without problems.

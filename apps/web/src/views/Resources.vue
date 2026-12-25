@@ -28,7 +28,7 @@ import { analytics } from '../analytics'
 import {
   api,
   canStartChatAs,
-  listStatus,
+  listKnown,
   notify,
   refresh,
   state,
@@ -342,6 +342,12 @@ async function remove() {
     {{ error }}
   </UiAlert>
   <ResourceListStatus :kind="props.kind" />
+  <ResourceListStatus
+    v-if="!isAgent"
+    kind="agents"
+    errors-only
+    class="mb-4"
+  />
   <div v-if="isAgent && items.length" class="@container">
     <ul class="grid grid-cols-2 gap-3 @max-[680px]:grid-cols-1">
       <li
@@ -424,7 +430,7 @@ async function remove() {
     </ul>
   </div>
   <Empty
-    v-else-if="listStatus[props.kind].phase === 'ready'"
+    v-else-if="listKnown(props.kind)"
     :title="isAgent ? 'Meet your first agent' : 'Where should the work happen?'"
     :description="
       isAgent

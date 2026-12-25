@@ -3,9 +3,10 @@ import type { Project } from '../../../../packages/contracts/contracts'
 import type { FilItem } from '../signal'
 import { computed, inject } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { relative, state } from '../api'
+import { listKnown, relative, state } from '../api'
 import { chatListKnown } from '../chat-list'
 import {
+  Clock,
   FolderGit2,
   GitBranch,
   MessageCircle,
@@ -29,7 +30,9 @@ const shell = inject(workspaceFilKey, undefined)
 const owner = computed(() => state.installationRole === 'owner')
 
 const latest = (items: readonly FilItem[]) => items.filter(item => item.projectId === props.project.id).toSorted((a, b) => b.at - a.at)[0]
-const working = computed(() => shell && latest(shell.fil.value.live))
+const working = computed(() => shell && latest(shell.fil.value.live.filter(item => item.kind === 'running')))
+// Queued or suspended: nothing runs yet, and its state says why.
+const held = computed(() => shell && latest(shell.fil.value.live))
 const last = computed(() => {
   const fil = shell?.fil.value
   return fil && latest([...fil.forYou, ...fil.waiting, ...fil.recent])
@@ -40,14 +43,11 @@ const agents = computed(() => state.agents
   .filter(agent => !agent.access.projects || agent.access.projects.includes(props.project.id))
   .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID)))
 const agentNames = computed(() => {
-  if (!agents.value.length)
-    return 'No agent can work here yet'
+  if (!listKnown('agents') || !agents.value.length)
+    return ''
   return agents.value.length === state.agents.length ? 'Every agent can work here' : `Open to ${agents.value.map(agent => agent.name).join(', ')}`
 })
-// The host is the same for most projects: the card shows the path, its tooltip the whole address.
-const address = computed(() => repositoryLabel(props.project.origin))
-const repository = computed(() => address.value.split('/').slice(1).join('/') || address.value)
-const repositoryName = computed(() => repository.value.split('/').at(-1)!)
+const repository = computed(() => repositoryLabel(props.project.origin))
 </script>
 
 <template>
@@ -71,7 +71,7 @@ const repositoryName = computed(() => repository.value.split('/').at(-1)!)
           </button>
           <span v-else class="block truncate" :title="project.name">{{ project.name }}</span>
         </h2>
-        <p class="truncate text-[13px] leading-snug text-muted" :title="project.description || address">
+        <p class="text-[13px] leading-snug text-muted" :class="project.description ? 'truncate' : 'wrap-anywhere'" :title="project.description || undefined">
           {{ project.description || repository }}
         </p>
       </div>
@@ -119,6 +119,15 @@ const repositoryName = computed(() => repository.value.split('/').at(-1)!)
           <span class="sr-only">{{ working.agent }} is working on </span>{{ working.title }}
         </RouterLink>
       </template>
+      <template v-else-if="held">
+        <Icon :name="Clock" :size="16" class="shrink-0 text-subtle" />
+        <span class="min-w-0 leading-snug">
+          <RouterLink :to="held.to" class="block truncate text-ink hover:text-accent" :title="held.title">
+            {{ held.title }}
+          </RouterLink>
+          <span class="block truncate text-xs text-muted">{{ held.subtitle }}</span>
+        </span>
+      </template>
       <template v-else-if="last">
         <Icon :name="MessageCircle" :size="16" class="shrink-0 text-subtle" />
         <RouterLink :to="last.to" class="min-w-0 truncate text-muted hover:text-ink" :title="last.title">
@@ -129,7 +138,7 @@ const repositoryName = computed(() => repository.value.split('/').at(-1)!)
       <span v-else class="text-muted">{{ chatListKnown ? 'No recent conversation' : 'Reading its conversations…' }}</span>
     </p>
 
-    <div class="mt-auto flex min-w-0 items-center gap-3 border-t border-line pt-3.5">
+    <div class="mt-auto flex min-w-0 items-center gap-3 border-t phone:flex-wrap phone:justify-between border-line pt-3.5">
       <span v-if="agents.length" class="flex shrink-0 items-center" :title="agentNames">
         <AgentAvatar
           v-for="agent in agents.slice(0, 3)"
@@ -142,9 +151,9 @@ const repositoryName = computed(() => repository.value.split('/').at(-1)!)
         <span v-if="agents.length > 3" aria-hidden="true" class="ml-1 text-xs text-muted">+{{ agents.length - 3 }}</span>
       </span>
       <span class="sr-only">{{ agentNames }}</span>
-      <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted" :title="`${address} · ${project.baseBranch}`">
+      <span class="flex min-w-0 flex-1 items-center gap-1.5 text-xs leading-snug text-muted phone:order-first phone:basis-full">
         <Icon :name="GitBranch" :size="14" class="shrink-0" />
-        <span class="truncate"><span class="text-ink">{{ project.baseBranch }}</span><template v-if="project.description"> · <span class="phone:hidden">{{ repository.slice(0, -repositoryName.length) }}</span>{{ repositoryName }}</template></span>
+        <span class="min-w-0 wrap-anywhere"><span class="text-ink">{{ project.baseBranch }}</span><template v-if="project.description"> · {{ repository }}</template></span>
       </span>
       <NewConversationLink
         :query="{ project: project.id }"

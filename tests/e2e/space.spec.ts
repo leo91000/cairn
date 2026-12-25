@@ -108,3 +108,34 @@ test('a paused account says which runs wait for it, on a phone too', async ({ pa
   await page.goto(workspacePath('/settings'))
   await expect(sectionLink(page, 'Connections')).toHaveAccessibleDescription(/needs? you$/)
 })
+
+test('an empty list of servers keeps the keyboard in place while it is read again', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let slow = false
+  const asked = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  await page.route(/\/api\/mcps$/, async (route) => {
+    if (slow && route.request().method() === 'GET') {
+      asked.resolve()
+      await answer.promise
+    }
+
+    await route.continue()
+  })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/mcps'))
+  await signIn(page)
+  const add = page.getByRole('button', { name: 'Add your first MCP', exact: true })
+  await expect(add).toBeVisible()
+  await add.focus()
+
+  slow = true
+  // Coming back to the tab reads what the list beside the page shows.
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await asked.promise
+  await expect(page.getByText('Loading connections…')).toHaveCount(0)
+  await expect(add).toBeFocused()
+
+  answer.resolve()
+  await expect(add).toBeFocused()
+})

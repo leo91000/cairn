@@ -948,14 +948,14 @@ const accountState = computed(() => {
             Overview
           </button>
           <template v-for="group in sections" :key="group.group">
-            <p class="mt-4 mb-1 px-3.5 text-xs leading-4 font-semibold text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
+            <p class="mt-4 mb-1 px-3.5 text-xs font-semibold text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
               {{ group.group }}
             </p>
             <button
               v-for="item in group.items"
               :key="item"
               type="button"
-              class="flex min-h-10 min-w-0 items-center gap-2 rounded-lg px-3.5 text-left text-sm @max-[660px]:min-h-14 @max-[660px]:rounded-none @max-[660px]:border-b @max-[660px]:border-line @max-[660px]:px-1"
+              class="flex min-h-10 min-w-0 scroll-my-2 items-center gap-2 rounded-lg px-3.5 text-left text-sm @max-[660px]:min-h-14 @max-[660px]:rounded-none @max-[660px]:border-b @max-[660px]:border-line @max-[660px]:px-1"
               :class="section === item ? 'bg-soft font-semibold text-accent' : 'text-ink hover:bg-hover'"
               :aria-current="section === item ? 'page' : undefined"
               :data-editor-section="item"

@@ -4,6 +4,7 @@ import type { ConnectionHealth } from '../mcp-tools'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  listKnown,
   listStatus,
   notify,
   refreshAgentList,
@@ -341,7 +342,7 @@ function openFixSettings(item: McpView) {
     </div>
     <Empty v-else title="No matching connections" />
   </template>
-  <Empty v-else-if="listStatus.mcps.phase === 'ready'" title="Connect your tools">
+  <Empty v-else-if="listKnown('mcps')" title="Connect your tools">
     <p>
       Paste a server URL, a command or an mcpServers configuration. Then choose which agents can use it.
     </p>

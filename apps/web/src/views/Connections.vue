@@ -93,6 +93,14 @@ const missing = computed(() => awaited.value.filter(provider => !groups.value.so
 // A sign-in that is still pending or failed reopens its window, including after a reload.
 const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
 
+/** What lets the runs of a coding agent start again. */
+function remedy(items: Account[]) {
+  const failing = items.filter(accountNeedsOwner)
+  if (!failing.length)
+    return 'resume an account'
+  return failing.every(account => connectsWithKey(account.provider, account.modelProvider)) ? 'replace a key or credentials' : 'sign in'
+}
+
 async function reconnect(account: Account) {
   opened.value = undefined
   // A key or credentials are replaced; a sign-in account signs in again.
@@ -295,7 +303,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           :aria-label="`${providers[group.provider].label} accounts`"
         >
           <p v-if="awaited.includes(group.provider)" class="px-5 py-2.5 text-[13px] font-semibold text-danger phone:px-4">
-            {{ providers[group.provider].label }} runs wait until you {{ group.items.some(accountNeedsOwner) ? 'sign in again' : 'resume an account' }}.
+            {{ providers[group.provider].label }} runs wait until you {{ remedy(group.items) }}.
           </p>
           <p v-if="providers[group.provider].ordered && group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             {{ providers[group.provider].label }} models offered by several connections run on the first available one, top to bottom.

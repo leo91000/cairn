@@ -95,6 +95,7 @@ import {
   listed,
   personName,
 } from '../plugins'
+import { shareSpaceRead } from '../space-status'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 
 const route = useRoute()
@@ -199,9 +200,18 @@ watch(signInBasis, () => {
   void complete('credential')
 })
 
+const share = shareSpaceRead('plugins')
+
 async function load() {
-  catalog.value = await listPluginPackages(api, {})
-  loaded.value = true
+  try {
+    catalog.value = await listPluginPackages(api, {})
+    loaded.value = true
+    share(catalog.value)
+  }
+  catch (e) {
+    share(undefined)
+    throw e
+  }
 }
 
 async function action(operation: () => Promise<void>) {

@@ -114,7 +114,14 @@ function node(overrides: Partial<ExecutionNode> = {}) {
 
 describe('what each place of the space says', () => {
   it('counts the projects agents are working in, each once', () => {
-    const live = [{ projectId: 'a' }, { projectId: 'a' }, { projectId: 'b' }, { projectId: null }] as FilItem[]
+    // One that waits for a free runner is not worked on yet.
+    const live = [
+      { kind: 'running', projectId: 'a' },
+      { kind: 'running', projectId: 'a' },
+      { kind: 'running', projectId: 'b' },
+      { kind: 'running', projectId: null },
+      { kind: 'queued', projectId: 'c' },
+    ] as FilItem[]
 
     expect(projectsNote([1, 2, 3], empty)).toEqual({ text: '3' })
     expect(projectsNote([1, 2, 3], { ...empty, live })).toEqual({ text: '3, 2 at work' })
@@ -125,13 +132,19 @@ describe('what each place of the space says', () => {
     expect(skillsNote([{ valid: true }, { valid: false }])).toEqual({ text: '2, 1 to fix', tone: 'warning' })
   })
 
-  it('says how many connections wait for a new sign-in, or for something else', () => {
+  it('says how many connections wait for a sign-in, or for something else', () => {
     const reconnect = account({ status: 'reconnect' })
 
-    expect(connectionsNote(accounts([account(), reconnect]), catalog(), [], [])).toEqual({ text: '1 needs a new sign-in', tone: 'danger' })
-    expect(connectionsNote(accounts([account({ status: 'signIn' }), reconnect]), catalog(), [], [])).toEqual({ text: '2 need a new sign-in', tone: 'danger' })
+    expect(connectionsNote(accounts([account(), reconnect]), catalog(), [], [])).toEqual({ text: '1 needs a sign-in', tone: 'danger' })
+    expect(connectionsNote(accounts([account({ status: 'signIn' }), reconnect]), catalog(), [], [])).toEqual({ text: '2 need a sign-in', tone: 'danger' })
     expect(connectionsNote(accounts([reconnect]), catalog([{ id: 'discord', status: 'invalid' }]), [], [])).toEqual({ text: '2 need you', tone: 'danger' })
     expect(connectionsNote(accounts([account()]), catalog(), [mcp({ state: 'error' })], [])).toEqual({ text: '1 needs you', tone: 'danger' })
+  })
+
+  it('does not ask to sign in where a key has to be replaced', () => {
+    const key = account({ provider: 'opencode', status: 'reconnect' })
+
+    expect(connectionsNote(accounts([key]), catalog(), [], [])).toEqual({ text: '1 needs you', tone: 'danger' })
   })
 
   it('counts a coding agent without any account once, and only when an agent uses it', () => {
@@ -143,7 +156,7 @@ describe('what each place of the space says', () => {
 
     // The account that must sign in again is the one the coding agent waits for.
     const again = accounts([account({ provider: 'claude', status: 'reconnect' })], ['claude'])
-    expect(connectionsNote(again, catalog(), [], [{ provider: 'claude' }])).toEqual({ text: '1 needs a new sign-in', tone: 'danger' })
+    expect(connectionsNote(again, catalog(), [], [{ provider: 'claude' }])).toEqual({ text: '1 needs a sign-in', tone: 'danger' })
   })
 
   it('counts the coding agent a conversation waits for, even when no agent uses it by default', () => {

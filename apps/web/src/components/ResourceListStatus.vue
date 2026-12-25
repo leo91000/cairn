@@ -2,6 +2,7 @@
 import { computed, onScopeDispose, watch } from 'vue'
 import {
   checkResourceList,
+  listKnown,
   listStatus,
   refresh,
   state,
@@ -48,7 +49,7 @@ function retry() {
       </UiButton>
     </div>
   </UiAlert>
-  <p v-else-if="!errorsOnly && status.phase === 'loading' && !state[kind].length" role="status" class="py-8 text-center text-sm text-muted">
+  <p v-else-if="!errorsOnly && status.phase === 'loading' && !state[kind].length && !listKnown(kind)" role="status" class="py-8 text-center text-sm text-muted">
     Loading {{ label }}…
   </p>
 </template>
