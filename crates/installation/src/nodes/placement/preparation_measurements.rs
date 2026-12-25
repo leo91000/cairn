@@ -76,10 +76,15 @@ fn tree(path: &Path) -> (u64, u64) {
 }
 
 fn written() -> u64 {
+    storage_io("write_bytes: ")
+}
+
+/// Bytes this process and its reaped children moved to or from storage.
+fn storage_io(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/io")
         .unwrap()
         .lines()
-        .find_map(|line| line.strip_prefix("write_bytes: "))
+        .find_map(|line| line.strip_prefix(field))
         .unwrap()
         .parse()
         .unwrap()
@@ -285,4 +290,132 @@ async fn measure_native_manager_preparation() {
         println!("{}", json!({ "zipBytes": zip }));
         s.shutdown.cancel();
     }
+}
+
+/// A project whose archive holds about `archive_bytes`, half in its Git pack.
+fn sized_repository(root: &Path, name: &str, archive_bytes: u64) -> (std::path::PathBuf, Value) {
+    use rand::{RngCore, SeedableRng};
+    const CHUNK: usize = 1024 * 1024;
+    let origin = root.join(format!("{name}-origin"));
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "-b", "main"]);
+    git(&origin, &["config", "core.compression", "0"]);
+    // Large files go straight into a pack, without a loose copy of each.
+    git(&origin, &["config", "core.bigFileThreshold", "64k"]);
+    let mut random = rand::rngs::StdRng::seed_from_u64(archive_bytes);
+    let mut bytes = vec![0; CHUNK];
+    let mut left = archive_bytes / 2;
+    while left > 0 {
+        let length = left.min(CHUNK as u64);
+        random.fill_bytes(&mut bytes);
+        std::fs::write(
+            origin.join(format!("file-{left}")),
+            &bytes[..length as usize],
+        )
+        .unwrap();
+        left -= length;
+    }
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "seed"]);
+
+    let source = root.join(name);
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q"]);
+    let remote = origin.to_str().unwrap();
+    git(&source, &["remote", "add", "origin", remote]);
+    let project = json!({
+        "id": crate::config::id(),
+        "path": source,
+        "sourceMode": "remote",
+        "baseBranch": "main",
+    });
+    (origin, project)
+}
+
+/// Peak resident memory since the last reset, in KiB.
+fn peak_memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    peak.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+/// One trial of two projects alternating on the manager, with the archive sizes
+/// that evicted each other in production. Every run is removed after its start,
+/// so that no run keeps an archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "manual measurement"]
+async fn measure_project_archive_retention() {
+    let root = tempfile::tempdir().unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "dataDir": root.path().join("data"), "home": root.path().join("home"),
+        "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
+        "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
+        "logger": false, "workerEnabled": false, "runnerUrl": "",
+    }))
+    .unwrap();
+    let codex = root.path().join("home/.codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(codex.join("cairn-managed-auth"), "1").unwrap();
+    let s = Service::new(config).await.unwrap();
+    let runs = s.config.data_dir.join("runs");
+    let cache = s.config.data_dir.join("project-archives");
+    std::fs::create_dir_all(&runs).unwrap();
+    let (large_origin, large) = sized_repository(root.path(), "large", 2_109_000_000);
+    let (_, small) = sized_repository(root.path(), "small", 88_000_000);
+
+    let (mut hits, mut avoided) = (0, 0);
+    for (step, project) in [
+        ("A parent", &large),
+        ("B", &small),
+        ("A child", &large),
+        ("A new revision", &large),
+        ("B again", &small),
+    ] {
+        if step == "A new revision" {
+            git(
+                &large_origin,
+                &["commit", "-q", "--allow-empty", "-m", "move"],
+            );
+        }
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let (before, cpu, started) = (written(), cpu_ms(), Instant::now());
+        let read = storage_io("read_bytes: ");
+        let sample = start(s.clone(), project.clone()).await;
+        let elapsed = started.elapsed();
+        let (cpu, dirtied) = (cpu_ms() - cpu, written() - before);
+        let read = storage_io("read_bytes: ") - read;
+
+        let archive = cache.join(format!("{}.zip", sample.archive));
+        let bytes = std::fs::metadata(archive).map_or(0, |file| file.len());
+        // Only a cached archive leaves the project directory absent.
+        let tree = sample.project_root.join(project["id"].as_str().unwrap());
+        let hit = !tree.exists();
+        if hit {
+            hits += 1;
+            avoided += bytes;
+        }
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir(&runs).unwrap();
+        println!(
+            "{}",
+            json!({
+                "step": step, "hit": hit, "wallMs": ms(elapsed), "processCpuMs": cpu,
+                "processReadBytes": read, "processWriteBytes": dirtied, "archiveBytes": bytes,
+                "peakMemoryKiB": peak_memory(), "cacheAllocatedBytes": tree_bytes(&cache),
+            })
+        );
+    }
+    println!(
+        "{}",
+        json!({ "starts": 5, "hits": hits, "archiveBytesReused": avoided,
+            "load": std::fs::read_to_string("/proc/loadavg").unwrap().trim() })
+    );
+    s.shutdown.cancel();
+}
+
+fn tree_bytes(path: &Path) -> u64 {
+    tree(path).0
 }

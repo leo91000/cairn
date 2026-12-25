@@ -6,7 +6,7 @@
 //! or finds the gate busy backs off instead of polling.
 use super::{
     bases::{Bases, BuildAdmission, CATALOGUE_MIB, Evicted, Eviction, Ready, base_sizes},
-    capacity::Capacity,
+    capacity::{Capacity, Shortage},
     disk,
     spares::{self, Spare, SpareUse, Withdrawn},
 };
@@ -394,8 +394,13 @@ impl Warmer {
     }
 
     /// Give back prepared environments in the background when that can free
-    /// the `needed` bytes. Unused bases go at a later refusal.
-    pub(super) fn relieve(self: &Arc<Self>, bases: Bases, needed: u64, stop: CancellationToken) {
+    /// what is short. Unused bases go at a later refusal.
+    pub(super) fn relieve(
+        self: &Arc<Self>,
+        bases: Bases,
+        shortage: Shortage,
+        stop: CancellationToken,
+    ) {
         {
             let mut queue = self.queue();
             queue.paused_until = Some(Instant::now() + PRESSURE_PAUSE);
@@ -406,14 +411,20 @@ impl Warmer {
         }
         let warmer = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = warmer.release(&bases, needed, &stop).await {
+            if let Err(error) = warmer.release(&bases, shortage, &stop).await {
                 tracing::warn!(status = error.status, message = %error.message, "Prepared native environments could not make room");
             }
             warmer.queue().relieving = false;
         });
     }
 
-    async fn release(&self, bases: &Bases, needed: u64, stop: &CancellationToken) -> Result<()> {
+    async fn release(
+        &self,
+        bases: &Bases,
+        shortage: Shortage,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        let needed = shortage.needed();
         let stopped =
             self.interrupt().await | crate::project_archives::stop_prefetch(&bases.state).await?;
         if stopped {
@@ -426,12 +437,19 @@ impl Warmer {
             match storage_gate(bases, "") {
                 Ok(owner) => {
                     let unused = bases.unused_bytes(None).await?;
-                    let withdrawn = self.withdraw_covering(bases, needed, unused, None)?;
+                    let archives = shortage.archive_bytes(&bases.data, &bases.state, unused);
+                    let other = unused.saturating_add(archives.await?);
+                    let withdrawn = self.withdraw_covering(bases, needed, other, None)?;
                     let mut evicted = Evicted::default();
                     if withdrawn.is_empty() {
                         let ranks = self.queue().ranks.clone();
                         let order = |projects: &Projects| ranks.eviction_order(projects);
                         evicted = bases.evict_covering(needed, order).await?;
+                        if evicted.is_empty() {
+                            shortage
+                                .reclaim_archives(&bases.data, &bases.state, unused)
+                                .await?;
+                        }
                     }
                     evicted.spares.extend(withdrawn);
                     let _deleting = self.deleting();
@@ -1115,7 +1133,7 @@ mod tests {
         spares::record_ready(&bases.state, &ready).await;
         let warmer = Arc::new(Warmer::default());
         let relieve = async || {
-            warmer.relieve(bases.clone(), 1, stop.clone());
+            warmer.relieve(bases.clone(), Shortage::new(1, 0, 0), stop.clone());
             tokio::time::timeout(Duration::from_secs(20), warmer.wait_idle())
                 .await
                 .unwrap();

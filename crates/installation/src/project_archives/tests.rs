@@ -76,8 +76,10 @@ async fn cache_eviction_preserves_open_archives_and_pinned_conversation_seeds() 
     let mut file = cached(data, &descriptor).await.unwrap().unwrap();
     let pinned = data.join("pinned.zip");
     std::fs::hard_link(descriptor.path(data), &pinned).unwrap();
-    prune(data, CACHE_BYTES).await.unwrap();
-    assert!(!descriptor.path(data).exists());
+    // The run's link keeps the blocks, so evicting the name would free nothing.
+    assert_eq!(reclaim_archives(data, u64::MAX, &[]).await.unwrap(), 0);
+    assert!(descriptor.path(data).exists());
+    std::fs::remove_file(descriptor.path(data)).unwrap();
     let mut saved = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut saved).unwrap();
     assert_eq!(saved, bytes);
@@ -96,10 +98,13 @@ async fn pool_pressure_reclaims_only_unused_archives_even_below_the_cache_cap() 
     std::fs::hard_link(&pinned, root.path().join("run-pin.zip")).unwrap();
     // Scale the reviewed 150/600/200 MiB scenario down to bytes. Reclamation
     // is driven by the actual preparation deficit, despite a non-full cache.
-    assert_eq!(reclaim(root.path(), 400 - 150).await.unwrap(), 600);
+    assert_eq!(
+        reclaim_archives(root.path(), 400 - 150, &[]).await.unwrap(),
+        600
+    );
     assert!(!old.exists());
     assert!(pinned.exists());
-    assert_eq!(reclaim(root.path(), 1).await.unwrap(), 0);
+    assert_eq!(reclaim_archives(root.path(), 1, &[]).await.unwrap(), 0);
 }
 
 #[tokio::test]
