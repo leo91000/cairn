@@ -673,8 +673,9 @@ internal fun ChatPage(
     var errorDismissed by
         remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: composer.agent) }
-    val currentProvider =
-        chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
+    // Unknown while the agent is not read: the server then picks the agent's own.
+    val knownProvider = chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider
+    val currentProvider = knownProvider ?: "codex"
     val editedMessage = chat?.messages?.firstOrNull { it.id == composer.editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
     val chosenProvider = composer.provider.ifBlank { currentProvider }
@@ -705,6 +706,11 @@ internal fun ChatPage(
         composer.model = saved?.model.orEmpty()
         composer.reasoning = saved?.reasoning.orEmpty()
         composer.speed = saved?.speed.orEmpty()
+    }
+    /** A choice made in a catalog keeps its coding agent, whichever the agent turns out to have. */
+    fun keepCodingAgent() {
+        if (knownProvider == null && composer.provider.isBlank())
+            composer.provider = currentProvider
     }
     val planEnabled = live.state?.planTurnsEnabled == true
     // Editing an accepted queued Plan request preserves its existing boundary.
@@ -824,7 +830,7 @@ internal fun ChatPage(
             SendContext(
                 chatId = id,
                 draftKey = draftKey,
-                provider = chosenProvider,
+                provider = composer.provider.ifBlank { knownProvider.orEmpty() },
                 knownProjects = state.knownProjects,
                 planAvailable = planAllowed && planAvailable,
                 responding = active || delivery.sending.isNotEmpty(),
@@ -2547,7 +2553,10 @@ internal fun ChatPage(
                                                     switching = switchingProvider,
                                                     speed = composer.speed,
                                                     defaultSpeed = defaultSpeed,
-                                                    changeSpeed = { composer.speed = it },
+                                                    changeSpeed = {
+                                                        keepCodingAgent()
+                                                        composer.speed = it
+                                                    },
                                                     onReasoningIntent = ::setResumeReasoningIntent,
                                                     catalogs = state.modelCatalogs,
                                                     searchCatalog = { vm.refreshModels(it) },
@@ -2564,6 +2573,7 @@ internal fun ChatPage(
                                                             state.isOwner
                                                         },
                                                 ) { m, r ->
+                                                    keepCodingAgent()
                                                     composer.model = m
                                                     composer.reasoning = r
                                                 }

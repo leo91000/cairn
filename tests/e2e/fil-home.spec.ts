@@ -163,6 +163,25 @@ test('a chosen model stays with its coding agent when a new conversation changes
   await expect(picker).not.toHaveAccessibleName(/Deep thinker/)
 })
 
+test('a message sent before the agents are read leaves the coding agent to the server', async ({ page, workspace }) => {
+  const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))
+  const sent: { provider: string }[] = []
+  await page.route('**/api/chats/*/messages', async (route) => {
+    sent.push(route.request().postDataJSON())
+    await route.continue()
+  })
+  await page.goto(workspacePath(`/chats?project=${project.id}`))
+  await authenticateWorkspace(page)
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Check the backups')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(1)
+  expect(sent[0]!.provider).toBe('')
+})
+
 test('home keeps its message and choices across a narrow window and adds the words given from the palette', async ({ page, workspace }) => {
   workspace.service.agent({ name: 'Ops' })
   await page.setViewportSize({ width: 1280, height: 800 })

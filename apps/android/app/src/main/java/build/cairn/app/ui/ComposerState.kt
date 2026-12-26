@@ -354,7 +354,7 @@ private constructor(
                 Analytics.track(
                     "conversation_message_sent",
                     mapOf(
-                        "coding_agent" to context.provider,
+                        "coding_agent" to context.provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
                         "attachment_count" to attachments.size,
@@ -397,7 +397,7 @@ private constructor(
         Analytics.track(
             "conversation_created",
             mapOf(
-                "coding_agent" to context.provider,
+                "coding_agent" to context.provider.ifEmpty { null },
                 "has_model" to model.isNotEmpty(),
                 "has_reasoning" to reasoning.isNotEmpty(),
                 "has_speed" to speed.isNotEmpty(),

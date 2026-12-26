@@ -831,7 +831,9 @@ const phoneDescription = computed(() => [
 const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
   ? []
   : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
-const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
+// Unknown while the agent is not read: the server then picks the agent's own.
+const knownProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider)
+const currentProvider = computed(() => knownProvider.value || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
   return message
@@ -855,6 +857,12 @@ function switchedCodingAgent(value: Provider) {
   reasoning.value = ''
   speed.value = ''
 }
+
+// A choice made in a catalog keeps its coding agent, whichever the agent turns out to have.
+watch([model, reasoning, speed], (choice) => {
+  if (!provider.value && !knownProvider.value && choice.some(Boolean))
+    provider.value = currentProvider.value
+}, { flush: 'sync' })
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
 // A current conversation may arrive before the first page of the Fil.
@@ -1230,7 +1238,7 @@ let submission: {
     id: string
     text: string
     mode: 'queue' | 'steer'
-    provider: Provider
+    provider: Provider | ''
     model: string
     reasoning: string
     plan: boolean
@@ -1378,7 +1386,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
-  const selectedProvider = chosenProvider.value
+  const selectedProvider: Provider | '' = provider.value || knownProvider.value || ''
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
   const selectedSpeed = speed.value
@@ -1403,7 +1411,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const chat = target ?? await createChat(api, { agentId: targetAgent, projectId: targetProject })
     if (!target) {
       analytics.track('conversation_created', {
-        coding_agent: selectedProvider,
+        coding_agent: selectedProvider || undefined,
         has_model: Boolean(selectedModel),
         has_reasoning: Boolean(selectedReasoning),
         has_speed: Boolean(selectedSpeed),
@@ -1464,7 +1472,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       const message = submission.message
       await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
-        coding_agent: selectedProvider,
+        coding_agent: selectedProvider || undefined,
         mode: direct && mode !== 'steer' ? 'send' : mode,
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,

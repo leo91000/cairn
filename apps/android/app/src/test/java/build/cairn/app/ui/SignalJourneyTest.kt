@@ -1029,6 +1029,21 @@ class SignalJourneyTest {
                 site.id,
                 wireJson.parseToJsonElement(sent).jsonObject["projectId"]?.jsonPrimitive?.content,
             )
+            // Nor is its agent read: the server picks that agent's own coding agent.
+            fun messages() = calls.filter { it.first == "POST" && it.second.endsWith("/messages") }
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                messages().isNotEmpty()
+            }
+            assertEquals(
+                "",
+                wireJson
+                    .parseToJsonElement(messages().first().third)
+                    .jsonObject["provider"]
+                    ?.jsonPrimitive
+                    ?.content
+                    .orEmpty(),
+            )
         }
     }
 
