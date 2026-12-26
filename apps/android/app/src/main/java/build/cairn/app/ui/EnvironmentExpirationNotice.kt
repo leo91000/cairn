@@ -38,7 +38,7 @@ internal fun EnvironmentCleanupError(error: String) {
 
 /**
  * The agent asked to keep its running environment (ADR-0089). Ending the keep stops its running
- * containers and processes, unless a job runs or a pending wait needs them.
+ * containers and processes when the environment closes.
  */
 @Composable
 internal fun EnvironmentKeepNotice(

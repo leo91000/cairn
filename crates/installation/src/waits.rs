@@ -34,8 +34,8 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     When the next message needs a service such as a database still running, run it as a container \
     (commands launched from the turn's shell stop with the turn) and call \
     cairn_workspace.keep_environment({durationSeconds, reason}) before ending the turn; it lasts \
-    across later turns until it ends, so release it with durationSeconds 0 when done. Start \
-    services again in a later turn otherwise. Expiration, \
+    across later turns until it ends, so release it with durationSeconds 0 when done; a failed or \
+    stopped turn still closes the environment. Start services again in a later turn otherwise. Expiration, \
     cancellation or lost supervision stops the environment and is reported; jobs are never \
     restarted implicitly. This wait continues the original task, not a request for more \
     authorization. New user input replaces the wait; pause holds it, stop or deletion cancels it. \

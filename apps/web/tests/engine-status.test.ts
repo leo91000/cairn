@@ -162,7 +162,7 @@ describe('engine status', () => {
 
   it('dates a keep from an earlier day instead of naming a weekday', () => {
     const now = new Date(2026, 11, 25, 12, 0).getTime()
-    expect(upcomingTime(new Date(2026, 11, 26, 15, 30).getTime(), now)).toMatch(/^Sat 15:30$/)
-    expect(upcomingTime(new Date(2026, 11, 4, 15, 30).getTime(), now)).toMatch(/^Dec 4 15:30$|^4 Dec 15:30$/)
+    expect(upcomingTime(new Date(2026, 11, 26, 15, 30).getTime(), now)).toMatch(/^Sat 15.30$/)
+    expect(upcomingTime(new Date(2026, 11, 4, 15, 30).getTime(), now)).toMatch(/^(Dec 4|4 Dec) 15.30$/)
   })
 })

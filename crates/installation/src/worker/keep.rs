@@ -1,7 +1,7 @@
 //! An agent can ask Cairn to keep its live environment after its turns
 //! (ADR-0089). Running containers alone no longer hold an environment: only a
-//! managed job, or running containers while a wait is pending, still do; a keep holds it, containers or not, until
-//! the keep ends. A keep belongs to one environment and never outlives it, and
+//! managed job, or running containers while a wait is pending, still do. A keep
+//! holds it, containers or not, until the keep ends. A keep belongs to one environment and never outlives it, and
 //! it never moves that environment's fixed deadline.
 use super::checkpoint::RunCheckpoint;
 use crate::{
@@ -443,7 +443,7 @@ pub(crate) fn tool() -> Value {
             While kept, the environment and its running containers stay up even with nothing else running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
-            a longer request is shortened to it. An agent time limit can still close the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
+            a longer request is shortened to it. An agent time limit, or a failed or stopped turn, still closes the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
             durationSeconds 0 ends it. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
             but running containers and processes stop; Cairn does not restart them: start them again in a later turn. \
