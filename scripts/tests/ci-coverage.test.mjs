@@ -406,6 +406,7 @@ describe('parallel CI coverage', () => {
       .replaceAll('inputs.validation-only', 'validationOnly')
       .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
     const baseNeeds = {
+      'resolve': { result: 'success', outputs: { android_direct_run: 'true' } },
       'build': { result: 'success' },
       'quality': { result: 'success' },
       'rust-check': { result: 'success' },
@@ -415,6 +416,7 @@ describe('parallel CI coverage', () => {
       'browser': { result: 'success' },
       'network-bench': { result: 'success' },
       'native-runtime': { result: 'success' },
+      'native-runtime-xfs': { result: 'success' },
       'android-direct-build': { result: 'success' },
       'android-direct': { result: 'success' },
       'image': { result: 'success', outputs: { published: 'true' } },
@@ -447,6 +449,36 @@ describe('parallel CI coverage', () => {
     expect(canPublish('none', 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped', 'success', true)).toBe(false)
+
+    // Verify resolve wires android-direct change detection with full tree history and actions:read.
+    const resolveJob = quality.jobs.resolve
+    expect(resolveJob.permissions).toMatchObject({ contents: 'read', actions: 'read' })
+    const resolveCheckout = resolveJob.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(resolveCheckout.with).toMatchObject({ 'fetch-depth': 0, 'filter': 'blob:none' })
+    const directDetectStep = resolveJob.steps.find(step => step.id === 'android-direct')
+    expect(directDetectStep.run).toBe('node scripts/android/android-changes.mjs --mode android-direct')
+    expect(directDetectStep.env.GH_TOKEN).toBe(`\${{ github.token }}`)
+    expect(resolveJob.outputs.android_direct_run).toBe(`\${{ steps.android-direct.outputs.should_run }}`)
+
+    // Skipping android-direct is allowed only when resolve explicitly emitted android_direct_run == 'false'.
+    const canPublishDirect = (androidDirectRun, buildResult, directResult) => runInNewContext(expression, {
+      selection: 'none',
+      validationOnly: false,
+      needs: {
+        ...baseNeeds,
+        'resolve': { result: 'success', outputs: { android_direct_run: androidDirectRun } },
+        'backend-migration-qualification': { result: 'skipped' },
+        'android-direct-build': { result: buildResult },
+        'android-direct': { result: directResult },
+      },
+      always: () => true,
+      cancelled: () => false,
+    }, { timeout: 1000 })
+    expect(canPublishDirect('false', 'skipped', 'skipped')).toBe(true)
+    expect(canPublishDirect('true', 'success', 'success')).toBe(true)
+    expect(canPublishDirect('true', 'skipped', 'skipped')).toBe(false)
+    expect(canPublishDirect('true', 'success', 'failure')).toBe(false)
+    expect(canPublishDirect('', 'skipped', 'skipped')).toBe(false)
   })
 
   it('ships the files for Macs in every published image', () => {
@@ -479,7 +511,7 @@ describe('parallel CI coverage', () => {
   })
 
   it('keeps every split validation in the image publication gate', () => {
-    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
+    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'native-runtime-xfs', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
       expect(quality.jobs.publish.needs).toContain(name)
       expect(quality.jobs.publish.if).toContain(`needs.${name}.result == 'success'`)
     }
@@ -562,8 +594,16 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('--repo "$reference_fixture" --native-runtime reference-native/cairn --qualifier reference-native/examples/native_storage_qualifier')
     expect(candidate.run).toContain('--repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
     expect(candidate.run).toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
+    expect(candidate.run).toContain('CAIRN_NATIVE_CONNECTOR_REFERENCE=1')
+    expect(candidate.run).not.toContain('CAIRN_NATIVE_XFS_SMOKE=1')
     expect(reference.run).not.toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
     expect(steps.indexOf(candidate)).toBeGreaterThan(steps.indexOf(reference))
+
+    const xfsJob = quality.jobs['native-runtime-xfs']
+    expect(xfsJob.needs).toEqual(['resolve', 'build'])
+    const xfsRun = xfsJob.steps.find(step => step.name === 'Qualify native XFS reflink and project quota smoke')
+    expect(xfsRun.run).toContain('CAIRN_NATIVE_XFS_SMOKE=1')
+    expect(xfsRun.run).toContain('--native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
   })
 
   it('keeps all native preparation tests after their verified candidate producer', () => {
@@ -593,7 +633,7 @@ describe('parallel CI coverage', () => {
   })
 
   it('isolates each diagnostic job even when legacy independent inputs are populated', () => {
-    function runsWith(inputs, event = 'workflow_dispatch', ref = 'refs/heads/feature') {
+    function runsWith(inputs, event = 'workflow_dispatch', ref = 'refs/heads/feature', resolveOutputs = { android_direct_run: 'true' }) {
       const results = {}
 
       function run(name) {
@@ -603,7 +643,9 @@ describe('parallel CI coverage', () => {
         const dependencies = Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []
         const needs = Object.fromEntries(dependencies.map(dependency => [dependency, {
           result: run(dependency) ? 'success' : 'skipped',
-          outputs: { published: String(inputs['validation-only'] !== true) },
+          outputs: dependency === 'resolve'
+            ? resolveOutputs
+            : { published: String(inputs['validation-only'] !== true) },
         }]))
         const expression = (job.if ?? 'true')
           .replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
@@ -646,6 +688,9 @@ describe('parallel CI coverage', () => {
     const manualOnly = ['backend-migration-qualification', 'macos-development', 'storage-development', 'vm-discard-qualification']
     const release = Object.keys(quality.jobs).filter(name => !manualOnly.includes(name)).sort()
     expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0')).toEqual(release)
+    expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0', { android_direct_run: 'false' })).toEqual(
+      release.filter(name => !['android-direct-build', 'android-direct'].includes(name)),
+    )
     const full = {
       'ci-diagnostic': 'none',
       'backend-only': false,
@@ -702,7 +747,20 @@ describe('parallel CI coverage', () => {
       expect(steps.some(step => step.run?.startsWith('sudo apt-get update'))).toBe(false)
     }
 
-    const network = quality.jobs['network-bench'].steps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    const buildStep = quality.jobs.build.steps.find(step => step.name === 'Build the browser-test backend and frontend')
+    expect(buildStep.run.match(/\bcargo build\b/g)).toHaveLength(1)
+    expect(buildStep.run).toContain('--workspace')
+    expect(buildStep.run).toContain('vite build --config tests/network-qualification.vite.ts')
+    expect(quality.jobs.build.steps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+
+    const networkSteps = quality.jobs['network-bench'].steps
+    expect(networkSteps.some(step => step.run?.includes('vite build'))).toBe(false)
+    expect(networkSteps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+    expect(networkSteps.some(step => step.uses?.startsWith('actions/cache@') && step.with?.path === '~/.cache/ms-playwright')).toBe(true)
+
+    const network = networkSteps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    expect(network.env.NETWORK_GROUP).toBe(`\${{ matrix.group }}`)
+    expect(network.run).toContain('if [[ "$NETWORK_GROUP" == "lan" ]]; then')
     expect(network.run).toContain('python3 tests/network_bench_test.py')
     expect(network.run).toContain('python3 tests/network_probe_test.py')
     expect(network.run).toContain('python3 tests/stun_docker_test.py')
@@ -976,6 +1034,8 @@ describe('parallel CI coverage', () => {
   it('sets up the shared Robolectric SDK cache before Android unit tests', () => {
     const setupAction = './.github/actions/setup-robolectric'
     const fullSteps = android.jobs.check.steps
+    const spotless = fullSteps.find(step => step.name === 'Check Kotlin formatting')
+    expect(spotless.if).toBe('matrix.task == \'lintDebug\'')
     const fullSetup = fullSteps.findIndex(step => step.uses === setupAction)
     expect(fullSetup).toBeGreaterThan(-1)
     expect(fullSteps[fullSetup].if).toBe('matrix.task == \'testDebugUnitTest\'')

@@ -590,7 +590,9 @@ impl Controller {
         let room = if increase == 0 {
             0
         } else {
-            let room = self.allowance_headroom(current, limit, None).await?;
+            let room = self
+                .allowance_headroom(current, limit, Commitment::Growth(increase))
+                .await?;
             shortage = Shortage::new(increase, room.logical, room.physical);
             room.logical.min(room.physical)
         };
@@ -619,11 +621,11 @@ impl Controller {
         &self,
         capacity: Arc<Capacity>,
         limit: u64,
-        start: Option<StartupCommitment>,
+        incoming: Commitment,
     ) -> Result<AllowanceHeadroom> {
         let (data, state) = (self.data.clone(), self.state.clone());
         tokio::task::spawn_blocking(move || {
-            measure_allowance_headroom(&data, &state, &capacity, limit, start)
+            measure_allowance_headroom(&data, &state, &capacity, limit, incoming)
         })
         .await
         .map_err(Error::internal)?
@@ -644,7 +646,7 @@ impl Controller {
             .allowance_headroom(
                 capacity,
                 limit,
-                Some(StartupCommitment {
+                Commitment::Start(StartupCommitment {
                     run: run.to_owned(),
                     granted,
                     incoming,
@@ -711,7 +713,9 @@ impl Controller {
         limit: u64,
     ) -> Result<(i128, i128, u64)> {
         let capacity = Arc::new(self.capacity.lock().await.clone());
-        let headroom = self.allowance_headroom(capacity, limit, None).await?;
+        let headroom = self
+            .allowance_headroom(capacity, limit, Commitment::Independent)
+            .await?;
         let physical = self.filesystem_headroom(filesystem, policy, &headroom)?;
         Ok((headroom.logical, physical, headroom.used))
     }
@@ -821,7 +825,9 @@ impl Controller {
         {
             let capacity = Arc::new(self.capacity.lock().await.clone());
             let limit = self.disk_limit().await;
-            let headroom = self.allowance_headroom(capacity, limit, None).await?;
+            let headroom = self
+                .allowance_headroom(capacity, limit, Commitment::Independent)
+                .await?;
             let policy = storage::policy::Policy::default();
             let archives = self.filesystem_headroom(&self.data, &policy, &headroom)?;
             if headroom.physical < headroom.logical.min(archives) {
@@ -1568,15 +1574,42 @@ struct StartupCommitment {
     usage: disk::Usage,
 }
 
+/// What a headroom measurement is about to commit.
+enum Commitment {
+    /// Copies, archives and spares: no live grant covers their inodes.
+    Independent,
+    /// Quota added to live grants.
+    Growth(u64),
+    Start(StartupCommitment),
+}
+
+impl Commitment {
+    /// The part of the live grants that existing blocks already back.
+    fn backed(
+        &self,
+        basis: &crate::nodes::disk_capacity::ExclusivePoolUsage,
+        used: u64,
+        free: u64,
+        promised: u64,
+    ) -> u64 {
+        let incoming = match self {
+            Self::Independent => return basis.backed_bytes(used, free),
+            Self::Growth(increase) => *increase,
+            Self::Start(start) => start.granted,
+        };
+        basis.start_backing(used, free, promised.saturating_add(incoming))
+    }
+}
+
 fn measure_allowance_headroom(
     data: &Path,
     state: &Path,
     capacity: &Capacity,
     limit: u64,
-    start: Option<StartupCommitment>,
+    incoming: Commitment,
 ) -> Result<AllowanceHeadroom> {
     let filesystem = disk::work_filesystem(state)?;
-    let usage = if let Some(start) = &start {
+    let usage = if let Commitment::Start(start) = &incoming {
         start.usage
     } else {
         disk::committed_usage(data, state, Some(capacity))?
@@ -1613,12 +1646,7 @@ fn measure_allowance_headroom(
             // Both observations exclude pending preparations. Charging those
             // before bounding the credit would let staging back a live grant.
             basis.outside_pool_bytes = outside;
-            let backed = match &start {
-                Some(start) => {
-                    basis.start_backing(charged, free, promised.saturating_add(start.granted))
-                }
-                None => basis.backed_bytes(charged, free),
-            };
+            let backed = incoming.backed(&basis, charged, free, promised);
             let remaining = promised.saturating_sub(backed);
             (
                 i128::from(limit) - i128::from(charged) - i128::from(remaining),
@@ -1649,7 +1677,7 @@ fn measure_allowance_headroom(
         work_device: std::fs::metadata(&filesystem)?.dev(),
         pending_pool,
     };
-    if let Some(start) = start
+    if let Commitment::Start(start) = incoming
         && headroom.fits(start.incoming)
         && !headroom.fits(start.granted)
     {
@@ -1673,7 +1701,8 @@ pub(in crate::native) fn background_headroom(
         return Ok(disk::available(limit, used).min(disk::data_pool_headroom(state, policy, None)?));
     }
 
-    let headroom = measure_allowance_headroom(data, state, capacity, limit, None)?;
+    let headroom =
+        measure_allowance_headroom(data, state, capacity, limit, Commitment::Independent)?;
     let room = u64::try_from(headroom.logical.min(headroom.physical).max(0)).unwrap_or(u64::MAX);
     Ok(room.saturating_sub(disk::METADATA_RESERVE))
 }
@@ -1719,4 +1748,41 @@ async fn a_command_can_wait_for_a_busy_quota_probe_within_the_read_deadline() {
     };
     let (observed, ()) = tokio::join!(quota_probe(&BUSY, || Pressure::PoolFull), release);
     assert!(matches!(observed, Some(Pressure::PoolFull)));
+}
+
+#[test]
+fn growth_counts_its_grant_like_a_start_while_copies_keep_the_pool_bound() {
+    use crate::nodes::disk_capacity::{ExclusivePoolUsage, XfsStartBudget};
+
+    let mut basis = ExclusivePoolUsage {
+        unowned_pool_bytes: 500,
+        outside_pool_bytes: 0,
+        usable_pool_bytes: 1_000,
+        matched_attempts: ["live".into()].into(),
+        xfs_start: Some(XfsStartBudget {
+            fixed_bytes: 100,
+            pool_bytes: 1_000,
+            inode_bytes: 500,
+        }),
+    };
+    let backed = |basis: &ExclusivePoolUsage, commitment: Commitment| {
+        // 800 used, 200 free and 300 already promised.
+        commitment.backed(basis, 800, 200, 300)
+    };
+
+    assert_eq!(backed(&basis, Commitment::Independent), 300);
+    // The 100 new bytes add their own inode chunks: 800 - 100 - 400 / 2.
+    assert_eq!(backed(&basis, Commitment::Growth(100)), 500);
+    assert_eq!(backed(&basis, Commitment::Growth(200)), 450);
+    let start = Commitment::Start(StartupCommitment {
+        run: "new".into(),
+        granted: 200,
+        incoming: 0,
+        usage: disk::Usage::default(),
+    });
+    assert_eq!(backed(&basis, start), 450);
+
+    // Without the split, growth cannot claim more than a copy.
+    basis.xfs_start = None;
+    assert_eq!(backed(&basis, Commitment::Growth(100)), 300);
 }
