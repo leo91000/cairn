@@ -239,6 +239,11 @@ export function workspaceShortcutDestination(letter: string) {
   return workspaceShortcuts.get(letter)
 }
 
+/** A skill is read beside its list: its own title comes before the one of the page. */
+export function focusSkillHeading(main: HTMLElement | undefined, path: string) {
+  return path.startsWith('/skills/') && focusHeading(main, '[data-testid="skill-reader"] header :is(h1, h2)')
+}
+
 export function focusNavigationDestination(main: HTMLElement | undefined, path: string, sidebarBackLink?: HTMLAnchorElement) {
   if (path === '/' && main) {
     const controls = main.ownerDocument.querySelectorAll<HTMLElement>('.fil [data-responsive-nav="fil-filter"]')
@@ -255,6 +260,8 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
   if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
     return
   if (path === '/settings/sensitive' && focusHeading(main, '[data-sensitive-panel] h2'))
+    return
+  if (focusSkillHeading(main, path))
     return
   if (focusAndReveal(main?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
     return

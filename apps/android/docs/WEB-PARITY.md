@@ -18,6 +18,36 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, sixth step: skills and coding-agent settings (2026-12-25)
+
+- **Skills** opens a skill to read it, as Android does: its instructions first, then its
+  files, where it works, its source and, for the owner, the agents that receive it. The
+  web keeps the list beside it in wide windows and lists the files above the text, where
+  Android has three tabs. Android narrows its list with chips for the global skills and
+  each project; the web finds them by the project's name in its search. Each skill has
+  its own address, `/skills/{scope}/{name}`, which the command palette opens. The web
+  groups the skills by place, those usable everywhere first, marks the ones to fix in
+  their group and counts them in the Space list. Android puts the ones to fix above the
+  others and writes the place on each row. Links between the files of a skill open them in
+  the web page, which also shows the images it holds.
+- A skill whose SKILL.md carries another name than its folder keeps the folder's name in the
+  list of both apps, HTTP, public MCP and `cairn_installation`, as their other calls expect.
+  A folder whose own name is not a valid skill name is listed as before, but cannot be opened
+  to edit.
+- When the skills of a project cannot be read, the server lists one entry for all of them.
+  The web names it **Skills that cannot be read** and says why instead of opening it as a
+  skill. Android still lists it as a skill to fix named `repository-unavailable`.
+- Members read the same page. Editing, importing and deleting stay with the owner. The web
+  page downloads the skill as a zip too, as its editor does. Leaving the web editor with
+  unsaved changes, by going back or closing the tab, asks first.
+- **The settings of a coding agent**, on its page or for the installation, show their groups
+  as cards, and offer **Discard** and **Save** in one bar.
+  Options, inheritance and text mode are the same as before, and as on Android, and the
+  installation checks the values the same way. Only the web page writes in its bar whether
+  everything is saved, tells a value to fix from a check that could not run, offers **Check
+  again** for it, checks a pending change again when its discard fails, and offers to reload
+  a configuration changed elsewhere as soon as a check finds it.
+
 ## Web redesign, fifth step: machines (2026-12-25)
 
 - The web page is named **Machines**, as on Android, and says “machine” wherever it said
@@ -212,7 +242,7 @@ phone.
 - **Skills**: rows by scope, the ones to fix first, and « + » to write or import one.
   A skill opens on its rendered instructions; its files and, for an owner, the agents
   that receive it are in two other tabs. Unsaved edits keep a bar with **Enregistrer** on
-  screen. The web keeps its list beside the editor.
+  screen. The web shows the same page beside its list and edits in a dialog.
 - **Machines** is the web's page of the same name. See *Node health and fleet summary*.
 - **Réglages** opens from **Espace** and the **Connexion** sheet, for members too.
   It holds the account, the installation, this device and, for an owner, one page
@@ -1437,8 +1467,7 @@ path bounds and a deterministic measurement budget for long labels.
 
 Both apps use generated Rust contracts and HTTP clients for project source
 listing/import, the skill library, bundle/file reads and edits, archive import/export,
-deleting skills and source status/update/forget. Their existing screens and native
-pickers are unchanged. Web uploads raw blobs; Android uploads bytes selected with
+deleting skills and source status/update/forget. Web uploads raw blobs; Android uploads bytes selected with
 the system document picker. These are the bounded raw transport of
 `stage_skill_upload`; both agent tools can stage the same bytes as base64.
 Archive exports use revision-pinned 512 KiB chunks on all surfaces, below the tool
@@ -1683,7 +1712,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Nodes and exclusive reservations | Every node supports the same exclusive grants and reservation display/release on web and Android. Native and automatic agents can hold native grants; execution-backend mismatches remain refused. Public MCP and `cairn_installation` share the same profile grants and capability projection, with owner-only grant changes. Native CPU suspension affects managed cgroups; external host applications and GPU allocations continue, and administrator enforcement is cooperative. Execution and « Réserver en exclusivité » are granted per node on the agent page (`access.nodes`, and the live grant `exclusiveNodes` at the agent's top level, outside `access`); exclusivity needs execution, and turning execution off removes it. A machine's page (Android) and machine panel (web) list who can run there and who can reserve it, read-only, with « Gérer » opening the agents; « Configurer » no longer edits or sends `exclusiveAgents`. After enrolling a machine, a single last step « Qui peut utiliser « X » ? » (« Plus tard » / « Terminer ») calls `PUT /nodes/{id}/agents` with `{ agentIds, add: true }`: only the newly chosen agents are sent and granted, never revoking anyone; agents already allowed on that machine are shown checked and locked (« Déjà autorisé sur cette machine »), and agents allowed on every node are not sent. Nothing is sent when no agent is newly chosen. New agents default to Firecracker. The « Qui peut utiliser » step lists agents of another backend disabled with the reason (the server refuses them); a newly enrolled native node is configured first (native execution, trusted people), then opens the same add-only step offering native agents. A node's « Passer en natif » / « Passer en VM » (web “Switch to native” / “Switch to VM”) action pre-fills the add-machine step with its name and the other backend (no backend choice), runs the usual configuration and agent steps for the new node, then offers « Retirer l’ancien runtime VM/natif ? » / “Retire the previous Firecracker VM/native process runtime?” (both usually share the machine name, so both dialogs name the previous and the new runtime): it lists agents granted the previous node by name, explains that pinned and preferred conversations return to automatic placement while conversations keep their backend, shows the previous runtime's uninstall command, and revokes with `releasePlacements`. The enrollment assigns the replacement identity before connection, so concurrent enrollments cannot advance this switch. The same setup and retirement controls are available through public Cairn MCP and `cairn_installation` (`list_nodes`, `list_native_callers`, `create_node_enrollment`, `update_node`, `update_node_storage`, `revoke_node`), with management scopes and revocable installation grants. Android uses French Material toggles on nodes; web uses a backend selector and checkbox rows. Firecracker remains the default. | Native policy/lease tests; native browser and Compose cases (`NodePlacementCases`, `AgentPageCases`, `AgentEditingTest`); device validation recorded in PR |
 | Adding a machine without an address | Both clients create the enrollment without an address by default; the returned command (`…/install/node.sh` with the installation ID, backend and manager certificate pin) installs the node gateway, which Beacon introduces to the manager: no address, certificate or open port. Both explain that the machine connects directly when the networks allow it and that otherwise its traffic, conversation disks included, transits Cairn's servers encrypted end to end, and offer an optional direct manager address (web « Connect directly instead » disclosure, Android « Se connecter directement plutôt » button) sent as `managerUrl` only when filled. Uninstall commands also remove the gateway once no other Cairn runtime remains on the machine. Both native uninstall commands refuse removal while migrated XFS pool units remain installed and direct the operator to the native-node removal procedure. The public MCP and `cairn_installation` `create_node_enrollment` behave the same (`route: beacon` without `managerUrl`). | Beacon `node_channel` tests (real Beacon, installation and gateway); `nodes` enrollment tests; Chromium beacon installation journey; Android device validation pending |
 | Projects | Remote branch or committed local snapshot, path and base branch, starting revision in run details | Contract decoding; form/API comparison |
-| Skills and MCPs | Skill content/files, scopes and validation (Android opens a skill on its rendered instructions, with its files and, for owners, the agents that receive it in two other tabs; source, file count and size are on that page rather than in the list), MCP configuration/authentication/discovery/tool restrictions | Existing API and MCP/Compose cases; form/API comparison |
+| Skills and MCPs | Skill content/files, scopes and validation (both open a skill on its rendered instructions, with its source, file count and size there rather than in the list; Android puts its files and, for owners, the agents that receive it in two other tabs), MCP configuration/authentication/discovery/tool restrictions | Existing API and MCP/Compose cases; form/API comparison |
 | Account/installation scope cleanup | Android centralizes streams, read markers, drafts, notification scope and session cleanup in a private ViewModel transition. Same account/installation/role/CSRF preserves cached history and files; changing any clears them. Beacon outages retain a restorable session. When the last access is removed, the page of an account without an installation now hosts the snackbar, so the access-change and account notices appear there (web reports an inaccessible installation inline); web behavior is unchanged. | `ScopeTransitionTest`; shared `CairnAccountCases` HTTP 403 journey in JVM/device wrappers; `OlderPagesScopeTest` API/page cancellation; web `api-connection.test.ts` |
 | Connections and access | OAuth, Codex and Claude Code accounts/usage, token grants, authorization, logout and encrypted sessions | Existing network/authorization/cache suite |
 | Plugins | Instance and panel forms share defaults on opening, typed numbers, omitted blank text/numbers, explicit false/empty choices, exact choice identifiers (including admitted whitespace), hidden declared values and no secret prefilling. Text trimming and secret blankness on both clients follow existing Kotlin `Char.isWhitespace` (Java WhiteSpace/SpaceChar union): U+001C–U+001F are blank; U+0085 and U+FEFF remain meaningful. Instance secrets are trimmed; nonblank action secrets retain raw bytes. Shared boundary corpus checks the actual Kotlin/JDK runtime and both production helpers; server instance control rejection remains independent. Required selects use null/empty missingness, including whitespace-only option IDs, while required text still uses blankness. Unchanged returned forms retain drafts; changed form definitions reset their controls on both clients. Web centralizes these rules in `plugin-form-values.ts`; Android retains native controls and the existing `formValue`/`pluginSettings` contract, with a shared JSON scenario corpus (`PluginFormValuesTest`). Shared server admission rejects inconsistent manifest constraints/defaults (text cap 10,000; secret cap 16,384); package upload uses the web file selector and the Android native folder picker; both review the same validated manifest. A package with no usable version shows its stored version errors in review, and its page offers that review on both clients. Catalogue, instances, manifest-driven settings and secrets, read-only agent grants (set on agent pages), version/file review and approval, declarative panels/actions/tests, native Discord setup and delegation/access/activity, 1Password instances (a Permissions step with the owner-only « Create items and edit fields » switch; the agent page's 1Password note says writing needs that switch and nothing is deleted); JSON/TOML manifest review and package-owned program check/install/restore (native folder uploads on Android) | `PluginsJourneyTest`, shared `PluginsCases` / `PluginsDeviceTest`; browser plugin journeys |

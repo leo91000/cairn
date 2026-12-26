@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
-import type { ArtifactResolver } from '../markdown-media'
+import type { ArtifactResolver, ImageResolver } from '../markdown-media'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import {
@@ -31,6 +31,7 @@ const props = defineProps<{
   reply?: boolean
   compactLinks?: boolean
   resolveArtifact?: ArtifactResolver
+  resolveImage?: ImageResolver
 }>()
 // A caret marks where the reply being written continues, and fades once it is complete.
 const live = useLiveMoments()
@@ -362,7 +363,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   renderMedia(container, props.resolveArtifact, () => {
     if (props.reply)
       prepareReplyTables(container, tableAttribute)
-  })
+  }, props.resolveImage)
   return container
 }))
 </script>

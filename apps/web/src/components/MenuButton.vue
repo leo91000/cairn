@@ -279,6 +279,7 @@ defineExpose({ show, hide, trigger })
 .menu-item:focus {
   background: var(--color-hover);
 }
+.menu-item.text-danger { color: var(--color-danger); }
 .menu-item:disabled { opacity: .5; cursor: default; }
 @media (pointer: coarse) {
   .menu-item { min-height: 44px; }
