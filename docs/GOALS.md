@@ -46,4 +46,4 @@ Over HTTP, send a message with `goal: true`, then use
 The public MCP and `cairn_installation` offer the same through
 `send_chat_message` and `update_chat_goal`.
 
-See [the decision](adr/0106-conversation-goals.md).
+See [the decision](adr/0107-conversation-goals.md).

@@ -132,7 +132,7 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
                     val label =
                         when (kind) {
                             "browser" -> "Navigateur privé sur Beacon"
-                            "nodeBrowser" -> "Navigateur de test sur le nœud"
+                            "nodeBrowser" -> "Navigateur de test sur la machine"
                             "web" -> "Aperçu web"
                             "android" -> "Émulateur Android"
                             else -> kind
@@ -176,7 +176,7 @@ internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit
                 }
                 if (sessions.isNotEmpty())
                     Text(
-                        "Accès de cinq minutes. Fermer pendant le contrôle termine la session. Connectez-vous dans le navigateur privé. Le nœud voit le navigateur de test, l’aperçu web et l’émulateur.",
+                        "Accès de cinq minutes. Fermer pendant le contrôle termine la session. Connectez-vous dans le navigateur privé. La machine voit le navigateur de test, l’aperçu web et l’émulateur.",
                         style = MaterialTheme.typography.bodySmall,
                     )
             }

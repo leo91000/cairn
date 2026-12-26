@@ -22,7 +22,7 @@ enum class AgentSection(val title: String) {
     Skills("Skills"),
     Mcp("MCP & outils"),
     Plugins("Secrets & plugins"),
-    Nodes("Nodes"),
+    Nodes("Machines"),
     Sandbox("Mode d’exécution"),
     Powers("Pouvoirs spéciaux"),
     Identity("Identité & instructions"),
@@ -503,7 +503,7 @@ fun agentIssues(agent: Agent, resources: AgentResources): List<AgentIssue> = bui
                     AgentSection.Nodes,
                     if (held.otherBackend)
                         "« ${held.name} » utilise un autre mode d’exécution : l’agent ne peut pas s’y exécuter."
-                    else "Une node autorisée n’existe plus ou a été révoquée.",
+                    else "Une machine autorisée n’existe plus ou a été révoquée.",
                 )
             )
         }
@@ -517,7 +517,7 @@ fun agentIssues(agent: Agent, resources: AgentResources): List<AgentIssue> = bui
                     add(
                         AgentIssue(
                             AgentSection.Nodes,
-                            "Une node réservable en exclusivité n’existe plus.",
+                            "Une machine réservable en exclusivité n’existe plus.",
                         )
                     )
                 !access.runsOn(id) ->
@@ -676,11 +676,12 @@ fun agentReductions(
     removed(
         before.nodes,
         after.nodes,
-        "node",
-        "nodes",
+        "machine",
+        "machines",
         { id ->
             nodes.find { it.id == id }?.name ?: id
         },
+        feminine = true,
     )
     original.exclusiveNodes
         .filter { it !in edited.exclusiveNodes }

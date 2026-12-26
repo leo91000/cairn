@@ -114,7 +114,8 @@ for current behavior.
 | 0103 | [Size the project archive cache from free disk, and evict by use](0103-adaptive-project-archive-cache.md) |
 | 0104 | [Serve people before background work on saturated nodes](0104-people-before-background-work.md) |
 | 0105 | [Idle native environments between two messages](0105-idle-native-environments.md) |
-| 0106 | [Pursue a goal over several turns](0106-conversation-goals.md) |
+| 0106 | [Share a native node's disk proportionally on request](0106-proportional-native-disk-sharing.md) |
+| 0107 | [Pursue a goal over several turns](0107-conversation-goals.md) |
 
 ## Renumbered collisions
 

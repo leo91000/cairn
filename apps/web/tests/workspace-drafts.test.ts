@@ -21,6 +21,7 @@ import {
   migrateWorkspaceDraft,
   onDraftCleanup,
   prepareWorkspaceDraftSend,
+  readDraftTarget,
   readWorkspaceDraft,
   reconcileConversationDraft,
   reconcileMissingConversationDrafts,
@@ -28,6 +29,7 @@ import {
   rememberDraftAccount,
   restoreAccountDrafts,
   rotateDraftGeneration,
+  saveDraftTarget,
   saveWorkspaceDraft,
   stashAccountDrafts,
   workspaceDraftKey,
@@ -1496,4 +1498,36 @@ it('retires old recovery snapshot text when sending an in-memory edited draft un
   vi.stubGlobal('sessionStorage', storage())
   expect(restoreAccountDrafts(independentSnapshotId, undefined, scope)).toBe(true)
   expect(readWorkspaceDraft(draftA)).toEqual({ text: 'Independent tab A', plan: 'false' })
+})
+
+it('keeps where a new conversation\'s draft was going until the draft is cleaned up', () => {
+  const target = { agentId: 'research', projectId: 'website' }
+  saveWorkspaceDraft(provisional, 'Before the release', 'false', { scope })
+  saveDraftTarget(provisional, target)
+  expect(readDraftTarget(provisional)).toEqual(target)
+  expect(readDraftTarget(authorized)).toBeUndefined()
+
+  forgetAccountDrafts('member')
+  expect(readDraftTarget(provisional)).toBeUndefined()
+
+  // A message sent or erased takes it along.
+  saveWorkspaceDraft(provisional, 'Before the release', 'false', { scope })
+  saveDraftTarget(provisional, target)
+  saveWorkspaceDraft(provisional, '', 'false', { scope, sent: true })
+  expect(readDraftTarget(provisional)).toBeUndefined()
+})
+
+it('moves where a draft was going only with the draft itself', () => {
+  const target = { agentId: 'research', projectId: 'website' }
+  saveWorkspaceDraft(authorized, 'Before the release', 'false', { scope })
+  saveDraftTarget(authorized, target)
+  // Nothing is kept under the provisional key: the draft of the authorized agent stays whole.
+  migrateWorkspaceDraft(provisional, authorized, scope)
+  expect(readDraftTarget(authorized)).toEqual(target)
+
+  saveWorkspaceDraft(provisional, 'A later message', 'false', { scope })
+  saveDraftTarget(provisional, { agentId: 'main', projectId: '' })
+  migrateWorkspaceDraft(provisional, authorized, scope)
+  expect(readWorkspaceDraft(authorized).text).toBe('A later message')
+  expect(readDraftTarget(authorized)).toEqual({ agentId: 'main', projectId: '' })
 })

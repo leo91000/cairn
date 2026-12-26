@@ -267,6 +267,28 @@ export function filOf(
   }
 }
 
+/** The conversations of one project, or all of them without one. */
+export function filOfProject(fil: Fil, projectId: string | undefined): Fil {
+  if (!projectId)
+    return fil
+
+  const mine = (items: FilItem[]) => items.filter(item => item.projectId === projectId)
+  return {
+    forYou: mine(fil.forYou),
+    live: mine(fil.live),
+    waiting: mine(fil.waiting),
+    recent: mine(fil.recent),
+  }
+}
+
+/** How many conversations each project has to follow: everything but the finished ones already read. */
+export function filProjectCounts(fil: Fil) {
+  const counts = new Map<string, number>()
+  for (const { projectId } of [...fil.forYou, ...fil.live, ...fil.waiting])
+    counts.set(projectId ?? '', (counts.get(projectId ?? '') ?? 0) + 1)
+  return counts
+}
+
 /** Compact reception views: acknowledging a notification never changes its execution status. */
 export function filViews(fil: Fil) {
   const all = [...fil.forYou, ...fil.live, ...fil.waiting, ...fil.recent].sort((a, b) => b.at - a.at)

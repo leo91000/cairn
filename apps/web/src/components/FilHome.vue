@@ -22,6 +22,7 @@ import { api, state } from '../api'
 import { comingUp, needsAnswer, quickQuestion } from '../fil-home'
 import { ArrowUpRight, MessageCircle } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
+import { shownProject } from '../new-conversation'
 import { pageSession, rulePreview } from '../page-previews'
 import { ruleAgenda } from '../rule-agenda'
 import { typingTarget } from '../shortcuts'
@@ -281,7 +282,7 @@ const when = (at: number) => upcomingTime(at, shell.now.value)
         </article>
       </div>
       <p v-if="waiting.length > SHOWN" class="mt-3 text-[13px] text-muted">
-        {{ waiting.length - SHOWN }} more in the Fil, under Needs you.
+        {{ waiting.length - SHOWN }} more in the Fil, under Needs you{{ shownProject ? ', once it shows all projects' : '' }}.
       </p>
     </section>
     <section v-if="next.length" :aria-labelledby="`${id}-next`">

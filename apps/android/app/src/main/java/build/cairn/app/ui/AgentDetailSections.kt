@@ -449,7 +449,7 @@ internal fun NodesSection(
     if (failed)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "Impossible de charger les nodes. Leurs accès ne peuvent pas être modifiés pour l’instant.",
+                "Impossible de charger les machines. Leurs accès ne peuvent pas être modifiés pour l’instant.",
                 Modifier.weight(1f),
                 color = MaterialTheme.colorScheme.error,
             )
@@ -463,7 +463,7 @@ internal fun NodesSection(
     val choices = agent.nodeChoices(nodes)
     SwitchRow(
         "Choix automatique · VM ou natif",
-        "Les nouvelles conversations suivent les priorités de cet agent, puis les autres nodes autorisées disponibles. Les conversations existantes gardent leur environnement jusqu’à une migration explicite.",
+        "Les nouvelles conversations suivent les priorités de cet agent, puis les autres machines autorisées disponibles. Les conversations existantes gardent leur environnement jusqu’à une migration explicite.",
         automatic,
         enabled = editable,
     ) { on ->
@@ -473,7 +473,7 @@ internal fun NodesSection(
         SwitchRow(
             "Exécution native sur l’hôte",
             if (native)
-                "Partage le GPU et les outils de l’hôte, avec une isolation plus faible qu’une VM. Chaque node doit aussi autoriser les personnes qui dirigent cet agent."
+                "Partage le GPU et les outils de l’hôte, avec une isolation plus faible qu’une VM. Chaque machine doit aussi autoriser les personnes qui dirigent cet agent."
             else "Dans une VM Firecracker isolée.",
             native,
             enabled = editable,
@@ -483,7 +483,7 @@ internal fun NodesSection(
         }
     Text("Priorités de cet agent", style = MaterialTheme.typography.titleSmall)
     Note(
-        "Premier node autorisé disponible, puis les suivants. Une priorité ne donne aucun droit d’accès."
+        "Première machine autorisée disponible, puis les suivantes. Une priorité ne donne aucun droit d’accès."
     )
     NodePriorityList(
         ids = agent.nodePriorities,
@@ -506,11 +506,11 @@ internal fun NodesSection(
         }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     SwitchRow(
-        if (automatic) "Toutes les nodes, y compris futures"
-        else if (native) "Toutes les nodes natives, y compris futures"
-        else "Toutes les nodes VM, y compris futures",
+        if (automatic) "Toutes les machines, y compris futures"
+        else if (native) "Toutes les machines natives, y compris futures"
+        else "Toutes les machines VM, y compris futures",
         if (native || automatic)
-            "Chaque node doit aussi activer l’exécution native et autoriser toutes les personnes qui dirigent la conversation."
+            "Chaque machine doit aussi activer l’exécution native et autoriser toutes les personnes qui dirigent la conversation."
         else "Les nouvelles machines seront utilisables par cet agent dès leur inscription.",
         access.nodes == null,
         enabled = editable,
@@ -519,16 +519,16 @@ internal fun NodesSection(
     }
     if (native && loaded && choices.isEmpty())
         Note(
-            "Aucune node native. Inscrivez une machine en exécution native depuis Espace › Machines."
+            "Aucune machine native. Inscrivez-en une avec l’exécution native depuis Espace › Machines."
         )
     if (!loaded) {
         // The machines are unknown: what the agent holds is listed as saved, read-only.
         Note(
             when {
                 access.nodes == null ->
-                    if (native) "Exécution autorisée sur toutes les nodes natives de confiance."
-                    else "Exécution autorisée sur toutes les nodes VM."
-                access.nodes.isEmpty() -> "Exécution autorisée sur aucune node."
+                    if (native) "Exécution autorisée sur toutes les machines natives de confiance."
+                    else "Exécution autorisée sur toutes les machines VM."
+                access.nodes.isEmpty() -> "Exécution autorisée sur aucune machine."
                 else -> "Exécution autorisée sur : ${access.nodes.joinToString(", ")}"
             }
         )
@@ -540,7 +540,7 @@ internal fun NodesSection(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (held.otherBackend) "« ${held.name} » · autre mode d’exécution"
-                    else "Node supprimée ou révoquée",
+                    else "Machine supprimée ou révoquée",
                     Modifier.weight(1f),
                 )
                 ToneChip(
@@ -559,7 +559,7 @@ internal fun NodesSection(
             }
         }
     if (loaded && choices.size >= 8)
-        SearchField("Rechercher une node ou un tag", query) { query = it }
+        SearchField("Rechercher une machine ou un tag", query) { query = it }
     (if (loaded) choices else emptyList())
         .filter {
             query.isBlank() ||
@@ -602,7 +602,7 @@ internal fun NodesSection(
                     "Exécuter ses conversations",
                     if (administrator && agent.id !in node.nativeReviewedAgents)
                         "Accès administrateur à examiner par le propriétaire"
-                    else if (access.nodes == null) "Inclus dans « Toutes les nodes »" else "",
+                    else if (access.nodes == null) "Inclus dans « Toutes les machines »" else "",
                     runs,
                     enabled = editable && access.nodes != null,
                     power = administrator,
@@ -637,7 +637,7 @@ internal fun NodesSection(
             .filter { id -> id != LOCAL_NODE_ID && choices.none { it.id == id } }
             .forEach { id ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Node supprimée ou révoquée", Modifier.weight(1f))
+                    Text("Machine supprimée ou révoquée", Modifier.weight(1f))
                     ToneChip(PluginBadge("Introuvable", PluginTone.ATTENTION))
                     TextButton(onClick = { change { it.withExclusive(id, false) } }) {
                         Text("Retirer")
@@ -675,7 +675,7 @@ internal fun SandboxSection(value: String, backend: String, change: (String) -> 
             when {
                 key != "yolo" || backend == VM_BACKEND -> effect
                 backend == "auto" ->
-                    "Les droits suivent le node choisi : VM privée ou hôte natif de confiance."
+                    "Les droits suivent la machine choisie : VM privée ou hôte natif de confiance."
                 else ->
                     "Processus natif. Les droits de l’hôte suivent son mode protégé ou administrateur confirmé."
             }
@@ -744,7 +744,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Navigateur (Patchright)",
-            "Fournit le serveur MCP géré cairn_browser (Chrome Patchright) par défaut en VM Firecracker et sur node native, avec un profil persistant chiffré partagé entre les conversations de cet agent. L’agent peut saisir tout texte, mots de passe compris ; les identifiants rangés dans 1Password ou dans un fichier sont saisis par Cairn sans lui être montrés, et l’agent peut tenter de résoudre lui-même les CAPTCHA avec les outils du navigateur. L’agent peut exécuter du JavaScript dans les pages et donc lire les cookies et le stockage web des sites où son profil est connecté.",
+            "Fournit le serveur MCP géré cairn_browser (Chrome Patchright) par défaut en VM Firecracker et sur machine native, avec un profil persistant chiffré partagé entre les conversations de cet agent. L’agent peut saisir tout texte, mots de passe compris ; les identifiants rangés dans 1Password ou dans un fichier sont saisis par Cairn sans lui être montrés, et l’agent peut tenter de résoudre lui-même les CAPTCHA avec les outils du navigateur. L’agent peut exécuter du JavaScript dans les pages et donc lire les cookies et le stockage web des sites où son profil est connecté.",
             access.browser,
             enabled = !saving,
             power = true,
@@ -797,16 +797,16 @@ internal fun PowersSection(
                 style = MaterialTheme.typography.titleMedium,
             )
             if (exclusive.isNotEmpty())
-                PowerChip(if (exclusive.size == 1) "1 node" else "${exclusive.size} nodes")
+                PowerChip(if (exclusive.size == 1) "1 machine" else "${exclusive.size} machines")
         }
         Text(
             when {
                 !nodesLoaded -> NOT_LOADED
-                exclusive.isEmpty() -> "Aucune node"
+                exclusive.isEmpty() -> "Aucune machine"
                 else -> "Accordée sur ${exclusive.joinToString(", ") { it.name }}"
             }
         )
-        TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Régler par node ›") }
+        TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Régler par machine ›") }
     }
     Note(
         "Seul le propriétaire peut accorder ou retirer le pouvoir d’administrer des agents et les accès des comptes."
@@ -814,7 +814,7 @@ internal fun PowersSection(
     Panel {
         Text("Toujours disponible", style = MaterialTheme.typography.titleMedium)
         Text(
-            "Publier des livrables (y compris en lien public), attendre un délai ou une condition, voir ses nodes et y déplacer la conversation, rendre compte du résultat."
+            "Publier des livrables (y compris en lien public), attendre un délai ou une condition, voir ses machines et y déplacer la conversation, rendre compte du résultat."
         )
     }
 }

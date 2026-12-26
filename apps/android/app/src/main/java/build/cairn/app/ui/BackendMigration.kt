@@ -93,7 +93,7 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
                 if (value.reason != null) Text(value.reason)
                 else if (value.nodes.isEmpty())
                     Text(
-                        "Autorisez une node de destination sur la page de l’agent avant de migrer."
+                        "Autorisez une machine de destination sur la page de l’agent avant de migrer."
                     )
                 else {
                     Choice(
@@ -123,9 +123,9 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
             title = "Migrer cette conversation ?",
             description =
                 if (value.environmentExpired)
-                    "L’environnement précédent a expiré. Confirmez $target pour un environnement vide. L’historique, les pièces jointes et les artefacts sont conservés. La première admission attend la capacité sur la node choisie tant qu’elle reste autorisée."
+                    "L’environnement précédent a expiré. Confirmez $target pour un environnement vide. L’historique, les pièces jointes et les artefacts sont conservés. La première admission attend la capacité sur la machine choisie tant qu’elle reste autorisée."
                 else
-                    "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. Le prochain environnement démarre sur la node choisie avec une nouvelle session et l’historique. Il y attend la capacité tant qu’elle reste autorisée. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
+                    "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. Le prochain environnement démarre sur la machine choisie avec une nouvelle session et l’historique. Il y attend la capacité tant qu’elle reste autorisée. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
             busy = busy,
             error = error,
             dismiss = { confirm = false },

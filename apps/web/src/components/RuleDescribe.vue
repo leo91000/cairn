@@ -34,7 +34,7 @@ async function submit() {
 
   const { place } = props
   const given = words.value
-  const opened = await actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID })
+  const opened = await actions?.startConversationWith(props.prompt(text), field.value ?? null, { agent: MAIN_AGENT_ID, project: '' })
   // The conversation holds them now, and this field may be gone.
   if (opened && unsentWords.get(place) === given)
     unsentWords.delete(place)

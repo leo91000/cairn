@@ -12,6 +12,8 @@ import {
   watch,
 } from 'vue'
 import { useRouter } from 'vue-router'
+import { analytics } from '../analytics'
+import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import { filReadAhead } from '../fil-read-ahead'
@@ -22,6 +24,7 @@ import {
   collapsedFilSections,
   filFilter,
   filFocusedControl,
+  filProject,
   filRowDescription,
   filRowShortcut,
   filScrollAnchor,
@@ -49,19 +52,24 @@ import {
   CircleX,
   Clock,
   CornerDownRight,
+  FolderGit2,
   ListFilter,
   MoreHorizontal,
   Search,
   X,
 } from '../icons'
 import { focusIsClipped, focusIsUnclaimed } from '../navigation-focus'
+import { shownProject } from '../new-conversation'
 import { markRead } from '../reads'
 import { typingTarget } from '../shortcuts'
 import {
+  filOfProject,
+  filProjectCounts,
   filReadShortcutItem,
   filSections,
   filThread,
   filViews,
+  identityColor,
   isUnread,
 } from '../signal'
 import { shortAge } from '../time'
@@ -92,18 +100,22 @@ const filterToggle = ref<HTMLButtonElement>()
 const filterInput = ref<HTMLInputElement>()
 const markAllButton = ref<HTMLButtonElement>()
 const atWorkButton = ref<HTMLButtonElement>()
+const allProjectsButton = ref<HTMLButtonElement>()
+const projectBar = ref<HTMLElement>()
+const projectMenu = ref<InstanceType<typeof MenuButton>>()
 const listScroller = ref<HTMLElement>()
 const filRoot = ref<HTMLElement>()
 const filId = useId()
 const cursor = ref<string | null>(null)
-const views = computed(() => filViews(props.fil))
+const listed = computed(() => filOfProject(props.fil, shownProject.value?.id))
+const views = computed(() => filViews(listed.value))
 const depths = computed(() => new Map(filThread(views.value.all).map(({ item, depth }) => [item.key, depth])))
 const query = computed(() => filter.value.trim().toLowerCase())
 const opened = (item: FilItem) => item.chatId === props.selected
 const current = (item: FilItem) => opened(item) || cursor.value === item.key
 // One list in sections. A folded section keeps the open conversation in view, and a filter
 // shows its matches in every section.
-const sections = computed(() => filSections(props.fil).map((section) => {
+const sections = computed(() => filSections(listed.value).map((section) => {
   const items = query.value
     ? section.items.filter(item => [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value)))
     : section.items
@@ -117,6 +129,10 @@ const sections = computed(() => filSections(props.fil).map((section) => {
     rows,
   }
 }).filter(section => !query.value || section.rows.length))
+const emptyNote = computed(() => {
+  const place = shownProject.value ? ` in ${shownProject.value.name}` : ''
+  return filter.value ? `Nothing matches “${filter.value}”${place}.` : `No conversations${place || ' yet'}.`
+})
 const flat = computed(() => sections.value.flatMap(section => section.rows.map(row => row.item)))
 
 const anchorKey = computed(() => filScrollAnchor.value?.key)
@@ -139,6 +155,7 @@ const {
 const working = computed(() => [...new Map(views.value.all
   .filter(item => item.kind === 'running')
   .map(item => [item.agentKey || item.agent, item])).values()])
+const markAllLabel = computed(() => shownProject.value ? `Mark all in ${shownProject.value.name} as read` : 'Mark all as read')
 // The filter opens on demand and stays open while it holds a query.
 const searchOpen = filSearchOpen
 const searching = computed(() => searchOpen.value || !!filter.value)
@@ -177,6 +194,39 @@ function filMenuReturnFocus() {
   return menuReturnTarget
 }
 
+const projectChoices = computed(() => {
+  const counts = filProjectCounts(props.fil)
+  return [
+    { id: '', name: 'All projects', count: [...counts.values()].reduce((sum, count) => sum + count, 0) },
+    ...state.projects.map(project => ({ id: project.id, name: project.name, count: counts.get(project.id) ?? 0 })),
+  ]
+})
+
+function toFollow(count: number) {
+  if (!count)
+    return 'Nothing to follow'
+  return count === 1 ? '1 conversation to follow' : `${count} conversations to follow`
+}
+
+async function showProject(id: string) {
+  if (id === (shownProject.value?.id ?? ''))
+    return
+
+  filProject.value = id
+  analytics.track('fil_project_filtered', { filtered: !!id })
+  await nextTick()
+
+  // Another list starts from its top.
+  filScrollAnchor.value = null
+  filScrollOffset.value = null
+  activeScroller()?.scrollTo({ top: 0 })
+}
+
+function showAllProjects() {
+  void showProject('')
+  projectMenu.value?.trigger?.focus()
+}
+
 async function openSearch() {
   searchOpen.value = true
   await nextTick()
@@ -195,7 +245,7 @@ async function closeSearch(restoreFocus = true) {
 }
 
 watch(() => props.selected, () => {
-  cursor.value = views.value.all.find(opened)?.key ?? null
+  cursor.value = filViews(props.fil).all.find(opened)?.key ?? null
 }, { immediate: true })
 
 function tone(item: FilItem) {
@@ -315,7 +365,8 @@ function readShortcut(event: KeyboardEvent) {
   if (openMenu && !(row?.contains(openMenu) && openMenu.contains(target)))
     return
 
-  const item = filReadShortcutItem(views.value.all, row?.dataset.filKey, props.selected)
+  // The open conversation may belong to a project the Fil does not show.
+  const item = filReadShortcutItem(filViews(props.fil).all, row?.dataset.filKey, props.selected)
   if (item) {
     event.preventDefault()
     read(item)
@@ -523,7 +574,7 @@ function focusFilElement(target: HTMLElement | null | undefined, reveal = true) 
 }
 
 // Live updates can move a focused conversation or section action; preserve visible keyboard focus inside the Fil.
-watch(sections, async () => {
+watch([sections, () => state.projects.length], async () => {
   const list = listScroller.value
   const fil = filRoot.value
   const active = document.activeElement
@@ -540,6 +591,7 @@ watch(sections, async () => {
   const control = active.dataset.filControl
     ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
   const headerAction = active === markAllButton.value || active === atWorkButton.value
+  const projectAction = active === allProjectsButton.value || projectBar.value?.contains(active)
   const trackedMenu = rowMenuScroll
   const menuScroll = trackedMenu
     && active.closest('[popover]:popover-open')
@@ -572,8 +624,8 @@ watch(sections, async () => {
   if (!focusIsUnclaimed(document))
     return
 
-  if (headerAction) {
-    focusFilElement(filterToggle.value)
+  if (headerAction || projectAction) {
+    focusFilElement((projectAction && projectMenu.value?.trigger) || filterToggle.value)
     return
   }
 
@@ -832,14 +884,70 @@ onBeforeUnmount(() => {
             ref="markAllButton"
             type="button"
             class="grid size-8.5 place-items-center rounded-[11px] text-muted transition-colors hover:bg-table-hover hover:text-ink"
-            aria-label="Mark all as read"
+            :aria-label="markAllLabel"
             data-responsive-nav="fil-mark-all"
-            title="Mark all as read"
+            :title="markAllLabel"
             @click="readAll()"
           >
             <Icon :name="CheckCheck" :size="17" />
           </button>
         </div>
+      </div>
+      <div
+        v-if="state.projects.length"
+        ref="projectBar"
+        class="mt-1.5 flex"
+        :class="{ 'pl-2.5': embedded }"
+      >
+        <MenuButton
+          ref="projectMenu"
+          :label="`Show a project: ${shownProject?.name ?? 'All projects'}`"
+          menu-label="Show a project"
+          title="Show a project"
+          align="start"
+          responsive-nav="fil-project"
+          :width="256"
+          :trigger-class="['flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors phone:h-9 phone:px-3 phone:text-[13px]', shownProject ? 'bg-soft text-accent hover:bg-soft/70' : 'border border-line text-muted hover:bg-table-hover hover:text-ink']"
+        >
+          <template #trigger>
+            <span v-if="shownProject" class="size-2 shrink-0 rounded-full" :style="{ background: identityColor(shownProject.id) }" />
+            <Icon v-else :name="FolderGit2" :size="13" />
+            <span class="truncate">{{ shownProject?.name ?? 'All projects' }}</span>
+            <Icon :name="ChevronDown" :size="13" />
+          </template>
+          <template #default="{ select }">
+            <button
+              v-for="project in projectChoices"
+              :key="project.id"
+              type="button"
+              role="menuitemradio"
+              tabindex="-1"
+              class="menu-item"
+              :aria-checked="project.id === (shownProject?.id ?? '')"
+              @click="select(() => showProject(project.id))"
+            >
+              <span class="grid size-4 shrink-0 place-items-center">
+                <span v-if="project.id" class="size-2.5 rounded-full" :style="{ background: identityColor(project.id) }" />
+                <Icon
+                  v-else
+                  :name="FolderGit2"
+                  :size="16"
+                  class="text-muted"
+                />
+              </span>
+              <span class="min-w-0 flex-1">
+                <span class="block truncate">{{ project.name }}</span>
+                <span class="block truncate text-xs text-muted">{{ toFollow(project.count) }}</span>
+              </span>
+              <Icon
+                v-if="project.id === (shownProject?.id ?? '')"
+                :name="Check"
+                :size="15"
+                class="text-accent"
+              />
+            </button>
+          </template>
+        </MenuButton>
       </div>
       <div
         id="fil-search"
@@ -892,9 +1000,21 @@ onBeforeUnmount(() => {
       @focusout="onListFocusOut"
       @keydown.e.capture="readShortcutInMenu"
     >
-      <p v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
-        {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}
-      </p>
+      <div v-if="!sections.length" class="px-3 py-10 text-center text-[13px] text-muted">
+        <p class="wrap-anywhere">
+          {{ emptyNote }}
+        </p>
+        <button
+          v-if="shownProject"
+          ref="allProjectsButton"
+          type="button"
+          data-responsive-nav="fil-all-projects"
+          class="mt-2 rounded-lg px-2.5 py-1.5 font-semibold text-accent hover:bg-table-hover"
+          @click="showAllProjects"
+        >
+          Show all projects
+        </button>
+      </div>
       <section
         v-for="section in rendered"
         :key="section.key"
