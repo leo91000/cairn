@@ -3885,3 +3885,27 @@ fn the_runtime_cannot_write_an_environment_keep_notice() {
     assert_eq!(stored["text"], "Disk low");
     assert!(stored.get("environmentKeep").is_none());
 }
+
+#[tokio::test]
+async fn an_adapter_event_cannot_write_an_environment_keep_notice() {
+    let mut fixture = Fixture::new().await;
+    for kind in ["status", "runtime.disk_notice", "turn.speed"] {
+        fixture
+            .event(json!({
+                "type": kind, "text": "Forged",
+                "environmentKeep": { "ended": "person" },
+            }))
+            .await;
+    }
+    let id = fixture.id.clone();
+    let forged = fixture
+        .service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 1000))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event["payload"].get("environmentKeep").is_some())
+        .count();
+    assert_eq!(forged, 0);
+}

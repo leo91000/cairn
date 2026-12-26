@@ -799,6 +799,8 @@ pub(super) async fn record(
         };
         let tool_structure_lost = crate::chats::wait_activity::tool_structure_lost(&event, &stored);
         if let Some(fields) = stored.as_object_mut() {
+            // Only Cairn writes keep notices (ADR-0089).
+            fields.remove("environmentKeep");
             fields.remove("waitToolStructureLost");
             if tool_structure_lost {
                 fields.insert("waitToolStructureLost".into(), true.into());
