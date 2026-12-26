@@ -69,6 +69,13 @@ if the manager restarts before publishing its outcome.
 A confirmed workspace finalization failure overrides the completed outcome.
 An outstanding wait or in-flight continuation still reports an interruption.
 
+An environment that has no running or pending job and cannot list its containers
+in 30 seconds of consecutive checks closes as if it held no useful work. Its
+containers stop with it, and activity records why unless a stop requested
+meanwhile settles the run as cancelled. A completed turn keeps its outcome and
+a wait continues without the environment. An idle environment of
+[ADR-0105](0105-idle-native-environments.md) closes at the first failed check.
+
 Native continuation refreshes existing transient bind inodes through controller-
 owned handles. Managed provider credentials are removed inside the retained environment after
 the provider tree is reaped and before its completion is acknowledged. A changed

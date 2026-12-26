@@ -48,6 +48,7 @@ use tracing::Instrument;
 /// Exit code reported for processes the worker had to stop.
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
+const DOCKER_UNANSWERED: &str = "Docker in this environment could not report its containers, so Cairn closed the environment and its containers.";
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -1673,6 +1674,15 @@ impl Execution<'_> {
 
     /// Select retirement, or leave the environment available for its continuation.
     async fn close_idle_environment(&self) -> Result<Option<HeldTurn>> {
+        self.close_environment_without_work(None).await
+    }
+
+    /// As `close_idle_environment`, recording `reason` in activity with the
+    /// closure itself.
+    async fn close_environment_without_work(
+        &self,
+        reason: Option<&'static str>,
+    ) -> Result<Option<HeldTurn>> {
         let id = self.id.clone();
         self.checkpoint
             .decide(move |saved, db| {
@@ -1700,6 +1710,10 @@ impl Execution<'_> {
                         .is_some_and(|held| now() >= held.expires_at)
                 {
                     return Ok(Some(HeldTurn::Expired));
+                }
+                // A stop requested meanwhile settles as cancelled instead.
+                if let Some(reason) = reason.filter(|_| run.cancel_requested_at.is_none()) {
+                    db.event(&id, &EventKind::Diagnostic, reason, None)?;
                 }
                 if let Some(held) = saved.held_environment.take() {
                     super::held::settle_retirement(
@@ -1753,6 +1767,12 @@ impl Execution<'_> {
         };
         let mut disk_results_seen = Vec::new();
         let mut resting: Option<Idle> = None;
+        // Only consecutive refusals count: an iteration that does not ask the
+        // environment ends the period.
+        let mut activity_refused_since: Option<std::time::Instant> = None;
+        // Until the environment answers again.
+        let mut activity_refusal_logged = false;
+        let mut docker_unanswered = false;
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -1771,6 +1791,7 @@ impl Execution<'_> {
                     () = hold.wake.notified() => {}
                     _ = timer.tick() => {}
                 }
+                let refused_since = activity_refused_since.take();
                 if let Some(idle) = &mut resting {
                     let rest = if hold.release.is_cancelled() {
                         Rest::Release("pressure")
@@ -1987,6 +2008,7 @@ impl Execution<'_> {
                         disk,
                         ..
                     }) => {
+                        activity_refusal_logged = false;
                         if let Some(disk) = disk {
                             let pending = disk.pending;
                             super::held::record_disk_activity(
@@ -2016,7 +2038,50 @@ impl Execution<'_> {
                         }
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
-                        return Err(Error::unavailable(message));
+                        // The environment refuses only while no job runs, when it
+                        // cannot list its containers. A slow Docker daemon must not
+                        // end a finished turn as failed.
+                        if resting.is_none() && !activity_refusal_logged {
+                            activity_refusal_logged = true;
+                            tracing::warn!(
+                                run_id = self.id,
+                                attempt = held.attempt,
+                                message,
+                                "Held environment could not report its activity"
+                            );
+                        }
+                        if resting.is_some() {
+                            return Err(Error::unavailable(message));
+                        }
+                        // A job whose outcome is not recorded yet keeps the hold,
+                        // as it does when the environment answers. The period
+                        // starts again once it is recorded.
+                        if pending {
+                            continue;
+                        }
+                        let since = refused_since.unwrap_or_else(std::time::Instant::now);
+                        if since.elapsed() < s.worker.activity_refusal_grace() {
+                            activity_refused_since = Some(since);
+                            continue;
+                        }
+                        // Without an answer there is no useful work to keep: close
+                        // as if the environment had reported none.
+                        let closed = self
+                            .close_environment_without_work(Some(DOCKER_UNANSWERED))
+                            .await?;
+                        if let Some(retirement) = closed {
+                            // An expired hold settles as a deadline, not as Docker.
+                            if matches!(retirement, HeldTurn::Close) {
+                                tracing::warn!(
+                                    run_id = self.id,
+                                    attempt = held.attempt,
+                                    "Closing a held environment that could not report its activity"
+                                );
+                                docker_unanswered = true;
+                            }
+                            return Ok(retirement);
+                        }
+                        s.worker.notify();
                     }
                     Ok(_) => {
                         return Err(Error::bad_gateway(
@@ -2123,7 +2188,8 @@ impl Execution<'_> {
             tokio::join!(
                 super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
                 async {
-                    if reached_deadline {
+                    // Refused activity replies carry no disk recovery results.
+                    if reached_deadline || docker_unanswered {
                         super::held::harvest_native_disk_activity(s, self.run, &held.attempt).await;
                     }
                 },

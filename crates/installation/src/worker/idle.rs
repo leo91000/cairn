@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 const WINDOW_VARIABLE: &str = "CAIRN_ENVIRONMENT_IDLE_SECONDS";
 const DEFAULT_WINDOW_SECONDS: u64 = 120;
 const MAX_WINDOW_SECONDS: u64 = 300;
+const ACTIVITY_REFUSAL_GRACE: Duration = Duration::from_secs(30);
 /// A reused environment keeps its first deadline. Below this remainder the next
 /// turn starts a new environment, so reuse never costs a turn over an hour of it.
 const MINIMUM_LIFETIME_MS: i64 = crate::microvm::plan::MAX_ENVIRONMENT_MS - 60 * 60_000;
@@ -492,6 +493,20 @@ impl Worker {
 
     pub(super) fn set_idle_window(&self, window: Duration) {
         let _ = self.idle_window.set(window);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_activity_refusal_grace(&self, grace: Duration) {
+        let _ = self.activity_refusal_grace.set(grace);
+    }
+
+    /// How long a held environment without jobs may fail its Docker activity
+    /// check before Cairn treats it as having no useful work left.
+    pub(super) fn activity_refusal_grace(&self) -> Duration {
+        self.activity_refusal_grace
+            .get()
+            .copied()
+            .unwrap_or(ACTIVITY_REFUSAL_GRACE)
     }
 
     /// Environments close with their turn until the manager enables this.

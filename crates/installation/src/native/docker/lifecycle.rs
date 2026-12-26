@@ -133,7 +133,11 @@ pub async fn active_current(guest: bool) -> Result<bool> {
             stream.read_u8().await
         })
         .await
-        .map_err(|_| Error::timeout("Guest Docker activity observation timed out."))??;
+        .map_err(|_| Error::timeout("Guest Docker activity observation timed out."))?
+        .map_err(|error| {
+            tracing::debug!(%error, "Guest Docker did not answer the container activity check");
+            Error::unavailable("Guest Docker did not answer the container activity check.")
+        })?;
         return match result {
             b'0' => Ok(false),
             b'1' => Ok(true),
@@ -162,25 +166,39 @@ pub async fn active_current(guest: bool) -> Result<bool> {
     } else {
         "http://localhost/containers/json"
     };
+    // The manager receives only this message, so it names the failed check.
+    let unanswered = |error: reqwest::Error| {
+        tracing::debug!(%error, "Docker did not answer the container activity check");
+        Error::unavailable(if error.is_timeout() {
+            "Docker did not answer the container activity check in time."
+        } else if error.is_connect() {
+            "Docker could not be reached for the container activity check."
+        } else {
+            "Docker did not answer the container activity check."
+        })
+    };
     let mut response = client
         .get(path)
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .map_err(Error::internal)?;
+        .map_err(unanswered)?;
     if !response.status().is_success() {
         return Err(Error::unavailable(
             "Container activity could not be observed.",
         ));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::internal)? {
+    while let Some(chunk) = response.chunk().await.map_err(unanswered)? {
         if bytes.len() + chunk.len() > 1_000_000 {
             return Err(Error::unavailable("Container inventory exceeds its limit."));
         }
         bytes.extend_from_slice(&chunk);
     }
-    let containers: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let containers: Vec<Value> = serde_json::from_slice(&bytes).map_err(|error| {
+        tracing::debug!(%error, "Docker returned an invalid container inventory");
+        Error::unavailable("Docker returned an invalid container inventory.")
+    })?;
     Ok(!containers.is_empty())
 }
 
