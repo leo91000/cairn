@@ -1521,7 +1521,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
         |message: &str, thread: &str| json!({ "message": { "id": message, "threadId": thread } });
     let many_labels = |system: &[&str]| {
         let mut labels = (1..=50).map(|n| format!("Label_{n}")).collect::<Vec<_>>();
-        labels.extend(system.iter().map(|label| label.to_string()));
+        labels.extend(system.iter().map(ToString::to_string));
         labels
     };
     *f.google.history.lock().unwrap() = json!({

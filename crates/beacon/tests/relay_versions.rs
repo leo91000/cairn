@@ -13,7 +13,7 @@ async fn peer(
     relay: &RelayedInstallation,
     hello: Value,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let identity = common::read_persisted_identity(&relay).await;
+    let identity = common::read_persisted_identity(relay).await;
     let url = format!(
         "{}/api/relay/{}/connect",
         relay.app.url.replace("http:", "ws:"),
