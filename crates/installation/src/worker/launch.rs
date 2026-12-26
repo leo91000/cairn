@@ -1893,7 +1893,7 @@ impl Execution<'_> {
                     self.checkpoint.adopt_continuation().await?;
                     let (id, attempt) = (self.id.clone(), held.attempt.clone());
                     s.store
-                        .transaction(move |db| super::keep::turn_started(db, &id, &attempt))
+                        .transaction(move |db| super::keep::turn_started(db, &id, &attempt, now()))
                         .await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();
                     if !can_reuse_environment(self.provider, self.run)? {
@@ -2325,6 +2325,8 @@ impl Execution<'_> {
         )
         .await?;
         Ok(match activity {
+            // A refused probe (`_` below) carries no disk observation: the node adds
+            // it only to an activity answer, so this environment is not reused.
             crate::background_jobs::protocol::Event::Activity { jobs, disk, .. } => {
                 if disk.is_some_and(|disk| disk.pending) {
                     Answer::Refused

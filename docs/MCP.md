@@ -370,7 +370,7 @@ unless a managed job, or running containers with a pending wait, hold it, or the
 the workspace tool `keep_environment`. `get_chat` and `list_chats` then report
 `environmentKeep` (`until`, `reason`, `keptAt`). `end_chat_environment_keep` ends
 that keep with the same authority as `stop_chat`: the environment then closes at
-once, stopping its running containers and processes, unless a job, or running
+once (when the current turn ends, if one runs), stopping its running containers and processes, unless a job, or running
 containers with a pending wait, still hold it. Workspace files, the managed home and Docker images, named volumes
 and stopped containers remain; containers started with `--rm` and their anonymous
 volumes are deleted. The conversation is not paused, and a repeated call

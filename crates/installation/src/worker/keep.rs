@@ -104,9 +104,11 @@ pub(crate) fn hold(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<Ho
     })
 }
 
-/// A new turn starts in the environment `attempt`: a person's earlier end of its
-/// keep applied to the turns before it, and this one ends with the usual idle window.
-pub(crate) fn turn_started(db: &Db<'_>, chat: &str, attempt: &str) -> Result<()> {
+/// A new turn starts in the environment `attempt` at `at`. A keep that ran out
+/// before it is recorded now. A person's earlier end applied to the turns before
+/// it, and this one ends with the usual idle window.
+pub(crate) fn turn_started(db: &Db<'_>, chat: &str, attempt: &str, at: i64) -> Result<()> {
+    expire(db, chat, attempt, at)?;
     let Some(mut record) = current(db, chat)?.filter(|record| {
         record.attempt == attempt && record.ended == Some(EnvironmentKeepEnd::Person)
     }) else {
@@ -607,7 +609,7 @@ mod tests {
                 "an ended keep cannot expire"
             );
             // The end applies to the turns before the next one: that turn rests as usual.
-            turn_started(db, CHAT, ATTEMPT)?;
+            turn_started(db, CHAT, ATTEMPT, at)?;
             assert_eq!(hold(db, CHAT, ATTEMPT, at)?, Hold::None);
 
             let ends: Vec<_> = keep_events(db)?
@@ -632,6 +634,28 @@ mod tests {
                 .filter_map(|event| event["ended"].as_str().map(str::to_owned))
                 .collect();
             assert_eq!(ends, ["agent"]);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_message_that_reuses_the_environment_records_a_keep_that_ran_out() {
+        with_store(|db| {
+            let at = now();
+            apply(db, call("keep", 10, "Postgres", at + 3_600_000), at)?;
+            turn_started(db, CHAT, ATTEMPT, at + 20_000)?;
+            // A later keep in that turn does not hide the earlier expiry.
+            apply(
+                db,
+                call("again", 60, "Postgres", at + 3_600_000),
+                at + 21_000,
+            )?;
+            let ends: Vec<_> = keep_events(db)?
+                .into_iter()
+                .filter_map(|event| event["ended"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(ends, ["expired"]);
             Ok(())
         })
         .await;
