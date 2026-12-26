@@ -493,9 +493,10 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
         .await;
     assert_eq!(status, StatusCode::OK, "{chat}");
     let (id, chat) = (text(&rule, "id").to_owned(), text(&chat, "id").to_owned());
+    let known = chat.clone();
     f.s.store
         .transaction(move |db| {
-            for (external, chat) in [("kept", chat.as_str()), ("gone", "gone")] {
+            for (external, chat) in [("kept", known.as_str()), ("gone", "gone")] {
                 let event = json!({
                     "id": external, "hook": "replyReady", "instanceId": null,
                     "payload": { "text": external }, "receivedAt": now(), "payloadFields": [],
@@ -519,9 +520,171 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
         .await
         .unwrap();
 
-    let output = tried(&f, definition).await;
+    let output = tried(&f, definition.clone()).await;
     assert_eq!(output["withheld"], 1, "{output}");
     let trials = output["trials"].as_array().unwrap();
     assert_eq!(trials.len(), 1, "{output}");
     assert_eq!(trials[0]["event"]["payload"]["text"], "kept");
+
+    // An agent of the installation has no creator, and reads no more of what is gone.
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": cairn_installation::config::id(), "text": "Try my rule." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let bearer = fixture::running_conversation(&f.s, &chat).await;
+    let input = json!({ "definition": definition });
+    let output = f
+        .mcp("/mcp-installation", &bearer, "try_hook_rule", input)
+        .await;
+    let output = hooks::mcp_result(&output);
+    assert_eq!(output["withheld"], 1, "{output}");
+    assert_eq!(output["trials"][0]["event"]["payload"]["text"], "kept");
+}
+
+/// A conversation of the owner bound to `key`, as a rule leaves it.
+async fn bind(f: &Fixture, key: &'static str, paused: bool) -> String {
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id").to_owned();
+    let bound = chat.clone();
+    f.s.store
+        .transaction(move |db| {
+            let creator: String = db.0.query_row(
+                "SELECT creator_account_id FROM hook_rules LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            db.0.execute(
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,key,agent_id,rule_id,origin,created_at) \
+                 VALUES(?1,?2,?3,?4,'earlier','{}',1)",
+                rusqlite::params![bound, creator, key, MAIN_AGENT_ID],
+            )?;
+            db.0.execute(
+                "INSERT INTO hook_rule_conversation_deliveries VALUES(?1,'seen',1)",
+                [&bound],
+            )?;
+            db.0.execute(
+                "UPDATE conversations SET paused=?2 WHERE id=?1",
+                rusqlite::params![bound, paused],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    chat
+}
+
+#[tokio::test]
+async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    // The rule gives its creator's account to `bind`.
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition(&f, json!([action("post", post(&f))])), "enabled": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let open = bind(&f, "open", false).await;
+    let held = bind(&f, "held", true).await;
+
+    let begin = |key: &str, extra: Value| {
+        let mut start = start(literal(json!("Go")));
+        start["key"] = literal(json!(key));
+        for (name, value) in extra.as_object().unwrap() {
+            start[name] = value.clone();
+        }
+        start
+    };
+    let on = |kind: &str, key: &str, field: &str| {
+        let mut action = json!({ "type": kind, "key": literal(json!(key)) });
+        if !field.is_empty() {
+            action[field] = literal(json!("Hello"));
+        }
+        action
+    };
+    let mut store = on("storeValue", "nobody", "value");
+    store["scope"] = json!("conversation");
+    store["name"] = json!("last");
+
+    for (first, error) in [
+        (begin("open", json!({})), "already bound"),
+        (
+            on("steerConversation", "nobody", "message"),
+            "No conversation is bound",
+        ),
+        (
+            on("cancelConversation", "nobody", ""),
+            "No conversation is bound",
+        ),
+        (
+            on("answerQuestion", "nobody", "answer"),
+            "No conversation is bound",
+        ),
+        (store, "No conversation is bound"),
+        (
+            on("steerConversation", "held", "message"),
+            "waits for a person",
+        ),
+        (on("answerQuestion", "held", "answer"), "waits for a person"),
+        (
+            on("answerQuestion", "open", "answer"),
+            "no pending question",
+        ),
+    ] {
+        let output = tried(&f, definition(&f, json!([action("first", first.clone())]))).await;
+        let trial = &output["trials"][0];
+        assert_eq!(trial["outcome"], "failed", "{first}: {output}");
+        assert!(text(trial, "error").contains(error), "{first}: {output}");
+    }
+
+    let steer = json!("steer");
+    for first in [
+        begin("free", json!({})),
+        begin("open", json!({ "ifBound": steer })),
+        on("steerConversation", "open", "message"),
+        on("cancelConversation", "held", ""),
+    ] {
+        let output = tried(&f, definition(&f, json!([action("first", first.clone())]))).await;
+        assert_eq!(output["trials"][0]["outcome"], "acts", "{first}: {output}");
+        assert_eq!(output["trials"][0]["error"], Value::Null);
+    }
+
+    // A start that sends nothing is no action, and its result is known.
+    let again = json!({ "deduplicationKey": literal(json!("seen")) });
+    for (first, chat) in [
+        (begin("open", again), &open),
+        (begin("held", json!({ "ifBound": steer })), &held),
+    ] {
+        let output = tried(&f, definition(&f, json!([action("first", first.clone())]))).await;
+        assert_eq!(
+            output["trials"][0]["outcome"], "nothing",
+            "{first}: {output}"
+        );
+
+        let told = json!({ "type": "template", "text": "{{steps.first.conversationId}}" });
+        let steps = json!([action("first", first), action("second", start(told))]);
+        let output = tried(&f, definition(&f, steps)).await;
+        let trial = &output["trials"][0];
+        assert_eq!(kinds(trial), ["startAgent"], "{output}");
+        assert_eq!(trial["actions"][0]["input"]["prompt"], **chat);
+        assert_eq!(trial["continues"], false);
+    }
+
+    // What an earlier action would change is no longer known.
+    let steps = json!([
+        action("first", begin("free", json!({}))),
+        action("second", on("steerConversation", "free", "message"))
+    ]);
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(kinds(&output["trials"][0]).len(), 2, "{output}");
+    assert_eq!(output["trials"][0]["outcome"], "acts");
 }

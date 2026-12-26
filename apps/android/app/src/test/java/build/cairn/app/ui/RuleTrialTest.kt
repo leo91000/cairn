@@ -103,11 +103,11 @@ class RuleTrialTest {
 
     @Test
     fun `an answer says how many events were tried or why there are none`() {
-        fun answer(count: Int, withheld: Long = 0) =
+        fun answer(count: Int, withheld: Long = 0, truncated: Boolean = false) =
             TryHookRuleOutput(
                 trials = List(count) { trial("nothing") },
                 withheld = withheld,
-                truncated = false,
+                truncated = truncated,
             )
         assertEquals("2 événements essayés", trialSummary(answer(2), "plugin"))
         assertEquals("1 date essayée", trialSummary(answer(1), "clock"))
@@ -115,6 +115,7 @@ class RuleTrialTest {
         assertTrue(trialSummary(answer(0), "plugin").contains("n’a été gardé"))
         assertTrue(trialSummary(answer(0), "cairn").contains("une règle du même créateur"))
         assertEquals("Cette programmation n’a plus de date.", trialSummary(answer(0), "clock"))
+        assertEquals("Aucune date essayée", trialSummary(answer(0, truncated = true), "clock"))
     }
 
     @Test

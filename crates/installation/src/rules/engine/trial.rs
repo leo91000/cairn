@@ -5,6 +5,7 @@ use super::{
     steps::{Mode, Plan},
     *,
 };
+use crate::rules::validation::Creator;
 use cairn_contracts::{
     HookRuleDefinition, HookRuleTrial, HookRuleTrialAction, HookRuleTrialOutcome,
     HookRuleTrialSource, HookRuleTrigger, HookRuleTriggeringEvent, PluginInstanceId,
@@ -125,25 +126,28 @@ pub(crate) async fn run(s: &Service, trying: Trying) -> Result<TryHookRuleOutput
 }
 
 /// A rule receives what happens in its creator's conversations while they keep access to
-/// the conversation's agent. An agent of the installation is no creator yet.
+/// the conversation's agent. An agent of the installation is no creator yet: only what
+/// happened in a conversation that is gone is kept from it.
 async fn receives(s: &Service, trying: &Trying, event: &Json) -> Result<bool> {
-    let Some(account) = trying.creator.clone() else {
-        return Ok(true);
-    };
-    let creator = super::super::validation::Creator {
-        account,
-        owner: trying.creator_owner,
-    };
+    let creator = creator(trying);
     let chat = event["cairn"]["conversationId"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     s.store
-        .read(move |db| match db.conversation(&chat)? {
-            Some(chat) => creator.uses_agent(db, &chat.agent_id),
-            None => Ok(false),
+        .read(move |db| match (db.conversation(&chat)?, creator) {
+            (Some(chat), Some(creator)) => creator.uses_agent(db, &chat.agent_id),
+            (Some(_), None) => Ok(true),
+            (None, _) => Ok(false),
         })
         .await
+}
+
+fn creator(trying: &Trying) -> Option<Creator> {
+    trying.creator.clone().map(|account| Creator {
+        account,
+        owner: trying.creator_owner,
+    })
 }
 
 async fn candidates(s: &Service, trying: &Trying) -> Result<Vec<Candidate>> {
@@ -357,10 +361,19 @@ async fn attempt(
             RuleAction::Wait { .. } => steps::wait_seconds(&acting.node, &acting.input).map(
                 |seconds| json!({ "resumesAt": triggering.created_at + (seconds * 1000.0) as i64 }),
             ),
-            _ => {
-                unsure |= !matches!(action, RuleAction::CallTool { .. });
-                sendable(action, &acting.input).map(|()| steps::unknown_result())
-            }
+            RuleAction::CallTool { .. } => Ok(steps::unknown_result()),
+            _ => match foreseen(s, trying, &triggering.event, unsure, action, &acting.input).await?
+            {
+                Ok(Some(silent)) => {
+                    act = false;
+                    Ok(silent)
+                }
+                Ok(None) => {
+                    unsure = true;
+                    Ok(steps::unknown_result())
+                }
+                Err(error) => Err(error),
+            },
         };
         if act {
             trial
@@ -392,6 +405,37 @@ async fn attempt(
         HookRuleTrialOutcome::Nothing
     };
     Ok(trial)
+}
+
+/// What an action on conversations would meet: its error, or its result when it would send
+/// nothing. Which conversation a key names is known for a creator, until the trial supposes
+/// that an action changed them.
+async fn foreseen(
+    s: &Service,
+    trying: &Trying,
+    event: &Json,
+    unsure: bool,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<std::result::Result<Option<Json>, String>> {
+    if let Err(error) = sendable(action, input) {
+        return Ok(Err(error));
+    }
+    let Some(creator) = creator(trying).filter(|_| !unsure) else {
+        return Ok(Ok(None));
+    };
+
+    let depth = conversations::chain_depth(event).saturating_add(1);
+    let (action, input) = (action.clone(), input.clone());
+    let foreseen = s
+        .store
+        .read(move |db| conversations::foreseen(db, &creator, depth, &action, &input))
+        .await;
+    match foreseen {
+        Ok(silent) => Ok(Ok(silent)),
+        Err(error) if error.status < 500 => Ok(Err(error.message)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The checks of the engine on a text it sends.

@@ -190,10 +190,10 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
         {{ withheld }}
       </p>
       <p v-if="output.truncated" class="text-xs text-muted">
-        Some events were left out: trying them all takes too long, or gives too much to show.
+        Some {{ clock ? 'dates' : 'events' }} were left out: trying them all takes too long, or gives too much to show.
       </p>
       <p v-if="output.trials.length" class="text-xs leading-relaxed text-muted">
-        Conversations and remembered values are read as they are now. Hourly limits and refusals of a tool are not foreseen.
+        Each action is supposed to succeed. Conversations and remembered values are read as they are now. Hourly limits and refusals of a tool are not foreseen.
       </p>
     </template>
   </section>

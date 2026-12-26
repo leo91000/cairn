@@ -442,10 +442,14 @@ private fun Response.withConnectionErrors(): Response {
     return newBuilder().body(wrapped).build()
 }
 
-/** Imports, skill batches and staged uploads may clone or transfer several megabytes. */
+/**
+ * Imports, skill batches and staged uploads may clone or transfer several megabytes; trying a rule
+ * may take the installation more than 15 seconds.
+ */
 internal fun longRequest(path: String): Boolean {
     val route = path.substringBefore('?')
     return route == "/projects/import" ||
+        route == "/hook-rules/try" ||
         route == "/skills/uploads" ||
         (route.startsWith("/skills/") &&
             (route.endsWith("/import") ||

@@ -131,6 +131,7 @@ internal fun trialOutcome(trial: HookRuleTrial, names: FlowNames): String =
 /** How many events were tried, or why there were none. */
 internal fun trialSummary(tried: TryHookRuleOutput, trigger: String?): String =
     when {
+        trigger == "clock" && tried.trials.isEmpty() && tried.truncated -> "Aucune date essayée"
         trigger == "clock" && tried.trials.isEmpty() -> "Cette programmation n’a plus de date."
         trigger == "clock" -> plural(tried.trials.size, "date essayée", "dates essayées")
         tried.trials.isEmpty() && (tried.withheld > 0 || tried.truncated) ->
@@ -275,11 +276,11 @@ internal fun RuleTrial(
         }
         if (tried.truncated)
             Note(
-                "Des événements sont laissés de côté : tout essayer prend trop de temps, ou donne trop à montrer."
+                "Des ${if (clock) "dates sont laissées" else "événements sont laissés"} de côté : tout essayer prend trop de temps, ou donne trop à montrer."
             )
         if (tried.trials.isNotEmpty())
             Note(
-                "Les conversations et les valeurs retenues sont lues telles qu’elles sont maintenant. Les limites par heure et les refus d’un outil ne sont pas prévus."
+                "Chaque action est supposée réussir. Les conversations et les valeurs retenues sont lues telles qu’elles sont maintenant. Les limites par heure et les refus d’un outil ne sont pas prévus."
             )
     }
 }

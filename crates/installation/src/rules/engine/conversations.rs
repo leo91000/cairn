@@ -919,6 +919,14 @@ fn quietly_reachable(
     Ok(Some(chat))
 }
 
+fn delivered(db: &Db<'_>, chat: &str, deduplication: &str) -> Result<bool> {
+    Ok(db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key=?2)",
+        params![chat, deduplication],
+        |row| row.get(0),
+    )?)
+}
+
 /// The result of a start whose deduplication key the conversation of its key already
 /// received: nothing is sent and the conversation cap is not used. When reaching that
 /// conversation would be refused, the action proceeds and fails as usual.
@@ -944,12 +952,7 @@ pub(super) fn duplicate(
     if quietly_reachable(db, row, version, depth, &bound)?.is_none() {
         return Ok(None);
     }
-    let delivered: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key=?2)",
-        params![bound.chat, deduplication],
-        |row| row.get(0),
-    )?;
-    Ok(delivered.then(
+    Ok(delivered(db, &bound.chat, deduplication)?.then(
         || json!({ "conversationId": bound.chat, "key": key, "started": false, "duplicate": true }),
     ))
 }
@@ -1105,6 +1108,26 @@ fn answers(
     Ok(answers)
 }
 
+/// The oldest pending question of a conversation, with its checked answer.
+fn pending_answer(
+    db: &Db<'_>,
+    chat: &str,
+    answer: &Json,
+) -> Result<(cairn_contracts::ChatQuestion, QuestionAnswerInput)> {
+    let question = db
+        .questions(chat)?
+        .into_iter()
+        .filter(|question| question.status == QuestionStatus::Pending)
+        .min_by_key(|question| (question.created_at, question.id.clone()))
+        .ok_or_else(|| Error::not_found("The conversation has no pending question."))?;
+    let mut reply = QuestionAnswerInput {
+        id: id(),
+        answers: answers(&question, answer)?,
+    };
+    reply.validate().map_err(Error::bad)?;
+    Ok((question, reply))
+}
+
 /// Answers the oldest pending question of the conversation of a key.
 fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     require_depth(acting.depth)?;
@@ -1116,34 +1139,21 @@ fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
         ));
     }
     require_person_after_failure(db, &chat)?;
-    let question = db
-        .questions(&chat.id)?
-        .into_iter()
-        .filter(|question| question.status == QuestionStatus::Pending)
-        .min_by_key(|question| (question.created_at, question.id.clone()))
-        .ok_or_else(|| Error::not_found("The conversation has no pending question."))?;
-    let mut reply = QuestionAnswerInput {
-        id: id(),
-        answers: answers(&question, &input["answer"])?,
-    };
-    reply.validate().map_err(Error::bad)?;
+    let (question, reply) = pending_answer(db, &chat.id, &input["answer"])?;
     crate::chats::questions::answer(db, &chat.id, &question.id, &reply, &origin)?;
     record_rule_input(db, &chat.id, &reply.id, acting.row, acting.depth)?;
     Ok(json!({ "conversationId": chat.id, "questionId": question.id, "messageId": reply.id }))
 }
 
-/// Remembers a value on the conversation of a key, shared by the rules that reach it.
-fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<Json> {
-    let key = text_input(input, "key", "conversation key")?;
-    let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
-    let value = input["value"].clone();
+/// A value as a conversation keeps it, within what it may hold.
+fn storable(db: &Db<'_>, chat: &str, name: &str, value: &Json) -> Result<String> {
     let encoded = value.to_string();
     if encoded.len() > 65_536 {
         return Err(Error::bad("A remembered value has at most 64 KiB."));
     }
     let others: i64 = db.0.query_row(
         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_conversation_values WHERE chat_id=?1 AND name<>?2",
-        params![chat.id, name],
+        params![chat, name],
         |row| row.get(0),
     )?;
     if others as usize + encoded.len() > MAX_CONVERSATION_VALUES_BYTES {
@@ -1151,6 +1161,15 @@ fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<J
             "The values remembered on this conversation exceed 256 KiB.",
         ));
     }
+    Ok(encoded)
+}
+
+/// Remembers a value on the conversation of a key, shared by the rules that reach it.
+fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<Json> {
+    let key = text_input(input, "key", "conversation key")?;
+    let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
+    let value = input["value"].clone();
+    let encoded = storable(db, &chat.id, name, &value)?;
     db.0.prepare_cached(
         "INSERT INTO hook_rule_conversation_values VALUES(?1,?2,?3,?4) \
          ON CONFLICT(chat_id,name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
@@ -1178,6 +1197,80 @@ pub(super) fn effect(
         RuleAction::AnswerQuestion { .. } => answer(db, acting, input),
         RuleAction::StoreValue { name, .. } => store(db, acting, name, input),
         _ => Err(Error::internal("Not a conversation action.")),
+    }
+}
+
+/// What an action would meet in the conversations as they are, without reaching any: the
+/// error it would fail with, or the result of a start that would send nothing. `None` when
+/// nothing here stops it.
+pub(super) fn foreseen(
+    db: &Db<'_>,
+    creator: &Creator,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<Option<Json>> {
+    if !matches!(action, RuleAction::StoreValue { .. }) {
+        require_depth(depth)?;
+    }
+    let start = matches!(action, RuleAction::StartAgent { .. });
+    if start && input["key"].is_null() {
+        return Ok(None);
+    }
+
+    let key = text_input(input, "key", "conversation key")?;
+    let Some(bound) = bound(db, &creator.account, &key)? else {
+        return if start {
+            Ok(None)
+        } else {
+            Err(Error::not_found(format!(
+                "No conversation is bound to the key {key}."
+            )))
+        };
+    };
+    if !creator.uses_agent(db, &bound.agent)? {
+        return Err(Error::forbidden(
+            "Its creator no longer has access to the agent of this conversation.",
+        ));
+    }
+    let chat = crate::chats::conversation(db, &bound.chat)?;
+    let waiting = waiting_for_person(db, &chat)?;
+
+    match action {
+        RuleAction::StartAgent { .. } => {
+            if let Some(deduplication) = input["deduplicationKey"].as_str()
+                && delivered(db, &chat.id, deduplication)?
+            {
+                return Ok(Some(json!({
+                    "conversationId": chat.id, "key": key, "started": false, "duplicate": true,
+                })));
+            }
+            if input["ifBound"] != "steer" {
+                return Err(Error::conflict(format!(
+                    "The key {key} is already bound to a conversation. Steer it instead."
+                )));
+            }
+            Ok(waiting.map(|reason| {
+                json!({
+                    "conversationId": chat.id, "key": key, "started": false,
+                    "held": true, "reason": reason,
+                })
+            }))
+        }
+        RuleAction::SteerConversation { .. } | RuleAction::AnswerQuestion { .. }
+            if waiting.is_some() =>
+        {
+            Err(Error::conflict(
+                "This conversation waits for a person: it is paused, or its last turn failed.",
+            ))
+        }
+        RuleAction::AnswerQuestion { .. } => {
+            pending_answer(db, &chat.id, &input["answer"]).map(|_| None)
+        }
+        RuleAction::StoreValue { name, .. } => {
+            storable(db, &chat.id, name, &input["value"]).map(|_| None)
+        }
+        _ => Ok(None),
     }
 }
 

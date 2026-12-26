@@ -281,7 +281,13 @@ Up to 20 events are tried, newest first:
 - `upcoming`: the next three dates of a schedule, or its single one.
 
 Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`) and the actions
-with their evaluated inputs, supposing that each one succeeds. The trial stops where an
+with their evaluated inputs, supposing that each one succeeds. For a creator, an action the
+conversation of its key would refuse now is `failed`: none is bound to the key, or one
+already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
+question. A start that would send nothing, because the conversation already received its
+`deduplicationKey` or waits for a person, is not an action. This is not known anymore after
+an action that would change conversations, which are then supposed to accept the next ones.
+The trial stops where an
 expression or the code reads the result of an action that did not run, or the state of
 conversations it would have changed: `continues` then tells that the rest depends on it,
 and the outcome is `unknown` when that comes before any action. It also stops, with
@@ -293,7 +299,7 @@ An event the execution agent may not receive is only counted in
 longer use. `truncated` tells that some events were left out, because time ran out before the
 oldest ones or because their answer is too large.
 Conversations, quotas and remembered values are read as they are now. Hourly limits,
-memberships and refusals of a tool are not simulated. Two rules can be tried at once, for
+memberships, native authority and refusals of a tool are not simulated. Two rules can be tried at once, for
 15 seconds each.
 
 Only the creator of a rule, the owner and an agent with installation access can pass its
