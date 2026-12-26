@@ -1,4 +1,84 @@
-//! Run tests that must own process-global controller state in a fresh process.
+//! Run tests that must own process-global controller state in a fresh process,
+//! and bound test steps that only have to finish, not finish quickly.
+
+use std::{
+    process::{Command, ExitStatus},
+    time::{Duration, Instant},
+};
+
+/// Hang watchdog for one step of a test that exercises native staging. It is
+/// never a latency assertion: the step only has to finish. Staging issues
+/// syncfs and fsync barriers, which on a shared disk filesystem also wait for
+/// unrelated writeback (see [`tmpfs_tempdir`]). The product's own storage and
+/// staging waits allow 300 seconds.
+pub(crate) const STEP_WATCHDOG: Duration = Duration::from_secs(300);
+
+/// Hang watchdog for a whole child test process: loading this large test
+/// binary on a loaded host, the steps of its test and runtime shutdown.
+pub(crate) const CHILD_WATCHDOG: Duration = Duration::from_secs(900);
+
+/// Awaits a test step that only has to finish. A hang names the step and how
+/// long it was pending.
+pub(crate) async fn step<T>(name: &str, future: impl Future<Output = T>) -> T {
+    let started = Instant::now();
+    match tokio::time::timeout(STEP_WATCHDOG, future).await {
+        Ok(output) => output,
+        Err(_) => panic!(
+            "{name} was still pending after {:?}, past the {STEP_WATCHDOG:?} hang watchdog",
+            started.elapsed()
+        ),
+    }
+}
+
+/// A temporary directory on a tmpfs, for a test whose code issues syncfs and
+/// fsync barriers. On a disk filesystem each barrier also waits for every other
+/// writer's dirty data: on a busy host one has stalled for minutes behind
+/// unrelated builds. A tmpfs has no writeback, so the test's barriers depend on
+/// the test alone. `None` where `/dev/shm` is not a tmpfs with room for native
+/// staging fixtures, such as a container's small default mount.
+pub(crate) fn tmpfs_tempdir() -> Option<tempfile::TempDir> {
+    const SHM: &str = "/dev/shm";
+    const ROOM: u64 = 4 << 30;
+    let mut status = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    if unsafe { libc::statfs(c"/dev/shm".as_ptr(), status.as_mut_ptr()) } != 0
+        || unsafe { status.assume_init() }.f_type != libc::TMPFS_MAGIC
+    {
+        return None;
+    }
+    let (_, free) = crate::storage::policy::physical_space(std::path::Path::new(SHM)).ok()?;
+    if free < ROOM {
+        return None;
+    }
+    tempfile::tempdir_in(SHM).ok()
+}
+
+/// A child test process that exited before its watchdog.
+pub(crate) struct Finished {
+    name: String,
+    elapsed: Duration,
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+impl Finished {
+    /// Asserts that the child selected exactly one test and that it passed.
+    pub(crate) fn assert_passed_once(&self) {
+        assert!(
+            self.status.success() && self.stdout.contains("1 passed; 0 failed;"),
+            "{}",
+            self.failure("did not pass exactly once")
+        );
+    }
+
+    /// Describes the child for a failed assertion: its status, duration and output.
+    pub(crate) fn failure(&self, problem: &str) -> String {
+        format!(
+            "isolated test {} {problem} ({}, after {:?}):\n{}\n{}",
+            self.name, self.status, self.elapsed, self.stdout, self.stderr
+        )
+    }
+}
 
 pub(crate) fn run_ignored(name: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -15,46 +95,79 @@ pub(crate) fn run_ignored(name: &str) {
 
 /// Run an isolated test with a deadline covering the entire child process,
 /// including runtime shutdown and any blocking tasks.
-pub(crate) fn run_ignored_with_timeout(name: &str, timeout: std::time::Duration) {
+pub(crate) fn run_ignored_with_timeout(name: &str, timeout: Duration) {
+    let finished = spawn_exact(
+        name,
+        |command| {
+            command.arg("--ignored");
+        },
+        timeout,
+    );
+    assert!(
+        finished.status.success() && finished.stdout.contains("1 passed; 0 failed; 0 ignored"),
+        "{}",
+        finished.failure("did not pass exactly once")
+    );
+}
+
+/// Runs one exact test of this binary in a fresh process, which `configure`
+/// can give arguments such as `--ignored` and its environment. The process is
+/// killed if it outlives [`CHILD_WATCHDOG`], with its output in the panic.
+pub(crate) fn run_exact(name: &str, configure: impl FnOnce(&mut Command)) -> Finished {
+    spawn_exact(name, configure, CHILD_WATCHDOG)
+}
+
+/// [`run_exact`] for a child, such as a manual measurement, that legitimately
+/// outlasts [`CHILD_WATCHDOG`].
+pub(crate) fn spawn_exact(
+    name: &str,
+    configure: impl FnOnce(&mut Command),
+    timeout: Duration,
+) -> Finished {
     use std::io::{Read, Seek};
 
     // Files avoid filling a pipe while the parent waits for the child to exit.
     let mut stdout = tempfile::tempfile().unwrap();
     let mut stderr = tempfile::tempfile().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--ignored", "--nocapture"])
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--nocapture"])
         .stdout(stdout.try_clone().unwrap())
-        .stderr(stderr.try_clone().unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(stderr.try_clone().unwrap());
+    configure(&mut command);
+    let started = Instant::now();
+    let mut child = command.spawn().unwrap();
     let completed = wait_with_timeout(&mut child, timeout).unwrap();
-    stdout.rewind().unwrap();
-    stderr.rewind().unwrap();
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    stdout.read_to_end(&mut out).unwrap();
-    stderr.read_to_end(&mut err).unwrap();
-    let out = String::from_utf8_lossy(&out);
-    let err = String::from_utf8_lossy(&err);
+    let status = child.wait().unwrap();
+    let elapsed = started.elapsed();
+    let read = |file: &mut std::fs::File| {
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let finished = Finished {
+        name: name.to_owned(),
+        elapsed,
+        status,
+        stdout: read(&mut stdout),
+        stderr: read(&mut stderr),
+    };
     assert!(
-        completed
-            && child.wait().unwrap().success()
-            && out.contains("1 passed; 0 failed; 0 ignored"),
-        "isolated test {name} did not pass exactly once (timed out: {}):\n{out}\n{err}",
-        !completed
+        completed,
+        "{}",
+        finished.failure(&format!("was killed by its {timeout:?} hang watchdog"))
     );
+    finished
 }
 
-fn wait_with_timeout(
-    child: &mut std::process::Child,
-    timeout: std::time::Duration,
-) -> std::io::Result<bool> {
-    let deadline = std::time::Instant::now() + timeout;
+fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
     loop {
         if child.try_wait()?.is_some() {
             return Ok(true);
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             // The child may have exited since try_wait. Always wait after kill,
             // including when kill reports that the process has already exited.
@@ -67,7 +180,7 @@ fn wait_with_timeout(
             }
             return Ok(false);
         }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
