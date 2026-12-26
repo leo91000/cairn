@@ -213,9 +213,9 @@ isolatedWorkspaceTest('Back to access returns keyboard focus to the card that op
   await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
   await authenticateWorkspace(page)
 
-  const change = page.getByRole('button', { name: 'Change Nodes', exact: true })
+  const change = page.getByRole('button', { name: 'Change Machines', exact: true })
   await change.press('Enter')
-  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
+  await expect(page.getByRole('heading', { name: 'Machines', level: 2, exact: true })).toBeFocused()
   const back = page.getByRole('link', { name: 'Back to access', exact: true })
   await expect(back).not.toHaveAttribute('aria-current')
   await back.press('Enter')
@@ -372,9 +372,9 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
     await expectUncovered(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }))
 
     await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))
-    const last = page.getByRole('button', { name: 'Set per node', exact: true })
+    const last = page.getByRole('button', { name: 'Set per machine', exact: true })
     await last.focus()
-    for (const name of ['Execution mode', 'Who can use it', 'Nodes', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
+    for (const name of ['Execution mode', 'Who can use it', 'Machines', 'Secrets & plugins', 'MCP & tools', 'Skills', 'Projects']) {
       const change = page.getByRole('button', { name: `Change ${name}`, exact: true })
       await change.focus()
       await expectUncovered(change)
@@ -382,7 +382,7 @@ isolatedWorkspaceTest('nothing an Agent page opens or focuses stays behind its f
 
     // The section's own way back is not under the page's.
     await last.click()
-    await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeFocused()
+    await expect(page.getByRole('heading', { name: 'Machines', level: 2 })).toBeFocused()
     await expectUncovered(page.getByRole('link', { name: 'Back to access', exact: true }))
   }
 })
@@ -675,7 +675,7 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Automatic placement')
   const id = await createAgent(page)
-  await openAgentSection(page, 'Nodes')
+  await openAgentSection(page, 'Machines')
   await expect(page.getByRole('button', { name: 'Prioritize Priority machine one', exact: true })).toBeDisabled()
   await page.getByRole('switch', { name: 'Can run its conversations on Priority machine one', exact: true }).check()
   await page.getByRole('switch', { name: 'Can run its conversations on Priority machine two', exact: true }).check()
@@ -683,7 +683,7 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await page.getByRole('button', { name: 'Prioritize Priority machine one', exact: true }).click()
   await page.getByRole('button', { name: 'Prioritize Priority machine two', exact: true }).click()
   await page.getByRole('button', { name: 'Prioritize Priority machine three', exact: true }).click()
-  const priorities = page.getByRole('list', { name: 'Node priorities', exact: true })
+  const priorities = page.getByRole('list', { name: 'Machine priorities', exact: true })
   const handle = (name: string) => priorities.getByRole('button', { name: `Drag Priority machine ${name} to reorder`, exact: true })
   const dragPoints = async (from: string, to: string) => {
     // Both endpoints must remain reachable after scrolling, including on phones.
@@ -761,7 +761,7 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   expect(saved.nodePriorities).toEqual([second, third, first])
   expect(saved.access.nodes).toEqual(expect.arrayContaining([first, second, third]))
   await page.reload()
-  await openAgentSection(page, 'Nodes')
+  await openAgentSection(page, 'Machines')
   await expect(page.getByText('1. Priority machine two', { exact: true })).toBeVisible()
   await expect(page.getByText('2. Priority machine three', { exact: true })).toBeVisible()
   // This longer gesture journey must not spend the following tests' shared request budget.
@@ -835,7 +835,7 @@ test('an agent is created on its page and its access is inherited by a scheduled
   const id = await createAgent(page)
   await expect(page.getByRole('heading', { name: 'Scoped reviewer', level: 1 })).toBeVisible()
   await openAllAgents(page)
-  await expect(page.locator('li[data-agent-card]').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 node')
+  await expect(page.locator('li[data-agent-card]').filter({ hasText: 'Scoped reviewer' })).toContainText('1 project · 1 machine')
   await expect(page.getByRole('main').locator(`a[href$="/agents/${id}"]`).first()).toBeVisible()
   await page.goto(workspacePath(`/rules?agent=${id}`))
   await page.getByRole('button', { name: 'Schedule an agent' }).click()
@@ -1244,7 +1244,7 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
   await signIn(page)
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Ordinary worker')
-  await openAgentSection(page, 'Nodes')
+  await openAgentSection(page, 'Machines')
   const reserve = page.getByRole('switch', { name: 'Can reserve Current runner exclusively', exact: true })
   await reserve.focus()
   const release = Promise.withResolvers<void>()
@@ -1451,7 +1451,7 @@ test('exclusive reservation is granted per node from the agent page once the age
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Release engineer', description: 'Publishes web and Android releases' })
   await signIn(page)
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
-  await expect(page.getByRole('heading', { name: 'Nodes', level: 2 })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Machines', level: 2 })).toBeVisible()
   const exclusive = page.getByRole('switch', { name: 'Can reserve gpu-box exclusively' })
   const run = page.getByRole('switch', { name: 'Can run its conversations on gpu-box' })
   await expect(exclusive).toBeDisabled()
@@ -1495,7 +1495,7 @@ test('exclusive reservation is granted per node from the agent page once the age
   await page.goto(workspacePath('/nodes'))
   await page.getByRole('list', { name: 'Machines' }).getByRole('button', { name: /^gpu-box,/ }).click()
   const card = page.getByRole('dialog', { name: /^gpu-box/ })
-  await card.getByRole('group', { name: 'Node sections' }).getByRole('button', { name: 'Access', exact: true }).click()
+  await card.getByRole('group', { name: 'Machine sections' }).getByRole('button', { name: 'Access', exact: true }).click()
   await expect(card.getByRole('region', { name: 'Agents on gpu-box' })).toContainText('Can reserve it exclusively')
   await expect(card.getByRole('region', { name: 'Agents on gpu-box' })).toContainText('Release engineer')
   await expect(card.getByRole('link', { name: 'Manage access from the agents ›' })).toBeVisible()
@@ -1803,9 +1803,9 @@ test('when plugins cannot be loaded, plugin access is read-only and no grant loo
 
 test('when nodes cannot be loaded, the page stays usable and node access is read-only', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const agent = await workspace.api('/api/agents', 'POST', { name: 'Node reader', access: { nodes: null } })
+  const agent = await workspace.api('/api/agents', 'POST', { name: 'Machine reader', access: { nodes: null } })
   const gpu = await enroll(page, workspace, 'held-gpu')
-  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { name: 'Node reader', exclusiveNodes: [gpu] })
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { name: 'Machine reader', exclusiveNodes: [gpu] })
   let nodesFail = true
   await page.route('**/api/nodes', route => nodesFail
     ? route.fulfill({ status: 500, json: { error: 'Node registry unavailable' } })
@@ -1817,25 +1817,25 @@ test('when nodes cannot be loaded, the page stays usable and node access is read
 
   // Other sections still save.
   await openAgentSection(page, 'Instructions')
-  await page.getByLabel('Description', { exact: true }).fill('Reads the node registry')
+  await page.getByLabel('Description', { exact: true }).fill('Reads the machine registry')
   await saveAgent(page)
   const saved = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)
-  expect(saved.description).toBe('Reads the node registry')
+  expect(saved.description).toBe('Reads the machine registry')
   // Nothing was restricted from an empty list.
   expect(saved.access.nodes).toBeNull()
 
-  await openAgentSection(page, 'Nodes')
-  const failure = page.getByRole('alert').filter({ hasText: 'Nodes could not be loaded, so this agent’s node access cannot be shown or changed.' })
+  await openAgentSection(page, 'Machines')
+  const failure = page.getByRole('alert').filter({ hasText: 'Machines could not be loaded, so this agent’s machine access cannot be shown or changed.' })
   await expect(failure).toContainText('Node registry unavailable')
-  await expect(page.getByRole('switch', { name: 'All nodes, including future' })).toHaveCount(0)
+  await expect(page.getByRole('switch', { name: 'All machines, including future' })).toHaveCount(0)
   // Held access stays listed, read-only.
-  const held = failure.getByRole('list', { name: 'Held node access' })
-  await expect(held).toContainText('Can run on all nodes, including future')
-  await expect(held).toContainText(`Can reserve node ${gpu.slice(0, 8)}… exclusively`)
+  const held = failure.getByRole('list', { name: 'Held machine access' })
+  await expect(held).toContainText('Can run on all machines, including future')
+  await expect(held).toContainText(`Can reserve machine ${gpu.slice(0, 8)}… exclusively`)
   nodesFail = false
   await failure.getByRole('button', { name: 'Try again', exact: true }).click()
   await expect(failure).toHaveCount(0)
-  await expect(page.getByRole('switch', { name: 'All nodes, including future' })).toBeChecked()
+  await expect(page.getByRole('switch', { name: 'All machines, including future' })).toBeChecked()
 })
 
 test('the execution backend chooses which nodes an agent can be granted', async ({ page, workspace }) => {
@@ -1872,8 +1872,8 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   await authenticateWorkspace(page)
 
   // Firecracker VM agents choose among VM nodes, the current runner included, or all of them.
-  const nodes = page.getByRole('list', { name: 'Nodes' })
-  await expect(page.getByRole('switch', { name: 'All nodes, including future' })).toBeVisible()
+  const nodes = page.getByRole('list', { name: 'Machines' })
+  await expect(page.getByRole('switch', { name: 'All machines, including future' })).toBeVisible()
   await expect(nodes.getByRole('listitem', { name: 'vm-box' })).toBeVisible()
   // Unreported by this installation, the current runner is still offered, without a state.
   const runner = nodes.getByRole('listitem', { name: 'Current runner' })
@@ -1886,7 +1886,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   await page.getByRole('combobox', { name: 'Agent execution backend' }).click()
   await page.getByRole('option', { name: 'Native process · trusted people only', exact: true }).click()
   await expect(page.getByText('Uses the host GPU and OS tools with weaker isolation.')).toBeVisible()
-  await expect(page.getByRole('switch', { name: 'All nodes, including future' })).toBeVisible()
+  await expect(page.getByRole('switch', { name: 'All machines, including future' })).toBeVisible()
   await expect(nodes.getByRole('listitem', { name: 'vm-box' })).toHaveCount(0)
   await expect(nodes.getByRole('listitem', { name: 'Current runner' })).toHaveCount(0)
   const run = page.getByRole('switch', { name: 'Can run its conversations on native-box' })
@@ -1905,7 +1905,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   const saved = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id)
   expect(saved.access).toMatchObject({ backend: 'native', nodes: [native] })
   expect(saved.exclusiveNodes).toEqual([native])
-  await page.getByRole('switch', { name: 'All nodes, including future' }).check()
+  await page.getByRole('switch', { name: 'All machines, including future' }).check()
   await page.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save', exact: true }).click()
   await expect(review).toHaveCount(0)
   await expect.poll(async () => (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === agent.id).access.nodes).toBeNull()
@@ -1962,7 +1962,7 @@ test('reloading after a conflict keeps a node granted elsewhere and the owner\'s
   await expect(page.getByRole('switch', { name: 'Can run its conversations on merge-c' })).toBeChecked()
   await expect(page.getByRole('switch', { name: 'Can run its conversations on merge-b' })).toBeChecked()
   // The revoked node is gone from the list, or shown as removable.
-  const removed = page.getByRole('button', { name: 'Remove permission to run on a removed node' })
+  const removed = page.getByRole('button', { name: 'Remove permission to run on a removed machine' })
   if (await removed.count())
     await removed.click()
   await bar.getByRole('button', { name: 'Save', exact: true }).click()

@@ -37,7 +37,7 @@ async function open(mode = target.value) {
   try {
     const result = await changeNativeNodeMode(api, { nodeId: props.node.id, change: { mode, previewId: null, confirm: false } })
     if (result.kind !== 'preview')
-      throw new Error('The node did not return a privilege preview.')
+      throw new Error('The machine did not return a privilege preview.')
     preview.value = result
   }
   catch (e) {
@@ -70,7 +70,7 @@ async function confirm() {
 
 <template>
   <section class="my-3 grid gap-2 rounded-xl border border-line p-4 text-sm" aria-label="Native host privileges">
-    <p><strong>{{ effective }}</strong><span v-if="confirmed"> · effective on this node</span></p>
+    <p><strong>{{ effective }}</strong><span v-if="confirmed"> · effective on this machine</span></p>
     <p v-if="!confirmed">
       Current privileges are unconfirmed; new placements are blocked.
     </p>

@@ -64,7 +64,7 @@ const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
         icon: Plug,
         matches: integrationPaths,
       },
-      { to: '/nodes', label: 'Nodes', icon: Server },
+      { to: '/nodes', label: 'Machines', icon: Server },
       { to: '/skills', label: 'Skills', icon: BookOpen },
     ],
   },

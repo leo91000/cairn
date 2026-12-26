@@ -19,8 +19,11 @@ import {
   usedPercent,
 } from '../../../../packages/contracts/nodes'
 import { nodeBackend } from '../agent-access'
-import { state } from '../api'
+import { listKnown, state } from '../api'
+import { chatList } from '../chat-list'
 import { Server, Settings2 } from '../icons'
+import { machineWork } from '../machine-work'
+import { keepFocusOn } from '../navigation-focus'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -78,12 +81,6 @@ async function reviewRequest() {
   nativeHeading.value?.focus()
 }
 
-// A control that did its job disappears (old disks freed, reservation released): keep focus in the panel.
-watch([() => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
-  await nextTick()
-  if (!content.value?.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement?.isConnected))
-    content.value?.focus()
-})
 const sections: { value: Section, label: string }[] = [
   { value: 'overview', label: 'Overview' },
   { value: 'access', label: 'Access' },
@@ -93,6 +90,21 @@ const sections: { value: Section, label: string }[] = [
 const health = computed(() => nodeHealth(props.node, Date.now(), props.clock ?? null, props.runner ?? null, props.unready ?? null))
 // Offline or silent machines show their last report.
 const live = computed(() => !['offline', 'revoked'].includes(health.value.state) && !runnerStale(props.node, props.clock ?? null, props.runner ?? null))
+const conversations = computed(() => machineWork(props.node, chatList.value).conversations)
+
+// A control that did its job disappears (old disks freed, reservation released): keep focus in the panel.
+watch([() => props.node.staleDisks?.count, () => props.node.exclusiveReservation?.id, () => props.node.exclusiveReservation?.state], async () => {
+  await nextTick()
+  if (!content.value?.contains(document.activeElement) && (document.activeElement === document.body || !document.activeElement?.isConnected))
+    content.value?.focus()
+})
+// So does the link of a conversation that leaves its slot; one that only moves keeps it.
+watch(() => live.value ? conversations.value.map(item => item.chatId).join() : '', async () => {
+  const held = content.value?.contains(document.activeElement) ? document.activeElement : null
+  await nextTick()
+  keepFocusOn(held, content.value)
+})
+
 const diagnostics = computed(() => nodeDiagnostics(props.node, Date.now(), props.clock ?? null, props.runner ?? null))
 const native = computed(() => props.node.capabilities.backend === 'native')
 // Placement's capacity; Settings shows the configured count.
@@ -111,7 +123,7 @@ const banner = computed(() => ({
   attention: 'bg-coral-soft text-danger',
   offline: 'bg-coral-soft text-danger',
 })[health.value.state])
-const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? 'Removed agent'))
+const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? (listKnown('agents') ? 'Removed agent' : 'Agent not known yet')))
 // The larger of the two free-space reserves applies.
 const reserve = computed(() => {
   const storage = props.node.storage
@@ -135,7 +147,12 @@ const reserve = computed(() => {
         </span>
       </span>
     </template>
-    <div ref="content" class="flex flex-1 flex-col outline-none" tabindex="-1">
+    <div
+      ref="content"
+      data-machine-panel
+      class="flex flex-1 flex-col outline-none"
+      tabindex="-1"
+    >
       <div v-if="error" class="px-6.5 pt-3 phone:px-5">
         <UiAlert>{{ error }}</UiAlert>
       </div>
@@ -154,7 +171,7 @@ const reserve = computed(() => {
         <div class="border-b border-line px-6.5 py-3 phone:px-5">
           <UiSegments
             v-model="section"
-            label="Node sections"
+            label="Machine sections"
             :options="sections"
             stretch
           />
@@ -172,12 +189,12 @@ const reserve = computed(() => {
             </div>
             <p v-if="native && node.nativeModeProposal" class="text-xs">
               An agent requested {{ nativeModeLabel(node.nativeModeProposal.mode) }}.
-              <button type="button" class="font-semibold text-accent hover:underline" @click="reviewRequest">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="reviewRequest">
                 Review the request
               </button>
             </p>
             <p v-else-if="native && ['pending', 'failed'].includes(node.nativeModeStatus ?? '')" class="text-xs">
-              <button type="button" class="font-semibold text-accent hover:underline" @click="reviewRequest">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="reviewRequest">
                 Open host privileges
               </button>
             </p>
@@ -194,7 +211,7 @@ const reserve = computed(() => {
             </p>
             <p v-if="node.staleDisks?.count" class="text-xs">
               {{ formatMiB(node.staleDisks.diskMiB) }} of old disks can be freed.
-              <button type="button" class="font-semibold text-accent hover:underline" @click="openStorage">
+              <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="openStorage">
                 Open storage
               </button>
             </p>
@@ -207,7 +224,7 @@ const reserve = computed(() => {
                 {{ node.exclusiveReservation.pausedChatIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
               </p>
               <div class="mt-1.5 flex flex-wrap items-center gap-3">
-                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline">
+                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                   View reservation owner
                 </RouterLink>
                 <UiButton size="small" :disabled="busy || node.exclusiveReservation.state === 'releasing'" @click="emit('release')">
@@ -215,6 +232,28 @@ const reserve = computed(() => {
                 </UiButton>
               </div>
             </div>
+          </section>
+
+          <section v-if="live && conversations.length" class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-work">
+            <h3 id="node-work" class="eyebrow mb-2">
+              On its slots
+            </h3>
+            <ul class="-mx-2 grid grid-cols-1" aria-labelledby="node-work">
+              <li v-for="item in conversations" :key="item.chatId" class="min-w-0">
+                <RouterLink :to="item.to" class="flex min-h-11 min-w-0 items-center gap-3 rounded-xl px-2 py-1.5 text-sm text-ink hover:bg-hover/60 focus-visible:outline-2 focus-visible:outline-accent">
+                  <AgentAvatar
+                    :name="item.agent"
+                    :identity="item.agentKey"
+                    :size="28"
+                    :working="!item.state"
+                  />
+                  <span class="min-w-0 leading-snug">
+                    <span class="block font-semibold wrap-anywhere">{{ item.title }}</span>
+                    <span class="block text-xs wrap-anywhere text-muted">{{ [item.agent, item.project, item.state].filter(Boolean).join(' · ') }}</span>
+                  </span>
+                </RouterLink>
+              </li>
+            </ul>
           </section>
 
           <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-capacity">
@@ -354,7 +393,7 @@ const reserve = computed(() => {
               <h3 class="eyebrow">
                 Agents allowed
               </h3>
-              <RouterLink to="/agents" class="text-xs font-semibold text-accent hover:underline">
+              <RouterLink to="/agents" class="text-xs font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                 Manage access from the agents ›
               </RouterLink>
             </div>
@@ -366,7 +405,7 @@ const reserve = computed(() => {
                   :size="22"
                   class="rounded-full"
                 />
-                {{ agent.name }}<span v-if="agent.allNodes" class="text-muted">· all nodes</span>
+                {{ agent.name }}<span v-if="agent.allNodes" class="text-muted">· all machines</span>
               </li>
             </ul>
             <p v-else class="text-sm text-muted">
@@ -395,7 +434,7 @@ const reserve = computed(() => {
             </h3>
             <p class="text-sm">
               {{ node.nativeEnabled ? 'Enabled' : 'Disabled' }} · {{ node.nativeAccounts?.length ?? 0 }} {{ node.nativeAccounts?.length === 1 ? 'trusted person' : 'trusted people' }}
-              <button type="button" class="ml-1 text-xs font-semibold text-accent hover:underline" @click="emit('configure')">
+              <button type="button" class="ml-1 text-xs font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="emit('configure')">
                 Change
               </button>
             </p>
@@ -432,7 +471,7 @@ const reserve = computed(() => {
               </dd>
               <template v-if="node.diskAccounting.deduplicatedBytes != null">
                 <dt class="text-muted">
-                  Deduplicated since node start
+                  Deduplicated since Cairn started
                 </dt>
                 <dd class="text-right tabular-nums">
                   {{ formatBytes(node.diskAccounting.deduplicatedBytes) }}
@@ -448,7 +487,7 @@ const reserve = computed(() => {
               </template>
             </dl>
             <p class="mt-3 text-xs text-muted">
-              These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.
+              These figures overlap. Disks remain on this machine. Environment expiration and deletion release space; waiting conversations take priority over further growth.
             </p>
           </section>
           <section v-if="node.staleDisks?.count" class="flex items-center justify-between gap-3 border-b border-line px-6.5 py-4 text-sm phone:px-5">

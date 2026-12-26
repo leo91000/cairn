@@ -181,9 +181,9 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
   return lag != null && lag >= HEARTBEAT_TIMEOUT_MS ? relativeAge(node.lastSeen!, clock!) : null
 }
 
-const SUPERVISOR_RECOVERY = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+const SUPERVISOR_RECOVERY = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
 
-// The first sentence also identifies the warning saved by the previous manager.
+// The server's own first sentence, which also identifies the warning saved by the previous manager.
 function supervisorOutdated(node: ExecutionNode) {
   return node.capabilities.backend === 'native' && node.updateError?.startsWith('The native supervisor on this node cannot install this Cairn release.')
 }
@@ -253,11 +253,11 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
     return { state: 'busy', label: 'Busy', detail: node.pressure === 'memory' ? 'Shared RAM is under pressure' : 'Shared disk space is low' }
 
   const slots = slotCapacity(node)
-  const running = node.occupiedSlots ?? 0
+  const used = node.occupiedSlots ?? 0
   const free = freeSlots(node)
   if (free <= 0)
-    return { state: 'full', label: 'Full', detail: !slots ? 'The runtime offers no slot' : running >= slots ? `All ${slots} slots in use` : 'No slots available' }
-  return { state: 'ready', label: 'Ready', detail: running ? `${running} running · ${free} of ${slots} slots free` : `${free} of ${slots} slots free` }
+    return { state: 'full', label: 'Full', detail: !slots ? 'The runtime offers no slot' : used >= slots ? `All ${slots} slots in use` : 'No slots available' }
+  return { state: 'ready', label: 'Ready', detail: used ? `${used} in use · ${free} of ${slots} slots free` : `${free} of ${slots} slots free` }
 }
 
 export interface FleetSummary {

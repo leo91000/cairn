@@ -138,7 +138,7 @@ async function migrate() {
         </UiButton>
       </template>
       <p v-else>
-        Authorize a destination node on the agent's page before migrating.
+        Authorize a destination machine on the agent's page before migrating.
       </p>
     </template>
     <p v-if="error" role="alert" class="text-coral">
@@ -152,7 +152,7 @@ async function migrate() {
         <p v-else>
           This conversation's working files will be lost. Its history, attachments and artifacts are kept.
         </p>
-        <p>The next environment starts on the selected node with a fresh engine session and the conversation history. It waits for capacity there while that node stays authorized.</p>
+        <p>The next environment starts on the selected machine with a fresh engine session and the conversation history. It waits for capacity there while that machine stays authorized.</p>
         <p v-if="!state?.environmentExpired">
           The current turn stops and open questions close. A completed turn’s scheduled wait can resume on the destination. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
         </p>

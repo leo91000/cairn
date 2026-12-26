@@ -205,19 +205,19 @@ function exclusiveBlocked(node: ExecutionNode) {
 
     <div class="grid gap-2">
       <p class="text-sm font-semibold">
-        This agent’s node priorities
+        This agent’s machine priorities
       </p>
       <p class="text-xs text-muted">
-        First available authorized node wins. Other authorized nodes remain a fallback. Existing conversations keep their environment.
+        First available authorized machine wins. Other authorized machines remain a fallback. Existing conversations keep their environment.
       </p>
       <p :id="dragHelp" class="text-xs text-muted">
-        Drag a handle onto another node to change its priority, or use Up and Down.
+        Drag a handle onto another machine to change its priority, or use Up and Down.
       </p>
       <div
         ref="priorityList"
         class="grid gap-2"
         role="list"
-        aria-label="Node priorities"
+        aria-label="Machine priorities"
       >
         <div
           v-for="(item, index) in priorityNodes"
@@ -277,21 +277,21 @@ function exclusiveBlocked(node: ExecutionNode) {
     <div class="flex items-center justify-between gap-4 rounded-xl border border-line bg-surface px-5 py-4 phone:px-4">
       <div class="min-w-0">
         <p class="text-sm font-semibold">
-          All nodes, including future
+          All machines, including future
         </p>
         <p class="text-xs text-muted">
-          {{ backend !== 'firecracker' ? 'Native machines must also enable execution and trust everyone directing the conversation. Administrator nodes require explicit owner review on that node; all-node grants never silently grant host root.' : 'New VM machines become usable by this agent as soon as they are enrolled.' }}
+          {{ backend !== 'firecracker' ? 'Native machines must also enable execution and trust everyone directing the conversation. Administrator machines require explicit owner review on that machine; access to all machines never silently grants host root.' : 'New machines that run VMs become usable by this agent as soon as they are enrolled.' }}
         </p>
       </div>
-      <UiSwitch v-model="allNodes" label="All nodes, including future" />
+      <UiSwitch v-model="allNodes" label="All machines, including future" />
     </div>
 
     <div v-if="searchable" class="flex min-w-0 flex-wrap items-center gap-2">
       <label class="search-field flex min-w-0 flex-1 basis-56 flex-row items-center gap-[7px] rounded-[7px] border border-line bg-raised px-2.5 py-0 text-subtle"><Icon :name="Search" :size="16" /><input
         v-model="query"
         type="search"
-        placeholder="Search a node or a tag"
-        aria-label="Search nodes"
+        placeholder="Search a machine or a tag"
+        aria-label="Search machines"
       ></label>
       <button
         type="button"
@@ -314,9 +314,9 @@ function exclusiveBlocked(node: ExecutionNode) {
     </div>
 
     <!-- The page beside the lists can be narrow in a wide window: the rows follow their own width. -->
-    <div class="@container min-w-0" role="list" aria-label="Nodes">
+    <div class="@container min-w-0" role="list" aria-label="Machines">
       <div class="grid grid-cols-[minmax(0,1fr)_150px_180px_200px] gap-4 border-b border-line px-1 pb-2.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle @max-[720px]:hidden" aria-hidden="true">
-        <span>Node</span><span>State</span><span>Can run its conversations</span><span>Can reserve exclusively</span>
+        <span>Machine</span><span>State</span><span>Can run its conversations</span><span>Can reserve exclusively</span>
       </div>
       <div
         v-for="node in visible"
@@ -340,7 +340,7 @@ function exclusiveBlocked(node: ExecutionNode) {
         </div>
         <div class="flex items-center gap-3 @max-[720px]:col-span-2 @max-[720px]:justify-between @max-[720px]:border-t @max-[720px]:border-line/60 @max-[720px]:pt-2">
           <span class="hidden text-sm @max-[720px]:inline">Can run its conversations</span>
-          <span v-if="access.nodes === null" class="text-xs text-muted">{{ node.nativeModeRequest?.mode === 'administrator' ? 'Requires owner review on this node' : 'Included · all nodes' }}</span>
+          <span v-if="access.nodes === null" class="text-xs text-muted">{{ node.nativeModeRequest?.mode === 'administrator' ? 'Requires owner review on this machine' : 'Included · all machines' }}</span>
           <UiSwitch
             v-else
             :model-value="runsOn(access, node.id)"
@@ -380,13 +380,13 @@ function exclusiveBlocked(node: ExecutionNode) {
         :key="`run-${item.id}`"
         role="listitem"
         class="flex flex-wrap items-center gap-3 border-b border-line px-1 py-3.5"
-        :aria-label="item.problem === 'missing' ? 'Removed node' : nodeName(item.node, item.id)"
+        :aria-label="item.problem === 'missing' ? 'Removed machine' : nodeName(item.node, item.id)"
       >
-        <span class="min-w-0 flex-1 text-sm text-muted">{{ item.problem === 'missing' ? 'Removed node' : `${nodeName(item.node, item.id)} · other execution backend` }} · can run its conversations</span>
+        <span class="min-w-0 flex-1 text-sm text-muted">{{ item.problem === 'missing' ? 'Removed machine' : `${nodeName(item.node, item.id)} · other execution backend` }} · can run its conversations</span>
         <AccessChip :tone="item.problem === 'missing' ? 'missing' : 'unavailable'">
           {{ item.problem === 'missing' ? 'Not found' : 'Unavailable' }}
         </AccessChip>
-        <UiButton size="small" :aria-label="`Remove permission to run on ${item.problem === 'missing' ? 'a removed node' : nodeName(item.node, item.id)}`" @click="setRun(item.id, false)">
+        <UiButton size="small" :aria-label="`Remove permission to run on ${item.problem === 'missing' ? 'a removed machine' : nodeName(item.node, item.id)}`" @click="setRun(item.id, false)">
           <Icon :name="X" :size="13" />Remove
         </UiButton>
       </div>
@@ -396,25 +396,25 @@ function exclusiveBlocked(node: ExecutionNode) {
         role="listitem"
         class="flex flex-wrap items-center gap-3 border-b border-line px-1 py-3.5"
       >
-        <span class="min-w-0 flex-1 text-sm text-muted">Removed node · exclusive reservation</span>
+        <span class="min-w-0 flex-1 text-sm text-muted">Removed machine · exclusive reservation</span>
         <AccessChip tone="missing">
           Not found
         </AccessChip>
         <UiButton
           size="small"
-          aria-label="Remove exclusive reservation on a removed node"
+          aria-label="Remove exclusive reservation on a removed machine"
           @click="setExclusive(id, false)"
         >
           <Icon :name="X" :size="13" />Remove
         </UiButton>
       </div>
       <p v-if="backend === 'native' && !available.length" class="py-4 text-sm text-muted">
-        No native node enrolled yet. <RouterLink to="/nodes" class="text-accent hover:underline">
-          Add one in Nodes ›
+        No native machine enrolled yet. <RouterLink to="/nodes" class="text-accent hover:underline">
+          Add one in Machines ›
         </RouterLink>
       </p>
       <p v-if="!visible.length && available.length" class="py-4 text-sm text-muted">
-        No node matches these filters.
+        No machine matches these filters.
       </p>
     </div>
 
@@ -434,7 +434,7 @@ function exclusiveBlocked(node: ExecutionNode) {
       </p>
     </details>
     <p v-if="exclusiveCount" class="rounded-xl bg-power-surface px-5 py-3 text-xs text-power">
-      Exclusive reservation granted on {{ exclusiveCount }} {{ exclusiveCount === 1 ? 'node' : 'nodes' }}. While it holds a reservation, other agents’ conversations on that machine are suspended.
+      Exclusive reservation granted on {{ exclusiveCount }} {{ exclusiveCount === 1 ? 'machine' : 'machines' }}. While it holds a reservation, other agents’ conversations on that machine are suspended.
     </p>
   </div>
 </template>

@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import java.text.Collator
 import java.util.Date
 import kotlin.math.roundToInt
 
@@ -46,12 +47,57 @@ private fun NodeHealth.alarms() =
 private fun slotsLine(node: ExecutionNode) =
     "${freeSlots(node)} slots libres sur ${slotCapacity(node)} · ${node.occupiedSlots} occupés"
 
-/** One machine of the fleet: its state, what it has left and who may use it. */
+/**
+ * By name, as on the web: accents beside their letter, « host 2 » before « host 10 ». The server
+ * puts the machine that reported last first, which would move the cards at every poll.
+ */
+internal fun machineOrder(nodes: List<ExecutionNode>): List<ExecutionNode> =
+    nodes.sortedWith(
+        compareBy<ExecutionNode, String>(Collator.getInstance()) { node ->
+                // Numbers of the same length compare by value.
+                numbers.replace(node.name) { it.value.trimStart('0').padStart(20, '0') }
+            }
+            .thenBy { it.id }
+    )
+
+private val numbers = Regex("\\d+")
+
+/** The conversations holding a slot of [node] that this account can open, latest first. */
+internal fun machineConversations(node: ExecutionNode, chats: List<Chat>?): List<Chat> {
+    val holding = node.occupiedBy.orEmpty().toSet()
+    return chats.orEmpty().filter { it.id in holding }.sortedByDescending { it.lastActivityAt ?: 0 }
+}
+
+/** Why a conversation that holds a slot is not working, or null while it works. */
+internal fun slotState(chat: Chat): String? {
+    val account = chat.accountRequired?.ifBlank { null }
+    return when {
+        chat.pendingQuestions == 1L -> "Une question vous attend"
+        chat.pendingQuestions > 1 -> "${chat.pendingQuestions} questions vous attendent"
+        chat.status in setOf("running", "queued") && account != null ->
+            "Compte ${providerLabel(account)} requis pour continuer"
+        // Pausing only holds what comes next: how the last turn ended says more.
+        chat.status in setOf("failed", "interrupted", "cancelled") -> statusLabel(chat.status)
+        chat.status == "succeeded" &&
+            chat.outcome?.status == "blocked" &&
+            (chat.unread || chat.wakeup == null) -> "Bloquée · ${chat.outcome.reason}"
+        chat.paused && chat.status != "running" -> "En pause"
+        // A late reservation snapshot never hides a turn that waits to start.
+        chat.status == "running" && chat.exclusiveSuspended -> "Suspendue"
+        isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
+        chat.status == "running" -> null
+        chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
+        else -> statusLabel(chat.status)
+    }
+}
+
+/** One machine of the fleet: its state, what runs on it, what it has left and who may use it. */
 @Composable
 internal fun MachineCard(
     node: ExecutionNode,
     health: NodeHealth,
     live: Boolean,
+    conversations: List<Chat> = emptyList(),
     open: () -> Unit,
 ) {
     SignalCard(
@@ -89,6 +135,7 @@ internal fun MachineCard(
                 }
             }
             HealthDetail(node, health, live)
+            if (live) MachineWork(conversations)
             if (live)
                 node.usage?.let { usage ->
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -113,6 +160,30 @@ internal fun MachineCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+        }
+    }
+}
+
+/** What runs on the machine, in one line of its card: its page lists every conversation. */
+@Composable
+private fun MachineWork(conversations: List<Chat>) {
+    val latest = conversations.firstOrNull() ?: return
+    val others = conversations.size - 1
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        AgentAvatar(latest.agentName, latest.agentId, size = 26.dp)
+        Column(Modifier.weight(1f)) {
+            Text(
+                when (others) {
+                    0 -> latest.title
+                    1 -> "${latest.title} et 1 autre"
+                    else -> "${latest.title} et $others autres"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            slotState(latest)?.let { Note(it) }
         }
     }
 }
@@ -178,6 +249,7 @@ internal fun MachinePage(
     live: Boolean,
     clock: Long?,
     diagnostics: List<String>,
+    conversations: List<Chat>,
     actions: MachineActions,
     back: () -> Unit,
 ) {
@@ -228,6 +300,23 @@ internal fun MachinePage(
         node.exclusiveReservation?.let {
             Spacer(Modifier.height(12.dp))
             ReservationCard(it, state.busy, actions)
+        }
+
+        // A machine out of contact no longer says what is on it.
+        if (live && conversations.isNotEmpty()) {
+            SignalSection("Sur ses slots", conversations.size)
+            conversations.forEachIndexed { index, chat ->
+                key(chat.id) {
+                    if (index > 0) RowDivider()
+                    SignalRow(
+                        chat.title,
+                        listOfNotNull(chat.agentName, chat.projectName, slotState(chat))
+                            .joinToString(" · "),
+                        leading = { AgentAvatar(chat.agentName, chat.agentId, size = 40.dp) },
+                        onClick = { actions.openChat(chat.id) },
+                    )
+                }
+            }
         }
 
         SignalSection("Réglages")
@@ -436,7 +525,7 @@ private fun MachineDetails(node: ExecutionNode) {
             )
             Note("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
             disk.deduplicatedBytes?.let {
-                Note("${formatBytes(it)} dédupliqués depuis le démarrage de la machine")
+                Note("${formatBytes(it)} dédupliqués depuis le démarrage de Cairn")
             }
             disk.estimatedStarts?.let {
                 Note("Démarrages estimés avant préparation (8 Gio chacun) · $it")

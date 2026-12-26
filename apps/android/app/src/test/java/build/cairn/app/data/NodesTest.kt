@@ -3,6 +3,10 @@ package build.cairn.app.data
 import build.cairn.app.ui.accepting
 import build.cairn.app.ui.fleetCapacity
 import build.cairn.app.ui.lastContact
+import build.cairn.app.ui.machineConversations
+import build.cairn.app.ui.machineOrder
+import build.cairn.app.ui.slotState
+import build.cairn.app.ui.wakeupFixture
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
@@ -14,6 +18,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NodesTest {
+    private val reservation =
+        ExclusiveReservation(
+            id = "reservation",
+            nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
+            ownerChatId = "owner",
+            reason = "Compilation",
+            state = "acquired",
+            createdAt = 100,
+            expiresAt = 1000,
+            renewalPending = true,
+            pausedChatIds = listOf("neighbor"),
+            minimumAvailableMemoryMiB = 4096,
+        )
+
     @Test
     fun theLastContactFollowsTheServerClock() {
         val seen = 1_700_000_000_000L
@@ -29,6 +47,67 @@ class NodesTest {
         )
         assertNull(lastContact(remote, live = false, clock = seen))
         assertNull(lastContact(remote.copy(local = true), live = true, clock = seen))
+    }
+
+    @Test
+    fun machinesKeepTheirPlaceWhicheverReportedLast() {
+        val names = listOf("Attic", "Élan 1", "Elan 2", "Host 1", "host 2", "host 10", "Studio")
+        val listed = names.mapIndexed { index, name ->
+            node.copy(id = "00000000-0000-4000-8000-00000000000$index", name = name)
+        }
+        assertEquals(names, machineOrder(listed.reversed()).map { it.name })
+        // Two machines of the same name keep their place too.
+        val twins = listOf(listed[1].copy(name = "Attic"), listed[0])
+        assertEquals(listOf(listed[0].id, listed[1].id), machineOrder(twins).map { it.id })
+    }
+
+    @Test
+    fun aMachineNamesTheConversationsOnItsSlots() {
+        val chats =
+            listOf(
+                Chat(id = "asks", status = "waiting", lastActivityAt = 10),
+                Chat(id = "elsewhere", status = "running", lastActivityAt = 30),
+                Chat(id = "runs", status = "running", lastActivityAt = 20),
+            )
+        val busy = node.copy(occupiedSlots = 3, occupiedBy = listOf("asks", "gone", "runs"))
+        assertEquals(listOf("runs", "asks"), machineConversations(busy, chats).map { it.id })
+        assertNull(slotState(chats[2]))
+        assertEquals("Une question vous attend", slotState(chats[0].copy(pendingQuestions = 1)))
+        assertEquals("En pause", slotState(chats[2].copy(status = "queued", paused = true)))
+        // Pausing the queue leaves the turn working, and a failure says more than the pause it
+        // caused.
+        assertNull(slotState(chats[2].copy(paused = true)))
+        assertEquals("Échec", slotState(chats[2].copy(status = "failed", paused = true)))
+        assertEquals("En attente", slotState(chats[2].copy(status = "queued")))
+        // A late reservation snapshot never hides a turn that waits to start.
+        val suspended = chats[2].copy(suspendedByExclusive = reservation)
+        assertEquals("Suspendue", slotState(suspended))
+        assertEquals("En attente", slotState(suspended.copy(status = "queued")))
+        assertEquals(
+            "Compte Claude Code requis pour continuer",
+            slotState(chats[2].copy(accountRequired = "claude")),
+        )
+        val blocked =
+            chats[2].copy(
+                status = "succeeded",
+                outcome = TaskOutcome(status = "blocked", reason = "En attente de la CI"),
+            )
+        assertEquals("Bloquée · En attente de la CI", slotState(blocked))
+        assertEquals("Bloquée · En attente de la CI", slotState(blocked.copy(paused = true)))
+        // Once read, what it waits for matters more than why it stopped.
+        assertEquals(
+            "Reprise prévue",
+            slotState(
+                chats[2].copy(
+                    status = "succeeded",
+                    outcome = TaskOutcome("blocked"),
+                    wakeup = wakeupFixture("wait", "message", "Attendre la CI", 60, 1, 60_001),
+                )
+            ),
+        )
+        // Neither an older installation nor a list not read yet names any.
+        assertTrue(machineConversations(busy.copy(occupiedBy = null), chats).isEmpty())
+        assertTrue(machineConversations(busy, null).isEmpty())
     }
 
     @Test
@@ -89,7 +168,7 @@ class NodesTest {
     fun healthNamesTheFirstBlocker() {
         val ready = node.copy(slots = 4, availableSlots = 3, occupiedSlots = 1)
         assertEquals(
-            NodeHealth(NodeHealthState.READY, "Prête", "1 en cours · 3 slots libres sur 4"),
+            NodeHealth(NodeHealthState.READY, "Prête", "1 occupé · 3 slots libres sur 4"),
             nodeHealth(ready),
         )
         assertEquals(
@@ -484,7 +563,7 @@ class NodesTest {
         assertTrue(health.detail.contains("superviseur natif"))
         assertTrue(health.detail.contains("commande d’installation affichée par le manager"))
         assertTrue(health.detail.contains("redémarrez cairn-native-node"))
-        assertTrue(health.detail.contains("inactif"))
+        assertTrue(health.detail.contains("machine est inactive"))
     }
 
     @Test
@@ -541,19 +620,6 @@ class NodesTest {
 
     @Test
     fun exclusiveReservationSurvivesNodeAndRunSerialization() {
-        val reservation =
-            ExclusiveReservation(
-                id = "reservation",
-                nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                ownerChatId = "owner",
-                reason = "Compilation",
-                state = "acquired",
-                createdAt = 100,
-                expiresAt = 1000,
-                renewalPending = true,
-                pausedChatIds = listOf("neighbor"),
-                minimumAvailableMemoryMiB = 4096,
-            )
         val encodedNode =
             wireJson.encodeToString(
                 ExecutionNode.serializer(),

@@ -345,6 +345,10 @@ pub struct ExecutionNode {
     pub disk_capacity: Option<NodeDiskObservation>,
     #[serde(default)]
     pub occupied_slots: u32,
+    /// Conversations holding those slots, including one waiting with its environment open. Absent from an older installation.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub occupied_by: Option<Vec<String>>,
     #[serde(default)]
     pub available_slots: u32,
     #[serde(default)]

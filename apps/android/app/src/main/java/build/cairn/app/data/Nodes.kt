@@ -288,7 +288,7 @@ private fun supervisorOutdated(node: ExecutionNode) =
         ) == true
 
 private const val SUPERVISOR_RECOVERY =
-    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque le node est inactif."
+    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque la machine est inactive."
 
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins. Online
@@ -427,11 +427,12 @@ fun nodeHealth(
                 else -> "Aucun slot disponible"
             },
         )
-    val running = node.occupiedSlots
+    val used = node.occupiedSlots
     return NodeHealth(
         NodeHealthState.READY,
         "Prête",
-        if (running > 0) "$running en cours · $free slots libres sur $slots"
+        if (used > 0)
+            "${if (used == 1L) "1 occupé" else "$used occupés"} · $free slots libres sur $slots"
         else "$free slots libres sur $slots",
     )
 }

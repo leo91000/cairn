@@ -164,6 +164,15 @@ test('keeps projects compact and agent summaries readable with several resources
             await expect(card).toBeInViewport({ ratio: 1 })
         }
 
+        // The portrait opens the agent as the rest of its card does.
+        if (width === 1440 && resource === 'agents') {
+          const portrait = await page.locator(cards).filter({ has: page.getByRole('link', { name: 'UI builder', exact: true }) }).locator('.agent-avatar').boundingBox()
+          await page.mouse.click(portrait!.x + portrait!.width / 2, portrait!.y + portrait!.height / 2)
+          await expect(page).toHaveURL(new RegExp(`/agents/${uiBuilder!.id}$`))
+          await page.goBack()
+          await expect(page.locator(cards)).toHaveCount(4)
+        }
+
         await page.screenshot({ animations: 'disabled', path: testInfo.outputPath(`compact-${resource}-${colorScheme}-${width}.png`) })
       }
     }

@@ -285,7 +285,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Who it is', level: 2 })).toBeVisible()
     await screenshot(`${viewport.width}-agent-editor`)
-    await openAgentSection(page, 'Nodes')
+    await openAgentSection(page, 'Machines')
     await screenshot(`${viewport.width}-agent-editor-nodes`)
     for (const [name, url, button] of [
       ['task-editor', '/rules', 'Schedule an agent'],

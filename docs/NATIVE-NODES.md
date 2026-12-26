@@ -19,7 +19,7 @@ work. Cairn does not install GPU drivers, detach a GPU or close a graphical sess
 Enrollment verifies the quota pool before starting or draining the controller.
 The installation manager must be configured; conversation disks require no S3 storage.
 
-As the installation owner, open Nodes, add a machine and choose Native process.
+As the installation owner, open **Machines**, add a machine and choose Native process.
 Use the generated installer on that node and enter the single-use code when asked.
 Without a direct manager address, it first installs the node gateway, which Beacon
 introduces to the manager ([additional execution nodes](DEPLOYMENT.md#additional-execution-nodes)).
@@ -54,8 +54,8 @@ and enrolling component must carry the current identity and version.
 Revoking it from there also returns conversations fixed
 to or preferring that node to automatic placement; a plain revocation keeps those
 explicit choices waiting. Switch each agent's backend on its page and allow the
-new node. Existing conversations show **Migrate this conversation…** in their
-execution-node details on web and Android. Confirming discards the working files:
+new node. Existing conversations show **Migrate this conversation…** under
+**Execution machine** on web and « Node d’exécution » on Android. Confirming discards the working files:
 the environment expires and its first empty environment starts on the selected
 node. History, attachments and artifacts remain. The current turn stops, questions
 close, and queued messages and waits keep their continuations. An agent changing
@@ -91,7 +91,7 @@ conversations before resuming them. An all-node grant does not replace that
 migration. Native execution still requires the node owner's opt-in, trust
 in every originating person, and fresh membership and delegation evidence.
 
-Every node supports exclusive reservations. The owner grants “Reserve exclusively” on the agent's node access page, on web or
+Every node supports exclusive reservations. The owner grants “Reserve exclusively” on the agent's machine access page, on web or
 Android. An authorized run uses `acquire_exclusive`, `exclusive_status`,
 `renew_exclusive` and `release_exclusive` through its workspace tools. The same
 agent profiles and node capabilities are exposed through public Cairn MCP and
@@ -353,23 +353,23 @@ Agent browsers use the node's graphics card when it passes a drawing test at sta
 and software rendering otherwise. This needs Xvfb, the card's OpenGL driver (Mesa for
 Intel and AMD, NVIDIA's own driver) and access to `/dev/dri/renderD*`, which the
 installer gives `cairn-workload` through the `render` and `video` groups. To keep
-software rendering on a node, open **Nodes → Configure** and turn off **Use the
+software rendering on a node, open **Machines → Configure** and turn off **Use the
 graphics card for agent browsers**; the next turn applies it.
 
 The combined tool and managed browser bundles require native host protocol 4. If an authenticated
 supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
-**Nodes** shows “The native supervisor on this node cannot install this Cairn
+**Machines** shows “The native supervisor on this machine cannot install this Cairn
 release” with recovery instructions. The same warning is available in
 `list_nodes` as `updateError`.
 
 1. On the affected host, rerun the native installation command shown by the
-   manager. If needed, use **Nodes → Add a machine → Native process** to display
+   manager. If needed, use **Machines → Add a machine → Native process** to display
    the command for the same installation and connection route. The installer
    detects the existing identity and refreshes the supervisor without enrolling
    again. If it asks for a code, stop and check the identity and installation.
 2. When the node is idle, run `sudo systemctl restart cairn-native-node`.
    Restarting while it is busy interrupts work.
-3. Check **Nodes**. The next protocol 4 request clears the supervisor warning.
+3. Check **Machines**. The next protocol 4 request clears the supervisor warning.
    The runtime still has to update and pass the normal readiness checks before
    the node can take new work.
 

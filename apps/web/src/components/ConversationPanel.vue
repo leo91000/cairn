@@ -318,7 +318,7 @@ onMounted(() => {
           :hint="node.relevant ? node.status.label : undefined"
           :trailing="node.relevant ? ChevronRight : undefined"
           :disabled="!node.relevant"
-          aria-label="Execution node"
+          aria-label="Execution machine"
           :aria-description="[node.nodeName, node.status.label].filter(Boolean).join(' · ')"
           @click="navigate('execution', $event)"
         />

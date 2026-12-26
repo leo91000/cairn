@@ -52,27 +52,27 @@ export const sandboxOptions = [
 export function sandboxOptionsFor(backend: Backend) {
   if (backend === 'auto') {
     return sandboxOptions.map(option => option.value === 'yolo'
-      ? { ...option, description: 'Privileges follow the selected node: private VM or trusted native host.' }
+      ? { ...option, description: 'Privileges follow the selected machine: private VM or trusted native host.' }
       : option)
   }
 
   if (backend !== 'native')
     return sandboxOptions
   return sandboxOptions.map(option => option.value === 'yolo'
-    ? { ...option, description: 'Native process under a managed account. Host privileges follow the node’s confirmed protected or administrator mode. Default.' }
+    ? { ...option, description: 'Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.' }
     : option)
 }
 
 /** Where the agent's conversations run, for the execution mode section. */
 export function isolationNote(backend: Backend) {
   if (backend === 'auto')
-    return 'New conversations use an available authorized VM or native node, following this agent’s priorities. Existing conversations keep their environment until explicitly migrated.'
+    return 'New conversations use an available authorized VM or native machine, following this agent’s priorities. Existing conversations keep their environment until explicitly migrated.'
   return backend === 'native'
-    ? 'This agent runs as a native process on its native nodes, with weaker isolation than a VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.'
+    ? 'This agent runs as a native process on its native machines, with weaker isolation than a VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.'
     : 'Every agent runs in a private VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.'
 }
 
-export const alwaysAvailable = 'Publish deliverables (including public links), wait for a delay or a condition, see its nodes and move the conversation between them, report its outcome.'
+export const alwaysAvailable = 'Publish deliverables (including public links), wait for a delay or a condition, see its machines and move the conversation between them, report its outcome.'
 
 /**
  * A new agent starts restricted: no project, skill, MCP connection or plugin, on the
@@ -267,18 +267,18 @@ export function skillLabel(key: string, projects: Pick<Project, 'id' | 'name'>[]
 export function nodeName(node: Pick<ExecutionNode, 'id' | 'name' | 'local'> | undefined, id: string) {
   if (id === LOCAL_NODE_ID || node?.local)
     return 'Current runner'
-  return node?.name ?? 'Removed node'
+  return node?.name ?? 'Removed machine'
 }
 
 export type Backend = 'auto' | 'firecracker' | 'native'
 
 export const backendOptions = [
-  { value: 'auto', label: 'Automatic · available VM or native node' },
+  { value: 'auto', label: 'Automatic · available VM or native machine' },
   { value: 'firecracker', label: 'Firecracker VM' },
   { value: 'native', label: 'Native process · trusted people only' },
 ] as const
 
-export const nativeHelp = 'Uses the host GPU and OS tools with weaker isolation. Each native node must enable execution and authorize the people directing this agent.'
+export const nativeHelp = 'Uses the host GPU and OS tools with weaker isolation. Each native machine must enable execution and authorize the people directing this agent.'
 
 /** The execution backend for the selected agent, or the default before selection. */
 export function backendOf(access: Pick<AgentAccess, 'backend'> | undefined): Backend {
@@ -646,7 +646,7 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   described('MCP connection', saved.access.mcps, draft.access.mcps, mcp)
   for (const id of restrictedTools(saved.access, draft.access))
     removed.push(`MCP tools on ${mcp(id)} (now ${draft.access.mcpTools[id]!.length || 'none'} chosen)`)
-  described('node', saved.access.nodes, draft.access.nodes, node)
+  described('machine', saved.access.nodes, draft.access.nodes, node)
   for (const id of listChanges(saved.exclusiveNodes ?? [], draft.exclusiveNodes ?? []).removed)
     removed.push(`exclusive reservation on ${node(id)}`)
   for (const id of listChanges(saved.plugins ?? [], draft.plugins ?? []).removed)
@@ -738,7 +738,7 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
   for (const id of context.nodesUnavailable ? [] : access.nodes ?? []) {
     const problem = runProblem(id, access, context.nodes)
     if (problem === 'missing')
-      found.push({ section: 'nodes', text: 'A node this agent can run on no longer exists.' })
+      found.push({ section: 'nodes', text: 'A machine this agent can run on no longer exists.' })
     else if (problem === 'backend')
       found.push({ section: 'nodes', text: `${nodeName(context.nodes.find(item => item.id === id), id)} uses another execution backend: this agent cannot run there.` })
   }
@@ -749,7 +749,7 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
     if (!node && id === LOCAL_NODE_ID)
       continue
     if (!node || node.revoked)
-      found.push({ section: 'nodes', text: 'An exclusive reservation targets a node that no longer exists.' })
+      found.push({ section: 'nodes', text: 'An exclusive reservation targets a machine that no longer exists.' })
     else if (!runsOn(access, id))
       found.push({ section: 'nodes', text: `The exclusive reservation on ${nodeName(node, id)} is inactive: this agent cannot run there.` })
   }
@@ -775,7 +775,7 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
   return found
 }
 
-/** "3 projects · 2 nodes · 1Password" for the agents list. */
+/** "3 projects · 2 machines · 1Password" for the agents list. */
 export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 'connections'> & { nodes?: ExecutionNode[] }) {
   const { access } = agent
   const plugins = agent.plugins ?? []
@@ -784,7 +784,7 @@ export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 
     : `${value.length || 'No'} ${noun}${value.length === 1 ? '' : 's'}`
   const parts = [
     agent.id === MAIN_AGENT_ID ? 'All projects' : count(access.projects, 'project', 'All projects'),
-    count(access.nodes, 'node', 'All nodes'),
+    count(access.nodes, 'machine', 'All machines'),
     ...(backendOf(access) === 'native' ? ['Native process'] : []),
   ]
   // Named by package when the catalogue says which; members, who do not see plugins, get a count.
