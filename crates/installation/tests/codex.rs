@@ -358,6 +358,78 @@ async fn failed_initialization_waits_for_the_codex_process_to_exit() {
     assert!(!alive, "failed initialization returned before Codex exited");
 }
 
+/// Native Codex shares the process group of the chat runner that starts it. A
+/// stop Cairn requests must reach that runner first: a Codex process that dies
+/// from the same signal can disconnect before the runner knows it was stopped,
+/// and the runner then reports the disconnect as a failed turn.
+#[tokio::test]
+async fn supervised_stop_reaches_the_runner_before_its_provider_processes() {
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+
+    let root = TempDir::new().unwrap();
+    let log = root.path().join("signals.log");
+    // The provider records a stop signal it receives directly. The runner
+    // records its own stop, then waits for the provider instead of stopping it,
+    // so only the supervisor can deliver that signal.
+    let runner = r#"
+log="$1"
+sh -c 'trap "echo provider-signaled >> \"$0\"; exit 0" TERM; echo provider-ready >> "$0"; sleep 30 & wait' "$log" &
+provider=$!
+trap 'echo runner-stopped >> "$log"; wait "$provider"; exit 0' TERM
+echo runner-ready >> "$log"
+wait "$provider"
+"#;
+    let (parent, child_control) = std::os::unix::net::UnixStream::pair().unwrap();
+    parent.set_nonblocking(true).unwrap();
+    let fd = child_control.as_raw_fd();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    command
+        .args(["supervise", "/bin/sh", "-c", runner, "runner"])
+        .arg(&log)
+        .stdin(std::process::Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    // The supervisor's private control channel is descriptor 3, as the worker passes it.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut supervisor = command.spawn().unwrap();
+    drop(child_control);
+    let mut control = tokio::net::UnixStream::from_std(parent).unwrap();
+    control.write_all(b"start\n").await.unwrap();
+    eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        async || {
+            let signals = std::fs::read_to_string(&log).unwrap_or_default();
+            (signals.contains("runner-ready") && signals.contains("provider-ready")).then_some(())
+        },
+    )
+    .await;
+
+    // Stop it as the worker does: close the control channel and signal the supervisor.
+    control.shutdown().await.unwrap();
+    let pid = i32::try_from(supervisor.id().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    tokio::time::timeout(Duration::from_secs(10), supervisor.wait())
+        .await
+        .expect("the supervisor settles a stopped runner")
+        .unwrap();
+
+    let signals = std::fs::read_to_string(&log).unwrap();
+    assert!(signals.contains("runner-stopped"), "{signals}");
+    assert!(
+        !signals.contains("provider-signaled"),
+        "The supervisor signaled the runner's provider directly: {signals}"
+    );
+}
+
 fn termination_fields(value: &Value, fields: &[&str]) {
     let actual = value
         .as_object()
