@@ -13,7 +13,7 @@ export interface HookRuleTrial {
   outcome: HookRuleTrialOutcome
   actions: Array<HookRuleTrialAction>
   /**
-   * More may follow the last action, depending on its real result.
+   * More may follow the last action: it depends on a real result, or the trial stopped at its 50th action.
    */
   continues: boolean
   error?: string | null

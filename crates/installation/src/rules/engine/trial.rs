@@ -12,6 +12,7 @@ use cairn_contracts::{
 };
 use std::time::Duration;
 
+/// Events tried, among as many kept from the source and as many rules received.
 const EVENTS: usize = 20;
 const OCCURRENCES: usize = 3;
 const ACTIONS: usize = 50;
@@ -36,6 +37,7 @@ pub(crate) struct Trying {
     pub(crate) rule: Option<String>,
     /// Whose events count; an agent of the installation reads those of everyone.
     pub(crate) creator: Option<String>,
+    pub(crate) creator_owner: bool,
 }
 
 struct Candidate {
@@ -67,6 +69,10 @@ pub(crate) async fn run(s: &Service, trying: Trying) -> Result<TryHookRuleOutput
     let mut bytes = 0;
 
     for candidate in candidates(s, &trying).await? {
+        if output.trials.len() == EVENTS {
+            break;
+        }
+
         if started.elapsed() > PATIENCE {
             output.truncated = true;
             break;
@@ -89,6 +95,12 @@ pub(crate) async fn run(s: &Service, trying: Trying) -> Result<TryHookRuleOutput
                 continue;
             }
         }
+        if matches!(trying.definition.trigger, HookRuleTrigger::Cairn { .. })
+            && !receives(s, &trying, &candidate.event).await?
+        {
+            output.withheld += 1;
+            continue;
+        }
 
         let left = PATIENCE.saturating_sub(started.elapsed());
         let attempt = attempt(s, &trying, &rule, candidate, values.clone());
@@ -97,16 +109,40 @@ pub(crate) async fn run(s: &Service, trying: Trying) -> Result<TryHookRuleOutput
             break;
         };
         let trial = trial?;
-        bytes += serde_json::to_vec(&trial)?.len();
-        if bytes > MAX_BYTES {
+        let size = serde_json::to_vec(&trial)?.len();
+        if bytes + size > MAX_BYTES {
+            // A smaller answer may still fit.
             output.truncated = true;
-            break;
+            continue;
         }
 
+        bytes += size;
         output.trials.push(trial);
     }
 
     Ok(output)
+}
+
+/// A rule receives what happens in its creator's conversations while they keep access to
+/// the conversation's agent. An agent of the installation is no creator yet.
+async fn receives(s: &Service, trying: &Trying, event: &Json) -> Result<bool> {
+    let Some(account) = trying.creator.clone() else {
+        return Ok(true);
+    };
+    let creator = super::super::validation::Creator {
+        account,
+        owner: trying.creator_owner,
+    };
+    let chat = event["cairn"]["conversationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    s.store
+        .read(move |db| match db.conversation(&chat)? {
+            Some(chat) => creator.uses_agent(db, &chat.agent_id),
+            None => Ok(false),
+        })
+        .await
 }
 
 async fn candidates(s: &Service, trying: &Trying) -> Result<Vec<Candidate>> {
@@ -184,7 +220,6 @@ async fn candidates(s: &Service, trying: &Trying) -> Result<Vec<Candidate>> {
     }
 
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.received_at()));
-    found.truncate(EVENTS);
     Ok(found)
 }
 
@@ -357,6 +392,8 @@ async fn attempt(
         HookRuleTrialOutcome::Acts
     } else if skipped {
         HookRuleTrialOutcome::Overlap
+    } else if trial.continues {
+        HookRuleTrialOutcome::Unknown
     } else {
         HookRuleTrialOutcome::Nothing
     };

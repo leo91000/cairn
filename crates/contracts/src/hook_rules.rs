@@ -794,7 +794,7 @@ pub struct ValidateHookRuleOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TryHookRuleInput {
-    /// The rule being edited, whose remembered values the trial reads. Its creator or the owner only.
+    /// The rule being edited, whose remembered values the trial reads. Its creator, the owner or an agent with installation access only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub rule_id: Option<HookRuleId>,
@@ -819,6 +819,8 @@ pub enum HookRuleTrialSource {
 pub enum HookRuleTrialOutcome {
     /// The rule would leave this event alone.
     Nothing,
+    /// Nothing can be told: the rule first reads something the trial does not know.
+    Unknown,
     /// The rule would start with these actions.
     Acts,
     /// The rule would skip this event: one of its conversations still works.
@@ -857,10 +859,10 @@ pub struct HookRuleTrial {
     #[schemars(with = "String", pattern("^(recent|history|upcoming)$"))]
     pub source: HookRuleTrialSource,
     pub event: HookRuleTriggeringEvent,
-    #[schemars(with = "String", pattern("^(nothing|acts|overlap|failed)$"))]
+    #[schemars(with = "String", pattern("^(nothing|unknown|acts|overlap|failed)$"))]
     pub outcome: HookRuleTrialOutcome,
     pub actions: Vec<HookRuleTrialAction>,
-    /// More may follow the last action, depending on its real result.
+    /// More may follow the last action: it depends on a real result, or the trial stopped at its 50th action.
     pub continues: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -872,9 +874,9 @@ pub struct HookRuleTrial {
 pub struct TryHookRuleOutput {
     /// Newest event first; for a schedule, its next occurrences in order.
     pub trials: Vec<HookRuleTrial>,
-    /// Kept events left out because the execution agent may not receive them, or Cairn could not check it.
+    /// Kept events left out because the rule may not receive them, or Cairn could not check it.
     pub withheld: u32,
-    /// The trial ran out of time before the last events.
+    /// Some events were left out, for lack of time or because their answer is too large.
     pub truncated: bool,
 }
 

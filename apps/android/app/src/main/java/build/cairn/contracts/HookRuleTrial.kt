@@ -15,7 +15,7 @@ data class HookRuleTrial(
     val source: String,
 ) {
     init {
-        require(Regex("^(nothing|acts|overlap|failed)\$").containsMatchIn(outcome))
+        require(Regex("^(nothing|unknown|acts|overlap|failed)\$").containsMatchIn(outcome))
         require(Regex("^(recent|history|upcoming)\$").containsMatchIn(source))
     }
 }

@@ -7,11 +7,11 @@ export interface TryHookRuleOutput {
  */
   trials: Array<HookRuleTrial>
   /**
-   * Kept events left out because the execution agent may not receive them, or Cairn could not check it.
+   * Kept events left out because the rule may not receive them, or Cairn could not check it.
    */
   withheld: number
   /**
-   * The trial ran out of time before the last events.
+   * Some events were left out, for lack of time or because their answer is too large.
    */
   truncated: boolean
 

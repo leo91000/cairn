@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,7 @@ import build.cairn.contracts.HookRuleTrial
 import build.cairn.contracts.HookRuleTrialAction
 import build.cairn.contracts.TryHookRuleOutput
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
@@ -98,12 +100,29 @@ internal fun eventWords(payload: JsonElement?): String {
     return text.orEmpty().trim().replace(Regex("\\s+"), " ").take(200)
 }
 
+/** The installation stops a trial there, though the rule would go on. */
+private const val MOST_ACTIONS = 50
+
+private val HookRuleTrial.cut
+    get() = actions.size >= MOST_ACTIONS
+
+/** What the event would lead to after the actions told, once open. */
+internal fun trialRest(trial: HookRuleTrial): String =
+    when {
+        !trial.continues -> ""
+        trial.outcome == "unknown" ->
+            "La règle cherche d’abord une conversation, ou un résultat que rien ne donne avant de l’exécuter."
+        trial.cut -> "Seules ses $MOST_ACTIONS premières actions sont montrées."
+        else -> "La suite dépend du résultat réel."
+    }
+
 /** What the event would lead to, in one sentence. */
 internal fun trialOutcome(trial: HookRuleTrial, names: FlowNames): String =
     when (trial.outcome) {
         "acts" ->
             trial.actions.joinToString(", puis ") { trialAction(it, names).first } +
-                if (trial.continues) ", puis selon le résultat" else ""
+                if (trial.continues && !trial.cut) ", puis selon le résultat" else ""
+        "unknown" -> "Cela dépend de ce que l’essai ne connaît pas"
         "overlap" -> "Elle la passerait : une conversation de la règle travaille encore"
         "failed" -> "Elle échouerait"
         else -> "Elle ne ferait rien"
@@ -121,7 +140,7 @@ internal fun trialSummary(tried: TryHookRuleOutput, trigger: String?): String =
         trigger == "cairn" ->
             "Aucun événement de ce type pour l’instant. Cairn ne les garde que si l’une de vos règles les écoute."
         else ->
-            "Aucun événement de ce type ces sept derniers jours. Cairn garde les 20 derniers de chaque service connecté : envoyez-en un, puis réessayez."
+            "Aucun événement de ce type n’a été gardé. Cairn garde les 20 derniers de chaque service connecté, pendant sept jours : envoyez-en un, puis réessayez."
     }
 
 /**
@@ -141,7 +160,10 @@ internal fun RuleTrial(
     var output by remember(definition) { mutableStateOf<TryHookRuleOutput?>(null) }
     var error by remember(definition) { mutableStateOf("") }
     var expanded by remember(definition) { mutableIntStateOf(-1) }
-    var trying by remember { mutableStateOf(false) }
+    var trying by remember(definition) { mutableStateOf(false) }
+    var request by remember { mutableStateOf<Job?>(null) }
+    // Its question is gone: it gives its place on the installation back.
+    DisposableEffect(definition) { onDispose { request?.cancel() } }
     val current by androidx.compose.runtime.rememberUpdatedState(definition)
     val trigger = definition.obj("trigger")
     val clock = trigger.text("type") == "clock"
@@ -152,7 +174,7 @@ internal fun RuleTrial(
         if (trying) return
         trying = true
         error = ""
-        scope.launch {
+        request = scope.launch {
             try {
                 val tried: TryHookRuleOutput =
                     api.send(
@@ -228,7 +250,7 @@ internal fun RuleTrial(
                 Trial(
                     trial,
                     names,
-                    if (clock) upcomingStamp(trial.event.receivedAt)
+                    if (clock) clockTimeFormatter(trigger.text("timezone"))(trial.event.receivedAt)
                     else relativeStamp(trial.event.receivedAt),
                     showEvent = !clock,
                     open = expanded == index,
@@ -240,7 +262,12 @@ internal fun RuleTrial(
         if (tried.withheld > 0) {
             val agent = agentName(definition.text("executionAgentId"))
             Note(
-                if (tried.withheld == 1L)
+                if (trigger.text("type") == "cairn")
+                    if (tried.withheld == 1L)
+                        "1 événement est laissé de côté : sa conversation n’existe plus, ou son agent n’est plus ouvert au créateur de la règle."
+                    else
+                        "${tried.withheld} événements sont laissés de côté : leurs conversations n’existent plus, ou leur agent n’est plus ouvert au créateur de la règle."
+                else if (tried.withheld == 1L)
                     "1 événement est laissé de côté : $agent ne peut pas le recevoir, ou Cairn n’a pas pu le vérifier."
                 else
                     "${tried.withheld} événements sont laissés de côté : $agent ne peut pas les recevoir, ou Cairn n’a pas pu le vérifier."
@@ -248,7 +275,7 @@ internal fun RuleTrial(
         }
         if (tried.truncated)
             Note(
-                "Les événements les plus anciens sont laissés de côté : tout essayer prend trop de temps."
+                "Des événements sont laissés de côté : tout essayer prend trop de temps, ou donne trop à montrer."
             )
         if (tried.trials.isNotEmpty())
             Note(
@@ -312,7 +339,7 @@ private fun Trial(
                 if (!detail.isNullOrBlank())
                     Text(detail, style = MaterialTheme.typography.bodyMedium)
             }
-            if (trial.continues) Note("La suite dépend du résultat réel.")
+            trialRest(trial).takeIf { it.isNotEmpty() }?.let { Note(it) }
             if (showEvent) RuleDataDisclosure("Événement reçu", trial.event.payload)
         }
     }

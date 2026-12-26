@@ -1,6 +1,11 @@
 import type { HookRuleTrial } from '../../../packages/contracts/generated/typescript/HookRuleTrial'
 import { expect, it } from 'vitest'
-import { eventWords, trialAction, trialOutcome } from '../src/rule-trial'
+import {
+  eventWords,
+  trialAction,
+  trialOutcome,
+  trialRest,
+} from '../src/rule-trial'
 
 const names = {
   agent: (id: string) => id === 'main' ? 'Main agent' : 'an agent',
@@ -56,6 +61,17 @@ it('says what an event would lead to', () => {
   expect(trialOutcome(trial({ outcome: 'acts', actions: [send, start] }), names).text)
     .toBe('Send message with Our server, then Start a conversation with Main agent')
   expect(trialOutcome(trial({}), names).text).toBe('It would do nothing')
+  expect(trialRest(trial({ outcome: 'acts', actions: [send] }))).toBe('')
+  const asks = trial({ outcome: 'acts', actions: [send], continues: true })
+  expect(trialOutcome(asks, names).text).toBe('Send message with Our server, then it depends on the result')
+  expect(trialRest(asks)).toBe('What follows depends on the real result.')
+  // What the trial does not know is not nothing.
+  const unknown = trial({ outcome: 'unknown', continues: true })
+  expect(trialOutcome(unknown, names).text).toBe('It depends on something not known here')
+  expect(trialRest(unknown)).toContain('looks up a conversation')
+  const long = trial({ outcome: 'acts', actions: Array.from({ length: 50 }).fill(send) as typeof send[], continues: true })
+  expect(trialOutcome(long, names).text).not.toContain('depends')
+  expect(trialRest(long)).toBe('Only its first 50 actions are shown.')
   expect(trialOutcome(trial({ outcome: 'failed', error: 'x' }), names).text).toBe('It would fail')
 })
 

@@ -65,6 +65,19 @@ export function eventWords(payload: unknown): string {
   return typeof text === 'string' ? text.trim().replace(/\s+/g, ' ').slice(0, 200) : ''
 }
 
+// The installation stops a trial there, though the rule would go on.
+const MOST_ACTIONS = 50
+const cut = (trial: HookRuleTrial) => trial.actions.length >= MOST_ACTIONS
+
+/** What an event would lead to after the actions told, once open. */
+export function trialRest(trial: HookRuleTrial): string {
+  if (!trial.continues)
+    return ''
+  if (trial.outcome === 'unknown')
+    return 'The rule first looks up a conversation, or a result that nothing gives before it runs.'
+  return cut(trial) ? `Only its first ${MOST_ACTIONS} actions are shown.` : 'What follows depends on the real result.'
+}
+
 export function trialOutcome(trial: HookRuleTrial, names: Names): { icon: IconName, tone: string, text: string } {
   switch (trial.outcome) {
     case 'failed':
@@ -72,7 +85,9 @@ export function trialOutcome(trial: HookRuleTrial, names: Names): { icon: IconNa
     case 'overlap':
       return { icon: CirclePause, tone: 'text-muted', text: 'It would skip it: a conversation of this rule is still working' }
     case 'acts':
-      return { icon: CircleCheck, tone: 'text-success', text: trial.actions.map(action => trialAction(action, names).title).join(', then ') }
+      return { icon: CircleCheck, tone: 'text-success', text: `${trial.actions.map(action => trialAction(action, names).title).join(', then ')}${trial.continues && !cut(trial) ? ', then it depends on the result' : ''}` }
+    case 'unknown':
+      return { icon: Circle, tone: 'text-muted', text: 'It depends on something not known here' }
     default:
       return { icon: Circle, tone: 'text-muted', text: 'It would do nothing' }
   }

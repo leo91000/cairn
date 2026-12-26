@@ -272,27 +272,32 @@ Up to 20 events are tried, newest first:
 
 - `recent`: the latest events of the plugin instance. Cairn keeps 20 of them for each
   instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
-  when the settings or the account of the instance change. A GitHub webhook event no rule
+  when the instance is disabled or its account changes, and when its settings change, except
+  those of GitHub and Gmail that leave the event within what the instance watches. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events the creator's rules already reacted to, or those of every rule through
   `cairn_installation`, which reads all triggerings. Cairn hooks only have these.
 - `upcoming`: the next three dates of a schedule, or its single one.
 
-Each trial has an `outcome` (`nothing`, `acts`, `overlap` or `failed`) and the actions
+Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`) and the actions
 with their evaluated inputs, supposing that each one succeeds. The trial stops where an
 expression or the code reads the result of an action that did not run, or the state of
-conversations it would have changed: `continues` then tells that the rest depends on it.
+conversations it would have changed: `continues` then tells that the rest depends on it,
+and the outcome is `unknown` when that comes before any action. It also stops, with
+`continues`, after 50 actions.
 Code that only checks that a result exists, or its `typeof`, is not stopped: the result
 counts as an object.
 An event the execution agent may not receive is only counted in
-`withheld`, and `truncated` tells that time or size ran out before the oldest events.
+`withheld`, as is a Cairn hook whose conversation is gone or whose agent the creator may no
+longer use. `truncated` tells that some events were left out, because time ran out before the
+oldest ones or because their answer is too large.
 Conversations, quotas and remembered values are read as they are now. Hourly limits,
 memberships and refusals of a tool are not simulated. Two rules can be tried at once, for
 15 seconds each.
 
 Only the creator of a rule, the owner and an agent with installation access can pass its
 `ruleId`, which reads its remembered values and conversations. Without it, such an agent
-has no creator yet: the trial stops where a rule looks up a conversation by its key. The web and Android offer the trial in the editor
+has no creator yet: the trial stops, with `continues`, where a rule looks up a conversation by its key. The web and Android offer the trial in the editor
 and on the rule's page.
 
 ## Conversation keys

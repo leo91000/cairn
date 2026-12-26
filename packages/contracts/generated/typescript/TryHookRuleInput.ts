@@ -4,7 +4,7 @@ import type { HookRuleId } from './HookRuleId'
 
 export interface TryHookRuleInput {
 /**
- * The rule being edited, whose remembered values the trial reads. Its creator or the owner only.
+ * The rule being edited, whose remembered values the trial reads. Its creator, the owner or an agent with installation access only.
  */
   ruleId?: HookRuleId | null
   /**

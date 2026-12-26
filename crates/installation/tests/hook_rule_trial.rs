@@ -394,6 +394,35 @@ async fn a_trial_also_uses_events_the_creators_rules_received() {
         assert_eq!(trials[12]["outcome"], "acts");
     }
 
+    // Newer events the agent may not receive never take the place of those it may.
+    for count in 0..20 {
+        let payload = json!({ "channel": "general", "author": "alice" });
+        keep(&f, &format!("hidden-{count}"), -1000, payload).await;
+    }
+    let output = tried(&f, definition(&f, steps.clone())).await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 13, "{output}");
+    assert_eq!(output["withheld"], 20);
+
+    // Without a creator, whether a conversation exists is not known, which is not nothing.
+    let lookup = json!([{
+        "type": "if", "id": "known",
+        "condition": {
+            "type": "conversationExists",
+            "key": { "type": "template", "text": "support:{{author}}" },
+        },
+        "then": [action("post", post(&f))],
+        "otherwise": [],
+    }]);
+    let input = json!({ "definition": definition(&f, lookup.clone()) });
+    let output = f
+        .mcp("/mcp-installation", &bearer, "try_hook_rule", input)
+        .await;
+    let trial = &hooks::mcp_result(&output)["trials"][0];
+    assert_eq!(trial["outcome"], "unknown", "{output}");
+    assert_eq!(trial["continues"], true);
+    let output = tried(&f, definition(&f, lookup)).await;
+    assert_eq!(output["trials"][0]["outcome"], "nothing", "{output}");
+
     // Also kept from its source, it stays one event.
     keep(&f, "received", 0, from("alice")).await;
     let output = tried(&f, definition(&f, steps)).await;
@@ -428,4 +457,55 @@ async fn a_schedule_is_tried_on_its_next_occurrences() {
         text(&refused, "error").starts_with("Fix this rule before trying it"),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() {
+    let f = granted().await;
+    let mut definition = definition(&f, json!([action("begin", start(literal(json!("Go"))))]));
+    definition["trigger"] = json!({ "type": "cairn", "hook": "replyReady" });
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition, "enabled": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let (id, chat) = (text(&rule, "id").to_owned(), text(&chat, "id").to_owned());
+    f.s.store
+        .transaction(move |db| {
+            for (external, chat) in [("kept", chat.as_str()), ("gone", "gone")] {
+                let event = json!({
+                    "id": external, "hook": "replyReady", "instanceId": null,
+                    "payload": { "text": external }, "receivedAt": now(), "payloadFields": [],
+                    "cairn": { "conversationId": chat, "depth": 0 },
+                });
+                db.0.execute(
+                    "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,\
+                     in_flight,actions,tool_calls,verify,created_at,updated_at,finished_at,recorded_bytes) \
+                     VALUES(?1,?2,1,?3,?4,'completed','{}',0,0,0,0,?5,?5,?5,0)",
+                    rusqlite::params![
+                        cairn_installation::config::id(),
+                        id,
+                        external,
+                        event.to_string(),
+                        now(),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let output = tried(&f, definition).await;
+    assert_eq!(output["withheld"], 1, "{output}");
+    let trials = output["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 1, "{output}");
+    assert_eq!(trials[0]["event"]["payload"]["text"], "kept");
 }

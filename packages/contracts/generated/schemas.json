@@ -11615,7 +11615,7 @@
           "description": "The definition to try, saved or not. It must have no problem."
         },
         "ruleId": {
-          "description": "The rule being edited, whose remembered values the trial reads. Its creator or the owner only.",
+          "description": "The rule being edited, whose remembered values the trial reads. Its creator, the owner or an agent with installation access only.",
           "format": "uuid",
           "type": [
             "string",
@@ -16160,7 +16160,7 @@
           "type": "array"
         },
         "continues": {
-          "description": "More may follow the last action, depending on its real result.",
+          "description": "More may follow the last action: it depends on a real result, or the trial stopped at its 50th action.",
           "type": "boolean"
         },
         "error": {
@@ -16173,7 +16173,7 @@
           "$ref": "#/definitions/HookRuleTriggeringEvent"
         },
         "outcome": {
-          "pattern": "^(nothing|acts|overlap|failed)$",
+          "pattern": "^(nothing|unknown|acts|overlap|failed)$",
           "type": "string"
         },
         "source": {
@@ -22549,11 +22549,11 @@
           "type": "array"
         },
         "truncated": {
-          "description": "The trial ran out of time before the last events.",
+          "description": "Some events were left out, for lack of time or because their answer is too large.",
           "type": "boolean"
         },
         "withheld": {
-          "description": "Kept events left out because the execution agent may not receive them, or Cairn could not check it.",
+          "description": "Kept events left out because the rule may not receive them, or Cairn could not check it.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

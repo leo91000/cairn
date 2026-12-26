@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -85,6 +86,18 @@ class RuleTrialTest {
             trialOutcome(trial("acts", send, continues = true), names),
         )
         assertEquals("Elle ne ferait rien", trialOutcome(trial("nothing"), names))
+        assertEquals("", trialRest(trial("acts", send)))
+        assertEquals(
+            "La suite dépend du résultat réel.",
+            trialRest(trial("acts", send, continues = true)),
+        )
+        // What the trial does not know is not nothing.
+        val unknown = trial("unknown", continues = true)
+        assertTrue(trialOutcome(unknown, names).startsWith("Cela dépend"))
+        assertTrue(trialRest(unknown).contains("une conversation"))
+        val long = trial("acts", *Array(50) { send }, continues = true)
+        assertFalse(trialOutcome(long, names).contains("selon le résultat"))
+        assertEquals("Seules ses 50 premières actions sont montrées.", trialRest(long))
         assertEquals("Elle échouerait", trialOutcome(trial("failed"), names))
     }
 
@@ -99,7 +112,7 @@ class RuleTrialTest {
         assertEquals("2 événements essayés", trialSummary(answer(2), "plugin"))
         assertEquals("1 date essayée", trialSummary(answer(1), "clock"))
         assertEquals("Aucun événement essayé", trialSummary(answer(0, withheld = 1), "plugin"))
-        assertTrue(trialSummary(answer(0), "plugin").contains("ces sept derniers jours"))
+        assertTrue(trialSummary(answer(0), "plugin").contains("n’a été gardé"))
         assertTrue(trialSummary(answer(0), "cairn").contains("l’une de vos règles"))
         assertEquals("Cette programmation n’a plus de date.", trialSummary(answer(0), "clock"))
     }

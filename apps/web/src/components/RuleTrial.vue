@@ -13,7 +13,12 @@ import { tryHookRule } from '../../../../packages/contracts/generated/tryHookRul
 import { analytics } from '../analytics'
 import { api, ApiError } from '../api'
 import { ChevronDown } from '../icons'
-import { eventWords, trialAction, trialOutcome } from '../rule-trial'
+import {
+  eventWords,
+  trialAction,
+  trialOutcome,
+  trialRest,
+} from '../rule-trial'
 import { scheduleTimeFormatter } from '../schedule-time'
 import { relativeTime } from '../time'
 import Icon from './Icon.vue'
@@ -36,12 +41,15 @@ const trying = ref(false)
 // Another answer starts folded, whatever was open in the last one.
 const attempt = ref(0)
 let generation = 0
+// Aborted with its question, so that it gives its place on the installation back.
+let request: AbortController | undefined
 
 const clock = computed(() => props.definition?.trigger.type === 'clock' ? props.definition.trigger : undefined)
 const names = computed(() => ({ agent: props.agentName, catalog: props.catalog }))
 
 function forget() {
   generation++
+  request?.abort()
   output.value = undefined
   error.value = ''
   trying.value = false
@@ -49,7 +57,7 @@ function forget() {
 
 // What the previous version would do says nothing of this one.
 watch(() => JSON.stringify(props.definition ?? null), forget)
-onBeforeUnmount(() => generation++)
+onBeforeUnmount(forget)
 
 async function run() {
   if (!props.definition || trying.value)
@@ -58,8 +66,9 @@ async function run() {
   const asked = ++generation
   trying.value = true
   error.value = ''
+  const { signal } = request = new AbortController()
   try {
-    const tried = await tryHookRule(api, { ruleId: props.ruleId, definition: props.definition })
+    const tried = await tryHookRule((path, options) => api(path, { ...options, signal }), { ruleId: props.ruleId, definition: props.definition })
     if (asked !== generation)
       return
 
@@ -88,11 +97,14 @@ async function run() {
 const when = (at: number) => clock.value ? scheduleTimeFormatter(clock.value.timezone)(at) : relativeTime(at)
 const nothing = computed(() => props.definition?.trigger.type === 'cairn'
   ? 'No such event yet. Cairn keeps this kind only when one of your rules listens to it.'
-  : clock.value ? 'This schedule has no date left.' : 'No such event in the last seven days. Cairn keeps the latest 20 of each connected service: send one, then try again.')
+  : clock.value ? 'This schedule has no date left.' : 'No such event was kept. Cairn keeps the latest 20 of each connected service, for seven days: send one, then try again.')
 const withheld = computed(() => {
   const count = output.value?.withheld ?? 0
   const agent = props.definition ? props.agentName(props.definition.executionAgentId) : ''
-  return count ? `${count} ${output.value?.trials.length ? 'more ' : ''}${count === 1 ? 'event is' : 'events are'} left out: ${agent} may not receive ${count === 1 ? 'it' : 'them'}, or it could not be checked.` : ''
+  const why = props.definition?.trigger.type === 'cairn'
+    ? `${count === 1 ? 'its conversation is' : 'their conversations are'} gone, or with an agent the rule’s creator may no longer use.`
+    : `${agent} may not receive ${count === 1 ? 'it' : 'them'}, or it could not be checked.`
+  return count ? `${count} ${output.value?.trials.length ? 'more ' : ''}${count === 1 ? 'event is' : 'events are'} left out: ${why}` : ''
 })
 // There before the answer, so that it is read out.
 const told = computed(() => {
@@ -139,7 +151,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
                 :class="trialOutcome(trial, names).tone"
               />
               <span class="min-w-0 flex-1">
-                <span class="line-clamp-3 font-semibold wrap-anywhere text-ink">{{ trialOutcome(trial, names).text }}{{ trial.continues ? ', then it depends on the result' : '' }}</span>
+                <span class="line-clamp-3 font-semibold wrap-anywhere text-ink">{{ trialOutcome(trial, names).text }}</span>
                 <span class="mt-0.5 block truncate text-xs text-muted">{{ [when(trial.event.receivedAt), clock ? '' : eventWords(trial.event.payload)].filter(Boolean).join(' · ') }}</span>
               </span>
               <Icon :name="ChevronDown" :size="15" class="mt-0.5 shrink-0 text-subtle transition-transform group-open/trial:rotate-180 motion-reduce:transition-none" />
@@ -158,8 +170,8 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
                   </p>
                 </li>
               </ol>
-              <p v-if="trial.continues" class="text-muted">
-                What follows depends on the real result.
+              <p v-if="trialRest(trial)" class="text-muted">
+                {{ trialRest(trial) }}
               </p>
               <details v-if="!clock">
                 <summary class="cursor-pointer text-xs font-semibold text-muted phone:min-h-11">
@@ -178,7 +190,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
         {{ withheld }}
       </p>
       <p v-if="output.truncated" class="text-xs text-muted">
-        The oldest events were left out: trying them all takes too long.
+        Some events were left out: trying them all takes too long, or gives too much to show.
       </p>
       <p v-if="output.trials.length" class="text-xs leading-relaxed text-muted">
         Conversations and remembered values are read as they are now. Hourly limits and refusals of a tool are not foreseen.
