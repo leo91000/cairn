@@ -331,7 +331,9 @@ fn schedulable_node(id: &str, limits: &Value) -> Value {
         "executionReady": true,
         "runtimeId": "development",
         "sharedResources": true,
-        "lastSeen": now(),
+        // Nothing renews this heartbeat, and a busy disk can slow a test past the
+        // 30 seconds after which placement stops using a silent node.
+        "lastSeen": now() + 3_600_000,
         "capabilities": { "kvm": true },
         "limits": limits,
     })
@@ -3446,7 +3448,7 @@ async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertai
     let (node, other, moved, active, unknown, current, pending) =
         (id(), id(), id(), id(), id(), id(), id());
     let mut record = schedulable_node(&node, &limits(4, 8192, 65536));
-    record["lastSeen"] = 0.into();
+    let online = std::mem::replace(&mut record["lastSeen"], 0.into());
     owner.put_node_fixture(record.clone()).await;
     for run in [&moved, &active, &unknown, &current, &pending] {
         let mut execution = run_record(run, RunStatus::Succeeded);
@@ -3495,7 +3497,7 @@ async fn stale_disk_sweep_waits_for_online_node_and_protects_active_and_uncertai
             .is_empty()
     );
 
-    record["lastSeen"] = now().into();
+    record["lastSeen"] = online;
     owner.put_node_fixture(record).await;
     s.cleanup_conversations().await.unwrap();
     s.cleanup_conversations().await.unwrap();

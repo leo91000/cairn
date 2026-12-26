@@ -162,16 +162,27 @@ pub async fn entry(binary: &str, args: &[String]) -> Result<i32> {
         _ = terminate.recv() => None,
         _ = interrupt.recv() => None,
     };
-    signal_group(pid, libc::SIGTERM);
     let status = match exited {
-        Some(status) => status,
-        None => match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-            Ok(result) => result?,
-            Err(_) => {
-                signal_group(pid, libc::SIGKILL);
-                child.wait().await?
+        Some(status) => {
+            signal_group(pid, libc::SIGTERM);
+            status
+        }
+        None => {
+            // Stop only the runner. Its provider processes, such as native Codex,
+            // share this group: one dying from the same signal can disconnect
+            // before the runner observes the stop, which it then reports as a
+            // failed turn. The runner stops what it owns; the group is killed below.
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
             }
-        },
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    signal_group(pid, libc::SIGKILL);
+                    child.wait().await?
+                }
+            }
+        }
     };
     // Reap a command's remaining background descendants before closing output.
     signal_group(pid, libc::SIGKILL);
