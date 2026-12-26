@@ -17,7 +17,7 @@ const POLL: Duration = Duration::from_millis(20);
 static EXTRA: AtomicUsize = AtomicUsize::new(0);
 
 /// How an operation proceeds that others may come to wait for.
-pub(crate) trait Pace: Send + Sync {
+pub trait Pace: Send + Sync {
     /// Threads that may work now. It can grow while the operation runs.
     fn workers(&self) -> usize {
         usize::MAX
@@ -28,7 +28,7 @@ pub(crate) trait Pace: Send + Sync {
 }
 
 /// An operation whose caller waits for it from the beginning.
-pub(crate) struct Foreground;
+pub struct Foreground;
 
 impl Pace for Foreground {}
 
@@ -54,7 +54,7 @@ impl Drop for Extra<'_> {
 /// Call `task` once with every index below `items`, in order of start, on this
 /// thread and others that inherit its capabilities and priority. `state` belongs
 /// to one thread. The first error stops all threads after their current item.
-pub(crate) fn for_each<S, E: Send>(
+pub fn for_each<S, E: Send>(
     items: usize,
     pace: &dyn Pace,
     state: impl Fn() -> S + Sync,

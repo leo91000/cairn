@@ -19,7 +19,7 @@ pub fn exclusive(path: &Path, busy: &str) -> Result<Guard> {
     acquire(path, busy, libc::LOCK_EX)
 }
 
-pub(crate) fn shared(path: &Path, busy: &str) -> Result<Guard> {
+pub fn shared(path: &Path, busy: &str) -> Result<Guard> {
     acquire(path, busy, libc::LOCK_SH)
 }
 
@@ -43,7 +43,7 @@ fn acquire(path: &Path, busy: &str, operation: libc::c_int) -> Result<Guard> {
 
 /// Wait only for real flock contention. Ownership and filesystem errors remain
 /// distinct, and cancellation/deadline never leave a detached lock acquirer.
-pub(crate) async fn exclusive_after_release(
+pub async fn exclusive_after_release(
     path: &Path,
     busy: &str,
     stop: &tokio_util::sync::CancellationToken,
