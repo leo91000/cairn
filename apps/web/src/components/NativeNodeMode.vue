@@ -99,7 +99,7 @@ async function confirm() {
       {{ error }}
     </UiAlert>
     <Modal v-if="preview" :title="`Switch ${node.name} to ${nativeModeLabel(preview.preview.mode)}?`" @close="preview = null">
-      <div class="grid gap-4">
+      <div class="grid gap-4 px-6.5 py-6 text-sm phone:p-5">
         <p>{{ preview.preview.warning }}</p>
         <p>{{ preview.preview.interruptions }}</p>
         <p><strong>Trusted people:</strong> {{ (preview.preview.trustedPeople?.map(person => person.email || person.id) ?? preview.preview.trustedAccounts).join(', ') || 'none' }}</p>

@@ -901,14 +901,18 @@ onBeforeUnmount(() => {
       </template>
     </template>
     <Modal v-if="pendingLeave" title="Discard configuration changes?" @close="resolveLeave(false)">
-      <p class="mb-5 text-sm text-muted">
-        Your changes have not been saved.
-      </p><div class="flex justify-end gap-2">
-        <UiButton @click="resolveLeave(false)">
-          Keep editing
-        </UiButton><UiButton variant="primary" @click="resolveLeave(true)">
-          Discard changes
-        </UiButton>
+      <div class="grid gap-5 px-6.5 py-6 phone:p-5">
+        <p class="m-0! text-sm text-muted">
+          Your changes have not been saved.
+        </p>
+        <div class="flex justify-end gap-2">
+          <UiButton @click="resolveLeave(false)">
+            Keep editing
+          </UiButton>
+          <UiButton variant="primary" @click="resolveLeave(true)">
+            Discard changes
+          </UiButton>
+        </div>
       </div>
     </Modal>
   </div>
