@@ -856,4 +856,30 @@ describe('parallel CI coverage', () => {
     expect(fullSteps[fullSetup].if).toBe('matrix.task == \'testDebugUnitTest\'')
     expect(fullSetup).toBeLessThan(fullSteps.findIndex(step => step.name === 'Unit tests or lint'))
   })
+
+  it('keeps release Cargo compilation parallel and caches heavy Docker layers before application copies', () => {
+    const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8')
+    const releaseSection = cargoToml.slice(cargoToml.indexOf('[profile.release]'))
+    expect(releaseSection).toMatch(/^\s*lto\s*=\s*"thin"/m)
+    expect(releaseSection).toMatch(/^\s*codegen-units\s*=\s*16/m)
+
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    // Exclude Rust integration tests and examples from Docker application builds.
+    expect(dockerfile).not.toMatch(/^COPY crates\/installation \.\/crates\/installation$/m)
+    expect(dockerfile).not.toMatch(/^COPY crates\/beacon \.\/crates\/beacon$/m)
+    expect(dockerfile).toContain('COPY crates/installation/src ./crates/installation/src')
+    expect(dockerfile).toContain('COPY crates/beacon/src ./crates/beacon/src')
+
+    // Guest Docker installation stays independent of web assets and runs before copying the cairn binary.
+    const guestStage = dockerfile.slice(dockerfile.indexOf('FROM runtime-base AS guest'), dockerfile.indexOf('FROM debian:bookworm-slim AS guest-disk'))
+    expect(guestStage).not.toContain('/app/dist')
+    expect(guestStage.indexOf('RUN /opt/cairn-vm/install-docker')).toBeLessThan(guestStage.indexOf('COPY --from=backend /usr/local/bin/cairn'))
+
+    // Native tool/browser archiving runs before application binary and web bundle copies in final.
+    const finalStage = dockerfile.slice(dockerfile.indexOf('FROM runtime-base AS final'))
+    const bundleStep = finalStage.indexOf('bundle-native-tools.mjs')
+    expect(bundleStep).toBeGreaterThan(-1)
+    expect(bundleStep).toBeLessThan(finalStage.indexOf('COPY --from=backend /usr/local/bin/cairn'))
+    expect(bundleStep).toBeLessThan(finalStage.indexOf('COPY --from=build --chown=node:node /app/dist ./dist'))
+  })
 })

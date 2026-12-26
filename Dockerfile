@@ -57,10 +57,12 @@ COPY crates/plugin-host ./crates/plugin-host
 COPY crates/plugin-runtime ./crates/plugin-runtime
 COPY crates/rules-eval ./crates/rules-eval
 COPY plugins ./plugins
-COPY crates/installation ./crates/installation
+COPY crates/installation/build.rs ./crates/installation/build.rs
+COPY crates/installation/schemas ./crates/installation/schemas
+COPY crates/installation/src ./crates/installation/src
 COPY live/browser.py ./live/browser.py
 COPY crates/node-transport ./crates/node-transport
-COPY crates/protocol ./crates/protocol
+COPY crates/protocol/src ./crates/protocol/src
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
@@ -110,12 +112,14 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf '' > crates/protocol/src/lib.rs \
     && cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway
-COPY crates/contracts ./crates/contracts
-COPY crates/plugin-api ./crates/plugin-api
-COPY crates/beacon ./crates/beacon
-COPY crates/protocol ./crates/protocol
-COPY crates/node-gateway ./crates/node-gateway
-COPY crates/node-transport ./crates/node-transport
+COPY crates/contracts/src ./crates/contracts/src
+COPY crates/plugin-api/src ./crates/plugin-api/src
+COPY crates/beacon/build.rs ./crates/beacon/build.rs
+COPY crates/beacon/migrations ./crates/beacon/migrations
+COPY crates/beacon/src ./crates/beacon/src
+COPY crates/protocol/src ./crates/protocol/src
+COPY crates/node-gateway/src ./crates/node-gateway/src
+COPY crates/node-transport/src ./crates/node-transport/src
 COPY deploy/installations ./deploy/installations
 COPY deploy/nodes ./deploy/nodes
 # Beacon serves the node gateway to machines added without a manager address.
@@ -165,7 +169,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && cargo build --locked --release --bin firecracker --target x86_64-unknown-linux-musl \
     && cp build/cargo_target/x86_64-unknown-linux-musl/release/firecracker /usr/local/bin/firecracker
 
-FROM base AS runtime
+FROM base AS runtime-base
 ARG PLAYWRIGHT_VERSION=1.63.0
 # OS libraries are shared by project-pinned browser versions in the persistent home.
 # Keep this layer independent of application code and package versions.
@@ -243,18 +247,20 @@ RUN ln -s /usr/local/bin/node /pnpm/bin/node
 COPY deploy/toolkit/profile.sh /etc/profile.d/cairn-toolkit.sh
 ENV CAIRN_TOOLKIT_DIR=/opt/cairn-toolkit
 ENV PATH=/usr/local/bin:/home/node/.local/share/mise/shims:/usr/local/share/mise/shims:$PATH
-COPY --from=backend /usr/local/bin/cairn /usr/local/bin/cairn
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --from=build --chown=node:node /app/package.json ./package.json
 RUN install -d -o node -g node /data /workspaces /home/node/.agents /home/node/.agents/skills /home/node/.codex \
     && chown node:node /home/node /app
 ENV APP_CODEX_VERSION=$CODEX_VERSION APP_GH_VERSION=$GH_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION \
     APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION APP_PATCHRIGHT_VERSION=$PATCHRIGHT_VERSION APP_CHROME_VERSION=$CHROME_VERSION
-USER node
 VOLUME ["/data", "/home/node", "/workspaces"]
 EXPOSE 4310
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --start-interval=1s CMD /usr/local/bin/node -e "fetch('http://127.0.0.1:4310/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["/usr/local/bin/cairn", "serve"]
+
+FROM runtime-base AS runtime
+COPY --from=backend /usr/local/bin/cairn /usr/local/bin/cairn
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/package.json ./package.json
+USER node
 
 # Guest kernel is built from a pinned upstream LTS source, not demo VM assets.
 FROM debian:bookworm-slim AS guest-kernel
@@ -275,12 +281,15 @@ RUN make x86_64_defconfig && scripts/kconfig/merge_config.sh -m .config /tmp/cai
     && make -j8 vmlinux && strip --strip-debug vmlinux \
     && mv vmlinux /tmp/cairn-vmlinux && make clean && mv /tmp/cairn-vmlinux vmlinux
 
-FROM runtime AS guest
+FROM runtime-base AS guest
 USER root
 COPY --chmod=755 deploy/microvm/install-docker /opt/cairn-vm/install-docker
 RUN /opt/cairn-vm/install-docker
 COPY --chmod=755 deploy/microvm/init /sbin/cairn-init
 COPY --chmod=755 deploy/microvm/docker /usr/local/bin/docker
+# Copy the guest binary last so Docker installation stays cached across code changes
+# and web-only changes do not invalidate guest-disk.
+COPY --from=backend /usr/local/bin/cairn /usr/local/bin/cairn
 
 FROM debian:bookworm-slim AS guest-disk
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs zstd && rm -rf /var/lib/apt/lists/*
@@ -299,7 +308,7 @@ COPY --chmod=755 deploy/microvm/docker-activate /control/docker-plugins/docker-c
 COPY --chmod=755 deploy/microvm/init /control/cairn-init
 RUN mksquashfs /control /control.squashfs -comp xz -processors 2 -noappend -all-root -no-progress
 
-FROM runtime AS final
+FROM runtime-base AS final
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends iptables e2fsprogs fakeroot util-linux \
     && rm -rf /var/lib/apt/lists/* \
@@ -314,11 +323,17 @@ COPY --from=guest-kernel /kernel/.config /opt/cairn-vm/kernel.config
 COPY --from=guest-kernel /kernel/COPYING /opt/cairn-vm/KERNEL-COPYING
 COPY --from=guest-kernel /kernel/LICENSES /opt/cairn-vm/kernel-licenses
 COPY --from=guest-control /control.squashfs /opt/cairn-vm/control.squashfs
+# Bundle native CLI tools and browser before application layers so code and web
+# edits reuse the cached archives.
+COPY --chmod=755 deploy/nodes/bundle-native-tools.mjs deploy/nodes/bundle-native-browser.mjs /opt/cairn-node/
+RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools \
+    && node /opt/cairn-node/bundle-native-browser.mjs && rm -rf /opt/cairn-native-browser
 COPY --from=guest-disk /root.ext4.zst /opt/cairn-vm/root.ext4.zst
 COPY --chmod=755 deploy/microvm/init deploy/microvm/docker deploy/microvm/install-docker /opt/cairn-vm/
 COPY --chmod=755 deploy/nodes /opt/cairn-node
-RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools \
-    && node /opt/cairn-node/bundle-native-browser.mjs && rm -rf /opt/cairn-native-browser
+COPY --from=backend /usr/local/bin/cairn /usr/local/bin/cairn
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/package.json ./package.json
 # Build identity belongs to the shipped image; metadata-only commits must not
 # invalidate the guest filesystem's package installation and compression layers.
 ARG VCS_REF=development
