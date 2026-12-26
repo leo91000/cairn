@@ -771,8 +771,8 @@ describe('parallel CI coverage', () => {
   it('retains complete browser shard coverage and unique evidence names', () => {
     const groups = quality.jobs.browser.strategy.matrix.include
     expect(new Set(groups.map(group => group.group)).size).toBe(groups.length)
-    for (const projects of ['journeys*', 'layout-webkit-*'])
-      expect(groups.filter(group => group.projects === projects).map(group => group.shard).sort()).toEqual(['1/6', '2/6', '3/6', '4/6', '5/6', '6/6'])
+    expect(groups.filter(group => group.projects === 'journeys*').map(group => group.shard).sort()).toEqual(['1/6', '2/6', '3/6', '4/6', '5/6', '6/6'])
+    expect(groups.filter(group => group.projects === 'layout-webkit-*').map(group => group.shard).sort()).toEqual(['1/2', '2/2'])
     expect(groups.filter(group => group.projects === 'layout-chromium-*')).toHaveLength(1)
   })
 
