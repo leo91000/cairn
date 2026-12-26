@@ -527,7 +527,7 @@ def main():
                    workload='Seeded random42 8MiB asset +128 fsynced 4KiB text writes, per-process wall/CPU milliseconds.',
                    resources=dict(nativeCpu=1, nativeMemoryMiB=512, nativeDiskMiB=256,
                                   reference='Host root process without workload cgroup limits',
-                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; per-attempt IO fallback 64MiB/s',
+                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; no bandwidth limit',
                                   build='Cargo development profile, debug info disabled'))
 
     def progress(phase):
@@ -1099,7 +1099,7 @@ fi
                     metrics.setdefault('poolWritebackBound', []).append(bound)
                     assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
                     assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
-                    assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
+                    assert 0 < int(bound['max_bytes']) <= 72 * 1024**2, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']

@@ -467,9 +467,11 @@ all of it, and several share it as the kernel schedules their requests
 ([ADR-0106](adr/0106-unlimited-native-disk-throughput.md)). There is nothing to
 configure, and `/etc/cairn/native-io.json` is no longer read. Earlier versions
 limited each direction to 64 MiB/s per execution and 256 MiB/s overall. At
-startup, Cairn lifts what remains of that limit on the shared slice, on every
-device the pool has used. If an administrator declares a limit on the slice in
-systemd for another path, Cairn leaves other devices as they are.
+startup, Cairn lifts what remains of that limit on the shared slice: any limit on
+the pool's device, and exact 256 MiB/s pairs on other devices. If an administrator
+declares a limit on the slice in systemd for another path, Cairn leaves other
+devices as they are. A different leftover on a former device lasts until the next
+reboot.
 
 At startup, the controller also strictly bounds the pool device's dirty pages
 at 64 MiB (`max_bytes` then `strict_limit` in

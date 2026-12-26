@@ -173,7 +173,7 @@ fn slice_cgroup(slice: &str) -> String {
 }
 
 /// Also lifts bandwidth limits that earlier versions left on the shared slice.
-/// The slice keeps them until a reboot, on every device the pool has used.
+/// The slice keeps them until a reboot, even on a device the pool has left.
 pub(super) async fn apply_startup_budget(budget: &crate::microvm::budget::Budget) -> Result<()> {
     apply_budget(budget).await?;
     let slice = workload_slice()?;
@@ -200,10 +200,13 @@ pub(super) async fn apply_startup_budget(budget: &crate::microvm::budget::Budget
 /// Recognizes only the exact limits that Cairn used to apply.
 fn lift_former_limits(group: &Path) -> std::io::Result<()> {
     let file = group.join("io.max");
-    for device in formerly_limited(&std::fs::read_to_string(&file)?) {
-        std::fs::write(&file, format!("{device} rbps=max wbps=max"))?;
+    let limits = std::fs::read_to_string(&file)?;
+    // One unavailable device must not keep the others limited.
+    let mut result = Ok(());
+    for device in formerly_limited(&limits) {
+        result = result.and(std::fs::write(&file, format!("{device} rbps=max wbps=max")));
     }
-    Ok(())
+    result
 }
 
 fn formerly_limited(limits: &str) -> impl Iterator<Item = &str> {
