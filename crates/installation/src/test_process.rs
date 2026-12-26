@@ -35,7 +35,9 @@ pub(crate) async fn step<T>(name: &str, future: impl Future<Output = T>) -> T {
 /// writer's dirty data: on a busy host one has stalled for minutes behind
 /// unrelated builds. A tmpfs has no writeback, so the test's barriers depend on
 /// the test alone. `None` where `/dev/shm` is not a tmpfs with room for native
-/// staging fixtures, such as a container's small default mount.
+/// staging fixtures, such as a container's small default mount. On the disk
+/// fallback, a stall can still exceed product deadlines that tests exercise,
+/// such as the 30 s archive download idle timeout.
 pub(crate) fn tmpfs_tempdir() -> Option<tempfile::TempDir> {
     const SHM: &str = "/dev/shm";
     const ROOM: u64 = 4 << 30;

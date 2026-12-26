@@ -147,7 +147,9 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
             }],
             CancellationToken::new(),
         );
-        step("archive prefetch", run)
+        // A behavior deadline, not a hang watchdog: a takeover must cancel the
+        // download well before its 30 s idle timeout would also end it.
+        tokio::time::timeout(Duration::from_secs(10), run)
     };
     let settled = || {
         staging_tree(&data).is_none()
@@ -156,7 +158,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     };
 
     // Space promised to the conversation is not available to a download.
-    prefetch().await?;
+    prefetch().await.unwrap()?;
     assert!(requests.try_recv().is_err());
     assert!(staging_tree(&data).is_none());
     // Nor does the refusal invalidate what the manager has observed.
@@ -166,7 +168,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     // Most of the rest stays free for the next one.
     let unit = disk::archive_allocation_unit(&data)?;
     available.store(2 * (8 + archive_overhead(unit)?), Ordering::Relaxed);
-    prefetch().await?;
+    prefetch().await.unwrap()?;
     assert!(requests.try_recv().is_err());
 
     // A conversation's own transfer takes over at once.
@@ -176,7 +178,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         crate::file_lock::exclusive(&state.join("archive-download.lock"), "busy").unwrap()
     };
     let (yielded, transfer) = tokio::join!(prefetch(), foreground);
-    yielded?;
+    yielded.unwrap()?;
     assert!(settled() && !archive.path(&data).exists());
     drop(transfer);
 
@@ -189,7 +191,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         assert!(settled());
     };
     let (yielded, ()) = tokio::join!(prefetch(), refused);
-    yielded?;
+    yielded.unwrap()?;
     assert!(!archive.path(&data).exists());
     assert!(!stop_prefetch(&state).await?);
 
@@ -204,7 +206,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         drop(gate);
     };
     let (published, ()) = tokio::join!(prefetch(), observe);
-    published?;
+    published.unwrap()?;
     assert_eq!(fs::read(archive.path(&data))?, b"partrest");
     assert!(settled());
     Ok(())
