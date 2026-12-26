@@ -673,6 +673,10 @@ enum PauseCase {
     BeforeSubmission,
     BeforeResumedSubmission,
     CompletedDuringPause,
+    /// The provider had not confirmed the input when the pause was recorded.
+    Unacknowledged,
+    /// The paused attempt was itself checking an earlier delivery.
+    Reconciling,
 }
 
 #[tokio::test]
@@ -758,6 +762,8 @@ async fn planned_native_maintenance_signals_all_slots_before_waiting_for_one() {
 #[tokio::test]
 async fn planned_native_shutdown_resumes_claude() {
     planned_pause(Provider::Claude, false, PauseCase::Active).await;
+    planned_pause(Provider::Claude, false, PauseCase::Unacknowledged).await;
+    planned_pause(Provider::Claude, false, PauseCase::Reconciling).await;
 }
 
 #[tokio::test]
@@ -857,7 +863,15 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             deadline: Some(deadline),
         });
         saved.native_recovery_turn = Some(turn.clone());
-        saved.native_steering_ready = (!in_flight).then_some(true);
+        saved.native_steering_ready =
+            (!in_flight && case != PauseCase::Unacknowledged).then_some(true);
+        if case == PauseCase::Reconciling {
+            saved.native_history = serde_json::from_value(json!({
+                "messageId": "message", "sessionId": "session",
+                "provider": provider, "requireSaved": true,
+            }))
+            .unwrap();
+        }
         saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
             attempt: runner.clone(),
             generation: "generation".into(),
@@ -1104,6 +1118,12 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                 assert_eq!(published.controller_recoveries(), 0);
                 assert!(published.resumes_paused_native_input(&db.run(&run_id)?.unwrap()));
                 assert!(saved.pending_native_start_error.is_none());
+                // Claude Code cannot check an input it may not have accepted, so an
+                // ordinary turn keeps its continuation. An open question stays open.
+                assert_eq!(
+                    published.native_history.is_some(),
+                    provider == Provider::Codex || case == PauseCase::Reconciling
+                );
                 if agy {
                     let mut plan =
                         json!({ "execution": { "messageId": "message", "recovery": true } });

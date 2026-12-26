@@ -621,3 +621,72 @@ impl UsageLimit {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod submission_tests {
+    use super::Submission;
+    use std::path::Path;
+
+    const DIRECTORY: &str = "CAIRN_TEST_SUBMISSION_DIRECTORY";
+
+    fn submission(steering: &[&str]) -> Submission {
+        Submission {
+            message_id: "message".into(),
+            session_id: "session".into(),
+            wire_id: "wire".into(),
+            steering: steering.iter().map(|&id| id.into()).collect(),
+        }
+    }
+
+    /// A record that omits a message sent later would let a recovery send it twice.
+    #[tokio::test]
+    async fn an_unsaved_submission_never_leaves_an_older_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("submission.json");
+        assert!(submission(&[]).save(&path).await.unwrap().is_some());
+        // No file can grow in the child, as on a full disk.
+        let output = tokio::process::Command::new("sh")
+            .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "coding_agent::claude_process::protocol::submission_tests::full_disk_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(DIRECTORY, root.path())
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "child process with a file size limit"]
+    async fn full_disk_child() {
+        let directory = std::env::var(DIRECTORY).unwrap();
+        let path = Path::new(&directory).join("submission.json");
+        assert!(path.exists());
+        assert!(
+            submission(&["steering"])
+                .save(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_submission_that_cannot_be_replaced_or_removed_stops_the_send() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("submission.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(submission(&[]).save(&path).await.is_err());
+    }
+}
