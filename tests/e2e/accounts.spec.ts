@@ -79,10 +79,9 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
 
   const codex = page.getByRole('region', { name: 'Codex accounts' })
   await expect(codex.getByRole('button', { name: /^Work,/ })).toContainText('Next up')
-  // A conversation holds a slot on the account with the most capacity, whose avatar shows the comet.
+  // A conversation holds a slot on the account with the most capacity.
   const { chat } = await startConversation(workspace, 'Long review', 'fixture:chat-hang', undefined)
   await expect(codex.getByRole('button', { name: /^Work,/ })).toContainText('1 running', { timeout: 20000 })
-  await expect(codex.getByRole('button', { name: /^Work,/ }).locator('.avatar-orbit')).toBeVisible()
   await expect(codex.getByRole('button', { name: /^Almost empty,/ })).toContainText('Low')
   await expect(codex.getByRole('button', { name: /^Travel,/ })).toContainText('Paused')
 

@@ -34,7 +34,7 @@ async function screenshotLayout(page: Page, testInfo: TestInfo, name: string, co
   await page.evaluate(() => document.fonts.ready)
   await fits(page)
   if (colorScheme === 'dark') {
-    const brightSurfaces = await page.locator('.run-facts, .settings-section, .resource-card, li[data-agent-card], .skill-card, dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
+    const brightSurfaces = await page.locator('.run-facts, .settings-section, .project-card, li[data-agent-card], dialog[open], .vs-popup:popover-open').evaluateAll(elements => elements.filter((el) => {
       const color = getComputedStyle(el).backgroundColor.match(/[\d.]+/g)?.map(Number)
       return color && color.length >= 3 && (color[3] ?? 1) > 0.5 && Math.min(...color.slice(0, 3)) > 180
     }).map(el => el.className))
@@ -69,8 +69,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       '/agents': 'Agents',
       '/projects': 'Projects',
       '/skills': 'Skills',
-      '/connections': 'Integrations',
-      '/mcps': 'Integrations',
+      '/connections': 'Connections',
+      '/mcps': 'Connections',
       '/settings': 'Account',
       '/settings/installation': 'Installation',
     }
@@ -88,7 +88,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
         // reloading here can race a poll and make WebKit report an access-control error.
         if (await page.locator('.chat-header').isVisible())
           await openPhoneConversations(page)
-        const back = page.getByRole('link', { name: /^Back to (?:the Fil|agents)$/ }).or(
+        const back = page.getByRole('link', { name: /^(?:Back to (?:the Fil|agents)|All skills)$/ }).or(
           page.getByRole('button', { name: 'Back to settings', exact: true }),
         )
         await back.click()
@@ -101,18 +101,18 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     }
 
     if (destination === '/mcps')
-      await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
 
     const headings: Record<string, string> = {
       '/': 'Fil',
       '/rules': 'Rules',
       '/agents': 'Agents',
       '/projects': 'Projects',
-      '/skills': 'Skills library',
+      '/skills': 'Skills',
       '/connections': 'Connections',
       '/settings': 'Settings',
       '/settings/installation': 'Settings',
-      '/mcps': 'MCPs',
+      '/mcps': 'MCP servers',
     }
     if (headings[destination])
       await expect(page.getByRole('heading', { name: headings[destination], exact: true }).first()).toBeVisible()
@@ -142,9 +142,9 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     ['overview', '/', '.fil'],
     ['rules', '/rules', '[aria-label="Rule list"]'],
     ['agents', '/agents', 'li[data-agent-card]'],
-    ['projects', '/projects', '.resource-card'],
-    ['skills', '/skills', '.skill-card'],
-    ['connections', '/connections', '.account-group'],
+    ['projects', '/projects', '.project-card'],
+    ['skills', '/skills', '[data-skill]'],
+    ['connections', '/connections', '[aria-labelledby="accounts-title"]'],
     ['settings', '/settings/installation', '.settings-section'],
     ['mcps', '/mcps', '.page-heading'],
     ['conversation', `/chats/${chat.id}`, '.chat-header'],
@@ -164,7 +164,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
 
       await screenshot(`${viewport.width}-${name}`)
       if (name === 'skills') {
-        const geometry = await page.locator('.search-field').evaluate((field) => {
+        const geometry = await page.getByRole('region', { name: 'Skill list' }).locator('label').evaluate((field) => {
           const icon = field.querySelector('.ui-icon')!.getBoundingClientRect()
           const input = field.querySelector('input')!.getBoundingClientRect()
           return { aligned: Math.abs(icon.y + icon.height / 2 - input.y - input.height / 2) < 2, separated: icon.right <= input.left }
@@ -285,16 +285,21 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Who it is', level: 2 })).toBeVisible()
     await screenshot(`${viewport.width}-agent-editor`)
-    await openAgentSection(page, 'Nodes')
+    await openAgentSection(page, 'Machines')
     await screenshot(`${viewport.width}-agent-editor-nodes`)
     for (const [name, url, button] of [
       ['task-editor', '/rules', 'Schedule an agent'],
-      ['project-editor', '/projects', 'Add project'],
+      ['project-editor', '/projects', 'Add a project'],
       ['skill-editor', '/skills', 'New skill'],
       ['skill-files', '/skills', 'Edit review'],
       ['token-editor', '/settings/installation', 'New token'],
     ]) {
       await navigate(url)
+      if (name === 'skill-files') {
+        await page.getByRole('link', { name: 'review', exact: true }).click()
+        await screenshot(`${viewport.width}-skill`)
+      }
+
       await page.getByRole('button', { name: button, exact: true }).click()
       const dialog = page.getByRole('dialog')
       await expect(dialog).toBeVisible()

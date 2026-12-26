@@ -78,6 +78,9 @@
       "retainedRuns": [],
       "diskCapacity": null,
       "occupiedSlots": 1,
+      "occupiedBy": [
+        "00000000-0000-4000-8000-000000000009"
+      ],
       "availableSlots": 3,
       "agents": [],
       "staleDisks": {

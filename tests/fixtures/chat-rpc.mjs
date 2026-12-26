@@ -954,10 +954,22 @@ export function chatFixture() {
 
       if (text.includes('fixture:disconnect'))
         process.exit(1)
-      if (text.includes('finish now'))
+      if (text.includes('finish now')) {
         finish()
-      else if (!hold)
-        setTimeout(finish, text.includes('fixture:slow-finish') ? 3000 : 250)
+      }
+      else if (text.includes('fixture:slow-finish')) {
+        // Keep the turn open until the test has acted inside it, however slow the host.
+        const release = path.join(process.env.CODEX_HOME, 'fixture-finish-release')
+        const timer = setInterval(() => {
+          if (!existsSync(release))
+            return
+          clearInterval(timer)
+          finish()
+        }, 10)
+      }
+      else if (!hold) {
+        setTimeout(finish, 250)
+      }
     }
 
     return true

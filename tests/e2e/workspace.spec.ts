@@ -80,7 +80,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await createAgent(page)
   await openAllAgents(page)
   await openSettings(page, 'Projects')
-  await page.getByRole('button', { name: 'Add project', exact: true }).click()
+  await page.getByRole('button', { name: 'Add a project', exact: true }).click()
   await page
     .getByRole('dialog')
     .getByLabel('Name', { exact: true })
@@ -166,6 +166,7 @@ test('edits supporting files and cancels work without losing history', async ({
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await openSettings(page, 'Skills')
+  await page.getByRole('link', { name: 'review', exact: true }).click()
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
   await page.getByRole('button', { name: 'New file', exact: true }).click()
   await page.getByLabel('New file path').fill('references/checks.md')
@@ -178,7 +179,7 @@ test('edits supporting files and cancels work without losing history', async ({
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
-  await page.getByRole('button', { name: 'references/checks.md', exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'references/checks.md', exact: true }).click()
   await expect(page.getByLabel('Supporting file content')).toHaveValue(
     '# Checks\nRun the test suite and inspect the diff.',
   )

@@ -62,7 +62,7 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
 
 describe('node health', () => {
   it('reports a usable node with its free slots', () => {
-    expect(nodeHealth(node())).toEqual({ state: 'ready', label: 'Ready', detail: '1 running · 3 of 4 slots free' })
+    expect(nodeHealth(node())).toEqual({ state: 'ready', label: 'Ready', detail: '1 in use · 3 of 4 slots free' })
     expect(nodeHealth(node({ occupiedSlots: 0, availableSlots: 4 })).detail).toBe('4 of 4 slots free')
     expect(nodeHealth(node({ occupiedSlots: 4, availableSlots: 0 }))).toMatchObject({ state: 'full', detail: 'All 4 slots in use' })
   })
@@ -115,6 +115,7 @@ describe('node health', () => {
 
   it('shows native supervisor recovery directly on the node', () => {
     const updateError = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+    const recovery = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
     const native = node({
       executionReady: false,
       capabilities: { ...node().capabilities, backend: 'native', kvm: false },
@@ -123,9 +124,9 @@ describe('node health', () => {
       updateError,
     })
     for (const warning of [{}, { budgetError: 'cgroup' }, { nativeModeStatus: 'pending' }, { maintenance: 'draining' }] as const)
-      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: updateError })
-    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining(updateError))
-    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(updateError)
+      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: recovery })
+    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining('native supervisor'))
+    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(recovery)
     expect(nodeHealth({ ...native, revoked: true }).state).toBe('revoked')
   })
 

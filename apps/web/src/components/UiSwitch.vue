@@ -4,8 +4,11 @@ import { focusIsUnclaimed } from '../navigation-focus'
 
 // A native checkbox drawn as a switch. The label names what it turns on, including the
 // resource (e.g. "Can run its conversations on gpu-box"); the wrapper keeps a 44px target.
+// The slot shows a word beside the switch, which toggles it too.
 const props = defineProps<{
   label: string
+  /** Lets a `<label for>` elsewhere in the row toggle it too. */
+  inputId?: string
   disabled?: boolean
   // Elevated rights such as exclusive reservations show in the power colour.
   power?: boolean
@@ -30,17 +33,21 @@ watch(() => props.disabled, (disabled) => {
 </script>
 
 <template>
-  <label class="inline-grid min-h-8 min-w-11 shrink-0 cursor-pointer place-items-center phone:min-h-11" :class="disabled ? 'cursor-not-allowed' : ''">
-    <input
-      ref="input"
-      v-model="model"
-      type="checkbox"
-      role="switch"
-      class="ui-switch"
-      :class="{ power }"
-      :aria-label="label"
-      :disabled="disabled"
-    >
+  <label class="inline-flex shrink-0 cursor-pointer flex-row items-center gap-1" :class="disabled ? 'cursor-not-allowed' : ''">
+    <span class="inline-grid min-h-8 min-w-11 shrink-0 place-items-center phone:min-h-11">
+      <input
+        :id="inputId"
+        ref="input"
+        v-model="model"
+        type="checkbox"
+        role="switch"
+        class="ui-switch"
+        :class="{ power }"
+        :aria-label="label"
+        :disabled="disabled"
+      >
+    </span>
+    <span v-if="$slots.default" aria-hidden="true"><slot /></span>
   </label>
 </template>
 

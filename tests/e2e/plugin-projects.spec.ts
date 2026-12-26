@@ -89,7 +89,7 @@ test('a plugin project source handles retry, search, keyboard selection and impo
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.getByRole('button', { name: 'Add project', exact: true }).click()
+  await page.getByRole('button', { name: 'Add a project', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('combobox', { name: 'Add from' }).click()
   await page.getByRole('option', { name: /Code host repository/ }).click()
@@ -177,7 +177,7 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
 
     // Plugins and Nodes headers wrap cleanly beside the sidebar at 680 px without horizontal overflow.
     await page.setViewportSize({ width: 680, height: 900 })
-    for (const [path, heading] of [['/plugins', 'Plugins'], ['/nodes', 'Nodes']] as const) {
+    for (const [path, heading] of [['/plugins', 'Plugins'], ['/nodes', 'Machines']] as const) {
       await page.goto(workspacePath(path))
       await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeVisible()
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)

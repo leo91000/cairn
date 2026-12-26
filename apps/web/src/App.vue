@@ -105,10 +105,12 @@ import {
 } from './settings-paths'
 import { typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
+import { useSpaceNotes } from './space-status'
 import { useConfigurationScroll } from './use-configuration-scroll'
 import {
   activateNewConversation,
   newComposerHash,
+  spaceNotesKey,
   workspaceActionsKey,
   workspaceFilKey,
 } from './workspace-actions'
@@ -290,12 +292,15 @@ const settingsMode = computed(() => settingsPage(route.path))
 const settingsScope = computed(() => workspaceSection(route.path) === 'settings' ? 'settings' : workspaceSection(route.path) === 'agents' ? 'agents' : 'space')
 // The Rules page fills this list itself. Its editor takes the whole width instead.
 const rulesPage = computed(() => workspaceSection(route.path) === 'rules')
+// A list beside the page it opens: each scrolls on its own, and choosing keeps the list in place.
+const skillsPage = computed(() => /^\/skills(?:\/|$)/.test(route.path))
+const splitPage = computed(() => rulesPage.value || skillsPage.value)
 const listHidden = computed(() => fullWidthPage(route.path))
 const rulesList = computed(() => rulesPage.value && !listHidden.value)
 const integrations = computed(() => [
-  { to: '/connections', label: 'Connections' },
+  { to: '/connections', label: 'All' },
   { to: '/plugins', label: 'Plugins' },
-  { to: '/mcps', label: 'MCPs' },
+  { to: '/mcps', label: 'MCP servers' },
 ].filter(item => state.installationRole === 'owner' || !ownerPage(item.to)))
 const integrationSection = computed(() => integrationPage(route.path) && !route.path.startsWith('/mcps/callback') && !route.path.startsWith('/plugins/oauth/')
   ? integrations.value.find(item => route.path === item.to || route.path.startsWith(`${item.to}/`))
@@ -669,7 +674,7 @@ watch(() => route.path, async () => {
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/') || /^\/skills\/./.test(route.path))
 const chats = useChatList()
 const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
 
@@ -684,6 +689,9 @@ const filClock = window.setInterval(() => filNow.value = Date.now(), 30000)
 onBeforeUnmount(() => clearInterval(filClock))
 const fil = computed(() => filOf(chats.value, localReads, filNow.value, state.usableAgents))
 provide(workspaceFilKey, { fil, now: filNow })
+// Phones list the places of the space in their Settings screen.
+const spaceNotes = useSpaceNotes(computed(() => state.authenticated && (phone.value ? route.path === '/settings' : settingsMode.value && settingsScope.value === 'space')), fil)
+provide(spaceNotesKey, spaceNotes)
 const unread = computed(() => filViews(fil.value).unread)
 const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
 
@@ -1015,6 +1023,7 @@ function submitSnooze() {
             v-else
             :scope="settingsScope"
             :disabled="navigationDisabled"
+            :notes="settingsScope === 'space' ? spaceNotes : undefined"
             class="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-4 [scrollbar-width:thin]"
           />
         </template>
@@ -1038,12 +1047,12 @@ function submitSnooze() {
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-top:var(--editor-top-clearance,0px)] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
-          'page-tasks': rulesPage,
-          'phone:pb-0!': rulesPage && reading,
+          'page-tasks': splitPage,
+          'phone:pb-0!': splitPage && reading,
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
-          // Wide windows give the week, a rule and its editor the whole sheet.
-          'page-default': !filPage && !route.path.startsWith('/chats') && !(rulesPage && !phone),
+          // Wide windows give the week, a rule and its editor, or the skills, the whole sheet.
+          'page-default': !filPage && !route.path.startsWith('/chats') && !(splitPage && !phone),
           'phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))]': !configurationActions,
           '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
@@ -1079,12 +1088,12 @@ function submitSnooze() {
             @click="backFromIntegrations($event, navigate)"
           ><Icon :name="ArrowLeft" :size="16" />Back to settings</a>
         </RouterLink>
-        <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Integrations">
+        <nav v-if="integrationSection" class="integration-tabs -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Connections">
           <RouterLink
             v-for="item in integrations"
             :key="item.to"
             :to="item.to"
-            class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors focus-visible:-outline-offset-3"
+            class="press inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] phone:min-h-11 font-semibold transition-colors focus-visible:-outline-offset-3"
             :class="item === integrationSection ? 'bg-ink text-canvas focus-visible:outline-filled-tab-focus' : 'text-muted hover:bg-hover hover:text-ink'"
             :aria-current="item === integrationSection ? 'page' : undefined"
           >
@@ -1098,7 +1107,7 @@ function submitSnooze() {
             :is="Component"
             v-if="!filPage || !phone || composerKept"
             ref="conversationView"
-            :key="filWorkspace ? '/chats' : route.path"
+            :key="filWorkspace ? '/chats' : skillsPage ? '/skills' : route.path"
           >
             <template #account>
               <slot name="settings-account" />

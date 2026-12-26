@@ -43,6 +43,7 @@ import {
   responsiveNavKey,
 } from '../navigation-focus'
 import { modifier } from '../shortcuts'
+import { skillPath, skillTitle } from '../skills'
 import { setThemePreference, themePreference } from '../theme'
 import { shortAge } from '../time'
 import { chatPath } from '../workspace-links'
@@ -164,9 +165,9 @@ const actions = computed<Command[]>(() => {
       id: 'connections',
       group: 'Go to',
       label: 'Connections',
-      hint: 'Accounts your agents use',
+      hint: 'Accounts, plugins and MCP servers',
       icon: Plug,
-      keywords: 'codex claude opencode antigravity gemini google accounts',
+      keywords: 'codex claude opencode antigravity gemini google accounts plugins mcp servers',
       to: '/connections',
     },
     {
@@ -263,12 +264,12 @@ const commands = computed<Command[]>(() => {
 
   for (const skill of state.skills) {
     items.push({
-      id: `skill-${skill.name}`,
+      id: `skill-${skill.scope}-${skill.name}`,
       group: 'Skills',
-      label: skill.name,
+      label: skillTitle(skill),
       hint: skill.description,
       icon: BookOpen,
-      to: '/skills',
+      to: skillPath(skill),
     })
   }
 

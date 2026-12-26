@@ -51,7 +51,7 @@ async function save() {
     @close="policy = null"
   >
     <form class="storage-form" @submit.prevent="save">
-      <p>Working files remain local to this node.</p>
+      <p>Working files remain local to this machine.</p>
       <fieldset>
         <legend>Local disk</legend><label>Minimum free disk (MiB)<input
           v-model.number="policy.reserveMiB"
@@ -67,7 +67,7 @@ async function save() {
           max="50"
           required
         ></label>
-        <p>The larger reserve applies to controller staging and virtual machine nodes. A native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
+        <p>The larger reserve applies to controller staging and machines that run VMs. A native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
       </fieldset><p v-if="error" role="alert" class="text-coral">
         {{ error }}
       </p>

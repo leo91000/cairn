@@ -36,7 +36,7 @@ export function chatWaitNotice(run: ConversationExecution | null | undefined) {
     const next = reason && reason !== 'Waiting for the previous VM to stop.'
       ? reason
       : 'Cairn will retry automatically when access returns if time remains and it is safe to resume.'
-    return { account: null, message: `Execution node unavailable. ${next}` }
+    return { account: null, message: `The machine is unavailable. ${next}` }
   }
 
   if (!reason)

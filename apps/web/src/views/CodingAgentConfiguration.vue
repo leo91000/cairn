@@ -18,6 +18,7 @@ import { saveCodingAgentConfiguration } from '../../../../packages/contracts/gen
 import { analytics } from '../analytics'
 import {
   api,
+  ApiError,
   notify,
   refresh,
   state,
@@ -34,8 +35,10 @@ import {
   Check,
   Code,
   RotateCcw,
+  Search,
 } from '../icons'
 import { modelCatalogs } from '../models'
+import { focusIsUnclaimed, useBusyFocus } from '../navigation-focus'
 import { useSaveShortcut } from '../shortcuts'
 
 const route = useRoute()
@@ -48,6 +51,8 @@ const mode = ref<'form' | 'text'>('form')
 const loading = ref(false)
 const busy = ref(false)
 const checking = ref(false)
+// The last check answered that the values cannot be used, rather than failing or finding a newer configuration.
+const refused = ref(false)
 const error = ref('')
 const validation = ref('')
 const fieldErrors = ref<Record<string, string>>({})
@@ -97,7 +102,18 @@ let inlineFocusScroll: {
 let generation = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let replacing = false
+// The last check was of a reset: checking again resets again.
+let resetting = false
 const dirty = computed(() => document.value !== saved.value || !!fieldError.value || Object.keys(fieldDrafts.value).length > 0 || inheritedResets.value.size > 0)
+// The bar is dark while something waits to be saved, as on the other editors.
+const barButton = 'min-h-9 rounded-[13px] px-3.5 text-[13px] font-semibold hover:bg-canvas/15 focus-visible:outline-2 focus-visible:outline-canvas disabled:opacity-50 phone:min-h-11'
+const barPrimary = 'min-h-9 rounded-[13px] bg-canvas px-4 text-[13px] font-semibold text-ink hover:bg-canvas/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-canvas disabled:opacity-50 phone:min-h-11'
+const status = computed(() => {
+  if (!dirty.value)
+    return 'All changes saved'
+  const invalid = Object.keys(fieldErrors.value).some(path => path !== '$native')
+  return invalid || (refused.value && (validation.value || fieldError.value)) ? 'Unsaved changes, to fix first' : 'Unsaved changes'
+})
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
 const groups = computed(() => {
@@ -113,6 +129,9 @@ const groups = computed(() => {
   return [...groups]
 })
 const customCount = computed(() => current.value?.customizedPaths.length ?? 0)
+
+// A dropped connection has no words of its own.
+const reason = (e: unknown) => (e as Error).message || 'The installation did not answer.'
 
 function input(changes: { path: string, value: string }[] = [], reset = false) {
   return {
@@ -131,6 +150,9 @@ async function load() {
     return
   const request = ++generation
   clearTimeout(timer)
+  // The check of what is being replaced has nothing left to say, unless it stays.
+  const interrupted = checking.value
+  checking.value = false
   loading.value = true
   error.value = ''
   try {
@@ -147,11 +169,16 @@ async function load() {
     fieldDrafts.value = {}
     pending.clear()
     inheritedResets.value.clear()
+    resetting = false
     conflict.value = false
   }
   catch (e) {
-    if (request === generation)
-      error.value = (e as Error).message
+    if (request === generation) {
+      error.value = reason(e)
+      loading.value = false
+      if (interrupted)
+        await preview([], resetting)
+    }
   }
   finally {
     if (request === generation)
@@ -173,6 +200,7 @@ async function preview(changes: { path: string, value: string }[] = [], reset = 
 
   const request = ++generation
   checking.value = true
+  resetting = reset
   const fromForm = !reset && pending.size > 0
   const submitted = reset ? new Map<string, string>() : new Map(pending)
   try {
@@ -184,6 +212,7 @@ async function preview(changes: { path: string, value: string }[] = [], reset = 
     document.value = result.document
     replacing = false
     validation.value = ''
+    resetting = false
     if (reset) {
       fieldDrafts.value = {}
       fieldErrors.value = {}
@@ -201,10 +230,12 @@ async function preview(changes: { path: string, value: string }[] = [], reset = 
   }
   catch (e) {
     if (request === generation) {
+      refused.value = e instanceof ApiError && [400, 413, 422].includes(e.status)
+      conflict.value ||= e instanceof ApiError && e.status === 409
       if (fromForm)
-        fieldErrors.value.$native = (e as Error).message
+        fieldErrors.value.$native = reason(e)
       else
-        validation.value = (e as Error).message
+        validation.value = reason(e)
     }
   }
   finally {
@@ -216,6 +247,7 @@ async function preview(changes: { path: string, value: string }[] = [], reset = 
 watch(document, () => {
   if (replacing || loading.value)
     return
+  resetting = false
   fieldDrafts.value = {}
   fieldErrors.value = {}
   pending.clear()
@@ -234,6 +266,7 @@ function value(field: CodingAgentSetting) {
 function change(field: CodingAgentSetting, event: Event) {
   const entered = (event.target as HTMLInputElement).value
   fieldDrafts.value[field.path] = entered
+  resetting = false
   inheritedResets.value.delete(field.path)
   clearTimeout(timer)
   ++generation
@@ -260,7 +293,7 @@ function change(field: CodingAgentSetting, event: Event) {
 }
 
 async function save() {
-  if (!dirty.value || checking.value || validation.value || fieldError.value || busy.value)
+  if (!dirty.value || loading.value || checking.value || validation.value || fieldError.value || busy.value)
     return
   busy.value = true
   error.value = ''
@@ -281,12 +314,28 @@ async function save() {
     await Promise.all([refresh(), modelCatalogs[result.provider].refresh()])
   }
   catch (e) {
-    error.value = (e as Error).message
+    error.value = reason(e)
     conflict.value = error.value.includes('changed')
   }
   finally {
     busy.value = false
   }
+}
+
+/** Reads the saved values again. The actions leave the page meanwhile: the keyboard comes back to them. */
+async function reload() {
+  const held = window.document.activeElement
+  await load()
+  await nextTick()
+  if (held !== window.document.body && focusIsUnclaimed(window.document))
+    saveBar.value?.focus({ preventScroll: true })
+}
+
+async function checkAgain() {
+  await preview([], resetting)
+  await nextTick()
+  if (focusIsUnclaimed(window.document))
+    saveBar.value?.focus({ preventScroll: true })
 }
 
 function resetAll() {
@@ -296,6 +345,8 @@ function resetAll() {
 }
 
 useSaveShortcut(() => dirty.value, save)
+// Once saved, the button has nothing left to do: the actions as a whole keep the keyboard.
+useBusyFocus(() => busy.value, () => saveBar.value)
 guardEditorNavigation(() => dirty.value, confirmLeave, 'id', 'provider')
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
@@ -312,7 +363,8 @@ function actionsFit(group = saveBar.value) {
 
   // Keep the full height of a standard configuration input available above the actions.
   const fieldHeight = 3 * Number.parseFloat(getComputedStyle(frame.ownerDocument.documentElement).fontSize)
-  return frame.getBoundingClientRect().height - group.getBoundingClientRect().height >= fieldHeight
+  const margin = Number.parseFloat(getComputedStyle(group).marginBottom)
+  return frame.getBoundingClientRect().height - group.getBoundingClientRect().height - margin >= fieldHeight
 }
 
 function takeInlineFocusScroll() {
@@ -622,20 +674,16 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="editor" class="mx-auto w-full max-w-5xl pb-24">
-    <RouterLink :to="back" class="mb-7 inline-flex min-h-11 items-center gap-2 text-sm text-muted hover:text-ink">
+    <RouterLink :to="back" class="mb-4 inline-flex min-h-11 items-center gap-2 text-[13.5px] font-medium text-muted hover:text-ink">
       <Icon :name="ArrowLeft" :size="16" />{{ backLabel }}
     </RouterLink>
-    <header class="mb-8 flex items-start gap-4">
-      <ProviderMark :provider="provider" :size="52" />
+    <header class="mb-7 flex items-center gap-4 phone:items-start">
+      <ProviderMark :provider="provider" :size="56" />
       <div class="min-w-0 [overflow-wrap:anywhere]">
-        <p class="mb-1 text-2xs font-semibold uppercase tracking-widest text-muted">
-          {{ agentId ? current?.agentName || 'Agent configuration' : 'Installation defaults' }}
-        </p>
-        <h1 class="text-2xl font-heading">
-          {{ providers[provider]?.label }} configuration
-        </h1>
-        <p class="mt-2 max-w-2xl text-sm leading-relaxed text-muted">
-          {{ agentId ? 'Personalize this agent. Other values continue to follow the installation defaults.' : 'Choose the defaults agents inherit. Each agent can personalize its own settings.' }}
+        <h1>{{ providers[provider]?.label }} configuration</h1>
+        <p class="mt-1.5 max-w-2xl text-sm! leading-relaxed text-muted">
+          <strong class="font-semibold text-ink">{{ agentId ? current?.agentName || 'This agent' : 'Installation defaults' }}.</strong>
+          {{ agentId ? 'What you personalize here is for this agent; the rest follows the installation.' : 'Agents inherit these values. Each one can personalize its own.' }}
         </p>
       </div>
     </header>
@@ -649,7 +697,7 @@ onBeforeUnmount(() => {
           v-if="!current || conflict"
           size="small"
           class="mt-3"
-          @click="load"
+          @click="reload"
         >
           {{ conflict ? 'Reload latest configuration' : 'Try again' }}
         </UiButton>
@@ -658,7 +706,7 @@ onBeforeUnmount(() => {
         Loading configuration…
       </p>
       <template v-else-if="current">
-        <div class="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-line pb-5">
+        <div class="mb-5 flex flex-wrap items-center gap-x-4 gap-y-3">
           <UiSegments
             v-model="mode"
             label="Configuration editor"
@@ -666,86 +714,104 @@ onBeforeUnmount(() => {
             compact
             :disabled="checking"
           />
-          <span class="text-xs text-muted">{{ agentId ? `${customCount} personalized ${customCount === 1 ? 'setting' : 'settings'}` : 'Shared by this installation' }}</span>
+          <span class="flex-1 text-[13px] text-muted">{{ agentId ? `${customCount} personalized ${customCount === 1 ? 'setting' : 'settings'}` : 'Shared by this installation' }}</span>
           <UiButton size="small" :disabled="busy || checking || !customCount || customCount > 1000" @click="resetAll">
             {{ agentId ? 'Reset all customizations' : 'Restore engine defaults' }}
           </UiButton>
         </div>
         <div v-if="validation || fieldError" class="mb-5">
-          <UiAlert>{{ fieldError || validation }} <span v-if="mode === 'form' && validation">Open the text editor to correct the document.</span></UiAlert>
+          <UiAlert>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span>{{ fieldError || validation }} <template v-if="mode === 'form' && validation && refused">Open the text editor to correct the document.</template></span>
+              <UiButton v-if="conflict && !error" size="small" @click="reload">
+                Reload latest configuration
+              </UiButton>
+              <UiButton
+                v-else-if="!conflict && !refused && (validation || fieldErrors.$native)"
+                size="small"
+                :disabled="checking"
+                @click="checkAgain"
+              >
+                Check again
+              </UiButton>
+            </div>
+          </UiAlert>
         </div>
         <template v-if="mode === 'form'">
-          <label class="mb-6 block"><span class="sr-only">Find a setting</span><input
+          <label class="relative mb-7 block max-w-105"><Icon :name="Search" :size="16" class="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-subtle" /><input
             v-model="search"
             type="search"
+            class="pl-10!"
             placeholder="Find a setting…"
             aria-label="Find a setting"
           ></label>
-          <div v-if="!groups.length" class="rounded-xl border border-line p-8 text-center text-sm text-muted">
+          <div v-if="!groups.length" class="rounded-[20px] border border-dashed border-control p-8 text-center text-sm text-muted">
             No matching settings. The text editor also supports advanced native options.
           </div>
-          <section v-for="[group, fields] in groups" :key="group" class="@container mb-7 overflow-hidden rounded-2xl border border-line bg-surface">
-            <h2 class="border-b border-line bg-soft/50 px-6 py-4 text-sm font-semibold">
+          <section v-for="[group, fields] in groups" :key="group" class="@container mb-8">
+            <h2 class="mb-3 text-base! font-bold!">
               {{ group }}
             </h2>
-            <div v-for="field in fields" :key="field.path" class="grid grid-cols-1 gap-3 border-b border-line px-4 py-5 last:border-0 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] @min-[520px]:gap-6 @min-[520px]:px-6">
-              <div>
-                <label :for="`native-${field.path}`" class="text-sm font-semibold">{{ field.label }}</label>
-                <p class="mt-1.5 text-xs leading-relaxed text-muted">
-                  {{ field.description }}
-                </p>
-                <span v-if="agentId" class="mt-2 inline-block text-micro" :class="field.inherited ? 'text-muted' : 'text-accent'">{{ field.inherited ? 'Inherited' : 'Personalized for this agent' }}</span>
-              </div>
-              <div class="min-w-0 self-center">
-                <select
-                  v-if="field.kind === 'select' || field.kind === 'boolean'"
-                  :id="`native-${field.path}`"
-                  :value="field.value === null ? '' : String(value(field))"
-                  :disabled="busy || !!validation"
-                  @change="change(field, $event)"
-                >
-                  <option value="">
-                    {{ agentId ? 'Follow installation' : 'Automatic' }}
-                  </option>
-                  <template v-if="field.kind === 'boolean'">
-                    <option value="true">
-                      Enabled
-                    </option><option value="false">
-                      Disabled
+            <div class="overflow-hidden rounded-[20px] border border-line bg-surface">
+              <div v-for="field in fields" :key="field.path" class="grid grid-cols-1 gap-3 border-b border-line px-4 py-5 last:border-0 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] @min-[520px]:gap-6 @min-[520px]:px-6">
+                <div>
+                  <label :for="`native-${field.path}`" class="text-sm font-semibold text-ink">{{ field.label }}</label>
+                  <p class="mt-1.5 text-xs leading-relaxed text-muted">
+                    {{ field.description }}
+                  </p>
+                  <span v-if="agentId" class="mt-2 inline-flex items-center gap-1.5 text-xs font-medium" :class="field.inherited ? 'text-muted' : 'text-accent'"><span v-if="!field.inherited" class="size-1.5 rounded-full bg-current" />{{ field.inherited ? 'Inherited' : 'Personalized for this agent' }}</span>
+                </div>
+                <div class="min-w-0 self-center">
+                  <select
+                    v-if="field.kind === 'select' || field.kind === 'boolean'"
+                    :id="`native-${field.path}`"
+                    :value="String(value(field))"
+                    :disabled="busy || !!validation"
+                    @change="change(field, $event)"
+                  >
+                    <option value="">
+                      {{ agentId ? 'Follow installation' : 'Automatic' }}
                     </option>
-                  </template>
-                  <option v-for="choice in field.choices" :key="choice" :value="choice">
-                    {{ choice }}
-                  </option>
-                </select>
-                <textarea
-                  v-else-if="field.path === '/developer_instructions'"
-                  :id="`native-${field.path}`"
-                  :value="value(field)"
-                  :disabled="busy || !!validation"
-                  rows="4"
-                  @input="change(field, $event)"
-                />
-                <input
-                  v-else
-                  :id="`native-${field.path}`"
-                  :type="field.kind === 'integer' ? 'number' : 'text'"
-                  :min="field.kind === 'integer' ? 1 : undefined"
-                  :step="field.kind === 'integer' ? 1 : undefined"
-                  :value="value(field)"
-                  :placeholder="agentId && field.inherited ? 'Follow installation' : 'Engine default'"
-                  :disabled="busy || !!validation"
-                  @input="change(field, $event)"
-                >
-                <button
-                  v-if="agentId ? !field.inherited : field.value !== null"
-                  type="button"
-                  class="mt-1.5 inline-flex min-h-8 items-center gap-1.5 text-2xs text-muted hover:text-accent"
-                  :disabled="busy || checking"
-                  @click="preview([{ path: field.path, value: 'null' }])"
-                >
-                  <Icon :name="RotateCcw" :size="12" />{{ agentId ? 'Use installation value' : 'Use engine default' }}
-                </button>
+                    <template v-if="field.kind === 'boolean'">
+                      <option value="true">
+                        Enabled
+                      </option><option value="false">
+                        Disabled
+                      </option>
+                    </template>
+                    <option v-for="choice in field.choices" :key="choice" :value="choice">
+                      {{ choice }}
+                    </option>
+                  </select>
+                  <textarea
+                    v-else-if="field.path === '/developer_instructions'"
+                    :id="`native-${field.path}`"
+                    :value="value(field)"
+                    :disabled="busy || !!validation"
+                    rows="4"
+                    @input="change(field, $event)"
+                  />
+                  <input
+                    v-else
+                    :id="`native-${field.path}`"
+                    :type="field.kind === 'integer' ? 'number' : 'text'"
+                    :min="field.kind === 'integer' ? 1 : undefined"
+                    :step="field.kind === 'integer' ? 1 : undefined"
+                    :value="value(field)"
+                    :placeholder="agentId && field.inherited ? 'Follow installation' : 'Engine default'"
+                    :disabled="busy || !!validation"
+                    @input="change(field, $event)"
+                  >
+                  <button
+                    v-if="agentId ? !field.inherited : field.value !== null"
+                    type="button"
+                    class="mt-1.5 inline-flex min-h-8 items-center gap-1.5 text-xs text-muted hover:text-accent disabled:opacity-50 phone:min-h-11"
+                    :disabled="busy || checking"
+                    @click="preview([{ path: field.path, value: 'null' }])"
+                  >
+                    <Icon :name="RotateCcw" :size="12" />{{ agentId ? 'Use installation value' : 'Use engine default' }}
+                  </button>
+                </div>
               </div>
             </div>
           </section>
@@ -758,9 +824,9 @@ onBeforeUnmount(() => {
             <Icon :name="Code" :size="17" />Edit advanced native options
           </button>
         </template>
-        <div v-else class="overflow-hidden rounded-xl border border-line bg-surface">
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-soft px-4 py-3">
-            <span class="font-mono text-xs">{{ current.filename }}</span><span class="text-2xs text-muted">{{ agentId ? 'Effective configuration · including inherited values' : 'Native configuration' }}</span>
+        <div v-else class="overflow-hidden rounded-[20px] border border-line bg-surface">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
+            <span class="font-mono text-xs font-semibold">{{ current.filename }}</span><span class="text-xs text-muted">{{ agentId ? 'Effective configuration · including inherited values' : 'Native configuration' }}</span>
           </div>
           <textarea
             v-model="document"
@@ -773,12 +839,12 @@ onBeforeUnmount(() => {
             wrap="off"
             :disabled="busy"
           />
-          <div class="border-t border-line px-4 py-3 text-2xs text-muted" role="status">
-            {{ checking ? 'Checking configuration…' : validation ? 'Correct the document before saving.' : 'Document checked. Advanced native options are preserved when switching editors.' }}
+          <div class="border-t border-line px-5 py-3 text-xs text-muted" role="status">
+            {{ checking ? 'Checking configuration…' : validation ? refused ? 'Correct the document before saving.' : 'The document has not been checked yet.' : 'Document checked. Advanced native options are preserved when switching editors.' }}
           </div>
         </div>
-        <details class="mt-8 rounded-xl border border-line px-5 py-4 text-xs">
-          <summary class="cursor-pointer font-semibold">
+        <details class="mt-8 rounded-[20px] border border-line bg-surface px-6 py-4 text-[13px] phone:px-4">
+          <summary class="cursor-pointer text-sm font-semibold phone:-my-3 phone:py-3">
             Managed by Cairn
           </summary>
           <p class="mt-3 leading-relaxed text-muted">
@@ -786,7 +852,7 @@ onBeforeUnmount(() => {
           </p>
           <dl class="mt-4 grid grid-cols-1 gap-3 [overflow-wrap:anywhere]">
             <div v-for="item in current.managed" :key="item.path">
-              <dt class="font-mono text-2xs">
+              <dt class="font-mono text-xs">
                 {{ item.path }}
               </dt><dd class="mt-1 leading-relaxed text-muted">
                 {{ item.reason }}
@@ -805,21 +871,30 @@ onBeforeUnmount(() => {
             role="group"
             aria-label="Configuration actions"
             tabindex="-1"
-            class="mx-auto w-full max-w-5xl flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface/95 p-4 shadow-lg backdrop-blur phone:pb-[max(16px,env(safe-area-inset-bottom))]"
+            class="mx-auto mb-4 flex w-full max-w-180 flex-wrap items-center justify-between gap-x-5 gap-y-2 rounded-[20px] border py-2 pr-2 pl-5 shadow-pop focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:mb-[max(12px,env(safe-area-inset-bottom))]"
+            :class="dirty ? 'border-ink bg-ink text-canvas' : 'border-line bg-surface text-muted'"
             @click="focusActionGroup"
           >
-            <span class="inline-flex items-center gap-2 text-xs" :class="dirty ? 'text-accent' : 'text-muted'"><Icon v-if="!dirty" :name="Check" :size="15" />{{ dirty ? 'Unsaved changes' : 'All changes saved' }}</span>
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <UiButton class="max-w-full whitespace-normal" :disabled="busy || checking || !dirty" @click="load">
+            <span class="inline-flex min-h-9 items-center gap-2 text-[13px]"><Icon v-if="!dirty" :name="Check" :size="15" />{{ status }}</span>
+            <div class="ml-auto flex min-w-0 flex-wrap items-center gap-1">
+              <button
+                type="button"
+                class="max-w-full"
+                :class="barButton"
+                :disabled="busy || !dirty"
+                @click="reload"
+              >
                 Discard
-              </UiButton><UiButton
-                class="max-w-full whitespace-normal"
-                variant="primary"
+              </button>
+              <button
+                type="button"
+                class="max-w-full"
+                :class="dirty ? barPrimary : barButton"
                 :disabled="!dirty || busy || checking || !!validation || !!fieldError"
                 @click="save"
               >
                 {{ busy ? 'Saving…' : 'Save configuration' }}
-              </UiButton>
+              </button>
             </div>
           </div>
         </Teleport>

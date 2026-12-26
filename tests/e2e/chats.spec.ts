@@ -1169,7 +1169,7 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   initializeRepository(workspace.projectPath)
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
-  await page.getByRole('link', { name: 'Start chat' }).first().click()
+  await page.getByRole('link', { name: 'New task in Design system', exact: true }).click()
   await expectTarget(page, 'Agent', 'Main agent')
   await expectTarget(page, 'Project', 'Design system')
   await page.setViewportSize({ width: 1440, height: 1000 })

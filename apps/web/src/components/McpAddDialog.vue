@@ -3,6 +3,7 @@ import type { ProbeMcpOutput } from '../../../../packages/contracts/generated/ty
 import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
 import type { PendingMcpCreate } from '../mcp-actions'
 import type { McpDraft, McpVariable } from '../mcp-input'
+import type { DialogReturnFocus } from '../navigation-focus'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
@@ -61,6 +62,7 @@ import {
   scopeWords,
 } from '../mcp-input'
 import { isSlackMcpEndpoint } from '../mcp-tools'
+import { useBusyFocus } from '../navigation-focus'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import McpMark from './McpMark.vue'
@@ -71,6 +73,7 @@ import UiSwitch from './UiSwitch.vue'
 
 type Auth = McpInput['auth']
 
+defineProps<{ returnFocus?: DialogReturnFocus }>()
 const emit = defineEmits<{ close: [] }>()
 const router = useRouter()
 const stillOnAddPage = useCurrentMcpPage()
@@ -145,6 +148,8 @@ const checkPreviousSingle = computed(() => single.value !== null
   && (interruptedSingles.has(creationKey(single.value)) || hasUnconfirmedAlias(single.value)))
 
 const busy = ref('')
+const fields = ref<HTMLElement>()
+useBusyFocus(() => !!busy.value, () => fields.value?.querySelector<HTMLElement>('textarea:enabled, input:enabled, button:enabled'))
 const error = ref('')
 const recoveringCreation = mcpCreateNeedsCheck(createCheckKey)
 const needsListCheck = ref(recoveringCreation)
@@ -729,7 +734,7 @@ const blocked = computed(() => {
 
 const submitLabel = computed(() => {
   if (parsed.value.kind === 'config')
-    return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCPs` : 'Add MCP'
+    return selectedDrafts.value.length > 1 ? `Add ${selectedDrafts.value.length} MCP servers` : 'Add MCP'
   const selectedAuth = (single.value && pendingRequest(single.value)?.input.auth) || auth.value
   return parsed.value.kind === 'url' && selectedAuth === 'oauth' ? 'Add and sign in' : 'Add and test'
 })
@@ -766,7 +771,7 @@ const footerHint = computed(() => {
     return ''
   if (kind === 'url')
     return 'Cairn tests the connection right after adding it.'
-  return 'Agents with access to all MCPs can use new connections.'
+  return 'Agents with access to all MCP servers can use new connections.'
 })
 
 function chooseAuth(value: Auth) {
@@ -1069,7 +1074,7 @@ async function addConfig() {
 
   if (!sameCreateScope())
     return
-  const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP' : 'MCPs'} added` : 'Selected connections were already saved.'
+  const summary = added.length ? `${added.length} ${added.length === 1 ? 'MCP server' : 'MCP servers'} added` : 'Selected connections were already saved.'
   notify([summary, ...testErrors].join('. '))
   emit('close')
 }
@@ -1114,9 +1119,19 @@ function endpoint(server: McpDraft) {
 </script>
 
 <template>
-  <Modal title="Add MCP" wide @close="!busy && emit('close')">
+  <Modal
+    title="Add MCP"
+    wide
+    :return-focus="returnFocus"
+    @close="!busy && emit('close')"
+  >
     <form @submit.prevent="submit">
-      <fieldset :disabled="!!busy" aria-label="MCP connection" class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5">
+      <fieldset
+        ref="fields"
+        :disabled="!!busy"
+        aria-label="MCP connection"
+        class="modal-body m-0 grid min-w-0 gap-5 border-0 px-6.5 py-6 phone:p-5"
+      >
         <UiAlert v-if="error" class="my-0">
           {{ error }}
         </UiAlert>
@@ -1148,7 +1163,7 @@ function endpoint(server: McpDraft) {
         </div>
         <div class="grid gap-3">
           <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
-            <span class="text-3xs font-bold uppercase tracking-[.12em] text-subtle">Server URL, command or JSON config</span>
+            <span class="text-xs font-semibold text-subtle">Server URL, command or JSON config</span>
             <textarea
               v-model="text"
               aria-label="Server URL, command or JSON config"

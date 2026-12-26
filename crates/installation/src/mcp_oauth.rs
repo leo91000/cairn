@@ -37,7 +37,7 @@ mod tests;
 
 /// Pending authorizations expire after ten minutes.
 const PENDING_TTL_MS: i64 = 600_000;
-const EXPIRED: &str = "Authorization session expired. Start again from MCPs.";
+const EXPIRED: &str = "Authorization session expired. Start again from MCP servers.";
 pub(crate) const CIMD_REFUSED: &str = "The provider rejected Cairn's OAuth client metadata. Enter a registered client ID under OAuth settings and connect again.";
 pub(crate) const ISSUER_CHANGED: &str = "The OAuth issuer changed. Verify the provider, then replace its OAuth client credentials or remove the saved credentials before connecting again.";
 
@@ -1345,7 +1345,7 @@ impl Mcps {
                     return Ok(outcome("failed"));
                 }
                 if error != "access_denied" {
-                    self.failure(s, server, &Error::unauthorized("The OAuth provider could not authorize this connection. Try again from MCPs.")).await?;
+                    self.failure(s, server, &Error::unauthorized("The OAuth provider could not authorize this connection. Try again from MCP servers.")).await?;
                     return Ok(outcome("failed"));
                 }
             }

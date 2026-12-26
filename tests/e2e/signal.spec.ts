@@ -1433,7 +1433,7 @@ isolatedWorkspaceTest('keyboard palette navigation moves focus to the chosen des
   await expect(page.getByRole('link', { name: 'Back to Cairn', exact: true })).toBeFocused()
   await expect(page.locator('html')).not.toHaveAttribute('data-palette-restored-search', '')
   await choose('plugins', 'Plugins')
-  await expect(page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })).toBeFocused()
+  await expect(page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'Plugins', exact: true })).toBeFocused()
   await choose('rules', 'Go to Rules')
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeFocused()
   await choose('new conversation', 'New conversation')

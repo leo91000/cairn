@@ -90,7 +90,7 @@ test('an empty skill catalog explains why $ has no suggestions without trapping 
   const empty = page.getByRole('status', { name: 'Skills', exact: true })
   await composer.pressSequentially('$')
   await expect(empty).toContainText('No skills available for this conversation')
-  await expect(empty).toContainText('Skills library')
+  await expect(empty).toContainText('The owner adds them in Skills and chooses which agents have them.')
   await expect(composer).not.toHaveAttribute('aria-activedescendant')
   await composer.press('ArrowDown')
   await expect(composer).toHaveValue('$')

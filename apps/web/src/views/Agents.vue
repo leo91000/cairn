@@ -18,7 +18,8 @@ import { analytics } from '../analytics'
 import {
   api,
   canStartChatAs,
-  listStatus,
+  forgetDeleted,
+  listKnown,
   notify,
   refresh,
   state,
@@ -30,7 +31,6 @@ import MenuButton from '../components/MenuButton.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import RemovalDialog from '../components/RemovalDialog.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
-import UiAlert from '../components/UiAlert.vue'
 import { agentStatuses, agentStatusTones } from '../fil-home'
 import {
   MessageCircle,
@@ -87,7 +87,7 @@ watch(
 )
 
 const deleting = ref<Agent | null>(null)
-const error = ref('')
+const heading = ref<HTMLElement>()
 // Plugin names for the access summary; members do not see plugins.
 const catalog = ref<Catalog>({ packages: [], capabilities: [], connections: [] })
 
@@ -111,35 +111,27 @@ onMounted(async () => {
 
 const primaryLink = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 
-async function remove() {
-  if (!deleting.value)
-    return
-
-  try {
-    await deleteAgent(api, { agentId: deleting.value.id })
-    analytics.track('agent_deleted')
-    await refresh()
-    deleting.value = null
-    notify('Removed')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
+async function remove(agentId: string) {
+  await deleteAgent(api, { agentId })
+  analytics.track('agent_deleted')
+  forgetDeleted('agents', agentId)
+  notify('Removed')
+  // A list that cannot be read now has its own message.
+  void refresh().catch(() => {})
 }
 </script>
 
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>Agents</h1>
+      <h1 ref="heading" tabindex="-1" class="outline-none">
+        Agents
+      </h1>
     </div>
     <RouterLink v-if="state.installationRole === 'owner'" to="/agents/new" :class="primaryLink">
       <Icon :name="Plus" :size="17" />New agent
     </RouterLink>
   </div>
-  <UiAlert v-if="error">
-    {{ error }}
-  </UiAlert>
   <ResourceListStatus kind="agents" />
   <div v-if="state.agents.length" class="@container">
     <ul class="grid grid-cols-2 gap-3 @max-[680px]:grid-cols-1">
@@ -163,7 +155,7 @@ async function remove() {
               <RouterLink
                 v-if="state.installationRole === 'owner'"
                 :to="`/agents/${agent.id}`"
-                class="block max-w-full truncate after:absolute after:inset-0 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
+                class="block max-w-full truncate after:absolute after:inset-0 after:z-1 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
                 :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
               >
                 {{ agent.name }}
@@ -180,7 +172,7 @@ async function remove() {
           <MenuButton
             v-if="state.installationRole === 'owner' && agent.id !== MAIN_AGENT_ID"
             :label="`More for ${agent.name}`"
-            :trigger-class="[iconButton, 'relative -mt-1 -mr-1.5']"
+            :trigger-class="[iconButton, 'relative z-1 -mt-1 -mr-1.5']"
             :width="220"
           >
             <template #trigger>
@@ -207,7 +199,7 @@ async function remove() {
           <NewConversationLink
             v-if="canStartChatAs(agent.id)"
             :query="{ agent: agent.id }"
-            class="press relative inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
+            class="press relative z-1 inline-flex min-h-8.5 shrink-0 items-center gap-2 rounded-[10px] bg-variant px-3 text-[13px] font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
           >
             <Icon :name="MessageCircle" :size="15" />New task<span class="sr-only"> for {{ agent.name }}</span>
           </NewConversationLink>
@@ -216,7 +208,7 @@ async function remove() {
     </ul>
   </div>
   <Empty
-    v-else-if="listStatus.agents.phase === 'ready'"
+    v-else-if="listKnown('agents')"
     title="Meet your first agent"
     description="Create a profile with the right instructions and model for the job."
   >
@@ -227,9 +219,9 @@ async function remove() {
   <RemovalDialog
     v-if="deleting"
     :name="deleting.name"
-    :error="error"
+    :remove="() => remove(deleting!.id)"
+    :return-focus="heading"
     @close="deleting = null"
-    @remove="remove"
   />
 </template>
 

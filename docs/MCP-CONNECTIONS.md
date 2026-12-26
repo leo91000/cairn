@@ -1,6 +1,6 @@
 # MCP connections for agents
 
-Open **MCPs → Add MCP** to connect an external server. Its single field accepts a
+Open **Space → Connections → MCP servers → Add MCP** to connect an external server. Its single field accepts a
 server URL, a command line (`npx -y @playwright/mcp@latest`, with optional leading
 `NAME=value` variables) or an `mcpServers` block copied from Claude, Cursor or
 VS Code. A pasted configuration lists its servers: those already added, that
@@ -15,7 +15,7 @@ Cairn tests URLs with a query or a token-shaped path after they are added.
 
 For the manager’s inbound `/mcp` endpoint, see [MCP.md](MCP.md).
 
-The MCPs list shows connections that need someone first, with the reason and the
+The list of MCP servers shows connections that need someone first, with the reason and the
 action that fixes it: sign in for OAuth, replace a rejected token, choose a sign-in
 for a server that started asking for one, or test again. Each connection opens on
 its own page with an overview and **Server**, **Sign-in**, **Tools**, **Agents** and
@@ -77,7 +77,7 @@ remote grants in active runs. Creating a connection does not execute it.
 An agent using the manager's own connection can manage other MCPs through it.
 Testing or changing that same self-connection while it serves a gateway request
 returns an actionable error instead of waiting on its own request lock. Use the
-MCPs UI once that request finishes to manage the self-connection itself.
+**MCP servers** page once that request finishes to manage the self-connection itself.
 
 ## Remote servers
 

@@ -4814,6 +4814,17 @@
           },
           "type": "array"
         },
+        "occupiedBy": {
+          "default": null,
+          "description": "Conversations holding those slots, including one waiting with its environment open. Absent from an older installation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "occupiedSlots": {
           "default": 0,
           "format": "uint32",
@@ -15032,6 +15043,17 @@
           },
           "type": "array"
         },
+        "occupiedBy": {
+          "default": null,
+          "description": "Conversations holding those slots, including one waiting with its environment open. Absent from an older installation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "occupiedSlots": {
           "default": 0,
           "format": "uint32",
@@ -15169,6 +15191,7 @@
         "retainedRuns",
         "diskCapacity",
         "occupiedSlots",
+        "occupiedBy",
         "availableSlots",
         "agents",
         "staleDisks",

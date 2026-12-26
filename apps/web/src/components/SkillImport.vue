@@ -52,6 +52,7 @@ const candidates = ref<string[]>([])
 const candidate = ref('')
 const busy = ref('')
 const error = ref('')
+defineExpose({ running: computed(() => !!busy.value) })
 const dragging = ref(false)
 const picker = ref<HTMLInputElement>()
 const limit = defaultSkillLimits.uploadBytes

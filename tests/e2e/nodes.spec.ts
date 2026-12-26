@@ -17,12 +17,17 @@ function escape(text: string) {
 
 /** A machine's row in the fleet list. */
 function nodeRow(page: Page, name: string) {
-  return page.getByRole('list', { name: 'Machines' }).getByRole('button', { name: new RegExp(`^${escape(name)},`) })
+  return page.getByRole('list', { name: 'Machines' }).getByTestId('machine-card').filter({ has: nodeButton(page, name) })
+}
+
+/** The button that fills a machine's card and opens its side panel. */
+function nodeButton(page: Page, name: string) {
+  return page.getByRole('button', { name: new RegExp(`^${escape(name)},`) })
 }
 
 /** Opens a machine's side panel on one of its sections. */
 async function openNode(page: Page, name: string, section?: 'Overview' | 'Access' | 'Storage' | 'Settings') {
-  await nodeRow(page, name).click()
+  await nodeButton(page, name).click()
   const panel = page.getByRole('dialog', { name: new RegExp(`^${escape(name)}`) })
   await expect(panel).toBeVisible()
   if (section)
@@ -31,7 +36,7 @@ async function openNode(page: Page, name: string, section?: 'Overview' | 'Access
 }
 
 async function showSection(panel: Locator, section: 'Overview' | 'Access' | 'Storage' | 'Settings') {
-  await panel.getByRole('group', { name: 'Node sections' }).getByRole('button', { name: section, exact: true }).click()
+  await panel.getByRole('group', { name: 'Machine sections' }).getByRole('button', { name: section, exact: true }).click()
 }
 
 /** The value beside a label in a panel's figures. */
@@ -133,12 +138,18 @@ test('shows disk accounting and keeps the storage draft revision through invento
   })
   await page.goto(workspacePath('/nodes'))
   await workspace.signIn(page)
-  // Narrow desktop widths beside the sidebar switch the Machines table to its compact layout so names keep usable width.
+  // Beside the space list, the narrowest desktop window still leaves the name a usable width.
   await page.setViewportSize({ width: 680, height: 900 })
-  const machineName = nodeRow(page, 'Disk capacity fixture').locator('[title="Disk capacity fixture"]')
+  const machineName = nodeRow(page, 'Disk capacity fixture').getByText('Disk capacity fixture', { exact: true })
   await expect(machineName).toBeVisible()
   expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  const sideways = () => page.evaluate(() => [document.documentElement, document.querySelector('main .page')!].map(element => element.scrollWidth - element.clientWidth))
+  for (const width of [650, 680, 760]) {
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(sideways, { message: `at ${width}px` }).toEqual([0, 0])
+    await expect(page.getByRole('button', { name: 'Add a machine', exact: true })).toBeInViewport({ ratio: 1 })
+  }
+
   await page.setViewportSize({ width: 1280, height: 800 })
   const panel = await openNode(page, 'Disk capacity fixture')
   // A failed action is reported inside the panel, above the page it covers.
@@ -191,10 +202,10 @@ test('shows disk accounting and keeps the storage draft revision through invento
   expect(posts).toHaveLength(1)
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
-  await expect(figure(details, 'Deduplicated since node start')).toHaveText('3 GiB')
+  await expect(figure(details, 'Deduplicated since Cairn started')).toHaveText('3 GiB')
   await expect(figure(details, 'Estimated starts before staging (8 GiB each)')).toHaveText('2')
   await expect(details).not.toContainText('Reclaimable, at least')
-  await expect(details).toContainText('Disks remain on this node')
+  await expect(details).toContainText('Disks remain on this machine')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(details).toBeVisible()
   expect(await details.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
@@ -285,9 +296,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   // Connected and set up: whatever the runtime reports, it is neither offline nor waiting for setup.
   await expect(row.locator('[data-state]')).not.toHaveAttribute('data-state', /^(offline|setup|revoked)$/)
   await expect(row).not.toContainText('No agent can use this machine yet')
-  const summary = page.getByRole('region', { name: 'Fleet summary' })
-  await expect(summary.locator('div').filter({ hasText: 'connected' }).locator('dd')).toHaveText('1 / 1')
-  await expect(summary.locator('div').filter({ hasText: 'slots in use' }).locator('dd')).toHaveText('0 / 4')
+  await expect(page.getByTestId('fleet-summary')).toContainText('1 connected · 0 of 4 slots in use')
   // It asks only once: the next refresh leaves the machine alone.
   await page.waitForResponse(reply => new URL(reply.url()).pathname.endsWith('/nodes') && reply.request().method() === 'GET', { timeout: 15000 })
   await expect(page.getByRole('dialog')).toHaveCount(0)
@@ -301,33 +310,23 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.screenshot({ path: 'test-results/nodes-desktop-panel.png' })
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: 'test-results/nodes-desktop-dark.png' })
-  // Compact rows keep runtime and agent identities below the name.
-  await page.setViewportSize({ width: 1200, height: 844 })
-  await expect(row.getByText('Usage unavailable')).toBeVisible()
-  await expect(row.locator('.node-agents')).toBeVisible()
-  const machines = page.getByRole('region', { name: 'Machines', exact: true })
-  await expect(machines.getByText('Usage', { exact: true })).toBeVisible()
-  const horizontalOverflow = () => row.evaluate((element) => {
-    const bounds = element.getBoundingClientRect()
-    const clipped = [...element.children].filter(child => child.getClientRects().length).some((child) => {
-      const cell = child.getBoundingClientRect()
-      return cell.left < bounds.left || cell.right > bounds.right
-    })
-    const main = element.closest('main')!
-    return clipped || element.scrollWidth > element.clientWidth || main.scrollWidth > main.clientWidth
-  })
-  await expect.poll(horizontalOverflow).toBe(false)
-  await page.setViewportSize({ width: 800, height: 844 })
-  await expect(row.getByText('Usage unavailable')).toBeHidden()
-  await expect(machines.getByText('Usage', { exact: true })).toBeHidden()
-  await expect(row.getByText('VM', { exact: true })).toBeVisible()
-  await expect.poll(horizontalOverflow).toBe(false)
-  await page.setViewportSize({ width: 390, height: 844 })
-  await expect(row.getByText('VM', { exact: true })).toBeVisible()
-  await expect(row.getByText('1 agent', { exact: true })).toBeVisible()
-  await expect.poll(horizontalOverflow).toBe(false)
+  // Every width keeps the same facts, inside the card.
+  for (const width of [1200, 800, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    for (const text of ['VM', 'Usage unavailable', '1 agent', '4 of 4 slots free'])
+      await expect(row.getByText(text, { exact: true })).toBeVisible()
+    await expect.poll(() => row.evaluate((card) => {
+      const bounds = card.getBoundingClientRect()
+      const cut = [...card.querySelectorAll('*')].filter(child => child.getClientRects().length).some((child) => {
+        const box = child.getBoundingClientRect()
+        return box.left < bounds.left - 1 || box.right > bounds.right + 1
+      })
+      const main = card.closest('main')!
+      return cut || main.scrollWidth > main.clientWidth
+    })).toBe(false)
+  }
+
   await page.screenshot({ path: 'test-results/nodes-phone.png', fullPage: true })
-  // On phones a row keeps the name and the free slots; the name gets the width.
   const name = (await row.getByText('Browser Linux', { exact: true }).boundingBox())!
   expect(name.width).toBeGreaterThan(70)
   expect((await row.boundingBox())!.width).toBeLessThanOrEqual(390)
@@ -342,7 +341,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await expect(node).toBeVisible()
   await showSection(node, 'Settings')
   await node.getByRole('button', { name: 'Configure' }).click()
-  const dialog = page.getByRole('dialog', { name: 'Configure node' })
+  const dialog = page.getByRole('dialog', { name: 'Configure machine' })
   // Agent access is shown read-only; it is granted on each agent's page.
   await expect(dialog.getByRole('group', { name: 'Exclusive reservations' })).toHaveCount(0)
   await expect(dialog.getByRole('region', { name: 'Agents' })).toContainText('1 agent can run here: Main agent')
@@ -370,7 +369,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.keyboard.press('Escape')
   await expect(node).toHaveCount(0)
   await page.getByRole('button', { name: 'Runtime settings' }).click()
-  const synchronization = page.getByRole('dialog', { name: 'Node runtime delays' })
+  const synchronization = page.getByRole('dialog', { name: 'Machine runtime delays' })
   await expect(synchronization.getByLabel('Synchronization target (seconds)')).toHaveCount(0)
   await expect(synchronization.getByLabel('Publication cache budget (GiB)')).toHaveCount(0)
   await expect(synchronization.getByLabel('Maximum capacity wait (seconds)')).toHaveCount(0)
@@ -381,11 +380,11 @@ test('registers, configures and revokes a node through the owner interface', asy
   expect(await workspace.api('/api/nodes/settings')).toEqual({ disconnectTimeoutSeconds: 30, shutdownTimeoutSeconds: 300 })
   await openNode(page, 'Browser Linux', 'Settings')
   await node.getByRole('button', { name: 'Revoke', exact: true }).click()
-  await page.getByRole('dialog', { name: 'Revoke node' }).getByRole('button', { name: 'Revoke node' }).click()
+  await page.getByRole('dialog', { name: 'Revoke machine' }).getByRole('button', { name: 'Revoke machine' }).click()
   await expect(node).toHaveCount(0)
   await expect(row).toHaveCount(0)
   // The dialog returns focus to the list the revoked machine left.
-  await expect(page.getByRole('heading', { name: 'Machines', level: 2 })).toBeFocused()
+  await expect(page.getByRole('heading', { name: 'Your machines', level: 2 })).toBeFocused()
   await page.getByRole('button', { name: 'Show revoked machines (1)' }).click()
   await expect(row).toContainText('Revoked')
   await openNode(page, 'Browser Linux')
@@ -457,15 +456,15 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await authenticateWorkspace(page)
   const overview = page.getByRole('button', { name: 'Conversation panel', exact: true })
   await overview.click()
-  const runner = page.getByRole('button', { name: 'Execution node', exact: true })
+  const runner = page.getByRole('button', { name: 'Execution machine', exact: true })
   await runner.click()
-  const placementDialog = page.getByRole('region', { name: 'Execution node', exact: true })
+  const placementDialog = page.getByRole('region', { name: 'Execution machine', exact: true })
   await expect(placementDialog.getByRole('button', { name: 'Move…' })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(runner).toBeFocused()
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   // Routine local storage stays out of the header; the menu names the node.
-  const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution node/ })
+  const chip = page.locator('.chat-header').getByRole('button', { name: /^Execution machine/ })
   const details = overview
   const nodeAction = runner
   await details.click()
@@ -473,25 +472,25 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 30000 })
   await expect(chip).toHaveCount(0)
   await nodeAction.click()
-  const panel = placementDialog.or(page.getByRole('dialog', { name: 'Execution node', exact: true }))
+  const panel = placementDialog.or(page.getByRole('dialog', { name: 'Execution machine', exact: true }))
   await expect(panel).toContainText('Local workspace storage')
   // The placement choices share the panel's full width.
   const placement = panel.getByRole('group', { name: 'Placement', exact: true })
   // The boxes are read one after the other, so wait until the opening panel rests.
   await expect.poll(async () => {
     const group = (await placement.boundingBox())!
-    const fixed = (await placement.getByRole('button', { name: 'Fix to a node' }).boundingBox())!
+    const fixed = (await placement.getByRole('button', { name: 'Fix to a machine' }).boundingBox())!
     return group.x + group.width - (fixed.x + fixed.width)
   }).toBeLessThan(5)
   const save = panel.getByRole('button', { name: 'Save preference' })
   await expect(save).toBeDisabled()
-  await panel.getByRole('button', { name: 'Prefer a node' }).click()
-  await panel.getByRole('combobox', { name: 'Node', exact: true }).click()
+  await panel.getByRole('button', { name: 'Prefer a machine' }).click()
+  await panel.getByRole('combobox', { name: 'Machine', exact: true }).click()
   await panel.getByRole('option', { name: 'Recovery server', exact: true }).click()
   await save.click()
   await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).preferredNodeId).toBe(node.nodeId)
   await expect(save).toBeDisabled()
-  await panel.getByRole('button', { name: 'Fix to a node' }).click()
+  await panel.getByRole('button', { name: 'Fix to a machine' }).click()
   await save.click()
   await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBe(node.nodeId)
   await page.keyboard.press('Escape')
@@ -532,11 +531,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   }))
   await nodeAction.click()
   await expect(panel).toContainText('Last execution: Native protected · shared host GPU · checkpoints between turns')
-  await expect(panel).toContainText('Node privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
+  await expect(panel).toContainText('Machine privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'failed'
-  await expect(panel).toContainText('Node privilege change failed; current privileges are unconfirmed. New placements are blocked.')
+  await expect(panel).toContainText('Machine privilege change failed; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'applied'
-  await expect(panel).toContainText('Confirmed node mode: Native administrator')
+  await expect(panel).toContainText('Confirmed machine mode: Native administrator')
   await expect(panel).toContainText('Last execution: Native protected')
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
@@ -552,7 +551,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
   await expect(panel).toContainText('Local VM disk image')
-  await expect(panel).toContainText('182.5 MiB on this node')
+  await expect(panel).toContainText('182.5 MiB on this machine')
   workspace.service.store.updateRun(chat.id, {
     storage: {
       mode: 'vm-image',
@@ -600,21 +599,21 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   await page.setViewportSize({ width: 390, height: 844 })
   // Phones reach the runner from the conversation menu and the Connection sheet, not above the conversation.
-  const header = page.getByRole('button', { name: 'Execution node', exact: true }).filter({ visible: true })
+  const header = page.getByRole('button', { name: 'Execution machine', exact: true }).filter({ visible: true })
   await expect(header).toHaveCount(0)
   await details.click()
   const sheet = page.getByTestId('conversation-panel')
-  await expect(sheet.getByRole('button', { name: 'Execution node', exact: true })).toHaveAccessibleDescription(/^Recovery server · /)
+  await expect(sheet.getByRole('button', { name: 'Execution machine', exact: true })).toHaveAccessibleDescription(/^Recovery server · /)
   // Execution replaces the menu without stacking a second sheet.
-  await sheet.getByRole('button', { name: 'Execution node', exact: true }).click()
+  await sheet.getByRole('button', { name: 'Execution machine', exact: true }).click()
   await expect(panel).toBeVisible()
-  await expect(sheet.getByRole('region', { name: 'Execution node' })).toBeVisible()
+  await expect(sheet.getByRole('region', { name: 'Execution machine' })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(nodeAction).toBeFocused()
   await sheet.getByRole('button', { name: 'Connection', exact: true }).click()
   const connection = page.getByRole('dialog', { name: 'Connection', exact: true })
-  await expect(connection.getByRole('button', { name: 'Execution node', exact: true })).toContainText('Recovery server')
+  await expect(connection.getByRole('button', { name: 'Execution machine', exact: true })).toContainText('Recovery server')
   await header.click()
   await expect(panel).toBeVisible()
   // From the low Connection sheet the details open as a full-width bottom sheet, not a squeezed popover.
@@ -626,7 +625,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   expect(await panel.evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1)
   await expect(panel.getByRole('button', { name: 'Save preference' })).toBeInViewport()
   await panel.getByRole('button', { name: 'Move…' }).click()
-  const move = page.getByRole('dialog', { name: 'Move to another node', exact: true })
+  const move = page.getByRole('dialog', { name: 'Move to another machine', exact: true })
   await expect(move).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
   await move.getByRole('combobox', { name: 'Destination', exact: true }).click()
   await move.getByRole('option', { name: 'Destination server · Firecracker VM', exact: true }).click()
@@ -685,16 +684,16 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.setViewportSize({ width: 1280, height: 800 })
   const desktop = await openChatDetails(page)
   await expect(desktop.action('Connection')).toBeVisible()
-  await expect(desktop.action('Execution node')).toHaveCount(0)
+  await expect(desktop.action('Execution machine')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await expect(desktop.details).toHaveCount(0)
   await page.setViewportSize({ width: 390, height: 844 })
   const phone = await openChatDetails(page)
-  await expect(phone.action('Execution node')).toHaveCount(0)
+  await expect(phone.action('Execution machine')).toHaveCount(0)
   await phone.action('Connection').click()
   await expect(connection.getByText('Role', { exact: true }).locator('..')).toContainText('Member')
   await expect(connection.getByText('Runner', { exact: true })).toHaveCount(0)
-  await expect(connection.getByRole('button', { name: 'Execution node', exact: true })).toHaveCount(0)
+  await expect(connection.getByRole('button', { name: 'Execution machine', exact: true })).toHaveCount(0)
   await expect(connection.getByRole('button', { name: 'Installation settings', exact: true })).toHaveCount(0)
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await page.unroute('**/api/account/session')
@@ -770,7 +769,7 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   const native = grant.getByRole('checkbox', { name: /^Native helper/ })
   await expect(native).toBeDisabled()
   await expect(native).not.toBeChecked()
-  await expect(grant.locator('label').filter({ hasText: 'Native helper' })).toContainText('Uses native execution: only native nodes can run it')
+  await expect(grant.locator('label').filter({ hasText: 'Native helper' })).toContainText('Uses native execution: only native machines can run it')
 
   // Meanwhile, the owner allows Night shift on this machine from its agent page in another window.
   const agent = (await workspace.api('/api/agents')).find((item: { id: string }) => item.id === nightShift.id)
@@ -823,7 +822,7 @@ test('shows native supervisor recovery in the fleet and node overview', async ({
 
   await page.goto(workspacePath('/nodes'))
   await authenticateWorkspace(page)
-  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
   const row = nodeRow(page, name)
   await expect(row).toContainText(recovery)
   await expect(row.getByText(recovery, { exact: false })).not.toHaveCSS('white-space', 'nowrap')
@@ -870,7 +869,7 @@ test('native enrollment requires explicit people and native agent grants', async
   const desktop = (await response.json()).nodeId as string
 
   // Once connected, the machine is configured first: trusted people, then who may use it.
-  const dialog = page.getByRole('dialog', { name: 'Configure node' })
+  const dialog = page.getByRole('dialog', { name: 'Configure machine' })
   await expect(dialog).toBeVisible({ timeout: 20000 })
   await expect(dialog.getByLabel('Execution slots')).toBeEnabled()
   await dialog.getByLabel('Execution slots').fill('6')
@@ -915,7 +914,7 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(node.getByRole('button', { name: 'Edit storage settings', exact: true })).toBeVisible()
   await showSection(node, 'Settings')
   await node.getByRole('button', { name: 'Revoke', exact: true }).click()
-  const revoke = page.getByRole('dialog', { name: 'Revoke node', exact: true })
+  const revoke = page.getByRole('dialog', { name: 'Revoke machine', exact: true })
   await expect(revoke).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
   await page.screenshot({ path: 'test-results/node-revoke-confirm.png' })
   await expect(revoke).toContainText('mounts=$(findmnt -rno TARGET)')
@@ -1003,8 +1002,8 @@ test('switching a machine to native enrolls it again and retires the previous no
     && new URL(response.url()).pathname.endsWith('/api/nodes')
     && (await response.json()).some((node: { id: string }) => node.id === unrelated))
   await expect(switching).toBeVisible()
-  await expect(page.getByRole('dialog', { name: 'Configure node' })).toHaveCount(0)
-  await expect(page.getByRole('dialog', { name: 'Retire the previous Firecracker VM node?', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('dialog', { name: 'Configure machine' })).toHaveCount(0)
+  await expect(page.getByRole('dialog', { name: 'Retire the previous Firecracker VM runtime?', exact: true })).toHaveCount(0)
   const native = await enroll(code!, {
     ...machine,
     backend: 'native',
@@ -1012,7 +1011,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   })
 
   // The new runtime is configured and offered agents first, then the previous node can be retired.
-  const configure = page.getByRole('dialog', { name: 'Configure node' })
+  const configure = page.getByRole('dialog', { name: 'Configure machine' })
   await expect(configure).toBeVisible({ timeout: 20000 })
   const callers = await workspace.api('/api/nodes/native-callers')
   await configure.getByLabel(callers[0].email, { exact: true }).check()
@@ -1020,15 +1019,15 @@ test('switching a machine to native enrolls it again and retires the previous no
   await configure.getByRole('button', { name: 'Save', exact: true }).click()
   const grant = page.getByRole('dialog', { name: 'Who can use “Workstation”?' })
   await grant.getByRole('button', { name: 'Later', exact: true }).click()
-  const retire = page.getByRole('dialog', { name: 'Retire the previous Firecracker VM node?', exact: true })
-  await expect(retire).toContainText('Workstation now runs as a native process node. Revoke the previous Firecracker VM node, Workstation, to finish the switch')
-  await expect(retire).toContainText('Agents allowed on the previous node: Main agent.')
-  await expect(retire).toContainText('Conversations fixed to or preferring the previous node return to automatic placement.')
+  const retire = page.getByRole('dialog', { name: 'Retire the previous Firecracker VM runtime?', exact: true })
+  await expect(retire).toContainText('Workstation now runs with the native process runtime. Revoke Workstation, its previous Firecracker VM runtime, to finish the switch')
+  await expect(retire).toContainText('Agents allowed on the previous runtime: Main agent.')
+  await expect(retire).toContainText('Conversations fixed to or preferring the previous runtime return to automatic placement.')
   await expect(retire.getByLabel('Previous runtime uninstall command')).toContainText('sudo docker rm -f cairn-execution-node')
   await expect(retire).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
   await page.screenshot({ path: 'test-results/node-switch-retire.png' })
   const revoking = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname.endsWith(`/nodes/${vm}/revoke`))
-  await retire.getByRole('button', { name: 'Revoke previous node', exact: true }).click()
+  await retire.getByRole('button', { name: 'Revoke previous runtime', exact: true }).click()
   expect((await revoking).postDataJSON()).toEqual({ nodeId: vm, releasePlacements: true, discardWorkingFiles: true })
   await expect(retire).toHaveCount(0)
   await expect(page.getByText('Workstation revoked; 1 conversation returns to automatic placement')).toBeVisible()
@@ -1073,7 +1072,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
-    await (await openChatDetails(page)).action('Execution node').click()
+    await (await openChatDetails(page)).action('Execution machine').click()
     await page.getByRole('button', { name: 'Migrate this conversation…', exact: true }).click()
     const confirm = page.getByRole('dialog', { name: 'Migrate this conversation?', exact: true })
     await expect(confirm).toContainText('fresh engine session')
@@ -1200,7 +1199,7 @@ test('previews node administrator powers and keeps failed transitions visibly bl
   await expect(card.getByRole('list', { name: 'Why Disposable administrator cannot take new work' })).toContainText('The privilege change failed: retry it')
   await card.getByRole('button', { name: 'Open host privileges', exact: true }).click()
   await expect(card.getByRole('heading', { name: 'Native execution' })).toBeFocused()
-  await expect(page.getByRole('region', { name: 'Fleet summary' }).locator('div').filter({ hasText: 'attention' }).locator('dd')).toHaveText('1')
+  await expect(page.getByTestId('fleet-summary')).toContainText('1 needs attention')
   await expect(card).toContainText('Last confirmed: Native protected')
   await expect(card).toContainText('Current privileges are unconfirmed')
   await expect(card).toContainText('Native protected')
@@ -1273,7 +1272,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
 
   // A pending request needs the owner, even on a machine that otherwise takes work.
   await expect(nodeRow(page, 'Requested host')).toContainText('An agent requested Native administrator')
-  await expect(page.getByRole('region', { name: 'Fleet summary' }).locator('div').filter({ hasText: 'attention' }).locator('dd')).toHaveText('1')
+  await expect(page.getByTestId('fleet-summary')).toContainText('1 needs attention')
   const panel = await openNode(page, 'Requested host')
   await panel.getByRole('button', { name: 'Review the request', exact: true }).click()
   await expect(panel.getByRole('heading', { name: 'Native execution' })).toBeFocused()
@@ -1290,7 +1289,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
   await cleaning.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(failing.getByRole('alert')).toContainText('Other host is unreachable.')
   await page.keyboard.press('Escape')
-  await nodeRow(page, 'Requested host').click()
+  await nodeButton(page, 'Requested host').click()
   const unrelated = page.getByRole('dialog', { name: /^Requested host/ })
   await expect(unrelated).toBeVisible()
   await expect(unrelated.getByRole('alert')).toHaveCount(0)
@@ -1302,7 +1301,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
   await expect(reopened.getByRole('alert')).toHaveCount(0)
 })
 
-test('a silent built-in runner needs attention, and rows open and return focus from the keyboard', async ({ page, workspace: _workspace }) => {
+test('a silent built-in runner needs attention, and cards open and return focus from the keyboard', async ({ page, workspace: _workspace }) => {
   await useRelayForHttpMocks(page)
   const base = {
     revision: 'fixture',
@@ -1361,23 +1360,22 @@ test('a silent built-in runner needs attention, and rows open and return focus f
 
   const runner = nodeRow(page, 'This server (built-in runner)')
   await expect(runner).toContainText('Needs attention')
-  await expect(runner).toContainText('Last usable report 5 min ago')
-  const summary = page.getByRole('region', { name: 'Fleet summary' })
-  await expect(summary.locator('div').filter({ hasText: 'connected' }).locator('dd')).toHaveText('1 / 2')
+  await expect(runner).toContainText('The built-in runner\'s last usable report was 5 min ago: check that it is running')
+  await expect(page.getByTestId('fleet-summary')).toContainText('1 of 2 connected')
 
   const row = nodeRow(page, 'Online host')
-  // Mixed pixel and rem sizes can overlap inside a row without causing horizontal overflow.
+  // A larger text size keeps the state beside or under the name, never over it.
   await page.setViewportSize({ width: 1360, height: 844 })
-  const machines = page.getByRole('region', { name: 'Machines', exact: true })
-  for (const [fontSize, width] of [[12, 517], [20, 790]] as const) {
+  const machines = page.getByRole('list', { name: 'Machines', exact: true })
+  for (const [fontSize, width] of [[12, 320], [20, 320], [20, 790]] as const) {
     await machines.evaluate((element, dimensions) => {
       document.documentElement.style.fontSize = `${dimensions.fontSize}px`
-      element.style.maxWidth = `${dimensions.width + 2}px`
+      element.style.maxWidth = `${dimensions.width}px`
     }, { fontSize, width })
-    const badge = await runner.locator('.node-health').boundingBox()
-    const runtime = await runner.locator('.node-runtime').boundingBox()
-    expect(runtime!.y).toBeGreaterThanOrEqual(badge!.y + badge!.height)
-    await expect(runner.getByText('This server', { exact: true })).toBeVisible()
+    const badge = (await runner.locator('.node-health').boundingBox())!
+    const name = (await runner.getByText('This server', { exact: true }).boundingBox())!
+    expect(name.x + name.width <= badge.x || name.y + name.height <= badge.y).toBe(true)
+    expect(name.width).toBeGreaterThan(100)
   }
 
   await machines.evaluate((element) => {
@@ -1387,22 +1385,104 @@ test('a silent built-in runner needs attention, and rows open and return focus f
 
   for (const width of [1280, 800, 390, 320]) {
     await page.setViewportSize({ width, height: 844 })
+    // What a silent machine last measured is not shown as what happens now; who may run there still is.
     await expect(runner.locator('[role="progressbar"]')).toHaveCount(0)
-    await expect(row.getByText('25%')).toBeVisible()
-    await expect(row.getByText('88%')).toBeVisible()
+    await expect(runner.getByText('1 agent', { exact: true })).toBeVisible()
+    await expect(row.getByText('1 GiB of 4 GiB')).toBeVisible()
+    await expect(row.getByText('28 GiB of 32 GiB')).toBeVisible()
     await expect(row.getByText('VM', { exact: true })).toBeVisible()
     expect(await row.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+    expect(await row.evaluate(element => element.closest('main')!.scrollWidth - element.closest('main')!.clientWidth)).toBeLessThanOrEqual(1)
     if (width === 390)
       await page.screenshot({ path: 'test-results/node-fleet.png' })
   }
 
-  await row.focus()
+  const open = nodeButton(page, 'Online host')
+  await open.focus()
   await page.keyboard.press('Enter')
   const panel = page.getByRole('dialog', { name: /^Online host/ })
   await expect(panel).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await expect(row).toBeFocused()
+  await expect(open).toBeFocused()
+})
+
+test('trusted people read more slowly than the machines still arrive', async ({ page, workspace: _workspace }) => {
+  await useRelayForHttpMocks(page)
+  const machine = {
+    id: randomUUID(),
+    name: 'Studio',
+    revision: 'fixture',
+    local: false,
+    accepting: true,
+    revoked: false,
+    status: 'online',
+    executionReady: true,
+    tags: [],
+    systemTags: [],
+    slots: 2,
+    occupiedSlots: 0,
+    availableSlots: 2,
+    agents: [],
+    exclusiveAgents: [],
+    staleDisks: { count: 0, diskMiB: 0 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    nativeEnabled: true,
+    nativeAccounts: [],
+    capabilities: {
+      os: 'linux',
+      arch: 'x86_64',
+      backend: 'native',
+      kvm: false,
+      cpu: 4,
+      memoryMiB: 8192,
+      diskMiB: 65536,
+      diskTotalMiB: 65536,
+    },
+    lastSeen: Date.now(),
+  }
+  const slow = Promise.withResolvers<string>()
+  const newer = Promise.withResolvers<string>()
+  const pending = Promise.withResolvers<string>()
+  const answers = [slow.promise, newer.promise]
+  let listings = 0
+  let reads = 0
+  await page.clock.install()
+  await page.route('**/api/nodes', (route) => {
+    listings++
+    return route.fulfill({ json: [{ ...machine, name: `Studio ${listings}` }] })
+  })
+  await page.route('**/api/nodes/native-callers', async (route) => {
+    const email = await (answers[reads++] ?? pending.promise)
+    await route.fulfill({ json: [{ id: randomUUID(), email }] })
+  })
+
+  try {
+    await page.goto(workspacePath('/nodes'))
+    await authenticateWorkspace(page)
+    await expect.poll(() => reads).toBe(1)
+    for (const poll of [2, 3]) {
+      await page.clock.fastForward(10_000)
+      await expect(nodeRow(page, `Studio ${poll}`)).toBeVisible()
+      await expect.poll(() => reads).toBe(poll)
+    }
+
+    // The first answer comes after two newer listings, and still names the people.
+    const panel = await openNode(page, 'Studio 3', 'Settings')
+    await panel.getByRole('button', { name: 'Configure', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Configure machine' })
+    await expect(dialog).toContainText('No current people are available.')
+    slow.resolve('first@example.test')
+    await expect(dialog.getByLabel('first@example.test', { exact: true })).toBeVisible()
+    newer.resolve('second@example.test')
+    await expect(dialog.getByLabel('second@example.test', { exact: true })).toBeVisible()
+  }
+  finally {
+    for (const answer of [slow, newer, pending])
+      answer.resolve('later@example.test')
+    await page.unrouteAll({ behavior: 'wait' })
+  }
 })
 
 test('slow listings still show the machines, and an older answer never replaces a newer one', async ({ page, workspace: _workspace }) => {
@@ -1559,4 +1639,186 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
+})
+
+test('machines keep their place, and a card that moves does not pull the page to it', async ({ page }) => {
+  // It waits for several refreshes of the list, ten seconds apart.
+  test.slow()
+  await useRelayForHttpMocks(page)
+  const names = ['Attic', 'Basement', 'Cellar', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft']
+  const machines = names.map(name => ({
+    id: randomUUID(),
+    name,
+    revision: 'fixture',
+    local: false,
+    accepting: true,
+    revoked: false,
+    status: 'online',
+    executionReady: true,
+    tags: [],
+    systemTags: [],
+    slots: 4,
+    occupiedSlots: 0,
+    occupiedBy: [],
+    availableSlots: 4,
+    agents: [],
+    exclusiveAgents: [],
+    staleDisks: { count: 0, diskMiB: 0 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    capabilities: {
+      os: 'linux',
+      arch: 'x86_64',
+      backend: 'firecracker',
+      kvm: true,
+      cpu: 4,
+      memoryMiB: 8192,
+      diskMiB: 65536,
+      diskTotalMiB: 65536,
+    },
+  }))
+  const shown = () => page.getByTestId('machine-card').getByRole('heading').evaluateAll(headings => headings.map(heading => heading.querySelector('button span')!.textContent))
+  await page.route('**/api/nodes', route => route.fulfill({ json: machines.map(machine => ({ ...machine, lastSeen: Date.now() })) }))
+  await page.goto(workspacePath('/nodes'))
+  await authenticateWorkspace(page)
+  await expect.poll(shown).toEqual(names)
+
+  await nodeButton(page, 'Attic').focus()
+  const scroller = page.locator('main .page')
+  await scroller.evaluate(element => element.scrollTo(0, element.scrollHeight))
+  const top = await scroller.evaluate(element => element.scrollTop)
+  expect(top).toBeGreaterThan(200)
+
+  // The server lists the machine that reported last first.
+  machines.reverse()
+  const refreshed = () => page.waitForResponse(reply => new URL(reply.url()).pathname.endsWith('/nodes') && reply.request().method() === 'GET', { timeout: 15000 })
+  await refreshed()
+  await refreshed()
+  expect(await shown()).toEqual(names)
+  await expect(nodeButton(page, 'Attic')).toBeFocused()
+
+  // Renamed elsewhere, it moves below two others, still above what is on screen: the keyboard follows it, the page stays.
+  machines.at(-1)!.name = 'Crypt'
+  await expect.poll(shown, { timeout: 15000 }).toEqual(['Basement', 'Cellar', 'Crypt', 'Den', 'Garage', 'Hall', 'Kitchen', 'Loft'])
+  await expect(nodeButton(page, 'Crypt')).toBeFocused()
+  expect(await scroller.evaluate(element => element.scrollTop)).toBe(top)
+})
+
+test('a machine names the conversations on its slots and opens them', async ({ page, workspace }) => {
+  // It waits for several refreshes of the list, ten seconds apart.
+  test.slow()
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { chatId: chat.id, title: 'Rebuild the search index of the documentation and check every language it covers', revision: chat.revision })
+  const machine = {
+    id: randomUUID(),
+    name: 'Busy host',
+    revision: 'fixture',
+    local: false,
+    accepting: true,
+    revoked: false,
+    status: 'online',
+    executionReady: true,
+    tags: [],
+    systemTags: [],
+    slots: 4,
+    occupiedSlots: 2,
+    // One of them is no longer in this person's list.
+    occupiedBy: [chat.id, randomUUID()] as string[] | null,
+    availableSlots: 2,
+    usage: { cpu: 1, memoryMiB: 1024, diskMiB: 4096 },
+    agents: [{ id: 'builder', name: 'Builder', allNodes: true }],
+    exclusiveAgents: [],
+    staleDisks: { count: 2, diskMiB: 2048 },
+    storage: { reserveMiB: 10240, reservePercent: 5 },
+    limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
+    capabilities: {
+      os: 'linux',
+      arch: 'x86_64',
+      backend: 'firecracker',
+      kvm: true,
+      cpu: 4,
+      memoryMiB: 8192,
+      diskMiB: 65536,
+      diskTotalMiB: 65536,
+    },
+  }
+  await page.route('**/api/nodes', route => route.fulfill({ json: [{ ...machine, lastSeen: Date.now() }] }))
+  await page.goto(workspacePath('/nodes'))
+  await authenticateWorkspace(page)
+
+  const card = nodeRow(page, 'Busy host')
+  const conversation = card.getByRole('link', { name: /Rebuild the search index/ })
+  await expect(conversation).toBeVisible()
+  await expect(card).toContainText('1 more in use')
+  await expect(card).toContainText('2 of 4 slots free')
+
+  // A long title and the state read after it stay inside the card.
+  const viewport = page.viewportSize()!
+  await expect(conversation).toHaveAccessibleName(/language it covers ?, Not started$/)
+  await page.setViewportSize({ width: 320, height: 844 })
+  expect(await card.evaluate(element => [...document.querySelectorAll('main, main .page')].concat(element).map(box => box.scrollWidth - box.clientWidth))).toEqual([0, 0, 0])
+  await page.setViewportSize(viewport)
+
+  // Everything else on the card opens the machine, even what slides under the pointer.
+  await card.hover()
+  await page.waitForTimeout(250)
+  expect(await card.evaluate((element) => {
+    const opener = element.querySelector('button')!
+    return [...element.querySelectorAll('*')].filter(child => child.getClientRects().length && !child.closest('a, button')).flatMap((child) => {
+      const box = child.getBoundingClientRect()
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+      return hit === opener || opener.contains(hit) || hit?.closest('a, button') ? [] : [child.outerHTML.slice(0, 120)]
+    })
+  })).toEqual([])
+
+  // Its own controls stay above the button that fills the card.
+  await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).click()
+  const cleaning = page.getByRole('dialog', { name: 'Free old disks on Busy host' })
+  await expect(cleaning).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(cleaning).toHaveCount(0)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+
+  // The list may drop the button before the cleanup ends: the keyboard stays on this machine.
+  let pending = 2
+  await page.route('**/api/nodes/*/stale-disks/*', (route) => {
+    machine.staleDisks = { count: 0, diskMiB: 0 }
+    const operationId = route.request().postDataJSON()?.operationId ?? new URL(route.request().url()).pathname.split('/').at(-1)
+    return route.fulfill({
+      json: {
+        operationId,
+        total: 2,
+        pending,
+        retrying: 0,
+        freed: 2 - pending,
+        freedMiB: pending ? 0 : 2048,
+        failed: 0,
+      },
+    })
+  })
+  await card.getByRole('button', { name: 'Free 2 GiB on Busy host' }).press('Enter')
+  await cleaning.getByRole('button', { name: 'Delete 2 GiB', exact: true }).click()
+  await expect(card.locator('button', { hasText: /^\s*Free/ })).toHaveCount(0, { timeout: 15000 })
+  await expect(cleaning).toBeVisible()
+  pending = 0
+  await expect(cleaning).toHaveCount(0, { timeout: 10000 })
+  await expect(nodeButton(page, 'Busy host')).toBeFocused()
+
+  const panel = await openNode(page, 'Busy host')
+  await expect(panel.getByRole('region', { name: 'On its slots' }).getByRole('link', { name: /Rebuild the search index/ })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
+
+  // An installation that does not say which conversations hold the slots still counts them.
+  await conversation.focus()
+  machine.occupiedBy = null
+  await expect(card).toContainText('2 in use', { timeout: 15000 })
+  await expect(conversation).toHaveCount(0)
+  await expect(nodeButton(page, 'Busy host')).toBeFocused()
+
+  machine.occupiedBy = [chat.id]
+  await expect(conversation).toBeVisible({ timeout: 15000 })
+  await conversation.click()
+  await expect(page).toHaveURL(new RegExp(`/chats/(${chat.id}|${chat.slug})$`))
 })

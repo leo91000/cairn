@@ -574,21 +574,25 @@ let workspaceRequest = 0
 // an earlier success, but an older response must never undo a newer success.
 function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: T) => void) {
   const status = ref<ListStatus>({ phase: 'loading' })
+  const loaded = ref(false)
   let started = 0
   let applied = 0
   let pending: Promise<void> | undefined
   let latest: { read: ListRead, result: Promise<void> } | undefined
 
-  async function load(request: number, list: ListRead) {
+  async function load(request: number, list: ListRead, quiet: boolean) {
     const generation = workspaceGeneration.value
     const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, list)
 
-    status.value = { phase: 'loading' }
+    // A failure a background read repeats stays on screen, with its button, until this read settles.
+    if (!quiet || status.value.phase !== 'error')
+      status.value = { phase: 'loading' }
     try {
       const items = await read(get)
       if (request > applied && state.authenticated && !state.signingOut) {
         apply(items)
         applied = request
+        loaded.value = true
         if (request === started)
           status.value = { phase: 'ready' }
       }
@@ -598,8 +602,11 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
       // Report the replacement's outcome without retrying the obsolete GET.
       if (!list.current() && latest && generation === workspaceGeneration.value)
         return latest.result
-      if (list.current())
+      if (list.current()) {
         status.value = { phase: 'error', message: (error as Error).message }
+        loaded.value = false
+      }
+
       throw error
     }
     finally {
@@ -608,18 +615,22 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
     }
   }
 
-  function refresh() {
+  function start(quiet: boolean) {
     const request = ++started
     const read: ListRead = { current: () => request === started }
-    pending = load(request, read)
+    pending = load(request, read, quiet)
     latest = { read, result: pending }
     return pending
   }
 
+  const refresh = () => start(false)
+
   return {
     status,
+    // Whether the last read that settled succeeded: a failed list knows nothing until a new answer.
+    loaded,
     refresh,
-    join: () => pending ?? refresh(),
+    join: ({ quiet = false } = {}) => pending ?? start(quiet),
     recover(probe: Promise<void>) {
       if (latest?.read.retryAfter === probe) {
         if (pending)
@@ -645,6 +656,8 @@ const usableAgents = workspaceList(get => listUsableAgents(get, {}), output => s
 export const usableAgentStatus = usableAgents.status
 export const refreshAgentList = agents.refresh
 export const refreshSkills = skills.refresh
+/** Reads the skills again beside what is shown, or joins the read under way. */
+export const recheckSkills = () => state.installationOnline === false ? Promise.resolve() : skills.join({ quiet: true })
 
 let mcpHistory: {
   scope: string
@@ -735,6 +748,15 @@ const resources = {
 }
 const lists = Object.values(resources)
 
+/** Takes a deleted project or agent off its list; a list asked for before the deletion does not bring it back. */
+export function forgetDeleted(kind: 'projects' | 'agents', id: string) {
+  resources[kind].fence()
+  if (kind === 'projects')
+    state.projects = state.projects.filter(project => project.id !== id)
+  else
+    state.agents = state.agents.filter(agent => agent.id !== id)
+}
+
 function resourceStatus(kind: keyof typeof resources) {
   return computed<ListStatus>(() => {
     const status = resources[kind].status.value
@@ -751,13 +773,18 @@ export const listStatus = reactive({
   mcps: resourceStatus('mcps'),
 })
 
+/** Whether a list says what the installation holds, also while it is read again. An empty one says nothing once the installation is out of reach. */
+export function listKnown(kind: keyof typeof resources) {
+  return resources[kind].loaded.value && listStatus[kind].phase !== 'error' && (state[kind].length > 0 || state.installationOnline !== false)
+}
+
 // A tab can miss a whole outage while asleep. Recheck a cached empty
 // list on entry, without duplicating a workspace read already in flight.
-export function checkResourceList(kind: keyof typeof resources) {
+export function checkResourceList(kind: keyof typeof resources, options: { quiet?: boolean } = {}) {
   if (state.installationOnline === false || !state.authenticated || state.signingOut)
     return
   if (kind === 'mcps' || !state[kind].length || listStatus[kind].phase === 'error')
-    void resources[kind].join().catch(() => {})
+    void resources[kind].join(options).catch(() => {})
 }
 
 // Invalidate synchronously, including when a session leaves and returns to
@@ -777,6 +804,8 @@ watch([connectionScope, () => state.authenticated, () => state.signingOut, () =>
 // Renewing the same session keeps open editors and the last usable rows
 // intact. Never retain them across accounts, installations or role changes.
 watch([() => state.accountId, () => state.installationId, () => state.installationRole, () => state.authenticated], () => {
+  for (const list of lists)
+    list.loaded.value = false
   state.usableAgents = null
   state.agents = []
   state.projects = []
@@ -830,9 +859,12 @@ export function useWorkspaceRefresh() {
   // cached empty results on disconnect, but let each fresh read settle.
   function offline() {
     for (const kind of Object.keys(resources) as (keyof typeof resources)[]) {
-      const { status } = resources[kind]
-      if (!state[kind].length && status.value.phase === 'ready')
-        status.value = { phase: 'error', message: 'Connection unavailable.' }
+      const { status, loaded } = resources[kind]
+      if (!state[kind].length) {
+        loaded.value = false
+        if (status.value.phase === 'ready')
+          status.value = { phase: 'error', message: 'Connection unavailable.' }
+      }
     }
   }
 

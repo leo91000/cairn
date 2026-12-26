@@ -10,6 +10,7 @@ import {
   openAgentSection,
   signIn,
   test,
+  useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 import {
@@ -67,13 +68,13 @@ test('a height-only resize keeps the focused coding-agent field above the save a
   await context.focus()
   await context.evaluate((field) => {
     const scroller = field.closest('.page')!
-    scroller.scrollTop += field.getBoundingClientRect().top - 437
+    scroller.scrollTop += field.getBoundingClientRect().top - 370
   })
   await expect(context).toBeFocused()
-  expect(Math.abs((await context.boundingBox())!.y - 437)).toBeLessThan(2)
+  expect(Math.abs((await context.boundingBox())!.y - 370)).toBeLessThan(2)
   await expectUncovered(context)
 
-  await page.setViewportSize({ width: 1024, height: 500 })
+  await page.setViewportSize({ width: 1024, height: 460 })
   await expect(context).toBeFocused()
   await expectUncovered(context)
   await expect.poll(async () => {
@@ -253,6 +254,199 @@ test('native form and text share comments and advanced options across save and r
   await expectUncovered(page.getByRole('button', { name: 'Save configuration', exact: true }))
   await expectSingleScroll(page)
   await test.info().attach('native-editor', { body: await page.screenshot({ fullPage: true }), contentType: 'image/png' })
+})
+
+test('discarding or saving from the keyboard leaves it on the actions', async ({ page, workspace }) => {
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  await context.fill('300000')
+  await expect(actions).toContainText('Unsaved changes')
+  // Even before the change just typed has been checked.
+  await actions.getByRole('button', { name: 'Discard', exact: true }).press('Enter')
+  await expect(context).toHaveValue('200000')
+  await expect(actions).toBeFocused()
+  await expect(actions).toContainText('All changes saved')
+  await context.fill('400000')
+  const saving = actions.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(saving).toBeEnabled()
+  await saving.press('Enter')
+  await expect(actions).toContainText('All changes saved')
+  await expect(actions).toBeFocused()
+  await page.reload()
+  await expect(context).toHaveValue('400000')
+})
+
+test('a configuration changed elsewhere is not a value to fix', async ({ page, workspace }) => {
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  await expect(context).toHaveValue('200000')
+  await save(workspace, 'model_context_window = 250000\n')
+  await context.fill('300000')
+  await expect(page.getByRole('alert')).toContainText('changed')
+  await expect(actions.getByText('Unsaved changes', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Check again', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Reload latest configuration', exact: true }).press('Enter')
+  await expect(context).toHaveValue('250000')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(actions).toContainText('All changes saved')
+  await expect(actions).toBeFocused()
+})
+
+test('a reset that could not be checked is checked again as a reset', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\nproject_doc_max_bytes = 32768\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await expect(context).toHaveValue('200000')
+  await page.route('**/api/settings/coding-agents/preview', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
+  await page.getByRole('button', { name: 'Restore engine defaults', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
+  await page.getByRole('button', { name: 'config.toml', exact: true }).click()
+  await expect(page.getByText('The document has not been checked yet.', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.unroute('**/api/settings/coding-agents/preview')
+  const checked = page.waitForRequest('**/api/settings/coding-agents/preview')
+  await page.getByRole('button', { name: 'Check again', exact: true }).click()
+  expect((await checked).postDataJSON().reset).toBe(true)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(context).toHaveValue('')
+})
+
+test('a check that could not run does not ask to fix the value', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  await expect(context).toHaveValue('200000')
+  await page.route('**/api/settings/coding-agents/preview', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
+  await context.fill('300000')
+  await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
+  await expect(actions.getByText('Unsaved changes', { exact: true })).toBeVisible()
+  // A connection that drops says nothing itself; what it kept from being checked is not saved as if it had been.
+  await page.unroute('**/api/settings/coding-agents/preview')
+  await page.route('**/api/settings/coding-agents/preview', route => route.abort('connectionfailed'))
+  await context.fill('310000')
+  await expect(page.getByRole('alert')).not.toContainText('The disk is asleep.')
+  await expect(page.getByRole('alert')).toContainText(/\w/)
+  await expect(actions.getByRole('button', { name: 'Save configuration', exact: true })).toBeDisabled()
+  await page.unroute('**/api/settings/coding-agents/preview')
+  await page.getByRole('button', { name: 'Check again', exact: true }).press('Enter')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(actions).toBeFocused()
+  await expect(actions).not.toHaveCSS('outline-style', 'none')
+  await expect(actions.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  await context.fill('0')
+  await expect(actions.getByText('Unsaved changes, to fix first', { exact: true })).toBeVisible()
+})
+
+test('a change whose discard fails is checked again and saved whole', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await expect(context).toHaveValue('200000')
+  let failing = true
+  await page.route('**/api/settings/coding-agents/read', route => failing ? route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }) : route.continue())
+  const checked = page.waitForRequest('**/api/settings/coding-agents/preview')
+  await context.fill('300000')
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  await actions.getByRole('button', { name: 'Discard', exact: true }).press('Enter')
+  await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
+  expect((await checked).postDataJSON().changes).toEqual([{ path: '/model_context_window', value: '300000' }])
+  await expect(context).toHaveValue('300000')
+  const saving = actions.getByRole('button', { name: 'Save configuration', exact: true })
+  await expect(saving).toBeEnabled()
+  await saving.click()
+  await expect(actions).toContainText('All changes saved')
+  failing = false
+  await page.reload()
+  await expect(context).toHaveValue('300000')
+})
+
+test('a choice that could not be checked stays the one shown', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const detail = page.getByLabel('Response detail', { exact: true })
+  await expect(detail).toHaveValue('')
+  await page.route('**/api/settings/coding-agents/preview', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
+  await detail.selectOption('high')
+  await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
+  await expect(detail).toHaveValue('high')
+  await page.unroute('**/api/settings/coding-agents/preview')
+  await page.getByRole('button', { name: 'Check again', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(detail).toHaveValue('high')
+})
+
+test('the save shortcut waits for a discard to finish', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await expect(context).toHaveValue('200000')
+  await context.fill('300000')
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  await expect(actions.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+  const answer = Promise.withResolvers<void>()
+  let saves = 0
+  await page.route('**/api/settings/coding-agents/read', async (route) => {
+    await answer.promise
+    await route.continue()
+  })
+  await page.route('**/api/settings/coding-agents', (route) => {
+    if (route.request().method() === 'PUT')
+      saves++
+    return route.continue()
+  })
+  try {
+    const reading = page.waitForRequest('**/api/settings/coding-agents/read')
+    await actions.getByRole('button', { name: 'Discard', exact: true }).click()
+    await reading
+    await page.keyboard.press('ControlOrMeta+s')
+  }
+  finally {
+    answer.resolve()
+  }
+
+  await expect(context).toHaveValue('200000')
+  await expect(actions).toContainText('All changes saved')
+  expect(saves).toBe(0)
+})
+
+test('a reset whose discard fails stays a reset', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await expect(context).toHaveValue('200000')
+  await page.route('**/api/settings/coding-agents/read', route => route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }))
+  const answer = Promise.withResolvers<void>()
+  const resets: boolean[] = []
+  await page.route('**/api/settings/coding-agents/preview', async (route) => {
+    resets.push(route.request().postDataJSON().reset)
+    if (resets.length === 1)
+      await answer.promise
+    await route.continue()
+  })
+  const actions = page.getByRole('group', { name: 'Configuration actions', exact: true })
+  try {
+    await page.getByRole('button', { name: 'Restore engine defaults', exact: true }).click()
+    await actions.getByRole('button', { name: 'Discard', exact: true }).click()
+    await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
+    await expect(context).toHaveValue('')
+    expect(resets).toEqual([true, true])
+  }
+  finally {
+    answer.resolve()
+  }
+
+  await expect(actions.getByText('Unsaved changes', { exact: true })).toBeVisible()
 })
 
 test('agent customizations reset to live installation values without pinning unrelated settings', async ({ page, workspace }) => {
@@ -500,9 +694,10 @@ test('the same focused save action stays reachable when a short window puts it i
     }
   }
 
-  for (const width of [320, 200]) {
+  // Wider, the actions take fewer lines and leave the form its room until the window is shorter.
+  for (const [width, height] of [[320, 180], [200, 192]] as const) {
     await button.focus()
-    await page.setViewportSize({ width, height: 192 })
+    await page.setViewportSize({ width, height })
     await expect.poll(() => button.evaluate(element => element.closest('.page') !== null)).toBe(true)
     await expect(button).toBeFocused()
     await expectUncovered(button)

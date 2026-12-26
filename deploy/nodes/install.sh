@@ -107,4 +107,4 @@ download_supervisor
 python3 /opt/cairn-node/host.py install "$CAIRN_MASTER"
 write_unit
 systemctl enable --now cairn-node.service
-echo 'Node installed. Open Cairn → Nodes to choose which agents may use it and to adjust its resource ceilings.'
+echo 'Node installed. Open Cairn → Machines to choose which agents may use it and to adjust its resource ceilings.'

@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -58,6 +58,20 @@ async fn service_with(root: &TempDir, binary: &str) -> Arc<Service> {
     })
     .await
     .unwrap()
+}
+
+/// The root of a test with a short deadline that includes syncing a receipt or an
+/// outcome, such as the 1.2 seconds of Stop. It is in memory where Linux allows it,
+/// so a busy disk cannot use up that time.
+fn memory_dir() -> TempDir {
+    let memory = TempDir::new_in("/dev/shm").ok().filter(|root| {
+        // Some containers refuse to execute files there, such as this launcher.
+        std::process::Command::new(launcher(root.path(), "true", None))
+            .env("HOME", root.path())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    memory.unwrap_or_else(|| TempDir::new().unwrap())
 }
 
 async fn connect(s: &Service, kind: &str, secret: &str) -> Value {
@@ -510,7 +524,7 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 
 #[tokio::test]
 async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
@@ -540,7 +554,7 @@ async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
 #[tokio::test]
 async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
     for steer in [false, true] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service(&root).await;
         connect(&s, "gemini", KEY).await;
         let pending = "fixture:agy-hold-user-step";
@@ -1041,7 +1055,7 @@ async fn native_configuration_adds_rules_to_ordinary_turns() {
 
 #[tokio::test]
 async fn side_questions_answer_from_a_copy_without_touching_the_conversation() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(
@@ -1245,7 +1259,7 @@ async fn incomplete_native_evidence_prevents_automatic_replay() {
         ("fixture:agy-unknown-native-output", Some(42_000)),
         ("fixture:agy-malformed-diagnostic", Some(42_000)),
     ] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service(&root).await;
         connect(&s, "gemini", KEY).await;
         let prompt = format!("fixture:agy-capacity-429 {suffix}");
@@ -2727,7 +2741,7 @@ async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
 async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
     use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
     for outcome in ["completed", "cancelled", "closed", "late-quota"] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         std::fs::write(root.path().join("compact-test"), "").unwrap();
@@ -2781,7 +2795,7 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
         ("fixture:acp-close-input-on-stop", false),
         ("fixture:acp-close-input-on-stop-with-tool", true),
     ] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         let input = plan(&root, "gemini-4-neon-high", marker);
@@ -2820,6 +2834,88 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
             assert_eq!(tools[0]["aggregated_output"], "finished after stdin closed");
         }
     }
+}
+
+/// A held ACP prompt, stopped as soon as the fixture received it.
+struct HeldStop {
+    root: TempDir,
+    s: Arc<Service>,
+    input: Value,
+    result: cairn_installation::error::Result<()>,
+    events: Vec<Value>,
+    /// From cancelling to the stop disposition.
+    settled: Duration,
+}
+
+impl HeldStop {
+    /// Stop's 800 ms drain and 1.2 s limit both start after the cancellation,
+    /// so settling sooner than the drain proves that neither expired. A drain
+    /// without a reply always expires. There, the answer the fixture sends
+    /// after its late step proves that the drain read the step: Stop publishes
+    /// that answer only after it has handled the admission evidence.
+    fn timely(&self) -> bool {
+        self.settled < Duration::from_millis(800)
+            || completed(&self.events, "agent_message")
+                .iter()
+                .any(|answer| answer["text"] == "Late answer without a reply")
+    }
+}
+
+async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
+    let root = memory_dir();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let held = format!("fixture:hold-acp-steer {marker}");
+    let body = if steering {
+        "fixture:accept-acp-steer"
+    } else {
+        &held
+    };
+    let mut input = plan(&root, "gemini-4-neon-high", body);
+    input["attemptId"] = "fixture-attempt".into();
+    if steering {
+        write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
+    }
+    let accepted = root.path().join("acp-accepted-steering");
+    let cancel = CancellationToken::new();
+    let stopped = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !accepted.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ACP process received the prompt");
+        let stopped_at = Instant::now();
+        cancel.cancel();
+        stopped_at
+    };
+    let mut settled_at = None;
+    let ((result, events), stopped_at) = tokio::join!(
+        run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+            if event["type"] == "antigravity.stop_disposition" {
+                settled_at = Some(Instant::now());
+            }
+        }),
+        stopped
+    );
+
+    let settled = settled_at.expect("Stop reports its disposition") - stopped_at;
+    HeldStop {
+        root,
+        s,
+        input,
+        result,
+        events,
+        settled,
+    }
+}
+
+fn stop_disposition(events: &[Value]) -> &Value {
+    events
+        .iter()
+        .find(|e| e["type"] == "antigravity.stop_disposition")
+        .expect("Stop reports its disposition")
 }
 
 #[tokio::test]
@@ -2861,59 +2957,61 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
-        let held = format!("fixture:hold-acp-steer {marker}");
-        let body = if steering {
-            "fixture:accept-acp-steer"
-        } else {
-            &held
+        // Late evidence counts only inside Stop's time limits. A busy host can
+        // delay the fixture or Stop past them. Such an attempt may or may not
+        // have read admitted input's evidence, but input without evidence must
+        // still fail closed. Only an attempt within the limits proves what was
+        // preserved.
+        let case = format!("steering={steering} marker={marker:?}");
+        let mut attempts = 0;
+        let HeldStop {
+            root,
+            s,
+            mut input,
+            result,
+            events,
+            ..
+        } = loop {
+            attempts += 1;
+            let stop = stop_held_acp_prompt(steering, marker).await;
+            if stop.timely() {
+                break stop;
+            }
+            eprintln!("{case}: Stop settled in {:?}", stop.settled);
+            let notice = stop_disposition(&stop.events);
+            assert!(admitted || notice["requiresFreshInput"] == true, "{case}");
+            assert!(
+                attempts < 5,
+                "{case}: Stop did not provably meet its time limits in any attempt"
+            );
         };
-        let mut input = plan(&root, "gemini-4-neon-high", body);
-        input["attemptId"] = "fixture-attempt".into();
-        if steering {
-            write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
-        }
         let accepted = root.path().join("acp-accepted-steering");
-        let cancel = CancellationToken::new();
-        let stopped = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !accepted.exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the ACP process received the prompt");
-            cancel.cancel();
-        };
-        let ((result, events), ()) = tokio::join!(
-            run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
-            stopped
-        );
         let stopped = result.unwrap_err();
-        assert!(stopped.message.contains("execution stopped"));
+        assert!(stopped.message.contains("execution stopped"), "{case}");
         let terminal = marker.contains("late-acp-completion") || marker.contains("late-acp-stop=");
         if terminal || marker.contains("without-reply") {
             assert_ne!(
                 stopped.code.as_deref(),
-                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
+                "{case}"
             );
         } else if marker == "fixture:late-acp-step" {
             assert_eq!(
                 stopped.code.as_deref(),
-                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
+                "{case}"
             );
         }
-        let notice = events
-            .iter()
-            .find(|e| e["type"] == "antigravity.stop_disposition")
-            .unwrap();
-        assert_eq!(notice["requiresFreshInput"], !admitted);
-        assert_eq!(notice["inputNeverStarted"], false);
-        assert_eq!(notice["messageId"], "initial");
-        assert_eq!(notice["attemptId"], "fixture-attempt");
-        assert_eq!(delivered(&events, "initial"), steering || admitted);
+        let notice = stop_disposition(&events);
+        assert_eq!(notice["requiresFreshInput"], !admitted, "{case}");
+        assert_eq!(notice["inputNeverStarted"], false, "{case}");
+        assert_eq!(notice["messageId"], "initial", "{case}");
+        assert_eq!(notice["attemptId"], "fixture-attempt", "{case}");
+        assert_eq!(
+            delivered(&events, "initial"),
+            steering || admitted,
+            "{case}"
+        );
         if marker == "fixture:acp-permission-on-stop" {
             let outcome =
                 std::fs::read_to_string(root.path().join("acp-cancelled-permission")).unwrap();
@@ -3052,6 +3150,45 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 }
 
 #[tokio::test]
+async fn acp_stop_requires_fresh_input_when_admission_arrives_after_its_drain() {
+    // The terminal reply would prove admission, but agy sends it 10 s after
+    // the cancellation, long after the 1.2 s Stop has ended. Stop cannot
+    // wait for it, so it fails closed.
+    let HeldStop {
+        root: _root,
+        s,
+        mut input,
+        result,
+        events,
+        ..
+    } = stop_held_acp_prompt(
+        false,
+        "fixture:late-acp-completion fixture:late-acp-after-stop-budget",
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    let notice = stop_disposition(&events);
+    assert_eq!(notice["requiresFreshInput"], true);
+    assert_eq!(notice["inputNeverStarted"], false);
+    assert!(!delivered(&events, "initial"));
+
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
+    );
+    assert!(!delivered(&events, "initial"));
+}
+
+#[tokio::test]
 async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -3107,7 +3244,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
 #[tokio::test]
 async fn native_stop_reasons_keep_admission_and_resume_from_history() {
     for stop_during_diagnostics in [false, true] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         let original = if stop_during_diagnostics {
@@ -3503,13 +3640,14 @@ async fn a_queued_steer_cannot_replace_the_first_quota_diagnostic() {
 
 #[tokio::test]
 async fn a_queued_steers_quota_cannot_be_attributed_to_an_earlier_ambiguous_429() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
-        "fixture:agy-slow=1500 fixture:agy-result-429",
+        // The steer must reach the CLI before this first message is refused.
+        "fixture:agy-slow=4000 fixture:agy-result-429",
     );
     let (result, events) = run_with(&s, input, |event| {
         if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
@@ -5889,7 +6027,7 @@ async fn acp_preserves_last_answer_when_turn_ends_after_a_tool_call() {
 
 #[tokio::test]
 async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(

@@ -8,7 +8,7 @@ export const AGENT_SECTION_TITLES: Record<SectionId, string> = {
   skills: 'Skills',
   mcps: 'MCP & tools',
   plugins: 'Secrets & plugins',
-  nodes: 'Nodes',
+  nodes: 'Machines',
   sandbox: 'Execution mode',
   powers: 'Elevated rights',
   advanced: 'Limits',

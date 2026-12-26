@@ -23,7 +23,7 @@ crate::capabilities::operations! {
     ReleaseNodeReservation = "release_node_reservation", "manage", ReleaseExclusiveInput => ExclusiveReservation,
         "Release a node's exclusive reservation. Other work resumes only after the controller confirms release.";
     ListNodes = "list_nodes", "read" [outside], ListNodesInput => Vec<ExecutionNode>,
-        "List node inventory, detected capacity, availability and current agent grants. A node with four slots or more keeps max(1, slots / 8) of them for messages from people: availableSlots includes them, but background work, such as a delegated task, normally cannot use them. Check updateError for native supervisor recovery instructions. Tags and hardware do not grant authority.";
+        "List node inventory, detected capacity, availability and current agent grants. A node with four slots or more keeps max(1, slots / 8) of them for messages from people: availableSlots includes them, but background work, such as a delegated task, normally cannot use them. occupiedBy names the conversations holding occupiedSlots. Check updateError for native supervisor recovery instructions. Tags and hardware do not grant authority.";
     ListNativeCallers = "list_native_callers", "manage" [outside], ListNodesInput => Vec<NativeCaller>,
         "List current installation people eligible for an explicit native trust selection.";
     CreateNodeEnrollment = "create_node_enrollment", "manage" [outside], CreateNodeEnrollmentInput => NodeEnrollment,

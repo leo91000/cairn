@@ -703,7 +703,10 @@ the environment, with no disk reuse, transfer or conversion. History, attachment
 and artifacts remain. An explicit owner may adopt the conversation into their
 native grant; installation agents retain their bounded parent grant.
 
-On public MCP and `cairn_installation`, inspect `staleDisks` in `list_nodes`.
+On public MCP and `cairn_installation`, `list_nodes` names in `occupiedBy` the
+conversations holding the `occupiedSlots` of each node; read one with `get_chat`.
+
+Inspect `staleDisks` in the same list.
 Use `delete_stale_disks` with `nodeId`, `confirm: true` and a fresh UUID as
 `operationId` to permanently remove detached disks on that node. Omitting
 the ID asks the server to allocate it. Supplying it allows a caller to recover

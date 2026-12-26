@@ -11,13 +11,13 @@ main() {
   CAIRN_GATEWAY=http://127.0.0.1:4319
   fail() { echo "Cairn node installer: $*" >&2; exit 1; }
 
-  [[ $# == 3 ]] || fail 'Copy the complete command from Nodes → Add a machine.'
+  [[ $# == 3 ]] || fail 'Copy the complete command from Machines → Add a machine.'
   CAIRN_INSTALLATION_ID=$1
   CAIRN_MANAGER_PIN=$3
   case $2 in
     firecracker) CAIRN_NODE_INSTALLER=install.sh ;;
     native) CAIRN_NODE_INSTALLER=native-install.sh ;;
-    *) fail 'Copy the complete command from Nodes → Add a machine.' ;;
+    *) fail 'Copy the complete command from Machines → Add a machine.' ;;
   esac
   [[ $(id -u) == 0 ]] || fail 'Run the command with sudo bash.'
   [[ $(uname -s) == Linux ]] || fail 'Linux is required.'

@@ -113,11 +113,11 @@ abstract class NodePlacementCases {
             }
         }
         compose
-            .onNodeWithText("Workstation GPU tourne maintenant comme node native", substring = true)
+            .onNodeWithText("Workstation GPU utilise maintenant le runtime natif", substring = true)
             .assertExists()
         // Only agents granted this node by name lose it; "all nodes" agents keep others.
         compose
-            .onNodeWithText("Agents autorisés sur l’ancienne node : Builder.", substring = true)
+            .onNodeWithText("Agents autorisés sur l’ancien runtime : Builder.", substring = true)
             .assertExists()
         compose
             .onNodeWithText("reviennent au placement automatique", substring = true)
@@ -128,7 +128,7 @@ abstract class NodePlacementCases {
             .assertExists()
         capture("retire-switched-node")
         compose.onNodeWithText("Garder les deux pour l’instant").performScrollTo().performClick()
-        compose.onNodeWithText("Révoquer l’ancienne node").performScrollTo().performClick()
+        compose.onNodeWithText("Révoquer l’ancien runtime").performScrollTo().performClick()
         compose.runOnIdle {
             assertTrue(kept)
             assertTrue(revoked)
@@ -228,7 +228,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Desktop").performScrollTo().performClick()
             showDetails()
             compose
-                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de la machine")
+                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de Cairn")
                 .performScrollTo()
                 .assertIsDisplayed()
             compose
@@ -750,7 +750,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNode(isOff() and hasText("Agent VM")).assertIsNotEnabled()
-            compose.onNodeWithText("Agent en VM : réservé aux nodes VM").assertExists()
+            compose.onNodeWithText("Agent en VM : réservé aux machines VM").assertExists()
             compose.onNode(isOff() and hasText("Agent natif")).assertIsEnabled().performClick()
             compose.onNodeWithText("Terminer").performScrollTo().performClick()
             compose.waitUntil(10000) {
@@ -946,7 +946,7 @@ abstract class NodePlacementCases {
                                     """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"slots":4,"occupiedSlots":2,"occupiedBy":["running-chat","gone"],"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
@@ -981,15 +981,32 @@ abstract class NodePlacementCases {
                     vm.state.first { it.ready }
                     vm.connect(server.url("/").toString())
                 }
-                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state, opened::add) }
+                val conversations =
+                    LiveSnapshot(
+                        wireJson.decodeFromString(
+                            """{"chats":[{"id":"running-chat","title":"Refaire l’index","agentName":"Builder","status":"running"},{"id":"elsewhere","title":"Autre machine","status":"running"}]}"""
+                        )
+                    )
+                CompositionLocalProvider(LocalFilSnapshot provides FilSnapshot(conversations)) {
+                    CairnTheme {
+                        if (state.session.authenticated) NodesScreen(vm, state, opened::add)
+                    }
+                }
             }
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Serveur réservé").fetchSemanticsNodes().isNotEmpty()
             }
+            // The card and the page name what holds the slots, and nothing that runs elsewhere.
+            compose.onNodeWithText("Refaire l’index", substring = true).assertExists()
+            compose.onNodeWithText("Autre machine", substring = true).assertDoesNotExist()
             compose.onNodeWithText("Serveur réservé").performScrollTo().performClick()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
+            compose.onNodeWithText("Sur ses slots").assertExists()
+            compose.onNodeWithText("Refaire l’index").performScrollTo().performClick()
+            assertEquals(listOf("running-chat"), opened.toList())
+            opened.clear()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("2 conversations suspendues").assertExists()
             compose.onNodeWithText("Expire le", substring = true).assertExists()
@@ -2002,7 +2019,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             capture("first-agents")
-            compose.onNodeWithText("Autorisé sur toutes les nodes").assertExists()
+            compose.onNodeWithText("Autorisé sur toutes les machines").assertExists()
             // An agent already allowed here stays allowed: finishing never revokes it.
             compose.onNodeWithText("Déjà autorisé sur cette machine").assertExists()
             compose.onNode(isOn() and hasText("Agent autorisé")).assertIsNotEnabled()
@@ -2010,7 +2027,7 @@ abstract class NodePlacementCases {
             // An agent of another execution backend cannot run on this VM node.
             compose.onNode(isOff() and hasText("Agent natif")).assertIsNotEnabled()
             compose
-                .onNodeWithText("Agent en exécution native : réservé aux nodes natives")
+                .onNodeWithText("Agent en exécution native : réservé aux machines natives")
                 .assertExists()
             compose.onNodeWithText("Agent test").performScrollTo().performClick()
             // Another window grants an agent meanwhile; the next refresh brings it in.

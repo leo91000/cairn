@@ -243,10 +243,10 @@ test('Antigravity notes Google’s terms and signs in with a Google account dire
     await page.setViewportSize({ width, height: 900 })
     const fiveHourBar = bars.nth(0).locator('..')
     await expect(fiveHourBar.getByText('5 h', { exact: true })).toBeVisible()
-    await expect(fiveHourBar.getByText('100%', { exact: true })).toBeVisible()
+    await expect(fiveHourBar.getByText('100% left', { exact: true })).toBeVisible()
     const weeklyBar = bars.nth(1).locator('..')
     await expect(weeklyBar.getByText('Week', { exact: true })).toBeVisible()
-    await expect(weeklyBar.getByText('75%', { exact: true })).toBeVisible()
+    await expect(weeklyBar.getByText('75% left', { exact: true })).toBeVisible()
   }
 
   await accountRow.click()
