@@ -238,8 +238,17 @@ pub(super) fn origin_of(origin: &Origin) -> Json {
 /// Only a person's entry starts a new chain. Any other entry stays in the chain of the conversation, and of the
 /// run that caused it: an agent's delegated task, or `cairn_installation`.
 pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Origin) -> Result<()> {
+    record_input_at_depth(db, chat, message, origin, origin_depth(db, origin)?)
+}
+
+pub(crate) fn record_input_at_depth(
+    db: &Db<'_>,
+    chat: &str,
+    message: &str,
+    origin: &Origin,
+    causing: u32,
+) -> Result<()> {
     let person = matches!(origin, Origin::Human(_) | Origin::PublicAccount(_));
-    let causing = origin_depth(db, origin)?;
     let (depth, tracked): (u32, bool) = db.0.query_row(
         "SELECT CASE WHEN ?2 THEN 0 ELSE max( \
            coalesce((SELECT depth FROM hook_rule_chain_depths WHERE chat_id=?1),0), \
@@ -299,7 +308,7 @@ pub(super) fn source_depth(db: &Db<'_>, chat_id: Option<&str>) -> Result<u32> {
     )?)
 }
 
-fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
+pub(crate) fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
     match origin {
         Origin::Run(run) | Origin::DelegatedTask(run) => source_depth(db, Some(run)),
         _ => Ok(0),

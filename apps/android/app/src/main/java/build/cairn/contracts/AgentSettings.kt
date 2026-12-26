@@ -9,6 +9,8 @@ data class AgentSettings(
     val access: AccessPolicy,
     val description: String = "",
     val exclusiveNodes: List<String>,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val followupMode: String? = null,
     val instructions: String = "",
     val model: String = "",
     val name: String,
@@ -21,6 +23,7 @@ data class AgentSettings(
 ) {
     init {
         require(exclusiveNodes.size <= 100)
+        followupMode?.let { require(Regex("^(autonomous|ask|disabled)\$").containsMatchIn(it)) }
         require(nodePriorities.size <= 100)
         require(plugins.size <= 100)
         require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))

@@ -350,6 +350,7 @@ private fun AgentPage(
             speed = settings.speed,
             instructions = settings.instructions,
             timeoutMinutes = settings.timeoutMinutes,
+            followupMode = settings.followupMode,
             access = settings.access,
             exclusiveNodes = settings.exclusiveNodes,
             nodePriorities = settings.nodePriorities,
@@ -566,6 +567,7 @@ private fun AgentPage(
                 if (creating) "agent_created" else "agent_updated",
                 mapOf(
                     "coding_agent" to saved.provider,
+                    "followup_mode" to (saved.followupMode ?: "autonomous"),
                     "agent_administration" to (saved.access.agentAdministration == true),
                 ),
             )
@@ -933,7 +935,13 @@ private fun AgentPage(
                             )
                         }
                     AgentSection.Advanced ->
-                        AdvancedSection(draft.timeout) {
+                        AdvancedSection(
+                            draft.timeout,
+                            draft.agent.followupMode ?: "autonomous",
+                            { mode ->
+                                update { it.copy(followupMode = mode) }
+                            },
+                        ) {
                             draft = draft.copy(timeout = it)
                             if (!conflict) saveError = null
                         }

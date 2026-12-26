@@ -305,7 +305,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -340,6 +340,43 @@ agent choices, leaving a paused queue paused. Questionnaire answers and plan
 approvals (`requiresPlanApproval`) can only be dismissed. Review the current plan
 and obtain fresh approval before submitting a new implementation request. Repeating the same decision returns the original `resentMessageId`
 (null for dismissal). A conflicting decision is refused.
+
+Use `update_chat_followup` (run) for a one-time message in an existing
+conversation. Use a fresh UUID `id`, `chatId`, `action: "schedule"`, `text`
+(1–4000 characters) and a future `at` in Unix milliseconds. Use `suggest`
+instead for an inactive proposal. Reuse the same ID for a retry.
+`get_chat` includes the pending items in `chat.followups`. Pass the current
+`id` and `revision` with `schedule` and both values to edit or confirm, or
+with `send` or `cancel` to send immediately or remove. The conversation
+list includes only confirmed `scheduledTimes`. The two MCP surfaces use
+the same operation and permissions as the apps.
+
+A conversation holds up to 20 scheduled messages and suggestions. Scheduling
+reserves no runner. At the deadline the installation admits the text to the
+ordinary queue once, with the conversation's then-current defaults. A paused
+queue, an outstanding wait or a full queue holds the message. An offline
+installation catches up on restart. A new message does not cancel the
+schedule. Deleting the conversation removes it. Normal retention applies
+to working files. The message should describe what to check on its own.
+
+Within a turn, `cairn_workspace.schedule_followup` takes only `id`, `text`
+and `at` for the current conversation. The installation checks the agent's
+current `settings.followupMode` at the time of the request. Both MCP surfaces
+can read this field on the profile and set it with `save_agent` or
+`replace_agent`. Omitting the field on replacement preserves the previous
+choice. Installation agents cannot raise an existing agent's autonomy.
+
+| Mode | When the agent identifies a useful check |
+| --- | --- |
+| `autonomous` (default for existing and new profiles) | Schedules directly in a person-initiated turn. An automated turn cannot start a series of checks. |
+| `ask` | Returns `suggestion: true`. The user must confirm before the check can run. |
+| `disabled` | Omits the workspace tool and rejects stale calls. |
+
+Agents with installation access must respect their own mode through
+`update_chat_followup` too. A person can schedule manually in every mode.
+Existing messages keep their dates when the setting changes. Planning
+turns cannot use the workspace tool. Scheduling leaves the current turn
+running. Use `wait_for` for unfinished work.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws
 one, or a message a failed or stopped turn returned to the caller (`returnedTo`);
