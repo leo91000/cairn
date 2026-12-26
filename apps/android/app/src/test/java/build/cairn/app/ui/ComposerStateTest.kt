@@ -257,6 +257,21 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a choice stays with its catalog when the agent's coding agent changes`() {
+        val composer = ComposerState(ChatDraft())
+        assertEquals("claude", composer.sentProvider("claude"))
+        assertEquals("", composer.sentProvider(null))
+
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        assertEquals("codex", composer.sentProvider("codex"))
+        assertEquals("codex", composer.sentProvider("claude"))
+        assertEquals("", composer.sentProvider(null))
+
+        composer.choose("codex", agentProvider = "claude", model = "")
+        assertEquals("claude", composer.sentProvider("claude"))
+    }
+
+    @Test
     fun `a message brought back before the agent is read leaves its coding agent to the server`() {
         val message = ChatMessage(id = QUEUED, text = "Bonjour", model = "opus")
         val composer = ComposerState(ChatDraft())

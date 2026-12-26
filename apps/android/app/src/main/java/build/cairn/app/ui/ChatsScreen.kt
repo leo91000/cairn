@@ -674,12 +674,15 @@ internal fun ChatPage(
     var errorDismissed by
         remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: composer.agent) }
-    // Unknown while the agent is not read: the server then picks the agent's own.
-    val knownProvider = chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider
+    // Unknown while the agent, or the conversation that names it, is not read: the server then
+    // picks the agent's own.
+    val knownProvider =
+        if (id != null && chat == null) null
+        else chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider
     val currentProvider = knownProvider ?: "codex"
     val editedMessage = chat?.messages?.firstOrNull { it.id == composer.editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
-    val chosenProvider = composer.codingAgent.ifBlank { currentProvider }
+    val chosenProvider = composer.sentProvider(knownProvider).ifBlank { currentProvider }
     val switchingProvider = chat?.execution != null && chosenProvider != currentProvider
     val conversationAssistant = chat?.execution?.snapshot?.agent
     val inheritConversation = chosenProvider == conversationAssistant?.provider
@@ -826,7 +829,7 @@ internal fun ChatPage(
             SendContext(
                 chatId = id,
                 draftKey = draftKey,
-                provider = composer.codingAgent.ifBlank { knownProvider.orEmpty() },
+                provider = composer.sentProvider(knownProvider),
                 knownProjects = state.knownProjects,
                 planAvailable = planAllowed && planAvailable,
                 responding = active || delivery.sending.isNotEmpty(),

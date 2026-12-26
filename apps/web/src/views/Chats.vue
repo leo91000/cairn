@@ -837,9 +837,15 @@ const phoneDescription = computed(() => [
 const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
   ? []
   : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
-// Unknown while the agent is not read: the server then picks the agent's own.
-const knownProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider)
+// Unknown while the agent, or the conversation that names it, is not read: the server then
+// picks the agent's own.
+const knownProvider = computed(() => route.params.id && !detail.value
+  ? undefined
+  : detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider)
 const currentProvider = computed(() => knownProvider.value || 'codex')
+// The coding agent a message leaves with. A choice also stays with its catalog when the agent's
+// own changes after it: another device moved the conversation, or the agent was edited.
+const sentProvider = computed(() => askedProvider.value || (knownProvider.value && catalogProvider.value) || knownProvider.value || '')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
   return message
@@ -852,7 +858,7 @@ const savedAssistant = computed(() => {
     : { provider: currentProvider.value }
 })
 const chosenProvider = computed({
-  get: () => askedProvider.value || currentProvider.value,
+  get: () => sentProvider.value || currentProvider.value,
   set: (value: Provider) => { provider.value = value },
 })
 
@@ -1407,7 +1413,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
   const asked = askedProvider.value
-  const selectedProvider: Provider | '' = asked || knownProvider.value || ''
+  const selectedProvider: Provider | '' = sentProvider.value
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
   const selectedSpeed = speed.value

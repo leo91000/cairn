@@ -229,6 +229,60 @@ test('a model chosen before the agents are read keeps its coding agent until it 
   expect(await send('Check the logs')).toMatchObject({ provider: '', model: '' })
 })
 
+test('a chosen model keeps its coding agent when its agent moves to another one', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Reviewer', provider: 'codex' })
+  await useRelayForHttpMocks(page)
+  await openHome(page)
+  await page.getByRole('link', { name: 'New conversation' }).first().click()
+  await chooseTarget(page, 'Agent', 'Reviewer')
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await picker.click()
+  await page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Deep thinker', exact: true }).click()
+  await page.keyboard.press('Escape')
+
+  await workspace.api(`/api/agents/${agent.id}`, 'PUT', { ...agent, provider: 'claude' })
+  const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/agents'))
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  expect(await (await read).text()).toContain('"provider":"claude"')
+  await expect(picker).toHaveAccessibleName(/Codex · Deep thinker/)
+  const sent = page.waitForRequest(/\/api\/chats\/[^/]+\/messages$/)
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the backups')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  expect((await sent).postDataJSON()).toMatchObject({ provider: 'codex', model: 'fixture-deep' })
+})
+
+test('a model chosen while a conversation loads keeps its coding agent', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Claude reviewer', provider: 'claude' })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  let release = () => {}
+  const loaded = new Promise<void>(resolve => release = resolve)
+  await page.route(url => url.pathname.endsWith(`/chats/${chat.id}/stream`), async (route) => {
+    await loaded
+    await route.continue()
+  })
+  const sent: { provider: string, model: string }[] = []
+  await page.route('**/api/chats/*/messages', async (route) => {
+    sent.push(route.request().postDataJSON())
+    await route.fulfill({ status: 502, json: { error: 'Lost' } })
+  })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await picker.click()
+  await page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Deep thinker', exact: true }).click()
+  await page.keyboard.press('Escape')
+
+  const ready = page.getByRole('heading', { name: 'What are we building?' })
+  await expect(ready).toBeHidden()
+  release()
+  await expect(ready).toBeVisible()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the backups')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(1)
+  expect(sent[0]).toMatchObject({ provider: 'codex', model: 'fixture-deep' })
+})
+
 test('editing a waiting message before the agents are read leaves its coding agent to the server', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))

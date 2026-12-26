@@ -110,6 +110,16 @@ private constructor(
         get() = provider.ifEmpty { if (choosesAssistant && catalogAsked) catalog else "" }
 
     /**
+     * The coding agent a message leaves with. A choice also stays with its catalog when
+     * [agentProvider] changes after it: another device moved the conversation, or the agent was
+     * edited. Empty, the server picks the agent's own.
+     */
+    fun sentProvider(agentProvider: String?): String = codingAgent.ifEmpty {
+        val moved = choosesAssistant && catalog.isNotEmpty() && agentProvider != null
+        if (moved) catalog else agentProvider.orEmpty()
+    }
+
+    /**
      * Applies a choice made in the catalog of [shown]. A model, or a first choice, comes from that
      * catalog; [agentProvider], the agent's own coding agent, is null until the agent is read.
      */
