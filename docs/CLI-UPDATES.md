@@ -107,7 +107,9 @@ production, the CLIs may still contact their vendors' public endpoints:
   with its `default` alias, offering exactly the effort levels agents may save
   (`EFFORTS` in `claude_session.rs`). An account refresh reads its `auth status` JSON. It
   executes a turn through the adapter against a local Messages API with a
-  synthetic API key, and its session resumes with its history. Sessions created by
+  synthetic API key, and its session resumes with its history. A turn whose
+  synthetic access token is refused, for the agent or for its foreground subagent,
+  continues once the adapter replaces it. Sessions created by
   the oldest supported release resume on the resolved one.
 - Codex runs two workspace-write turns through separate app-server processes
   against a scripted local Responses API (`tests/native_codex.rs`). The second

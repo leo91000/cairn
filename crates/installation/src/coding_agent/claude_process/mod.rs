@@ -1,5 +1,6 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
 use crate::{
+    accounts::claude::Client,
     chat_inbox::MessageKind,
     chats::side_questions,
     claude,
@@ -103,6 +104,8 @@ struct Turn<'a> {
     /// The error Claude Code gave the agent's latest message: `rate_limit` when the usage limit
     /// refused its request.
     api_error: String,
+    /// Anthropic refused the run's access token: renew it before Claude Code's next retry.
+    credentials_refused: bool,
     /// Tool uses whose progress notice was reported: Claude Code repeats it while the tool runs.
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
@@ -550,6 +553,12 @@ impl Turn<'_> {
                 self.subagent_task(value).await?;
             }
             "system" if value["subtype"] == "api_retry" => self.engine_retry(value).await?,
+            // A foreground subagent's retry is not shown, but it uses the same access token.
+            "tool_progress" => {
+                let retry = &value["subagent_retry"];
+                self.credentials_refused |=
+                    refuses_credentials(&retry["error_status"], &retry["error_category"]);
+            }
             "system" if value["subtype"] == "informational" => self.engine_notice(value).await?,
             // Opt-in (CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS) and not enabled: completion stays
             // correlated with results, and Cairn answers permission requests itself.
@@ -609,6 +618,7 @@ impl Turn<'_> {
         } else {
             "unknown"
         };
+        self.credentials_refused |= refuses_credentials(&value["error_status"], &value["error"]);
         let mut retry = json!({
             "type": "engine.retry",
             "attempt": value["attempt"].as_u64(),
@@ -1821,28 +1831,31 @@ impl Turn<'_> {
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
         buffer: &mut Vec<u8>,
-        mut auth: Option<&mut crate::accounts::claude::Client>,
+        mut auth: Option<&mut Client>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.request_context().await?;
         self.submit_initial().await?;
         let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));
-        let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
-        auth_timer.tick().await;
+        let next_sync = |auth: Option<&Client>| {
+            tokio::time::Instant::now() + auth.map_or(Duration::ZERO, Client::next_sync)
+        };
+        let mut sync_at = next_sync(auth.as_deref());
         loop {
             // Reset on growth. A periodic flush would still repeat the entire
             // prefix indefinitely during a steady stream of small deltas.
             let flush_at = self.pending_preview.map(|(_, deadline)| deadline);
             tokio::select! {
                 () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
-                _ = auth_timer.tick(), if auth.is_some() => {
+                () = tokio::time::sleep_until(sync_at), if auth.is_some() => {
                     self.flush_preview().await?;
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
                         () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                         result = client.sync() => result?,
                     }
+                    sync_at = next_sync(auth.as_deref());
                 }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                     self.flush_preview().await?;
@@ -1868,10 +1881,21 @@ impl Turn<'_> {
                     if self.handle_line(buffer).await? {
                         return Ok(());
                     }
+                    // Claude Code reads its credential file again before each retry, and
+                    // gives up within about two seconds. The login may have rotated since
+                    // the last sync.
+                    if std::mem::take(&mut self.credentials_refused) {
+                        sync_at = tokio::time::Instant::now();
+                    }
                 }
             }
         }
     }
+}
+
+/// Whether Claude Code retries a request because Anthropic refused its access token.
+fn refuses_credentials(status: &Value, reason: &Value) -> bool {
+    status == 401 || reason == "authentication_failed"
 }
 
 /// Appends the next line's bytes to `buffer`. Answers how many bytes were read and whether
@@ -2020,7 +2044,7 @@ pub async fn run(
         .as_str()
         .map_or_else(|| directory.clone(), PathBuf::from);
     let mut auth = if plan["claudeManagedAuth"] == true {
-        let mut client = crate::accounts::claude::Client::new(&credentials);
+        let mut client = Client::new(&credentials);
         client.sync().await?;
         Some(client)
     } else {
@@ -2106,6 +2130,7 @@ pub async fn run(
         answered: false,
         session_opened: false,
         api_error: String::new(),
+        credentials_refused: false,
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
         pending_preview: None,

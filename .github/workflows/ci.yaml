@@ -389,7 +389,8 @@ jobs:
           SERVED_CLAUDE: ${{ needs.resolve.outputs.served-claude }}
         run: |
           # The resolved release answers model discovery, usage and authentication status,
-          # runs a turn against a local Messages API and resumes it. Sessions created by the
+          # runs a turn against a local Messages API and resumes it, and continues a turn whose
+          # access token was refused once it is replaced. Sessions created by the
           # oldest supported release resume on it, and sessions move both ways with the served
           # release, as after an update or a rollback.
           minimum=$(node --input-type=module -e "import { engines } from './scripts/release/cli-updates.mjs'; console.log(engines.claude.minimum)")
@@ -408,6 +409,7 @@ jobs:
           }
           resolved=$(install "$CLAUDE_VERSION")
           CLAUDE_NATIVE_BIN="$resolved" native native_cli_lists_its_model_catalog_without_inference
+          CLAUDE_NATIVE_BIN="$resolved" native native_cli_continues_with_a_replaced_token
           qualify "$resolved" "$resolved"
           if test "$minimum" != "$CLAUDE_VERSION" && test "$minimum" != "$served"; then
             oldest=$(install "$minimum")

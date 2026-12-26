@@ -83,8 +83,10 @@ kind of wait stays separate:
   that retry is not marked recovered. Neither is a retry whose execution is stopped,
   interrupted, failed by the runner or replaced by a new attempt: the conversation stops
   showing it. These are the
-  agent's own requests: Claude Code reports a subagent's retries in its tool progress
-  (`subagent_retry`), which Cairn does not show.
+  agent's own requests: Claude Code reports a foreground subagent's retries in its tool
+  progress (`subagent_retry`), which Cairn does not show, and nothing for a background
+  subagent. A retry after a refused access token, shown or not, makes the run
+  [fetch the account's current token](AGENT-ACCOUNTS.md).
 - **Provider usage limit.** `rate_limit_event` becomes `provider.limit` when its state
   changes. That covers a warning, a limit covered by extra usage, a limit that stops
   requests (`blocked`), and the return to normal after one of these. Window and reset
@@ -249,7 +251,8 @@ Chromium and WebKit, including mobile layouts and resumed conversations.
 These fixtures never contact Anthropic or spend subscription allowance.
 CI runs every resolved release through the adapter's native tests: credential-free
 model discovery, including the effort levels agents may save, usage and
-authentication status, a turn against a local Messages API, and session
+authentication status, a turn against a local Messages API, a turn that continues
+after its access token is refused and replaced, and session
 resumption with its oldest qualified release and the release production serves
 (see [tool versions](CLI-UPDATES.md)). Catalogs depend on the release and the
 account. With synthetic subscription credentials, 2.1.308 lists `opus` and
