@@ -43,6 +43,10 @@ param([Parameter(Mandatory = $true)][string]$Manager)
     if ($created) {
         New-Item -ItemType Directory -Path $root | Out-Null
     } else {
+        # The owner of a link could later redirect it to other programs.
+        if ((Get-Item -LiteralPath $root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "$root is a link. Remove it, then run the command again."
+        }
         $owner = (Get-Acl -LiteralPath $root).GetOwner([Security.Principal.SecurityIdentifier]).Value
         if ($owner -ne $administrators -and $owner -ne $system) {
             throw "$root belongs to another account. Check its content and remove it, then run the command again."

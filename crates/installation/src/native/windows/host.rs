@@ -118,6 +118,17 @@ impl Node {
     }
 }
 
+/// Downloads and first starts of programs can outlast the stop of the service.
+async fn unless_stopped<T>(
+    stop: &CancellationToken,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        () = stop.cancelled() => Err(Error::unavailable("The service is stopping.")),
+        result = work => result,
+    }
+}
+
 /// Worth repeating soon: the network or the manager failed, not the release.
 fn transient(error: &Error) -> bool {
     matches!(error.status, 408 | 429 | 502..=504)
@@ -166,6 +177,15 @@ impl Host {
         self.root.join("update-pending")
     }
 
+    fn token(&self) -> Result<String> {
+        let identity: Value =
+            serde_json::from_slice(&std::fs::read(self.identity().join("identity.json"))?)?;
+        identity["token"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::bad("Missing node credential."))
+    }
+
     async fn install(&self, manager: &str) -> Result<()> {
         let manager = connector::master(manager)?;
         for directory in [
@@ -181,6 +201,8 @@ impl Host {
         let enrolled = self.identity().join("identity.json").is_file();
         if enrolled {
             println!("This computer is already enrolled; its service is being repaired.");
+            let token = self.token()?;
+            self.repair(&manager, &Access::Token(&token)).await?;
         } else {
             let code = crate::process::read_bounded(tokio::io::stdin(), 256).await?;
             let code = String::from_utf8_lossy(&code)
@@ -452,13 +474,8 @@ impl Host {
         let settings: Value =
             serde_json::from_slice(&std::fs::read(self.root.join("settings.json"))?)?;
         let manager = connector::master(settings["manager"].as_str().unwrap_or_default())?;
-        let identity: Value =
-            serde_json::from_slice(&std::fs::read(self.identity().join("identity.json"))?)?;
-        let access = Access::Token(
-            identity["token"]
-                .as_str()
-                .ok_or_else(|| Error::bad("Missing node credential."))?,
-        );
+        let token = self.token()?;
+        let access = Access::Token(&token);
         let gateway = self.keep_gateway(stop);
         let node = self.supervise(&manager, &access, stop);
         tokio::select! {
@@ -467,27 +484,46 @@ impl Host {
         }
     }
 
+    /// Selects the manager's release, whose files are verified and replaced when
+    /// they are damaged. No node may be running.
+    async fn repair(&self, manager: &url::Url, access: &Access<'_>) -> Result<()> {
+        let release = self.latest(manager, access).await?;
+        let directory = self.prepare(manager, &release, access).await?;
+        self.probe(&directory).await?;
+        self.store.select(&directory).await
+    }
+
+    /// Starts the selected release. Security software can have removed some of
+    /// its files, so any failure only means that it needs a repair.
+    async fn start_current(&self, stop: &CancellationToken) -> Result<(PathBuf, Node)> {
+        let current = self.store.current()?;
+        let mut node = self.start(&current)?;
+        if self.healthy(&current, &mut node, stop).await {
+            return Ok((current, node));
+        }
+        node.stop().await;
+        Err(Error::unavailable("The node did not become ready."))
+    }
+
     async fn supervise(
         &self,
         manager: &url::Url,
         access: &Access<'_>,
         stop: &CancellationToken,
     ) -> Result<()> {
-        let mut current = self.store.current()?;
-        let mut node = self.start(&current)?;
-        if !self.healthy(&current, &mut node, stop).await {
-            node.stop().await;
-            if stop.is_cancelled() {
-                return Ok(());
+        let (mut current, mut node) = match self.start_current(stop).await {
+            Ok(started) => started,
+            Err(_) if stop.is_cancelled() => return Ok(()),
+            Err(error) => {
+                self.log
+                    .write(&format!("Repairing the release: {}", error.message));
+                return match unless_stopped(stop, self.repair(manager, access)).await {
+                    Err(_) if stop.is_cancelled() => Ok(()),
+                    // The service manager starts the repaired release.
+                    repaired => repaired.and(Err(error)),
+                };
             }
-            // A broken release must not prevent the installation of a fixed one.
-            let release = self.latest(manager, access).await?;
-            if self.store.destination(&release) != current {
-                let candidate = self.prepare(manager, &release, access).await?;
-                self.store.select(&candidate).await?;
-            }
-            return Err(Error::unavailable("The node did not become ready."));
-        }
+        };
         self.log.write("The node is running.");
 
         let mut retry = Duration::ZERO;
@@ -541,11 +577,8 @@ impl Host {
         }
         self.log
             .write(&format!("Installing Cairn {}.", release.version));
-        let candidate = self.prepare(manager, &release, access).await?;
-        self.probe(&candidate).await?;
-        if stop.is_cancelled() {
-            return Ok(());
-        }
+        let candidate = unless_stopped(stop, self.prepare(manager, &release, access)).await?;
+        unless_stopped(stop, self.probe(&candidate)).await?;
 
         if let Err(error) = self.drain(manager, access, stop).await {
             // The node keeps its release, so it can accept work again.

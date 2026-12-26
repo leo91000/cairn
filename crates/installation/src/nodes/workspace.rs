@@ -1769,6 +1769,10 @@ async fn publish_project(
     .map_err(Error::internal)?
 }
 
+/// Later messages replace these files. Windows refuses to replace a read-only one,
+/// and its agents are administrators anyway.
+const INBOX_FILE_MODE: u32 = if cfg!(windows) { 0o644 } else { 0o444 };
+
 /// Inbox bytes stay in private host staging and are mounted read-only into the
 /// unprivileged workload. Every entry must be readable before publication.
 pub(crate) async fn prepare_native_inbox(root: &Path) -> Result<()> {
@@ -1788,7 +1792,8 @@ pub(crate) async fn prepare_native_inbox(root: &Path) -> Result<()> {
                 pending.push(entry.path());
             }
         } else if metadata.is_file() && crate::platform::fs::links(&path, &metadata)? == 1 {
-            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).await?;
+            let mode = std::fs::Permissions::from_mode(INBOX_FILE_MODE);
+            tokio::fs::set_permissions(&path, mode).await?;
         } else {
             return Err(Error::bad(
                 "Native inbox contains an alias or unsupported entry.",
@@ -1830,7 +1835,7 @@ async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<
         let mut file = tempfile::NamedTempFile::new_in(&root)?;
         file.write_all(&bytes)?;
         file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o444))?;
+            .set_permissions(std::fs::Permissions::from_mode(INBOX_FILE_MODE))?;
         file.as_file().sync_all()?;
         file.persist(root.join(name)).map_err(|error| error.error)?;
         crate::platform::fs::sync_directory(root)

@@ -29,7 +29,8 @@ The machine does not run anything before the last step. Without a direct manager
 address, the command first installs the node gateway, which Beacon introduces to the
 manager, as on [Linux](DEPLOYMENT.md#additional-execution-nodes).
 
-Running the command again repairs an installation and keeps its identity.
+Running the command again repairs an installation and keeps its identity. It
+verifies the installed release and downloads damaged files again.
 
 ## What is installed
 

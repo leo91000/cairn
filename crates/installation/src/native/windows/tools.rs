@@ -53,7 +53,7 @@ pub(super) fn bundle(runtime: &str) -> Result<PathBuf> {
         || !shell(&bundle).is_file()
     {
         return Err(Error::conflict(
-            "Native tool version mismatch; reinstall the current component bundle.",
+            "Native tool version mismatch; run the installation command again on this computer.",
         ));
     }
     if runtime != expected {

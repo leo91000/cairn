@@ -186,6 +186,19 @@ pub(crate) async fn copy_link(link: &Path, copy: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether opening this link target would contact another computer. A repository
+/// chooses its links, and Windows would authenticate there as this computer.
+pub(crate) fn remote(target: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    match target.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    }
+}
+
 /// Spelling of a link target in archives and on the wire, as Git stores it.
 pub(crate) fn portable_target(target: PathBuf) -> PathBuf {
     target.to_string_lossy().replace('\\', "/").into()
@@ -201,7 +214,7 @@ pub(crate) fn settle_links(mut links: Vec<PathBuf>) -> io::Result<()> {
         for link in links {
             let target = std::fs::read_link(&link)?;
             let parent = link.parent().unwrap_or(Path::new(""));
-            if !parent.join(&target).is_dir() {
+            if remote(&target) || !parent.join(&target).is_dir() {
                 pending.push(link);
                 continue;
             }
@@ -321,6 +334,25 @@ mod tests {
             Path::new("outer/inner")
         );
         assert!(std::fs::symlink_metadata(dangling).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn link_targets_on_other_computers_are_recognized() {
+        for target in [
+            r"\\host\share",
+            r"\\host\share\directory",
+            r"\\?\UNC\host\share",
+        ] {
+            assert!(remote(Path::new(target)), "{target}");
+        }
+        for target in [
+            "directory",
+            r"..\directory",
+            r"C:\directory",
+            r"\\?\C:\directory",
+        ] {
+            assert!(!remote(Path::new(target)), "{target}");
+        }
     }
 
     #[test]
