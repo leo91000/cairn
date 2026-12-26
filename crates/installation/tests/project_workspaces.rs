@@ -585,7 +585,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
             if method == "tools/list" {
                 // Plugin tools such as 1Password's appear only for agents granted an instance.
                 let tools = value["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 16);
+                assert_eq!(tools.len(), 17);
                 assert!(tools.iter().any(|tool| tool["name"] == "start_job"));
                 assert!(tools.iter().any(|tool| tool["name"] == "keep_environment"));
                 assert!(
