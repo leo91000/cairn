@@ -8,7 +8,7 @@ use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
     auth::{InstallationIdentity, InstallationRole},
     config::{MAIN_AGENT_ID, now},
-    plugins::{connections::Connection, runtime},
+    plugins::{connections::Connection, registry, runtime},
     rules::engine,
     service::Service,
     validation::text,

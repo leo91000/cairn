@@ -865,7 +865,7 @@ async fn side_questions_refuse_repositories_that_define_antigravity_commands() {
 
 #[tokio::test]
 async fn runs_wait_with_an_explanation_when_no_account_offers_the_model() {
-    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
+    let (_root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     s.antigravity.models(&s).await.unwrap();
     let error = s
         .accounts
@@ -3093,7 +3093,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
     let accepted = root.path().join("acp-accepted-steering");
     let cancel = CancellationToken::new();
     let stop = async {
-        wait_marker(&reply, 20, "the ACP retry reached the fixture").await;
+        wait_marker(&accepted, 20, "the ACP retry reached the fixture").await;
         cancel.cancel();
     };
     let ((result, _), ()) = tokio::join!(
