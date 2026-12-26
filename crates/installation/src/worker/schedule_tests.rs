@@ -6857,6 +6857,195 @@ async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing(
 }
 
 #[tokio::test]
+async fn a_live_lost_wakeup_recovers_or_ends_at_its_deadline_when_its_node_is_gone() {
+    use super::super::checkpoint::{Checkpoint, NativeResume};
+    use crate::node_fixture::DbNodeFixture;
+    use axum::{Router, http::StatusCode, routing::any};
+
+    for node_gone in [false, true] {
+        let app = Router::new().fallback(any(move |request: axum::extract::Request| async move {
+            if node_gone {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else if request.method() == "DELETE" {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_root, service, _, id, _) = fixture_with_urls(address.clone(), address).await;
+        let attempt = crate::config::id();
+        let node = node_gone.then(crate::config::id);
+        let (run_id, runner) = (id.clone(), attempt.clone());
+        let deadline = now() + 120_000;
+        let saved = service
+            .store
+            .transaction(move |db| {
+                if let Some(node) = &node {
+                    db.put_node_fixture(&json!({
+                        "id": node,
+                        "lastSeen": 0,
+                        "executionReady": false,
+                        "capabilities": { "backend": "native" },
+                    }))?;
+                    db.put_attempt_fixture(&json!({
+                        "id": runner,
+                        "runId": run_id,
+                        "nodeId": node,
+                        "released": false,
+                    }))?;
+                }
+                db.change_run(
+                    &run_id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Running),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "wake", "recovery": false },
+                            "waitInputId": "wake",
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "nodeId": node,
+                    "runnerId": runner,
+                    "launched": true,
+                    "launchedTurn": "wake",
+                    "launchedTurnBefore": "previous",
+                    "turnPending": true,
+                    "nativeResume": { "state": "dispatched", "deadline": deadline },
+                    "nativeRecoveryTurn": "wire-turn",
+                    "remainingMs": null,
+                    "heldEnvironment": {
+                        "attempt": runner,
+                        "generation": "generation",
+                        "expiresAt": deadline,
+                    },
+                }))?;
+                saved.store_in(db, &run_id)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let lost = Error::unavailable("Environment request outcome is unknown.");
+        super::super::execution::record_failure_fixture(
+            &service,
+            &checkpoint,
+            &CancellationToken::new(),
+            &lost,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let queued = service.store.run(&id).await.unwrap();
+        assert_eq!(recover(&service, &queued).await.unwrap(), !node_gone);
+        let run_id = id.clone();
+        if !node_gone {
+            service
+                .store
+                .read(move |db| {
+                    let next = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                    assert!(next.preparing_native_history());
+                    assert_eq!(next.controller_recoveries(), 1);
+
+                    let run = db.run(&run_id)?.unwrap();
+                    let mut plan = json!({
+                        "sessionId": "saved-session",
+                        "execution": run["chatExecution"],
+                    });
+                    next.native_history.unwrap().configure(&run, &mut plan)?;
+                    assert_eq!(plan["reconcileNativeInput"], true);
+                    assert_eq!(plan["execution"]["messageId"], "wake");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            service.shutdown.cancel();
+            server.abort();
+            continue;
+        }
+
+        // The node can still return in time, so nothing is settled yet.
+        let waiting = service.store.run_state(&id).await.unwrap();
+        assert_eq!(waiting.status, RunStatus::Queued);
+        assert!(waiting.recovery_pending);
+
+        service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                saved.native_resume = Some(NativeResume::Dispatched {
+                    deadline: Some(now() - 1),
+                });
+                saved.store_in(db, &run_id)
+            })
+            .await
+            .unwrap();
+        service.node_lease_deadlines.lock().await.insert(
+            attempt,
+            tokio::time::Instant::now() - Duration::from_secs(30),
+        );
+        let queued = service.store.run(&id).await.unwrap();
+        assert!(!recover(&service, &queued).await.unwrap());
+        let ended = service.store.run_state(&id).await.unwrap();
+        assert_eq!(ended.status, RunStatus::Failed);
+        assert_eq!(
+            ended.error.as_deref(),
+            Some(NativeResume::UNCERTAIN_MESSAGE)
+        );
+        assert!(!ended.resume_available);
+        service.shutdown.cancel();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn only_an_expired_codex_wakeup_stops_waiting_for_its_history_check() {
+    let (_root, service, _, id, _) = fixture().await;
+    let state = service.store.run_state(&id).await.unwrap();
+    for (provider, wake, expired, stops) in [
+        ("codex", true, true, true),
+        ("codex", true, false, false),
+        ("codex", false, true, false),
+        ("claude", true, true, false),
+        ("opencode", true, true, false),
+    ] {
+        let run = json!({
+            "sessionId": "saved-session",
+            "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } } },
+            "chatExecution": { "messageId": "input", "recovery": true },
+            "waitInputId": wake.then_some("input"),
+        });
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt",
+            "launched": true,
+            "launchedTurn": "input",
+            "nativeResume": {
+                "state": "dispatched",
+                "deadline": now() + if expired { -1 } else { 60_000 },
+            },
+            "nativeRecoveryTurn": "wire-turn",
+            "remainingMs": null,
+        }))
+        .unwrap();
+        assert!(saved.native_history_for(&run).is_some(), "{provider}");
+        assert_eq!(
+            recovery_cannot_replay(Some(&saved), None, &state, &run),
+            stops,
+            "{provider}, wakeup {wake}, expired {expired}"
+        );
+    }
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn an_expired_native_dispatch_stays_uncertain() {
     // The deadline passes before recovery, or while the reconciliation is queued.
     for (provider, queued) in [("codex", false), ("claude", false), ("claude", true)] {

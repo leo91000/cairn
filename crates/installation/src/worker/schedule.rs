@@ -1251,7 +1251,9 @@ fn recovery_cannot_replay(
 ) -> bool {
     checkpoint.is_some_and(|saved| {
         let can_check_history = saved.preparing_native_history()
-            || (saved.native_resume_uncertain() && saved.native_history_for(run).is_some());
+            || (!saved.codex_wakeup_expired(run)
+                && saved.native_resume_uncertain()
+                && saved.native_history_for(run).is_some());
         recovery_deadline.is_some_and(|deadline| now() >= deadline)
             || (saved.wait_launch_claimed(run) && !can_check_history)
             || saved
