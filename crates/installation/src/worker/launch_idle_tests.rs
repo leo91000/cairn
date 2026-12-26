@@ -56,6 +56,9 @@ struct Controller {
     /// Send the turn when the environment is reused, and answer it so.
     turn: Mutex<Option<TurnReply>>,
     turns: Mutex<usize>,
+    /// Statuses for readiness queries, in order. After a success the environment
+    /// accepts the turn. Without any, storage stays paused.
+    readiness: Mutex<Vec<StatusCode>>,
     activity: Mutex<usize>,
     /// Holds activity replies back while a test owns it.
     replies: tokio::sync::Mutex<()>,
@@ -159,10 +162,31 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
             "/internal/execution/{node}/runs/{attempt}/{}",
             protocol::NATIVE_RESUME_READINESS_PATH
         ),
-        axum::routing::post(move || async move {
-            *state.turns.lock().unwrap() += 1;
-            let body = Json(json!({ "code": protocol::RESUME_PAUSED_BY_STORAGE }));
-            (StatusCode::BAD_GATEWAY, body)
+        post(move |Json(request): Json<Request>| async move {
+            let scripted = {
+                let mut statuses = state.readiness.lock().unwrap();
+                (!statuses.is_empty()).then(|| statuses.remove(0))
+            };
+            let Request::ResumeTurn { request_id, .. } = request else {
+                panic!("expected a readiness query");
+            };
+            match scripted {
+                Some(StatusCode::OK) => {
+                    *state.turn.lock().unwrap() = Some(TurnReply::Accepted);
+                    Json(Event::Accepted { request_id }).into_response()
+                }
+                Some(StatusCode::SERVICE_UNAVAILABLE) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER, "1")],
+                )
+                    .into_response(),
+                Some(status) => status.into_response(),
+                None => {
+                    *state.turns.lock().unwrap() += 1;
+                    let body = Json(json!({ "code": protocol::RESUME_PAUSED_BY_STORAGE }));
+                    (StatusCode::BAD_GATEWAY, body).into_response()
+                }
+            }
         }),
     );
     let (state, closing) = (controller.clone(), attempt.clone());
@@ -360,10 +384,12 @@ impl Fixture {
                 let sent = self
                     .send_turn(&mut execution, &mut workspace, &mut window)
                     .await;
-                if let Err(error) = sent
-                    && !execution.return_unsent(&error).await.unwrap()
-                {
-                    self.record_failure(&error).await;
+                if let Err(error) = sent {
+                    let returned = self.checkpoint.took_idle()
+                        && execution.return_unsent(&error).await.unwrap();
+                    if !returned {
+                        self.record_failure(&error).await;
+                    }
                 }
             }
             if self.controller.fences.load(Ordering::SeqCst) {
@@ -666,6 +692,88 @@ async fn a_message_no_engine_received_starts_again_in_a_new_environment() {
         fixture.fence().await;
         check(disk == Disk::Pending).await;
     }
+}
+
+/// An environment held for its background work, whose storage is paused when the
+/// next message arrives. The relay loses a query, then the storage is usable.
+#[tokio::test]
+async fn a_lost_readiness_query_keeps_the_environment_and_sends_the_message_once() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.controller.jobs.store(true, Ordering::SeqCst);
+    *fixture.controller.turn.lock().unwrap() =
+        Some(TurnReply::NotSent(protocol::RESUME_PAUSED_BY_STORAGE));
+    *fixture.controller.readiness.lock().unwrap() =
+        vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK];
+    let resumed = fixture.hold(fixture.follow_up(|_| {})).await;
+    assert!(resumed);
+    assert_eq!(
+        *fixture.controller.turns.lock().unwrap(),
+        2,
+        "one refused, one accepted"
+    );
+    assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+    assert_eq!(fixture.status().await, RunStatus::Running);
+    let saved = fixture.checkpoint.snapshot().await;
+    assert_eq!(saved.held_environment.unwrap().attempt, fixture.attempt);
+    assert_eq!(saved.launched_turn.as_deref(), Some("second"));
+    fixture.assert_no_error().await;
+}
+
+/// A controller that refuses the wait ends it. The first error names the refusal;
+/// the pending disk then replaces it as the outcome and keeps the disk fenced.
+#[tokio::test]
+async fn a_refused_storage_wait_stays_resumable_while_its_disk_is_pending() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.controller.jobs.store(true, Ordering::SeqCst);
+    fixture.controller.fences.store(true, Ordering::SeqCst);
+    *fixture.controller.disk.lock().unwrap() = Disk::Pending;
+    *fixture.controller.turn.lock().unwrap() =
+        Some(TurnReply::NotSent(protocol::RESUME_PAUSED_BY_STORAGE));
+    *fixture.controller.readiness.lock().unwrap() = vec![StatusCode::CONFLICT];
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            // What the first turn recorded together with its session.
+            let resumable = crate::runs::RunChanges {
+                resume_available: Some(true),
+                ..Default::default()
+            };
+            db.change_run(&id, resumable).map(|_| ())
+        })
+        .await
+        .unwrap();
+    assert!(fixture.hold(fixture.follow_up(|_| {})).await);
+
+    assert_eq!(*fixture.controller.turns.lock().unwrap(), 1, "never resent");
+    let saved = fixture.checkpoint.snapshot().await;
+    assert!(!saved.native_replay_refused());
+    assert_eq!(saved.launched_turn.as_deref(), Some("first"));
+    let id = fixture.id();
+    let (run, events, saved, next_waits) = fixture
+        .service
+        .store
+        .transaction(move |db| {
+            Ok((
+                db.run_state(&id)?.unwrap(),
+                db.events_before(&id, i64::MAX)?.0,
+                RunCheckpoint::load_in(db, &id)?.unwrap(),
+                RunCheckpoint::hold_for_failed_native_cleanup_in(db, &id)?,
+            ))
+        })
+        .await
+        .unwrap();
+    let messages: Vec<_> = events.iter().map(|event| event.text.as_str()).collect();
+    let position = |text: &str| messages.iter().position(|message| *message == text);
+    let refused = position("Execution environment rejected the request.");
+    let pending = position("Disk pending.");
+    assert!(refused.is_some() && refused < pending, "{messages:?}");
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("Disk pending."));
+    assert!(run.resume_available);
+    assert_eq!(saved.finalization_error(), Some("Disk pending."));
+    assert!(next_waits, "a resume first waits for this disk to close");
 }
 
 /// What ends the turn of an engine that took over an idle environment.
