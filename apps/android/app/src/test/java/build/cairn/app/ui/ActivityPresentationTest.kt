@@ -247,7 +247,7 @@ class ActivityPresentationTest {
             keep(build.cairn.contracts.EnvironmentKeepNotice(ended = "expired")).title,
         )
         assertEquals(
-            "L’agent a libéré son environnement",
+            "L’agent a arrêté le maintien de son environnement",
             keep(build.cairn.contracts.EnvironmentKeepNotice(ended = "agent")).title,
         )
     }

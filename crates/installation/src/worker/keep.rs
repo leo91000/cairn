@@ -1,8 +1,8 @@
 //! An agent can ask Cairn to keep its live environment after its turns
 //! (ADR-0089). Running containers alone no longer hold an environment: only a
 //! managed job, or running containers while a wait is pending, still do. A keep
-//! holds it, containers or not, until the keep ends. A keep belongs to one environment and never outlives it, and
-//! it never moves that environment's fixed deadline.
+//! holds it, containers or not, until the keep ends. A keep belongs to one
+//! environment, never outlives it, and never moves its fixed deadline.
 use super::checkpoint::RunCheckpoint;
 use crate::{
     authorization::Authorization,
@@ -239,7 +239,9 @@ pub(crate) fn parse(args: &Value) -> Result<Request> {
         .filter(|reason| {
             !reason.is_empty()
                 && reason.chars().count() <= MAX_REASON_CHARS
-                && !reason.chars().any(char::is_control)
+                && !reason
+                    .chars()
+                    .any(|c| c.is_control() || invisible_format(c))
         })
         .ok_or_else(invalid)?;
     // The reason is shown to everyone who reads the conversation.
@@ -436,6 +438,23 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
     Ok(answer)
 }
 
+/// Direction overrides, isolates and zero-width characters could make the reason
+/// shown to people read other than it is.
+fn invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 pub(crate) fn tool() -> Value {
     json!({
         "name": "keep_environment",
@@ -446,10 +465,10 @@ pub(crate) fn tool() -> Value {
             While kept, the environment and its running containers stay up even with nothing else running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
-            a longer request is shortened to it. An agent time limit, or a failed or stopped turn, still closes the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
+            a longer request is shortened to it. An agent time limit, a failed or stopped turn, or a message that needs a new environment (for example after a provider switch) still closes the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
             durationSeconds 0 ends it, except in plan and read-only turns, where this tool is unavailable and the keep runs on. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
-            but running containers and processes stop; Cairn does not restart them: start them again in a later turn. \
+            but running containers and processes stop (in Native administrator mode, services started through host sudo, systemd or the rootful daemon are outside the environment and keep running); Cairn does not restart them: start them again in a later turn. \
             Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
             A keep preserves containers, not commands launched from the turn's shell: those stop with the turn even with &, setsid or sudo. \
             Run a service the next message needs as a container (for example docker run -d or docker compose up -d). \
@@ -552,6 +571,8 @@ mod tests {
             json!({ "durationSeconds": 60, "reason": "   " }),
             json!({ "durationSeconds": 60, "reason": "x".repeat(MAX_REASON_CHARS + 1) }),
             json!({ "durationSeconds": 60, "reason": "line\nbreak" }),
+            json!({ "durationSeconds": 60, "reason": "safe\u{202E}txt.exe" }),
+            json!({ "durationSeconds": 60, "reason": "zero\u{200B}width" }),
             json!({ "durationSeconds": 60, "reason": "Extra", "deadline": 1 }),
             json!([60, "Array"]),
         ] {

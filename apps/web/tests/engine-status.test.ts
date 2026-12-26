@@ -157,7 +157,7 @@ describe('engine status', () => {
     expect(kept.attention).toBe(true)
     expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'person' } }).title).toBe('Environment keep ended')
     expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'expired' } }).title).toBe('Environment keep expired')
-    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'agent' } }).title).toBe('The agent released its environment')
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'agent' } }).title).toBe('The agent ended its environment keep')
   })
 
   it('dates a keep from an earlier day instead of naming a weekday', () => {

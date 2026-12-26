@@ -27,7 +27,7 @@ const failureTitles: Record<NonNullable<TimelineNotice['origin']>, string> = {
 }
 
 const keepEndTitles = {
-  agent: 'The agent released its environment',
+  agent: 'The agent ended its environment keep',
   person: 'Environment keep ended',
   expired: 'Environment keep expired',
 } as const

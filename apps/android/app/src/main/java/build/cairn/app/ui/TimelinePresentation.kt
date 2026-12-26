@@ -38,7 +38,7 @@ internal fun retriedFailureTitle(retries: Long): String =
 
 private val KEEP_END_TITLES =
     mapOf(
-        "agent" to "L’agent a libéré son environnement",
+        "agent" to "L’agent a arrêté le maintien de son environnement",
         "person" to "Maintien de l’environnement arrêté",
         "expired" to "Maintien de l’environnement expiré",
     )
