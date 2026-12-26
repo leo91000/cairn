@@ -52,7 +52,9 @@ internal fun EnvironmentKeepNotice(
     // A keep that runs out during a turn is only recorded when the turn ends: hide it on time.
     val lapsed by
         produceState(keep.until <= System.currentTimeMillis(), keep.until) {
+            // A renewed keep shows again.
             val remaining = keep.until - System.currentTimeMillis()
+            value = remaining <= 0
             if (remaining > 0) {
                 delay(remaining)
                 value = true

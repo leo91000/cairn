@@ -233,7 +233,7 @@ impl Policy {
             .is_some_and(|name| !name.is_empty() && name != "no")
         {
             return Err(Error::forbidden(
-                "Docker restart policies are unavailable; recreate services in each turn.",
+                "Docker restart policies are unavailable; start services again in a new environment.",
             ));
         }
         if let Some(binds) = host["Binds"].as_array() {
