@@ -96,16 +96,24 @@ param([Parameter(Mandatory = $true)][string]$Manager)
     $existing = Get-Service -Name $service -ErrorAction SilentlyContinue
     $active = $existing -and $existing.Status -eq 'Running'
     try {
-        if ($existing) { Stop-Service -Name $service }
+        if ($existing) {
+            # Windows restarts a failed service after a delay, also one that is
+            # stopped now, and that service would repair the same files.
+            Set-Service -Name $service -StartupType Disabled
+            Stop-Service -Name $service
+        }
         Move-Item -LiteralPath $download -Destination $binary -Force
 
         $code | & $binary node-service install $Manager $root
         if ($LASTEXITCODE -ne 0) { throw 'Cairn was not installed. Correct the problem above, then run the command again.' }
     } catch {
         # A repair that failed must not leave a working node stopped.
+        if ($existing) { Set-Service -Name $service -StartupType Automatic -ErrorAction Continue }
         if ($active) { Start-Service -Name $service -ErrorAction Continue }
         throw
     }
+
+    if ($existing) { Set-Service -Name $service -StartupType Automatic }
 
     # Projects and their dependencies often exceed the historical path limit.
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -Type DWord

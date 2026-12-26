@@ -71,7 +71,11 @@ param(
     $service = Get-Service -Name CairnNode -ErrorAction SilentlyContinue
     $active = $service -and $service.Status -eq 'Running'
     try {
-        if ($service) { Stop-Service -Name CairnNode }
+        if ($service) {
+            # Windows would restart a failed service, which needs the same port.
+            Set-Service -Name CairnNode -StartupType Disabled
+            Stop-Service -Name CairnNode
+        }
         Move-Item -LiteralPath $download -Destination $program -Force
         Invoke-Native $program @('configure', $beacon, $Installation, $Pin) | Out-Null
         $running = Start-Process -FilePath $program -ArgumentList 'run' -WindowStyle Hidden -PassThru
@@ -94,6 +98,7 @@ param(
         # The service retries its own gateway until this one frees the port.
         if ($running -and -not $running.HasExited) { Stop-Process -Id $running.Id -Force }
         # A repair that failed must not leave a working node stopped.
+        if ($service) { Set-Service -Name CairnNode -StartupType Automatic -ErrorAction Continue }
         if ($active) { Start-Service -Name CairnNode -ErrorAction Continue }
     }
 } -Installation $Installation -Pin $Pin
