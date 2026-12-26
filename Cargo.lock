@@ -836,7 +836,6 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml_ng",
  "sha2",
- "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -853,6 +852,7 @@ dependencies = [
  "url",
  "uuid",
  "webrtc",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -880,6 +880,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

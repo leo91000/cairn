@@ -676,7 +676,7 @@ fn xfs_metadata_reserve(
 ) -> (u64, XfsStartBudget) {
     let block = u64::from(geometry.block_size);
     let inode_size = u64::from(geometry.inode_size);
-    // Keep the pool-wide bound for growth, copies and older observations.
+    // Keep the pool-wide bound for copies and older observations.
     let inodes = inode_reserve(work, inode_size, allocated, exceptional);
     let groups = u64::from(geometry.group_count).saturating_mul(super::disk::MIB);
     // Reverse mappings can overlap on reflink. Charge every logical block.

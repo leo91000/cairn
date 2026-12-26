@@ -1,6 +1,7 @@
 //! The worker can allocate memory and use its inherited pipes, but cannot open
 //! files, connect sockets, execute programs, create threads or change its filter.
 
+#[cfg(unix)]
 pub(super) fn resources() -> Result<(), String> {
     // The supervisor may pass a non-CLOEXEC control socket to the manager.
     // Remove every inherited descriptor except the worker's standard pipes.
@@ -24,6 +25,11 @@ pub(super) fn resources() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn resources() -> Result<(), String> {
+    install()
 }
 
 #[cfg(all(

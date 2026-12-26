@@ -127,6 +127,10 @@ describe('node health', () => {
       expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: recovery })
     expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining('native supervisor'))
     expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(recovery)
+    // The Windows installer restarts the service itself.
+    const windows = { ...native, capabilities: { ...native.capabilities, os: 'windows' } }
+    expect(nodeHealth(windows).detail).toBe('The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager.')
+    expect(nodeDiagnostics({ ...windows, status: 'offline' })).toContainEqual(expect.stringContaining('the CairnNode service'))
     expect(nodeHealth({ ...native, revoked: true }).state).toBe('revoked')
   })
 

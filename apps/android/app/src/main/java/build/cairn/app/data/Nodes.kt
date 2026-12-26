@@ -48,6 +48,14 @@ const val NATIVE_BACKEND = "native"
 /** The default execution backend: a Firecracker VM. */
 const val VM_BACKEND = "firecracker"
 
+/** The operating systems of machines. Windows only runs native environments, as administrator. */
+const val LINUX = "linux"
+
+const val WINDOWS = "windows"
+
+val ExecutionNode.windows
+    get() = capabilities.os == WINDOWS
+
 /** Whether the node runs on the agent's execution backend: the server refuses any other grant. */
 fun ExecutionNode.accepts(agent: Agent) =
     agent.access.backend == "auto" ||
@@ -287,8 +295,18 @@ private fun supervisorOutdated(node: ExecutionNode) =
             "The native supervisor on this node cannot install this Cairn release."
         ) == true
 
-private const val SUPERVISOR_RECOVERY =
-    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque la machine est inactive."
+private fun serviceName(node: ExecutionNode) =
+    when {
+        node.windows -> "CairnNode"
+        node.capabilities.backend == NATIVE_BACKEND -> "cairn-native-node"
+        else -> "cairn-node"
+    }
+
+/** The Windows installer restarts the service itself. */
+private fun supervisorRecovery(node: ExecutionNode) =
+    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager" +
+        if (node.windows) "."
+        else ", puis redémarrez cairn-native-node lorsque la machine est inactive."
 
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins. Online
@@ -321,7 +339,7 @@ fun nodeHealth(
         )
     val native = node.capabilities.backend == NATIVE_BACKEND
     if (supervisorOutdated(node))
-        return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", SUPERVISOR_RECOVERY)
+        return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", supervisorRecovery(node))
     if (!native && !node.capabilities.kvm)
         return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", "KVM indisponible")
     // A privilege change blocks placements until the supervisor confirms it. The server reports
@@ -493,7 +511,7 @@ fun nodeDiagnostics(
     if (!node.local && node.status == "offline")
         reasons +=
             node.lastSeen?.let {
-                "Aucun contact depuis ${offlineAge(it, reference).removePrefix("il y a ")} : vérifiez que la machine est allumée, connectée et que le service ${if (node.capabilities.backend == NATIVE_BACKEND) "cairn-native-node" else "cairn-node"} tourne."
+                "Aucun contact depuis ${offlineAge(it, reference).removePrefix("il y a ")} : vérifiez que la machine est allumée, connectée et que le service ${serviceName(node)} tourne."
             } ?: "La machine ne s’est jamais connectée : lancez la commande d’installation dessus."
     if (node.capabilities.backend != "native" && !node.capabilities.kvm)
         reasons +=
@@ -509,7 +527,7 @@ fun nodeDiagnostics(
             reasons +=
                 "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
     } else if (node.status == "offline" && supervisorOutdated(node)) {
-        reasons += SUPERVISOR_RECOVERY
+        reasons += supervisorRecovery(node)
     }
     if (node.maintenance != null)
         reasons += "Maintenance en cours : les nouveaux travaux attendent la fin de la mise à jour."

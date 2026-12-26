@@ -6,7 +6,7 @@ rust-version = { workspace = true }
 publish = { workspace = true }
 
 [features]
-# Enables test-only performance observation hooks for downstream crate unit tests.
+# Enables test-only hooks and process fixtures for downstream crate unit tests.
 test-support = []
 
 [dependencies]
@@ -30,19 +30,23 @@ subtle = { workspace = true }
 tokio = { workspace = true, features = [ "full" ] }
 tokio-util = { workspace = true, features = [ "rt" ] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = [
-  "env-filter",
-  "json"
-] }
 url = { workspace = true }
 uuid = { workspace = true, features = [
   "v4",
   "serde"
 ] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading"
+] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [ "test-util" ] }
+tracing-subscriber = { workspace = true, features = [ "json" ] }
 
 [lints]
 workspace = true

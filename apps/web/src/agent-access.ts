@@ -291,6 +291,11 @@ export function nodeBackend(node: Pick<ExecutionNode, 'capabilities'>): Exclude<
   return node.capabilities.backend === 'native' ? 'native' : 'firecracker'
 }
 
+/** Windows machines only run native environments, as administrator. */
+export function isWindowsNode(node: Pick<ExecutionNode, 'capabilities'>) {
+  return node.capabilities.os === 'windows'
+}
+
 const placeholders = new WeakSet<ExecutionNode>()
 
 /** The current runner when the node list does not report it: its state is unknown. */
@@ -614,8 +619,13 @@ export function nativeReviewNodes(draft: AgentDraft, context: Context) {
 export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Context, runs = { queued: 0, running: 0 }, audience?: ReviewAudience) {
   const lines: ReviewLine[] = []
   const node = (id: string) => nodeName(context.nodes.find(item => item.id === id), id)
-  for (const id of nativeReviewNodes(draft, context))
-    lines.push({ kind: 'power', section: 'nodes', text: `Added: administrator access to ${node(id)}. Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.` })
+  for (const id of nativeReviewNodes(draft, context)) {
+    const reviewed = context.nodes.find(item => item.id === id)
+    const consequences = reviewed && isWindowsNode(reviewed)
+      ? 'Every admitted conversation receives administrator rights on the real computer. An administrator can read local files and credentials, change services and defeat cooperative limits. Withdrawing access does not clean or restore the machine.'
+      : 'Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.'
+    lines.push({ kind: 'power', section: 'nodes', text: `Added: administrator access to ${node(id)}. ${consequences}` })
+  }
 
   for (const id of listChanges(saved.exclusiveNodes ?? [], draft.exclusiveNodes ?? []).added)
     lines.push({ kind: 'power', section: 'nodes', text: `Added: exclusive reservation on ${node(id)}. This agent will be able to suspend other agents’ conversations on this machine.` })

@@ -404,6 +404,7 @@ describe('parallel CI coverage', () => {
       .replaceAll('inputs.validation-only', 'validationOnly')
       .replace(/\bneeds\.([a-z0-9-]+)\b/g, (_match, name) => `needs[${JSON.stringify(name)}]`)
     const baseNeeds = {
+      'resolve': { result: 'success', outputs: { android_direct_run: 'true' } },
       'build': { result: 'success' },
       'quality': { result: 'success' },
       'rust-check': { result: 'success' },
@@ -413,6 +414,7 @@ describe('parallel CI coverage', () => {
       'browser': { result: 'success' },
       'network-bench': { result: 'success' },
       'native-runtime': { result: 'success' },
+      'native-runtime-xfs': { result: 'success' },
       'android-direct-build': { result: 'success' },
       'android-direct': { result: 'success' },
       'image': { result: 'success', outputs: { published: 'true' } },
@@ -445,10 +447,40 @@ describe('parallel CI coverage', () => {
     expect(canPublish('none', 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped', 'success', true)).toBe(false)
+
+    // Verify resolve wires android-direct change detection with full tree history and actions:read.
+    const resolveJob = quality.jobs.resolve
+    expect(resolveJob.permissions).toMatchObject({ contents: 'read', actions: 'read' })
+    const resolveCheckout = resolveJob.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(resolveCheckout.with).toMatchObject({ 'fetch-depth': 0, 'filter': 'blob:none' })
+    const directDetectStep = resolveJob.steps.find(step => step.id === 'android-direct')
+    expect(directDetectStep.run).toBe('node scripts/android/android-changes.mjs --mode android-direct')
+    expect(directDetectStep.env.GH_TOKEN).toBe(`\${{ github.token }}`)
+    expect(resolveJob.outputs.android_direct_run).toBe(`\${{ steps.android-direct.outputs.should_run }}`)
+
+    // Skipping android-direct is allowed only when resolve explicitly emitted android_direct_run == 'false'.
+    const canPublishDirect = (androidDirectRun, buildResult, directResult) => runInNewContext(expression, {
+      selection: 'none',
+      validationOnly: false,
+      needs: {
+        ...baseNeeds,
+        'resolve': { result: 'success', outputs: { android_direct_run: androidDirectRun } },
+        'backend-migration-qualification': { result: 'skipped' },
+        'android-direct-build': { result: buildResult },
+        'android-direct': { result: directResult },
+      },
+      always: () => true,
+      cancelled: () => false,
+    }, { timeout: 1000 })
+    expect(canPublishDirect('false', 'skipped', 'skipped')).toBe(true)
+    expect(canPublishDirect('true', 'success', 'success')).toBe(true)
+    expect(canPublishDirect('true', 'skipped', 'skipped')).toBe(false)
+    expect(canPublishDirect('true', 'success', 'failure')).toBe(false)
+    expect(canPublishDirect('', 'skipped', 'skipped')).toBe(false)
   })
 
   it('keeps every split validation in the image publication gate', () => {
-    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
+    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'native-runtime-xfs', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
       expect(quality.jobs.publish.needs).toContain(name)
       expect(quality.jobs.publish.if).toContain(`needs.${name}.result == 'success'`)
     }
@@ -462,12 +494,70 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('python3 scripts/ci/native_reference.py')
   })
 
-  it('keeps shared Rust preparation cold and preserves only exact native reference caching', () => {
+  it('uses bounded exact-key third-party Rust dependency caches without restore-keys or diagnostic bleed', () => {
     expect(existsSync(new URL('../../.github/actions/cache-rust/action.yaml', import.meta.url))).toBe(false)
+    const restoreAction = parse(readFileSync(new URL('../../.github/actions/restore-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const saveAction = parse(readFileSync(new URL('../../.github/actions/save-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const metaStep = restoreAction.runs.steps.find(step => step.id === 'meta')
+    expect(metaStep.env.CACHE_ROLE).toBe(`\${{ inputs.key }}`)
+    expect(metaStep.env.CACHE_OS).toBe(`\${{ runner.os }}`)
+    expect(metaStep.env.CACHE_HASH).toBe(`\${{ hashFiles('Cargo.lock', 'vendor/**') }}`)
+    expect(metaStep.run).toContain('rust1.97.1')
+    expect(metaStep.run).not.toContain('${{')
+
+    const restoreCache = restoreAction.runs.steps.find(step => step.uses === 'actions/cache/restore@v6.1.0')
+    expect(restoreCache.with['restore-keys']).toBeUndefined()
+    expect(restoreCache.with.path).not.toContain('target/debug/incremental')
+
+    const pruneStep = saveAction.runs.steps.find(step => step.id === 'prune')
+    const saveCache = saveAction.runs.steps.find(step => step.uses === 'actions/cache/save@v6.1.0')
+    expect(pruneStep.run).toBe('node scripts/ci/prune-rust-dep-cache.mjs')
+    expect(saveCache.with.path).toBe(restoreCache.with.path)
+    expect(saveAction.inputs['cache-hit'].required).toBe(false)
+
+    // Evaluate save-rust-deps ref and cache-hit gating expressions across branches, tags, and hits.
+    const evalSave = (expr, { ref, cacheHit, shouldSave = 'true' }) => runInNewContext(
+      expr
+        .replaceAll('inputs.cache-hit', 'cacheHit')
+        .replaceAll('steps.prune.outputs.should_save', 'shouldSave'),
+      {
+        github: { ref },
+        cacheHit,
+        shouldSave,
+        startsWith: (value, prefix) => value.startsWith(prefix),
+      },
+      { timeout: 1000 },
+    )
+    expect(evalSave(pruneStep.if, { ref: 'refs/tags/v1.0.0', cacheHit: '' })).toBe(true)
+    expect(evalSave(pruneStep.if, { ref: 'refs/heads/main', cacheHit: 'false' })).toBe(true)
+    expect(evalSave(pruneStep.if, { ref: 'refs/heads/feature', cacheHit: '' })).toBe(false)
+    expect(evalSave(pruneStep.if, { ref: 'refs/tags/v1.0.0', cacheHit: 'true' })).toBe(false)
+    expect(evalSave(saveCache.if, { ref: 'refs/tags/v1.0.0', cacheHit: '', shouldSave: 'true' })).toBe(true)
+    expect(evalSave(saveCache.if, { ref: 'refs/tags/v1.0.0', cacheHit: '', shouldSave: 'false' })).toBe(false)
+
     for (const name of ['build', 'rust-check', 'backend', 'cli-qualification', 'node-checks']) {
       const steps = quality.jobs[name].steps
       expect(steps.some(step => step.uses === './.github/actions/cache-rust')).toBe(false)
       expect(steps.some(step => step.uses?.startsWith('actions/cache'))).toBe(false)
+      expect(steps.some(step => step.run?.includes('rustup toolchain install 1.97.1')), name).toBe(true)
+      const beforeIndex = steps.findIndex(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')
+      const restoreIndex = steps.findIndex(step => step.uses === './.github/actions/restore-rust-deps')
+      const saveIndex = steps.findIndex(step => step.uses === './.github/actions/save-rust-deps')
+      const afterIndex = steps.findIndex(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')
+      expect(restoreIndex, name).toBeGreaterThan(beforeIndex)
+      expect(saveIndex, name).toBeGreaterThan(restoreIndex + 1)
+      expect(afterIndex, name).toBeGreaterThan(saveIndex)
+
+      const restore = steps[restoreIndex]
+      const save = steps[saveIndex]
+      expect(restore.id, name).toBe('rust-deps')
+      expect(restore.with.key, name).toBe(name)
+      expect(save.with['cache-key'], name).toBe(`\${{ steps.rust-deps.outputs.cache-key }}`)
+      expect(save.with['cache-hit'], name).toBe(`\${{ steps.rust-deps.outputs.cache-hit }}`)
+      if (name === 'backend') {
+        expect(restore.if).toBe('inputs.ci-diagnostic != \'backend\'')
+        expect(save.if).toBe('inputs.ci-diagnostic != \'backend\'')
+      }
     }
 
     const referenceCaches = quality.jobs['native-runtime'].steps.filter(step => step.uses?.startsWith('actions/cache'))
@@ -531,8 +621,16 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('--repo "$reference_fixture" --native-runtime reference-native/cairn --qualifier reference-native/examples/native_storage_qualifier')
     expect(candidate.run).toContain('--repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
     expect(candidate.run).toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
+    expect(candidate.run).toContain('CAIRN_NATIVE_CONNECTOR_REFERENCE=1')
+    expect(candidate.run).not.toContain('CAIRN_NATIVE_XFS_SMOKE=1')
     expect(reference.run).not.toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
     expect(steps.indexOf(candidate)).toBeGreaterThan(steps.indexOf(reference))
+
+    const xfsJob = quality.jobs['native-runtime-xfs']
+    expect(xfsJob.needs).toEqual(['resolve', 'build'])
+    const xfsRun = xfsJob.steps.find(step => step.name === 'Qualify native XFS reflink and project quota smoke')
+    expect(xfsRun.run).toContain('CAIRN_NATIVE_XFS_SMOKE=1')
+    expect(xfsRun.run).toContain('--native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
   })
 
   it('keeps all native preparation tests after their verified candidate producer', () => {
@@ -562,7 +660,7 @@ describe('parallel CI coverage', () => {
   })
 
   it('isolates each diagnostic job even when legacy independent inputs are populated', () => {
-    function runsWith(inputs, event = 'workflow_dispatch', ref = 'refs/heads/feature') {
+    function runsWith(inputs, event = 'workflow_dispatch', ref = 'refs/heads/feature', resolveOutputs = { android_direct_run: 'true' }) {
       const results = {}
 
       function run(name) {
@@ -572,7 +670,9 @@ describe('parallel CI coverage', () => {
         const dependencies = Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : []
         const needs = Object.fromEntries(dependencies.map(dependency => [dependency, {
           result: run(dependency) ? 'success' : 'skipped',
-          outputs: { published: String(inputs['validation-only'] !== true) },
+          outputs: dependency === 'resolve'
+            ? resolveOutputs
+            : { published: String(inputs['validation-only'] !== true) },
         }]))
         const expression = (job.if ?? 'true')
           .replace(/\b(inputs|needs)\.([a-z0-9-]+)\b/g, (_match, scope, property) => `${scope}[${JSON.stringify(property)}]`)
@@ -613,6 +713,9 @@ describe('parallel CI coverage', () => {
     const manualOnly = ['backend-migration-qualification', 'storage-development', 'vm-discard-qualification']
     const release = Object.keys(quality.jobs).filter(name => !manualOnly.includes(name)).sort()
     expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0')).toEqual(release)
+    expect(runsWith({ 'ci-diagnostic': '' }, 'push', 'refs/tags/v1.0.0', { android_direct_run: 'false' })).toEqual(
+      release.filter(name => !['android-direct-build', 'android-direct'].includes(name)),
+    )
     const full = {
       'ci-diagnostic': 'none',
       'backend-only': false,

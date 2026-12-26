@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const FORMAT: &str = "local-ext4-v1";
+pub(crate) use super::IMAGE_FORMAT as FORMAT;
+
 const RECORD: &str = "image.json";
 
 #[derive(Serialize, Deserialize)]

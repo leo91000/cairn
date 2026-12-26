@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -22,7 +22,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, UnixListener},
+    net::TcpListener,
     sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
@@ -151,15 +151,24 @@ pub fn configure(root: &Path, beacon: &str, installation: &str, pin: &str) -> io
         }
     }
     std::fs::create_dir_all(root)?;
-    std::fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    private(root, 0o700)?;
     let temporary = root.join(".config.json.tmp");
     std::fs::write(&temporary, serde_json::to_vec(&config)?)?;
-    std::fs::set_permissions(
-        &temporary,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )?;
+    private(&temporary, 0o600)?;
     std::fs::rename(temporary, path)?;
     Ok(true)
+}
+
+#[cfg(unix)]
+fn private(path: &Path, mode: u32) -> io::Result<()> {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+/// The Windows installer already restricts the whole directory.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "Unix has to change the mode")]
+fn private(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
 }
 
 /// Local connections carried on each path, for diagnostics and tests.
@@ -171,10 +180,58 @@ pub struct Statistics {
 
 pub struct Gateway {
     tcp: TcpListener,
-    unix: UnixListener,
-    socket: PathBuf,
+    shared: Shared,
     config: Arc<Config>,
     statistics: Arc<Statistics>,
+}
+
+/// The socket through which node containers with their own loopback connect.
+#[cfg(unix)]
+struct Shared {
+    listener: tokio::net::UnixListener,
+    socket: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Shared {
+    fn bind(root: &Path) -> io::Result<Self> {
+        let directory = root.join("socket");
+        std::fs::create_dir_all(&directory)?;
+        private(&directory, 0o700)?;
+        let socket = directory.join("gateway.sock");
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        private(&socket, 0o600)?;
+        Ok(Self { listener, socket })
+    }
+
+    async fn accept(&self) -> io::Result<Box<dyn Local>> {
+        let (stream, _) = self.listener.accept().await?;
+        Ok(Box::new(stream))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Windows nodes run on the host itself and use its loopback.
+#[cfg(windows)]
+struct Shared;
+
+#[cfg(windows)]
+impl Shared {
+    #[expect(clippy::unnecessary_wraps, reason = "Unix has to create a socket")]
+    fn bind(_root: &Path) -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn accept(&self) -> io::Result<Box<dyn Local>> {
+        std::future::pending().await
+    }
 }
 
 trait Local: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -188,20 +245,10 @@ impl Gateway {
     pub async fn bind(config: Config, root: &Path) -> io::Result<Self> {
         config.validate()?;
         let tcp = TcpListener::bind(("127.0.0.1", config.port)).await?;
-        let directory = root.join("socket");
-        std::fs::create_dir_all(&directory)?;
-        std::fs::set_permissions(
-            &directory,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )?;
-        let socket = directory.join("gateway.sock");
-        let _ = std::fs::remove_file(&socket);
-        let unix = UnixListener::bind(&socket)?;
-        std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        let shared = Shared::bind(root)?;
         Ok(Self {
             tcp,
-            unix,
-            socket,
+            shared,
             config: Arc::new(config),
             statistics: Arc::default(),
         })
@@ -225,8 +272,8 @@ impl Gateway {
                     Ok((stream, _)) => Box::new(stream),
                     Err(_) => continue,
                 },
-                accepted = self.unix.accept() => match accepted {
-                    Ok((stream, _)) => Box::new(stream),
+                accepted = self.shared.accept() => match accepted {
+                    Ok(stream) => stream,
                     Err(_) => continue,
                 },
             };
@@ -242,7 +289,6 @@ impl Gateway {
                 carry(local, &config, &direct, &statistics).await;
             });
         }
-        let _ = std::fs::remove_file(&self.socket);
     }
 }
 

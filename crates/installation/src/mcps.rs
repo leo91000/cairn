@@ -115,7 +115,7 @@ const BROWSER_ENVIRONMENTS: [&str; 4] = [
 /// Lets this turn's browser use the graphics card of the native node it runs on.
 /// The MCP configuration is built before a node is chosen, so this completes the chat
 /// plan after placement. VMs keep software rendering.
-pub(crate) async fn offer_graphics_card(
+pub(crate) async fn fit_browser(
     s: &Service,
     chat: &mut Value,
     backend: &Value,
@@ -131,14 +131,32 @@ pub(crate) async fn offer_graphics_card(
         return Ok(());
     };
 
-    let offered = s.store.node(node).await?.is_some_and(|node| {
-        node.capabilities.backend == cairn_contracts::NodeBackend::Native
-            && !node.browser_gpu_disabled
-    });
+    let Some(node) = s.store.node(node).await? else {
+        return Ok(());
+    };
+    if node.capabilities.windows() {
+        withhold_browser(chat);
+        return Ok(());
+    }
+
+    let offered = node.capabilities.backend == cairn_contracts::NodeBackend::Native
+        && !node.browser_gpu_disabled;
     if offered && let Some(environment) = chat.pointer_mut(path) {
         environment["CAIRN_BROWSER_GPU"] = "1".into();
     }
     Ok(())
+}
+
+/// Windows nodes do not receive the managed browser.
+fn withhold_browser(chat: &mut Value) {
+    for path in BROWSER_ENVIRONMENTS {
+        if let Some((server, _)) = path.rsplit_once('/')
+            && let Some((servers, name)) = server.rsplit_once('/')
+            && let Some(servers) = chat.pointer_mut(servers).and_then(Value::as_object_mut)
+        {
+            servers.remove(name);
+        }
+    }
 }
 
 /// Drops OAuth authorizations started for this connection.
@@ -1622,5 +1640,30 @@ mod management_authorization_tests {
         let after = f.s.mcps.server(&f.s, &server_id).await.unwrap();
         assert_eq!(after.name, "Original");
         f.s.shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+mod windows_browser_tests {
+    use super::*;
+
+    #[test]
+    fn windows_plans_lose_only_the_managed_browser() {
+        for path in BROWSER_ENVIRONMENTS {
+            let (server, environment) = path.rsplit_once('/').unwrap();
+            let (servers, name) = server.rsplit_once('/').unwrap();
+            let mut chat = json!({ (name): { (environment): {} }, "cairn_workspace": {} });
+            for part in servers.trim_start_matches('/').rsplit('/') {
+                chat = json!({ (part): chat });
+            }
+            withhold_browser(&mut chat);
+
+            let kept = chat.pointer(servers).unwrap().as_object().unwrap();
+            assert_eq!(
+                kept.keys().collect::<Vec<_>>(),
+                ["cairn_workspace"],
+                "{path}"
+            );
+        }
     }
 }

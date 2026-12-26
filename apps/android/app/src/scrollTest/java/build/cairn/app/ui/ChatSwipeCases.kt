@@ -249,7 +249,7 @@ abstract class ChatSwipeCases {
     }
 
     @Test
-    fun onlyTheLeftEdgeOpensADrawerWithoutMovingTheConversation() = withChats {
+    fun aRightSwipeFromAnywhereOpensTheListWithoutMovingTheConversation() = withChats {
         open("Chat récent")
         val screenWidth = compose.onRoot().getUnclippedBoundsInRoot().right
         val surface = compose.onNodeWithTag("conversation-surface")
@@ -257,12 +257,10 @@ abstract class ChatSwipeCases {
             history.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
         history.performTouchInput { swipeLeft(startX = width * .75f, endX = width * .25f) }
         compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
-        if (
-            history.getUnclippedBoundsInRoot().left >
-                surface.getUnclippedBoundsInRoot().left + 96.dp
-        ) {
-            history.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
-            compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+        for (start in listOf(.35f, .6f)) {
+            history.performTouchInput { swipeRight(startX = width * start, endX = width * .9f) }
+            compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
+            compose.closeDrawer("conversation-list-drawer")
         }
         surface.performTouchInput { swipeRight(startX = 2f, endX = centerX) }
         val drawer = compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
@@ -284,6 +282,26 @@ abstract class ChatSwipeCases {
                 .value(),
             1f,
         )
+    }
+
+    @Test
+    fun aSwipeInTheListClosesItWithoutDeletingAConversation() = withChats {
+        open("Chat récent")
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        val row =
+            compose.onNode(
+                hasText("Chat intermédiaire") and
+                    hasAnyAncestor(hasTestTag("conversation-list-drawer"))
+            )
+        row.assertIsDisplayed()
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
+            .performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
+
+        compose.onNodeWithContentDescription("Conversations").performClick()
+        row.assertIsDisplayed()
+        compose.onNodeWithText("Conversation supprimée").assertDoesNotExist()
     }
 
     @Test

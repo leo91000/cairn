@@ -22,6 +22,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -48,6 +49,39 @@ internal class NavigationPull {
     var settleOpen by mutableStateOf<Boolean?>(null)
 }
 
+/**
+ * Whether the finger went down on a running page, which keeps the drags that start there, except
+ * from the left edge.
+ */
+internal class PageTouch {
+    var held = false
+}
+
+internal val LocalPageTouch = staticCompositionLocalOf { PageTouch() }
+
+/**
+ * Keeps the drags of a running page for it. An embedded view only receives a move once the whole
+ * conversation has seen it, too late to claim it from [conversationNavigation].
+ */
+@Composable
+internal fun Modifier.keepsItsDrags(): Modifier {
+    val touch = LocalPageTouch.current
+    return pointerInput(touch) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            touch.held = true
+            try {
+                do {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                } while (event.changes.any { it.pressed })
+            } finally {
+                touch.held = false
+            }
+        }
+    }
+}
+
+/** A swipe to the right, from almost anywhere in the history, pulls the conversations in. */
 @Composable
 internal fun Modifier.conversationNavigation(
     onPull: (NavigationPull) -> Unit,
@@ -57,18 +91,20 @@ internal fun Modifier.conversationNavigation(
     val bounds by rememberUpdatedState(historyBounds)
     val startPull by rememberUpdatedState(onPull)
     val openDrawer by rememberUpdatedState(open)
+    val page = LocalPageTouch.current
     val edge = with(LocalDensity.current) { 32.dp.toPx() }
     val half = with(LocalDensity.current) { 95.dp.toPx() }
     // Let Android own the entire right edge. Only reserve the middle of the left edge.
     return this.systemGestureExclusion {
             Rect(0f, it.size.height / 2f - half, edge, it.size.height / 2f + half)
         }
-        .pointerInput(edge) {
+        .pointerInput(edge, page) {
             awaitEachGesture {
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (start.position.y.toInt() !in bounds() || start.position.x > 96.dp.toPx())
-                    return@awaitEachGesture
+                if (start.position.y.toInt() !in bounds()) return@awaitEachGesture
+                // Dragging a mouse selects text.
+                if (start.type == PointerType.Mouse) return@awaitEachGesture
 
                 // Outside the original edge, let horizontal children such as tables claim
                 // the drag first. Once claimed, the drawer owns the rest of the gesture.
@@ -82,6 +118,7 @@ internal fun Modifier.conversationNavigation(
                             else awaitPointerEvent(PointerEventPass.Main)
                         val move = event.changes.singleOrNull() ?: break
                         if (move.id != start.id || move.isConsumed) break
+                        if (page.held && !atEdge && pull == null) break
 
                         val delta = move.position - start.position
                         if (pull == null) {

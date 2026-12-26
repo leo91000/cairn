@@ -12,10 +12,12 @@ data class NodeEnrollment(
     val installCommand: String?,
     val managerUrl: String?,
     val nodeId: String,
+    val os: String = "linux",
     val route: String,
 ) {
     init {
         require(Regex("^(firecracker|native)\$").containsMatchIn(backend))
         java.util.UUID.fromString(nodeId)
+        require(Regex("^(linux|windows)\$").containsMatchIn(os))
     }
 }

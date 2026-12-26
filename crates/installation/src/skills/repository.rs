@@ -1,6 +1,7 @@
 //! Operator-approved project skills. The trust decision lives outside the
 //! checkout. Only a freshly advertised base ref can select a cached tree.
 use super::{Skills, bundle};
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     capabilities::plugin_packages::Authority,
     error::{Error, Result},
@@ -18,7 +19,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},

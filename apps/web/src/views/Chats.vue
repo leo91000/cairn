@@ -309,6 +309,12 @@ function setResumeReasoningIntent(intent: ResumeReasoningIntent) {
 // Names queued messages' speeds; the composer's picker keeps this catalog current.
 const codexModels = computed(() => modelCatalogs.codex.catalog.models)
 const provider = ref<'' | Provider>('')
+// The coding agent whose catalog a choice was made in.
+const catalogProvider = ref<'' | Provider>('')
+// It was not the agent's own, or the agent was not read.
+const catalogAsked = ref(false)
+// The coding agent the message asks for; empty, it follows its agent.
+const askedProvider = computed(() => provider.value || (catalogAsked.value ? catalogProvider.value : ''))
 // The next messages are plan turns until the user turns it off or implements a plan.
 const planning = ref(false)
 const history = ref(false)
@@ -833,7 +839,15 @@ const phoneDescription = computed(() => [
 const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
   ? []
   : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
-const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
+// Unknown while the agent, or the conversation that names it, is not read: the server then
+// picks the agent's own.
+const knownProvider = computed(() => route.params.id && !detail.value
+  ? undefined
+  : detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider)
+const currentProvider = computed(() => knownProvider.value || 'codex')
+// The coding agent a message leaves with. A choice also stays with its catalog when the agent's
+// own changes after it: another device moved the conversation, or the agent was edited.
+const sentProvider = computed(() => askedProvider.value || (knownProvider.value && catalogProvider.value) || knownProvider.value || '')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
   return message
@@ -846,7 +860,7 @@ const savedAssistant = computed(() => {
     : { provider: currentProvider.value }
 })
 const chosenProvider = computed({
-  get: () => provider.value || currentProvider.value,
+  get: () => sentProvider.value || currentProvider.value,
   set: (value: Provider) => { provider.value = value },
 })
 
@@ -856,6 +870,24 @@ function switchedCodingAgent(value: Provider) {
   model.value = ''
   reasoning.value = ''
   speed.value = ''
+}
+
+// A choice made in a catalog keeps its coding agent, whichever the agent turns out to have.
+// The choice taken back, the message follows its agent again.
+watch([model, reasoning, speed], (choice, previous) => {
+  if (!choice.some(Boolean)) {
+    forgetCatalog()
+  }
+  // A model, or a first choice, comes from the catalog shown.
+  else if (!previous.some(Boolean) || choice[0] !== previous[0]) {
+    catalogProvider.value = chosenProvider.value
+    catalogAsked.value = catalogProvider.value !== knownProvider.value
+  }
+}, { flush: 'sync' })
+
+function forgetCatalog() {
+  catalogProvider.value = ''
+  catalogAsked.value = false
 }
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
@@ -1155,6 +1187,19 @@ watch([draft, planning], () => {
   }
 }, { flush: 'sync' })
 watch(agentId, validateProject, { flush: 'sync' })
+// A model belongs to its coding agent: another agent's starts on its own.
+watch(agentId, (next, before) => {
+  const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
+  // Its agent may have been edited or deleted since the choice.
+  const previous = catalogProvider.value || codingAgent(before)
+  if (route.params.id || askedProvider.value || codingAgent(next) === previous)
+    return
+
+  model.value = ''
+  reasoning.value = ''
+  speed.value = ''
+  resumeReasoningIntent.value = { kind: 'untouched' }
+}, { flush: 'sync' })
 watch([agentId, projectId], () => {
   if (!applyingTarget && !restoringDraft)
     saveTarget()
@@ -1221,7 +1266,7 @@ let submission: {
     id: string
     text: string
     mode: 'queue' | 'steer'
-    provider: Provider
+    provider: Provider | ''
     model: string
     reasoning: string
     plan: boolean
@@ -1369,7 +1414,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
-  const selectedProvider = chosenProvider.value
+  const asked = askedProvider.value
+  const selectedProvider: Provider | '' = sentProvider.value
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
   const selectedSpeed = speed.value
@@ -1394,7 +1440,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const chat = target ?? await createChat(api, { agentId: targetAgent, projectId: targetProject })
     if (!target) {
       analytics.track('conversation_created', {
-        coding_agent: selectedProvider,
+        coding_agent: selectedProvider || undefined,
         has_model: Boolean(selectedModel),
         has_reasoning: Boolean(selectedReasoning),
         has_speed: Boolean(selectedSpeed),
@@ -1424,13 +1470,27 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
-    const submissionKey = JSON.stringify({ chatId: chat.id, editing: editingMessage, ...content })
-    // Retain the id after a network failure only for the same target and content.
-    if (submission?.key !== submissionKey) {
+    // Retain the id after a network failure only for the same target and content. The mode is
+    // no part of it: the first try may have started the turn that a second one joins.
+    const submissionKey = JSON.stringify({
+      chatId: chat.id,
+      editing: editingMessage,
+      ...content,
+      mode: '',
+      provider: '',
+    })
+    // Another coding agent makes another message. A first try left it to the server when the
+    // agent was not read, as this one may: without a choice, it is the same message.
+    const firstProvider = submission?.message.provider
+    const repeats = firstProvider === selectedProvider || (!asked && (!firstProvider || !selectedProvider))
+    if (submission?.key !== submissionKey || !repeats) {
       submission = {
         key: submissionKey,
         message: { id: crypto.randomUUID(), ...content },
       }
+    }
+    else {
+      submission.message.mode = mode
     }
 
     if (direct) {
@@ -1455,7 +1515,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       const message = submission.message
       await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
-        coding_agent: selectedProvider,
+        coding_agent: selectedProvider || undefined,
         mode: direct && mode !== 'steer' ? 'send' : mode,
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,
@@ -1991,11 +2051,13 @@ function edit(message: ChatMessage) {
   clearAttachments()
   attachments.value = [...(message.attachments ?? [])]
   draft.value = message.text
-  provider.value = message.provider || currentProvider.value
+  // While the agent is not read, the server keeps picking its own.
+  provider.value = message.provider || knownProvider.value || ''
   model.value = message.model
   reasoning.value = message.reasoning || ''
   planning.value = message.plan === true
   speed.value = message.speed || ''
+  forgetCatalog()
   // The message to edit is in the composer, which an open question may hide.
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
@@ -2041,10 +2103,11 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
   draft.value = composer.text
   restoreAttachments(composer.attachments)
   if (empty) {
-    provider.value = composer.provider || currentProvider.value
+    provider.value = composer.provider || knownProvider.value || ''
     model.value = composer.model
     reasoning.value = composer.reasoning
     speed.value = composer.speed
+    forgetCatalog()
   }
 
   planning.value = planning.value || composer.plan

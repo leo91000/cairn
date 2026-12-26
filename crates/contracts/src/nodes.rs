@@ -22,6 +22,14 @@ pub enum NodeBackend {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "kebab-case")]
+pub enum NodeOs {
+    #[default]
+    Linux,
+    Windows,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "kebab-case")]
 pub enum NativeMode {
     #[default]
     Protected,
@@ -92,13 +100,20 @@ pub struct NodeCapabilities {
 
 impl NodeCapabilities {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.os != "linux" || self.arch != "x86_64" {
-            return Err("Nodes require Linux x86-64.");
+        if !matches!(self.os.as_str(), "linux" | "windows") || self.arch != "x86_64" {
+            return Err("Nodes require Linux or Windows on x86-64.");
+        }
+        if self.windows() && self.backend != NodeBackend::Native {
+            return Err("Windows nodes only run native execution.");
         }
         if self.disk_total_mi_b > 1_099_511_627_776 {
             return Err("Invalid detected disk capacity.");
         }
         self.resources().validate()
+    }
+
+    pub fn windows(&self) -> bool {
+        self.os == "windows"
     }
 
     pub const fn resources(&self) -> NodeResources {
@@ -125,7 +140,8 @@ impl NodeCapabilities {
     }
 
     pub fn tags(&self) -> Vec<String> {
-        let mut tags = vec!["linux".into(), "x86_64".into()];
+        let os = if self.windows() { "windows" } else { "linux" };
+        let mut tags = vec![os.into(), "x86_64".into()];
         if self.kvm {
             tags.push("kvm".into());
         }
@@ -450,6 +466,10 @@ pub struct CreateNodeEnrollmentInput {
     #[serde(default)]
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
+    /// Windows machines only offer native execution.
+    #[serde(default)]
+    #[schemars(with = "String", pattern("^(linux|windows)$"))]
+    pub os: NodeOs,
     #[serde(default)]
     pub manager_url: Option<String>,
 }
@@ -460,6 +480,10 @@ pub struct NodeEnrollment {
     pub node_id: NodeId,
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
+    /// Absent from earlier managers, which only enroll Linux machines.
+    #[serde(default)]
+    #[schemars(with = "String", pattern("^(linux|windows)$"))]
+    pub os: NodeOs,
     pub route: String,
     pub manager_url: Option<String>,
     pub install_command: Option<String>,

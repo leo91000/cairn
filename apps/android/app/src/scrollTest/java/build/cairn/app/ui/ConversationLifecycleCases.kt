@@ -24,7 +24,7 @@ abstract class ConversationLifecycleCases {
 
     protected open fun captureSwipe() = Unit
 
-    @Test fun swipeRequiresConfirmationAndPermanentlyDeletes() = withConversation(false)
+    @Test fun deletingFromTheListRequiresConfirmationAndIsPermanent() = withConversation(false)
 
     @Test fun swipeFromFilConfirmsBeforePermanentlyDeleting() = withConversation(true)
 
@@ -291,34 +291,50 @@ abstract class ConversationLifecycleCases {
                 assertEquals(if (fromReply) 9L else null, input.eventId)
                 return
             }
-            // Swiping right, or releasing a slow drag before the threshold, springs the row back.
-            row.performTouchInput { swipeRight() }
-            row.performTouchInput {
-                swipe(Offset(width * .9f, centerY), Offset(width * .7f, centerY), 800)
+            fun confirmation() =
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Supprimer définitivement ?")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            // In the list beside a conversation, swiping belongs to the list: holding a row
+            // deletes.
+            fun deleteByHolding() {
+                row.performTouchInput { longClick() }
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Supprimer").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Supprimer").performScrollTo().performClick()
+                confirmation()
             }
-            compose.waitForIdle()
-            row.assertIsDisplayed()
-            assertTrue("A short drag must not delete", deletes.isEmpty())
-            row.performTouchInput { swipeLeft() }
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodesWithText("Supprimer définitivement ?")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            if (fromFil) {
+                // Swiping right, or releasing a slow drag before the threshold, springs the row
+                // back.
+                row.performTouchInput { swipeRight() }
+                row.performTouchInput {
+                    swipe(Offset(width * .9f, centerY), Offset(width * .7f, centerY), 800)
+                }
+                compose.waitForIdle()
+                row.assertIsDisplayed()
+                assertTrue("A short drag must not delete", deletes.isEmpty())
+
+                row.performTouchInput { swipeLeft() }
+                confirmation()
+            } else deleteByHolding()
             assertTrue("No request is sent before confirmation", deletes.isEmpty())
             compose.onNodeWithText("Annuler", substring = false).performClick()
             compose.onNodeWithText(chat.title).assertIsDisplayed()
             assertFalse(deleted.get())
-            compose.onNodeWithText(chat.title).performTouchInput {
-                down(Offset(width * .9f, centerY))
-                moveTo(Offset(width * .3f, centerY))
-            }
             if (fromFil) {
+                compose.onNodeWithText(chat.title).performTouchInput {
+                    down(Offset(width * .9f, centerY))
+                    moveTo(Offset(width * .3f, centerY))
+                }
                 compose.waitForIdle()
                 captureSwipe()
-            }
-            row.performTouchInput { up() }
+                row.performTouchInput { up() }
+            } else deleteByHolding()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Confirmer").fetchSemanticsNodes().isNotEmpty()
             }

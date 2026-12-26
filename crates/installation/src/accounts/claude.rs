@@ -6,6 +6,7 @@ use super::{
     save,
     usage::{self, Usage},
 };
+use crate::platform::libc;
 use crate::{
     auth::hex_digest,
     claude::{Catalog, environment},
@@ -250,7 +251,7 @@ async fn access_at_inner(
             probe.resume.cancelled().await;
         }
         atomic_write(&home.join(CREDENTIALS), &serde_json::to_vec(&value)?).await?;
-        tokio::fs::File::open(home).await?.sync_all().await?;
+        crate::platform::fs::sync_directory_async(home).await?;
     }
     snapshot(&value)
 }
@@ -791,15 +792,13 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::net::UnixListener;
     use crate::provider::Provider;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::UnixListener,
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn window(models: &[&str]) -> usage::Window {
         serde_json::from_value(json!({ "models": models })).unwrap()

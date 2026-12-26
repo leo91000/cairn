@@ -533,8 +533,6 @@ async fn remove(entries: Vec<&Entry>, reason: &str) -> Result<u64> {
 }
 
 fn read(directory: &Path, manager: bool) -> Result<Inventory> {
-    use std::os::unix::fs::MetadataExt;
-
     let mut entries = Vec::new();
     let mut indexed = HashMap::<String, (Option<SystemTime>, Vec<String>)>::new();
     let mut held = HashMap::<String, Vec<String>>::new();
@@ -585,7 +583,7 @@ fn read(directory: &Path, manager: bool) -> Result<Inventory> {
                 superseded: false,
                 held: false,
                 replaced: None,
-                pinned: metadata.nlink() > 1,
+                pinned: crate::platform::fs::links(&path, &metadata)? > 1,
                 projects: Vec::new(),
                 path,
             });

@@ -160,7 +160,7 @@ fn insert_path(env: &mut Environment, key: &str, path: &Path) {
 
 /// Paths are independent of accounts and filesystem preparation. A resident
 /// native process needs these before it starts, including for non-login shells.
-pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Environment {
+pub fn toolchain_environment(home: &Path, mut env: Environment) -> Environment {
     let rustup = home.join(".rustup");
     let cargo = home.join(".cargo");
     let shims = home.join(".local/share/mise/shims");

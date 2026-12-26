@@ -90,13 +90,12 @@ impl HttpEmailSender {
 }
 
 /// The node gateway built with this Beacon, which it serves to new nodes.
-fn node_gateway() -> Option<Vec<u8>> {
-    let path = env::var("CAIRN_NODE_GATEWAY")
-        .unwrap_or_else(|_| "/usr/local/lib/cairn/cairn-node-gateway".to_owned());
+fn node_gateway(variable: &str, default: &str) -> Option<Vec<u8>> {
+    let path = env::var(variable).unwrap_or_else(|_| default.to_owned());
     match std::fs::read(&path) {
         Ok(binary) => Some(binary),
         Err(_) => {
-            tracing::warn!("No node gateway at CAIRN_NODE_GATEWAY; nodes need a manager address");
+            tracing::warn!("No node gateway at {variable}; its nodes need a manager address");
             None
         }
     }
@@ -398,7 +397,17 @@ async fn run() -> Result<(), String> {
     )?)
     .merge(cairn_beacon::installer::gateway_router(
         &origin,
-        node_gateway(),
+        node_gateway(
+            "CAIRN_NODE_GATEWAY",
+            "/usr/local/lib/cairn/cairn-node-gateway",
+        ),
+    ))
+    .merge(cairn_beacon::installer::windows_gateway_router(
+        &origin,
+        node_gateway(
+            "CAIRN_NODE_GATEWAY_WINDOWS",
+            "/usr/local/lib/cairn/cairn-node-gateway.exe",
+        ),
     ))
     .route(
         "/health",

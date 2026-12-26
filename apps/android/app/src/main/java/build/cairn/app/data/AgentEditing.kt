@@ -750,11 +750,15 @@ fun agentReview(
     val after = edited.access
     val nodes = agentNodeChoices(resources.nodes)
     edited.nativeReviewNodes(resources).forEach { id ->
-        val name = resources.nodes.find { it.id == id }?.name ?: id
+        val node = resources.nodes.find { it.id == id }
+        val name = node?.name ?: id
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : accès administrateur à $name. Toutes ses conversations admises auront sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne nettoie ni ne restaure la machine.",
+                if (node?.windows == true)
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront les droits administrateur sur l’ordinateur réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Retirer l’accès ne nettoie ni ne restaure la machine."
+                else
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne nettoie ni ne restaure la machine.",
             )
         )
     }

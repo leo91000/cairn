@@ -36,8 +36,15 @@ private const val UNINSTALL_COMMAND =
 private const val NATIVE_UNINSTALL_COMMAND =
     "sudo sh -c 'if [ -e /etc/systemd/system/cairn-native-node.service ]; then systemctl disable --now cairn-native-node || exit; fi; pool_unit=\$(systemd-escape --path --suffix=mount /var/lib/cairn-native/state/native-data) || exit; pool_fragment=/etc/systemd/system/\$pool_unit; loop_fragment=/etc/systemd/system/cairn-native-data-loop.service; pool_persistence() { [ -e \"\$loop_fragment\" ] || [ -L \"\$loop_fragment\" ] || [ -L /etc/systemd/system/local-fs.target.wants/cairn-native-data-loop.service ] || { [ -f \"\$pool_fragment\" ] && { grep -Fqx \"Description=Cairn native data pool (XFS, reflink, project quotas)\" \"\$pool_fragment\"; [ \"\$?\" -ne 1 ]; }; }; }; if pool_persistence; then echo \"Retire the migrated pool units before uninstalling. See docs/NATIVE-NODES.md (Updates and removal).\" >&2; exit 1; fi; mounts=\$(findmnt -rno TARGET) || { echo \"findmnt could not list mounts.\" >&2; exit 1; }; printf \"%s\\n\" \"\$mounts\" | grep ^/var/lib/cairn-native/; match=\$?; if [ \"\$match\" -ne 1 ]; then echo \"Mount safety could not be confirmed. Run sudo systemctl start cairn-native-node to release owned conversation disks, then retry.\" >&2; exit 1; fi; cairn_policy() { grep -Fqx \"# Cairn native administrator; protected units retain NoNewPrivileges.\" \"\$1\" || return \$?; grep -Fqx \"cairn-workload ALL=(ALL:ALL) NOPASSWD: ALL\" \"\$1\"; }; for policy in /etc/sudoers.d/cairn-native-*; do [ -e \"\$policy\" ] || [ -L \"\$policy\" ] || continue; case \"\$policy\" in */cairn-native-*[!0-9]*|*/cairn-native-) continue ;; esac; if [ -L \"\$policy\" ] || [ ! -f \"\$policy\" ]; then echo \"Unrecognized native sudo policy: host-owner review required.\" >&2; exit 1; fi; if cairn_policy \"\$policy\"; then rm -f -- \"\$policy\" || exit; else policy_status=\$?; [ \"\$policy_status\" -eq 1 ] || exit \"\$policy_status\"; fi; done; rm -rf /opt/cairn-native /var/lib/cairn-native && { userdel cairn-workload || ! id cairn-workload >/dev/null 2>&1; } && rm -f /etc/systemd/system/cairn-native-node.service && systemctl daemon-reload && { if [ ! -e /var/lib/cairn-node ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi; }'"
 
+// `rd` accepts the long paths that conversations leave behind, unlike Windows PowerShell's
+// Remove-Item.
+private const val WINDOWS_UNINSTALL_COMMAND =
+    "Stop-Service CairnNode -ErrorAction Stop; Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'NT SERVICE\\CairnNode'; sc.exe delete CairnNode; cmd /c rd /s /q \"\\\\?\\\$env:ProgramData\\Cairn\""
+
 private fun uninstallCommand(node: ExecutionNode) =
-    if (node.capabilities.backend == NATIVE_BACKEND) NATIVE_UNINSTALL_COMMAND else UNINSTALL_COMMAND
+    if (node.windows) WINDOWS_UNINSTALL_COMMAND
+    else if (node.capabilities.backend == NATIVE_BACKEND) NATIVE_UNINSTALL_COMMAND
+    else UNINSTALL_COMMAND
 
 @Composable
 fun NodesScreen(
@@ -59,6 +66,7 @@ fun NodesScreen(
     var storage by remember { mutableStateOf<ExecutionNode?>(null) }
     var name by remember { mutableStateOf("") }
     var backend by remember { mutableStateOf("firecracker") }
+    var os by remember { mutableStateOf(LINUX) }
     // Optional: without it, Beacon introduces the machine to the manager.
     var directAddress by remember { mutableStateOf<String?>(null) }
     var nativeCallers by remember { mutableStateOf<List<NativeCaller>>(emptyList()) }
@@ -83,6 +91,7 @@ fun NodesScreen(
         replacing = null
         name = ""
         backend = VM_BACKEND
+        os = LINUX
         directAddress = null
     }
     // Previous and new node ids: once the new node's setup ends, retiring the previous is offered.
@@ -167,6 +176,11 @@ fun NodesScreen(
             { name = it },
             backend,
             { backend = it },
+            os,
+            {
+                os = it
+                if (it == WINDOWS) backend = NATIVE_BACKEND
+            },
             directAddress,
             { directAddress = it },
             enrollment,
@@ -181,17 +195,22 @@ fun NodesScreen(
                             buildJsonObject {
                                 put("name", requested)
                                 put("backend", backend)
+                                put("os", os)
                                 directAddress
                                     ?.trim()
                                     ?.takeIf { it.isNotEmpty() }
                                     ?.let { put("managerUrl", it) }
                             },
                         )
-                    Analytics.track("node_token_created", mapOf("backend" to created.backend))
+                    Analytics.track(
+                        "node_token_created",
+                        mapOf("backend" to created.backend, "os" to created.os),
+                    )
                     if (asked == form) {
                         // Shown beside the code, whatever was typed since.
                         name = requested
                         backend = created.backend
+                        os = created.os
                         enrollment = created
                     }
                 }
@@ -554,7 +573,7 @@ fun NodesScreen(
         }
     }
     revoking?.let { node ->
-        val native = node.capabilities.backend == NATIVE_BACKEND
+        val mounts = node.capabilities.backend == NATIVE_BACKEND && !node.windows
         val command = uninstallCommand(node)
         Confirm(
             "Révoquer ${node.name} ?",
@@ -566,7 +585,7 @@ fun NodesScreen(
                     " Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de cette machine. Leurs environnements expirent. Le prochain message crée un environnement vide sur une machine autorisée. Les conversations fixées à cette machine attendent un changement de placement."
                 )
                 append(
-                    "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus :"
+                    "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus${if (node.windows) ", dans PowerShell ouvert en administrateur" else ""} :"
                 )
             },
             state.busy,
@@ -579,7 +598,7 @@ fun NodesScreen(
                     "Supprimer ces répertoires efface aussi les disques de conversation conservés sur la machine.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (native)
+                if (mounts)
                     Text(
                         "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande.",
                         style = MaterialTheme.typography.bodySmall,
@@ -714,7 +733,7 @@ private fun FirstAgents(
             "Les agents choisis pourront exécuter leurs conversations sur cette machine. Un tag ou une capacité ne donne jamais d’accès à lui seul.",
             style = MaterialTheme.typography.bodyMedium,
         )
-        if (node.nativeModeRequest?.mode == "administrator") Text(NATIVE_ADMIN_WARNING)
+        if (node.nativeModeRequest?.mode == "administrator") Text(adminWarning(node))
         val granted = node.grantedAgents(state.agents)
         state.agents.forEach { agent ->
             // The server refuses an agent on a node of another execution backend.
