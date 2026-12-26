@@ -1365,7 +1365,7 @@ impl Mcps {
                 configuration.add_http(origin, &server, tools);
             } else {
                 // Keep stdio revisions separate from HTTP gateway grants.
-                if access["agentAdministration"] == true {
+                if access["installation"] == true {
                     let revision = i64::try_from(server.revision).map_err(Error::internal)?;
                     administrator_stdio.push((server.id.clone(), revision));
                 }

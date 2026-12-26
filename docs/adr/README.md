@@ -117,6 +117,7 @@ for current behavior.
 | 0106 | [Let native executions use the whole disk](0106-unlimited-native-disk-throughput.md) |
 | 0107 | [Pursue a goal over several turns](0107-conversation-goals.md) |
 | 0108 | [Run native nodes on Windows, as administrator only](0108-native-windows-nodes.md) |
+| 0109 | [Manage agents from installation conversations](0109-installation-agent-management.md) |
 
 ## Renumbered collisions
 
