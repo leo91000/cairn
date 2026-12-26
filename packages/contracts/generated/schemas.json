@@ -602,6 +602,11 @@
           "maxItems": 100,
           "type": "array"
         },
+        "followupMode": {
+          "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
+          "pattern": "^(autonomous|ask|disabled)$",
+          "type": "string"
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -782,6 +787,11 @@
           },
           "maxItems": 100,
           "type": "array"
+        },
+        "followupMode": {
+          "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
+          "pattern": "^(autonomous|ask|disabled)$",
+          "type": "string"
         },
         "instructions": {
           "default": "",
@@ -13104,6 +13114,11 @@
           },
           "maxItems": 100,
           "type": "array"
+        },
+        "followupMode": {
+          "description": "How this agent schedules one-time messages. Defaults to autonomous.\nOmit on replacement to keep the previous choice.",
+          "pattern": "^(autonomous|ask|disabled)$",
+          "type": "string"
         },
         "id": {
           "format": "uuid",

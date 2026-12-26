@@ -85,6 +85,22 @@ pub(crate) fn update(
     let current = db.kv_as::<Pending>(&key)?;
     let previous = current.as_ref().map(|p| &p.item);
     let suggestion = input.action == "suggest";
+    // The installation tool can also direct conversations. Check the caller's
+    // live setting there, even when the target is another agent.
+    if let Origin::Run(source) | Origin::DelegatedTask(source) = origin
+        && input.action != "cancel"
+    {
+        let run = required(db.run(source)?, "Source conversation not found")?;
+        let agent = required(db.agent(crate::nodes::run_agent(&run))?, "Agent not found")?;
+        match agent.settings.followup_mode.as_deref() {
+            Some("disabled") => return Err(Error::forbidden("Agent follow-ups are disabled.")),
+            Some("ask") if !suggestion => {
+                return Err(Error::forbidden("This agent can only suggest follow-ups."));
+            }
+            _ => {}
+        }
+    }
+
     let body = input.text.as_deref().unwrap_or_default().trim();
     if let Some(item) = previous {
         if input.revision.is_none()
@@ -254,16 +270,15 @@ pub(super) async fn dispatch(s: &Service) -> Result<()> {
 pub(crate) fn tool() -> Value {
     json!({
         "name": "schedule_followup",
-        "description": "Schedule a one-time text message in this conversation. Use schedule only when a person explicitly asked for a later check. Otherwise use suggest to offer a clickable proposal that requires confirmation. Use a stable UUID id and at in Unix milliseconds. Include enough context to act later. Other messages do not cancel it. This does not defer the current turn. For continuing unfinished work use wait_for.",
+        "description": "Arrange a useful one-time check later in this conversation. Provide a stable UUID id, a self-contained message and at in Unix milliseconds. Cairn applies this agent’s follow-up setting. If suggestion is true, tell the user that approval is needed. Otherwise the message is already scheduled. Other messages do not cancel it. This does not defer the current turn. For continuing unfinished work use wait_for.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
-                "action": { "type": "string", "enum": ["schedule", "suggest"] },
                 "text": { "type": "string", "minLength": 1, "maxLength": 4000 },
                 "at": { "type": "integer", "minimum": 1, "maximum": 253402300799999_i64 }
             },
-            "required": ["id","action","text","at"],
+            "required": ["id", "text", "at"],
             "additionalProperties": false
         }
     })
@@ -275,18 +290,30 @@ pub(crate) async fn for_agent(s: &Service, bearer: &str, args: &Value) -> Result
     }
     let mut args = crate::run_output::payload(args, &[]);
     let bearer = bearer.to_owned();
-    s.store.transaction(move |db| {
-        let run = crate::project_workspaces::authorize_in(db, &bearer)?;
-        let chat = text(&run, "chatId");
-        let turn = text(&run["chatExecution"], "messageId");
-        if args["action"] == "schedule" && conversation_writers::person(db, chat, turn)?.is_none() {
-            return Err(Error::forbidden("Only a turn started by a person may schedule a follow-up. Offer a suggestion instead."));
-        }
-        args["chatId"] = chat.into();
-        let input = serde_json::from_value(args).map_err(|e| Error::bad(e.to_string()))?;
-        let item = update(db, input, &Origin::Run(chat.into()))?;
-        Ok(serde_json::to_value(item)?)
-    }).await
+    s.store
+        .transaction(move |db| {
+            let run = crate::project_workspaces::authorize_in(db, &bearer)?;
+            let chat = text(&run, "chatId");
+            let agent = required(db.agent(crate::nodes::run_agent(&run))?, "Agent not found")?;
+            let ask = match agent.settings.followup_mode.as_deref() {
+                Some("disabled") => return Err(Error::forbidden("Agent follow-ups are disabled.")),
+                Some("ask") => true,
+                _ => false,
+            };
+            // An automatic check cannot schedule an endless chain of subsequent checks.
+            let turn = text(&run["chatExecution"], "messageId");
+            if !ask && conversation_writers::person(db, chat, turn)?.is_none() {
+                return Err(Error::forbidden(
+                    "Only a turn started by a person may automatically schedule a follow-up.",
+                ));
+            }
+            args["action"] = if ask { "suggest" } else { "schedule" }.into();
+            args["chatId"] = chat.into();
+            let input = serde_json::from_value(args).map_err(|e| Error::bad(e.to_string()))?;
+            let item = update(db, input, &Origin::Run(chat.into()))?;
+            Ok(serde_json::to_value(item)?)
+        })
+        .await
 }
 
 #[cfg(test)]

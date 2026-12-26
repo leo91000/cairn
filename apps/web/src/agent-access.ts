@@ -119,6 +119,7 @@ export function draftOf(agent: Agent): AgentDraft {
     reasoning: agent.reasoning ?? '',
     speed: agent.speed,
     timeoutMinutes: agent.timeoutMinutes ?? 0,
+    followupMode: agent.followupMode,
     access: {
       backend: access.backend,
       nodes: access.nodes === null ? null : [...access.nodes],
@@ -213,6 +214,7 @@ export function rebaseDraft(base: AgentDraft, mine: AgentDraft, theirs: AgentDra
     model: pick(base.model, mine.model, theirs.model),
     reasoning: pick(base.reasoning, mine.reasoning, theirs.reasoning),
     speed: pick(base.speed, mine.speed, theirs.speed),
+    followupMode: pick(base.followupMode, mine.followupMode, theirs.followupMode),
     timeoutMinutes: pick(base.timeoutMinutes, mine.timeoutMinutes, theirs.timeoutMinutes),
     access: access as unknown as AgentAccess,
     exclusiveNodes: backendChanged && !compatibleNodes
@@ -540,7 +542,7 @@ export function changes(saved: AgentDraft, draft: AgentDraft) {
     add('identity', Number(saved[key] !== draft[key]))
   for (const key of ['provider', 'model', 'reasoning', 'speed'] as const)
     add('model', Number(saved[key] !== draft[key]))
-  add('advanced', Number(saved.timeoutMinutes !== draft.timeoutMinutes))
+  add('advanced', Number(saved.timeoutMinutes !== draft.timeoutMinutes) + Number((saved.followupMode ?? 'autonomous') !== (draft.followupMode ?? 'autonomous')))
   add('projects', listCount(saved.access.projects, draft.access.projects))
   add('skills', listCount(saved.access.skills, draft.access.skills))
   add('mcps', listCount(saved.access.mcps, draft.access.mcps))

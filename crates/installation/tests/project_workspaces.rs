@@ -2338,10 +2338,12 @@ async fn workspace_suggestions_require_confirmation_and_cannot_target_another_ch
     let (_root, s, _) = fixture().await;
     let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
     let token = running_run_token(&s, &run).await;
+    s.agent_fixture(json!({ "followupMode": "ask" }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
     let request = json!({
         "name": "schedule_followup",
         "arguments": {
-            "action": "suggest",
             "id": id(),
             "at": 4_102_444_800_000_i64,
             "text": "Check the error rate",
@@ -2359,6 +2361,14 @@ async fn workspace_suggestions_require_confirmation_and_cannot_target_another_ch
     assert_eq!(detail["followups"].as_array().unwrap().len(), 1);
     assert_eq!(detail["followups"][0]["suggestion"], true);
     assert!(detail["scheduledTimes"].is_null());
+
+    s.agent_fixture(json!({ "followupMode": "disabled" }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
+    assert!(!tool_names(&listing).contains(&"schedule_followup".to_owned()));
+    let denied = workspace_rpc(&s, &token, "tools/call", request).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
 }
 
 #[tokio::test]
@@ -2375,7 +2385,6 @@ async fn workspace_scheduling_requires_a_person_to_have_started_the_turn() {
         let request = json!({
             "name": "schedule_followup",
             "arguments": {
-                "action": "schedule",
                 "id": id(),
                 "at": at,
                 "text": "Check the error rate",

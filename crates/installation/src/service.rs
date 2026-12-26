@@ -335,6 +335,17 @@ impl Service {
                 agent.created_at = current.created_at;
                 agent.avatar = current.avatar.clone();
             }
+            let previous_mode = current.as_ref().and_then(|profile| profile.settings.followup_mode.as_deref());
+            let mode = agent.settings.followup_mode.as_deref().or(previous_mode);
+            // An installation agent cannot turn its own confirmation requirement off.
+            if bearer.is_some() && matches!(
+                (previous_mode, mode),
+                (Some("disabled"), Some("ask" | "autonomous")) | (Some("ask"), Some("autonomous"))
+            ) {
+                return Err(Error::forbidden("An agent cannot increase follow-up autonomy."));
+            }
+            agent.settings.followup_mode = mode.map(str::to_owned);
+
             let previous = current.as_ref().and_then(|profile| profile.settings.access.agent_administration);
             let requested = agent.settings.access.agent_administration.or(previous).filter(|enabled| *enabled);
             if editor != AgentEditor::Owner && (requested.is_some() || previous.is_some()) {
@@ -486,6 +497,10 @@ impl Service {
             ));
         }
         let mut agent = current;
+        input.settings.followup_mode = input
+            .settings
+            .followup_mode
+            .or(agent.settings.followup_mode);
         input.settings.access.agent_administration = input
             .settings
             .access

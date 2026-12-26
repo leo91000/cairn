@@ -19,6 +19,11 @@ export interface Agent {
   speed: string
   instructions: string
   timeoutMinutes: number
+  /**
+   * How this agent schedules one-time messages. Defaults to autonomous.
+   * Omit on replacement to keep the previous choice.
+   */
+  followupMode?: 'autonomous' | 'ask' | 'disabled'
   access: AccessPolicy
   exclusiveNodes: Array<string>
   /**

@@ -359,11 +359,24 @@ installation catches up on restart. A new message does not cancel the
 schedule. Deleting the conversation removes it. Normal retention applies
 to working files. The message should describe what to check on its own.
 
-Within a turn, `cairn_workspace.schedule_followup` takes the same creation
-fields without `chatId`. It can only target the current conversation. Use
-`schedule` on explicit request in a turn started by a person, or `suggest`
-to offer a clickable action. Planning turns have neither option. This tool
-does not end the current turn. Use `wait_for` for unfinished work.
+Within a turn, `cairn_workspace.schedule_followup` takes only `id`, `text`
+and `at` for the current conversation. The installation checks the agent's
+current `settings.followupMode` at the time of the request. Both MCP surfaces
+can read this field on the profile and set it with `save_agent` or
+`replace_agent`. Omitting the field on replacement preserves the previous
+choice. Installation agents cannot raise an existing agent's autonomy.
+
+| Mode | When the agent identifies a useful check |
+| --- | --- |
+| `autonomous` (default for existing and new profiles) | Schedules directly in a person-initiated turn. An automated turn cannot start a series of checks. |
+| `ask` | Returns `suggestion: true`. The user must confirm before the check can run. |
+| `disabled` | Omits the workspace tool and rejects stale calls. |
+
+Agents with installation access must respect their own mode through
+`update_chat_followup` too. A person can schedule manually in every mode.
+Existing messages keep their dates when the setting changes. Planning
+turns cannot use the workspace tool. Scheduling leaves the current turn
+running. Use `wait_for` for unfinished work.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws
 one, or a message a failed or stopped turn returned to the caller (`returnedTo`);

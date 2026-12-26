@@ -8,8 +8,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import build.cairn.contracts.Chat
 import build.cairn.contracts.ChatFollowup
@@ -21,6 +23,7 @@ import java.util.UUID
 
 internal data class FollowupEditor(val draft: String, val item: ChatFollowup? = null)
 
+private val month = DateTimeFormatter.ofPattern("MMM", Locale.FRENCH)
 private val followupTime = DateTimeFormatter.ofPattern("EEE d MMM yyyy · HH:mm", Locale.FRENCH)
 
 @Composable
@@ -54,13 +57,49 @@ internal fun ChatFollowups(
                             else -> "Programmé"
                         }
                     val date = Instant.ofEpochMilli(entry.at).atZone(zone)
-                    Text(
-                        "$label · ${followupTime.format(date)}",
-                        Modifier.padding(top = 12.dp),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Text(entry.text, style = MaterialTheme.typography.bodyMedium)
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Column(
+                                Modifier.widthIn(min = 46.dp)
+                                    .padding(horizontal = 5.dp, vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    month.format(date).trimEnd('.').uppercase(Locale.FRENCH),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Text(
+                                    date.dayOfMonth.toString(),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            val time = date.format(DateTimeFormatter.ofPattern("HH:mm"))
+                            val whenLabel =
+                                when (date.toLocalDate()) {
+                                    LocalDate.now(zone) -> "Aujourd’hui à $time"
+                                    LocalDate.now(zone).plusDays(1) -> "Demain à $time"
+                                    else -> followupTime.format(date)
+                                }
+                            Text(
+                                "$label · $whenLabel",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(entry.text, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                     if (!readOnly) {
                         fun action(name: String) {
                             update(
@@ -78,16 +117,21 @@ internal fun ChatFollowups(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            TextButton(
-                                enabled = !busy,
-                                onClick = {
-                                    if (!entry.suggestion) action("send")
-                                    else if (entry.at <= System.currentTimeMillis())
-                                        edit(FollowupEditor("", entry))
-                                    else action("schedule")
-                                },
-                            ) {
-                                Text(if (entry.suggestion) "Programmer" else "Envoyer")
+                            if (entry.suggestion) {
+                                Button(
+                                    enabled = !busy,
+                                    onClick = {
+                                        if (entry.at <= System.currentTimeMillis())
+                                            edit(FollowupEditor("", entry))
+                                        else action("schedule")
+                                    },
+                                ) {
+                                    Text("Programmer")
+                                }
+                            } else {
+                                FilledTonalButton(enabled = !busy, onClick = { action("send") }) {
+                                    Text("Envoyer")
+                                }
                             }
                             TextButton(
                                 enabled = !busy,
@@ -124,6 +168,8 @@ internal fun ChatFollowups(
             .toInstant()
             .toEpochMilli()
     var at by rememberSaveable(requestId) { mutableLongStateOf(item?.at ?: later(24)) }
+    var selected by
+        rememberSaveable(requestId) { mutableLongStateOf(if (item == null) 24L else 0L) }
     val date = Instant.ofEpochMilli(at).atZone(zone)
     val valid =
         at > System.currentTimeMillis() &&
@@ -147,13 +193,15 @@ internal fun ChatFollowups(
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     for ((hours, label) in listOf(1L to "1 h", 24L to "24 h", 168L to "7 j")) {
-                        OutlinedButton(
-                            onClick = { at = later(hours) },
+                        FilterChip(
+                            selected = selected == hours,
+                            onClick = {
+                                at = later(hours)
+                                selected = hours
+                            },
+                            label = { Text(label) },
                             enabled = !busy,
-                            contentPadding = PaddingValues(horizontal = 8.dp),
-                        ) {
-                            Text(label)
-                        }
+                        )
                     }
                 }
                 TextButton(
@@ -165,6 +213,7 @@ internal fun ChatFollowups(
                                     TimePickerDialog(
                                             context,
                                             { _, h, minute ->
+                                                selected = 0L
                                                 at =
                                                     ZonedDateTime.of(
                                                             y,

@@ -470,7 +470,15 @@ private fun AgentSettings(
         }
         OverviewRow(
             AgentSection.Advanced,
-            draft.timeout.trim().toIntOrNull()?.let(::timeoutSummary) ?: "",
+            listOfNotNull(
+                    draft.timeout.trim().toIntOrNull()?.let(::timeoutSummary),
+                    when (draft.agent.followupMode) {
+                        "ask" -> "Relances à confirmer"
+                        "disabled" -> "Relances désactivées"
+                        else -> "Relances autonomes"
+                    },
+                )
+                .joinToString(" · "),
             error = AgentSection.Advanced in errors,
             changed = AgentSection.Advanced in changed,
         ) {

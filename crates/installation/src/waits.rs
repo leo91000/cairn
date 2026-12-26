@@ -31,10 +31,11 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     restarted implicitly. This wait continues the original task, not a request for more \
     authorization. New user input replaces the wait; pause holds it, stop or deletion cancels it. \
     At wakeup verify observations and external effects before repeating actions. \
-    For a separate one-time check later in this conversation use cairn_workspace.schedule_followup \
-    with action schedule only on explicit request. When recommending a later check, use action \
-    suggest for a clickable proposal. A suggestion needs confirmation. Scheduled messages survive \
-    intervening replies and do not defer this turn. Confirm scheduling only after tool success.";
+    When a later one-time check would be useful, use cairn_workspace.schedule_followup if available. \
+    The agent setting determines whether it is scheduled automatically or needs confirmation. \
+    If the result has suggestion=true, it still needs approval. Otherwise it is scheduled. \
+    Scheduled messages survive intervening replies and do not defer this turn. Never schedule \
+    a check the user declined or turn a follow-up into a recurring loop.";
 
 /// Probe one observer-sized batch on registration; the durable observer checks the rest.
 const INITIAL_PLUGIN_CHECKS: usize = 4;
