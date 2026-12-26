@@ -532,8 +532,7 @@ test('a message sent again into the turn its first try started is not repeated',
     const response = await route.fetch()
     await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
   })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const text = 'Review the navigation. fixture:chat-hang'
   await composer.fill(text)
