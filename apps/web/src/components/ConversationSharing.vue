@@ -34,7 +34,7 @@ const other = ref<number | string>(48)
 const hours = computed(() => Number(duration.value === 'other' ? other.value || Number.NaN : duration.value))
 const valid = computed(() => Number.isInteger(hours.value) && hours.value >= 1 && hours.value <= 720)
 const create = ref<InstanceType<typeof UiButton>>()
-const revoke = ref<InstanceType<typeof UiButton>>()
+const card = ref<HTMLElement>()
 const hoursInput = ref<HTMLInputElement>()
 const doing = ref<'get' | 'set' | 'revoke'>()
 const told = ref('')
@@ -46,40 +46,45 @@ function request<T>(path: string, options: RequestInit) {
   return api<T>(path, { ...options, signal: controller.signal })
 }
 
+// The link's controls go with it: only the focus they held moves on.
+async function show(next?: ChatShare) {
+  const held = card.value?.contains(document.activeElement)
+  share.value = next
+  await nextTick()
+  if (held && !card.value)
+    (next && !valid.value ? hoursInput.value : create.value?.$el)?.focus()
+}
+
 async function update(action: 'get' | 'set' | 'revoke') {
   if (doing.value || (action === 'set' && !valid.value))
     return
   doing.value = action
   error.value = ''
   told.value = ''
+  const input = { chatId: props.chatId }
+  const expiresInHours = hours.value
   try {
-    const input = { chatId: props.chatId }
-    const chosen = hours.value
-    const next = action === 'get'
-      ? await getChatShare(request, input)
-      : action === 'revoke'
-        ? await revokeChatShare(request, input)
-        : await setChatShare(request, { ...input, expiresInHours: chosen })
-    // The button that revokes the link goes with it: only the focus it held moves on.
-    const held = action === 'revoke' && document.activeElement === revoke.value?.$el
-    share.value = next
-    doing.value = undefined
-    if (action === 'set') {
-      told.value = 'The link is ready.'
-      analytics.track('conversation_share_link_created', { expires_hours: chosen })
+    if (action === 'get') {
+      await show(await getChatShare(request, input))
     }
-    else if (action === 'revoke') {
+    else if (action === 'set') {
+      await show(await setChatShare(request, { ...input, expiresInHours }))
+      told.value = 'The link is ready.'
+      analytics.track('conversation_share_link_created', { expires_hours: expiresInHours })
+    }
+    else {
+      await show(await revokeChatShare(request, input))
       told.value = 'The link no longer works.'
       analytics.track('conversation_share_link_revoked')
-      if (held) {
-        await nextTick()
-        ;(valid.value ? create.value?.$el : hoursInput.value)?.focus()
-      }
     }
   }
   catch (cause) {
-    if (!controller.signal.aborted)
-      error.value = (cause as Error).message
+    if (controller.signal.aborted)
+      return
+    // The change may have been made all the same.
+    if (action !== 'get')
+      await show(await getChatShare(request, input).catch(() => undefined))
+    error.value = (cause as Error).message
   }
   finally { doing.value = undefined }
 }
@@ -117,7 +122,7 @@ void update('get')
         Anyone with the link can read this conversation and its published files, <strong class="font-semibold text-ink">future ones included</strong>, without signing in. Search engines are asked not to list it.
       </p>
 
-      <div v-if="share?.publicUrl" class="grid gap-3 rounded-xl border border-line bg-inset p-3.5">
+      <div v-if="share?.publicUrl" ref="card" class="grid gap-3 rounded-xl border border-line bg-inset p-3.5">
         <div class="flex min-w-0 items-center gap-2 phone:flex-wrap">
           <input
             :value="share.publicUrl"
@@ -140,7 +145,6 @@ void update('get')
             Works until {{ expires(share.expiresAt!) }}
           </p>
           <UiButton
-            ref="revoke"
             variant="danger-outline"
             size="small"
             :class="waiting"
@@ -178,7 +182,7 @@ void update('get')
         </label>
       </div>
 
-      <UiAlert v-if="error" class="my-0">
+      <UiAlert v-if="error" class="my-0!">
         {{ error }}
       </UiAlert>
       <div class="flex flex-wrap items-center justify-end gap-3">

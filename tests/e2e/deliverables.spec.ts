@@ -730,7 +730,13 @@ test('conversation sharing defaults to one day, includes every private revision 
     const fileUrl = (await file.getAttribute('href'))!
     expect(await (await anonymous.request.get(fileUrl)).text()).toBe('Final report')
     await recipient.screenshot({ path: test.info().outputPath('shared-conversation.png') })
+    // An answer lost on the way leaves the link as the installation has it.
+    await page.route('**/share', async (route) => {
+      await route.fetch()
+      await route.fulfill({ status: 500, json: { error: 'The answer was lost.' } })
+    }, { times: 1 })
     await dialog.getByRole('button', { name: 'Revoke link', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toHaveText('The answer was lost.')
     await expect(link).toBeHidden()
     await expect(create).toBeFocused()
     expect((await anonymous.request.get(url)).status()).toBe(404)

@@ -68,6 +68,16 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
         } catch (cause: CancellationException) {
             throw cause
         } catch (cause: Exception) {
+            // The change may have been made all the same.
+            if (current != null)
+                current =
+                    try {
+                        vm.api.getChatShare(ChatInput(chatId))
+                    } catch (again: CancellationException) {
+                        throw again
+                    } catch (_: Exception) {
+                        null
+                    }
             error = cause.message ?: "Impossible de modifier le partage."
         } finally {
             busy = false
@@ -220,31 +230,33 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
             }
             val ready = !busy && hours != null
             val submit: () -> Unit = { hours?.let { scope.launch { create(it) } } }
-            when {
-                current == null ->
-                    if (error != null)
-                        OutlinedButton(
-                            onClick = { scope.launch { read() } },
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Réessayer")
+            // One button throughout, so that a screen reader stays on it.
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val first = current != null && link == null
+                Button(
+                    onClick = { if (current == null) scope.launch { read() } else submit() },
+                    enabled = if (current == null) !busy else ready,
+                    colors =
+                        if (first) ButtonDefaults.buttonColors()
+                        else ButtonDefaults.outlinedButtonColors(),
+                    border =
+                        if (first) null else ButtonDefaults.outlinedButtonBorder(enabled = true),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        when {
+                            current == null -> if (error == null) "Chargement…" else "Réessayer"
+                            link == null -> "Créer le lien"
+                            else -> "Remplacer le lien"
                         }
-                link == null ->
-                    Button(submit, Modifier.fillMaxWidth(), enabled = ready) {
-                        Text("Créer le lien")
-                    }
-                else ->
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(submit, Modifier.fillMaxWidth(), enabled = ready) {
-                            Text("Remplacer le lien")
-                        }
-                        Text(
-                            "Le lien actuel cesse de fonctionner. Les copies déjà téléchargées restent.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = quiet,
-                        )
-                    }
+                    )
+                }
+                if (link != null)
+                    Text(
+                        "Le lien actuel cesse de fonctionner. Les copies déjà téléchargées restent.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = quiet,
+                    )
             }
         }
     }
