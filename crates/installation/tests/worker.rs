@@ -480,6 +480,12 @@ impl Fixture {
         self.service.config.data_dir.join("runs").join(run)
     }
 
+    /// Lets the open `fixture:slow-finish` turn of `run` complete.
+    fn finish_slow_turn(&self, run: &str) {
+        let release = self.run_directory(run).join("codex/fixture-finish-release");
+        std::fs::write(release, "").unwrap();
+    }
+
     async fn checkpoint(&self, run: &str) -> Value {
         self.service
             .store

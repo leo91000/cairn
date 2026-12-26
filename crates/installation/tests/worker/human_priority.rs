@@ -9,7 +9,8 @@ use std::{
 };
 
 const SLOTS: usize = 8;
-/// A real controller's idle cursor heartbeat and pending receipt long poll.
+/// A real controller's idle cursor heartbeat interval. Pending turn receipts
+/// use it too: shorter than a real long poll, so a finished turn ends promptly.
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// A node whose attempts last as long as their prompt says (`lasts <ms>`).
