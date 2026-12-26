@@ -1450,16 +1450,18 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
-    // Retain the id after a network failure only for the same target and content. The agent may
-    // be read, or no longer be, since a first try: only a coding agent asked for makes another
-    // message, and a retry repeats the one the first try left with.
+    // Retain the id after a network failure only for the same target and content.
     const submissionKey = JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
       ...content,
-      provider: asked,
+      provider: '',
     })
-    if (submission?.key !== submissionKey) {
+    // Another coding agent makes another message. A first try left it to the server when the
+    // agent was not read, as this one may: without a choice, it is the same message.
+    const firstProvider = submission?.message.provider
+    const repeats = firstProvider === selectedProvider || (!asked && (!firstProvider || !selectedProvider))
+    if (submission?.key !== submissionKey || !repeats) {
       submission = {
         key: submissionKey,
         message: { id: crypto.randomUUID(), ...content },

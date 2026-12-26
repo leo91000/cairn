@@ -345,20 +345,29 @@ class ComposerStateTest {
         assertEquals(1, posts("/chats/$CREATED/messages").distinct().size)
         assertEquals(2, sentIds().size)
 
+        // Choosing the coding agent makes it another message.
+        composer.provider = "claude"
+        composer.sendAndWait(context(null, provider = "claude"))
+        assertEquals(2, sentIds().distinct().size)
+        composer.provider = ""
+
         // Nor does it matter that the agent is no longer read.
         composer.field.setTextAndPlaceCursorAtEnd("Encore")
         composer.sendAndWait(context(null, provider = "claude"))
         val resumed = ComposerState(composer.draft(PAGE))
         resumed.sendAndWait(context(null, provider = ""))
-        val again = posts("/chats/$CREATED/messages").drop(2)
+        val again = posts("/chats/$CREATED/messages").drop(3)
         assertEquals(2, again.size)
         assertEquals(1, again.distinct().size)
         assertEquals("claude", again.first()["provider"]!!.jsonPrimitive.content)
 
-        // Choosing the coding agent makes it another message.
+        // The same coding agent, chosen, is the same message; the conversation's new one is not.
         composer.provider = "claude"
         composer.sendAndWait(context(null, provider = "claude"))
         assertEquals(3, sentIds().distinct().size)
+        composer.provider = ""
+        composer.sendAndWait(context(null, provider = "codex"))
+        assertEquals(4, sentIds().distinct().size)
     }
 
     @Test

@@ -326,9 +326,9 @@ phone.
   without leaving the text. As on the web, each has its own choice, which closes
   once made. A model, reasoning level or speed already chosen is dropped when the
   new agent uses another coding agent, unless the coding agent was chosen too, or
-  the model came from a catalog shown while the agent was not read. A first
-  message sent before the agent is read leaves its coding agent to the server, and
-  so does editing one while it is still not read.
+  the model came from a catalog shown while the agent was not read. Without
+  such a choice, a message sent or edited before the agent is read leaves its coding
+  agent to the server, unless the edited message already named one.
   Recent agent and project pairs, and unsent first
   messages, are picked up with one tap. A new conversation resumes the unsent
   message last meant for the same agent and project; the others stay listed. They

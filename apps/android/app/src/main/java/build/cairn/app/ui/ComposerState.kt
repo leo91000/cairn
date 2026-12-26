@@ -336,11 +336,15 @@ private constructor(
                 speed = speed,
                 attachmentIds = attachments.map { it.attachment.id },
             )
-        // The agent may be read, or no longer be, since a first try: only a coding agent asked for
-        // makes another message, and a retry repeats the one the first try left with.
-        val asked = wireJson.encodeToJsonElement(chosen.copy(provider = codingAgent))
+        val asked = wireJson.encodeToJsonElement(chosen.copy(provider = ""))
         val key = "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
-        if (key != submissionKey) {
+        // Another coding agent makes another message. A first try left it to the server when the
+        // agent was not read, as this one may: without a choice, it is the same message.
+        val repeats =
+            submissionProvider == context.provider ||
+                (codingAgent.isEmpty() &&
+                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
+        if (key != submissionKey || !repeats) {
             submissionKey = key
             submissionProvider = context.provider
             submissionId = UUID.randomUUID().toString()

@@ -261,9 +261,9 @@ test('a retried first message repeats the first try though its agent was read si
   const sent: { id: string, provider: string }[] = []
   await page.route('**/api/chats/*/messages', async (route) => {
     sent.push(route.request().postDataJSON())
-    // The server accepts the first try, whose response is lost.
+    // The server accepts the first tries, whose response is lost.
     const response = await route.fetch()
-    await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
+    await (sent.length <= 2 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
   })
   await page.goto(workspacePath(`/chats?project=${project.id}`))
   await authenticateWorkspace(page)
@@ -278,6 +278,16 @@ test('a retried first message repeats the first try though its agent was read si
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(() => sent.length).toBe(2)
   expect(sent[1]).toEqual(sent[0])
+
+  // The coding agent chosen since makes it another message.
+  await page.getByRole('button', { name: /^Agent, model, reasoning and speed/ }).click()
+  const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  await menu.getByRole('radio', { name: 'Claude Code', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(3)
+  expect(sent[2]).toMatchObject({ provider: 'claude' })
+  expect(sent[2]!.id).not.toBe(sent[0]!.id)
 })
 
 test('home keeps its message and choices across a narrow window and adds the words given from the palette', async ({ page, workspace }) => {
