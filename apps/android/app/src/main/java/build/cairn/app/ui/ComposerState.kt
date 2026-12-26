@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
+import build.cairn.contracts.ChatGoal
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.CreateChatInput
@@ -205,15 +206,23 @@ private constructor(
         attachments = message.attachments.map { DraftAttachment(it) }
     }
 
+    /** The message being edited came back undelivered: the edit becomes an ordinary draft. */
+    fun keepReturnedEdit(message: ChatMessage, goal: ChatGoal?) {
+        editing = null
+        val setGoal = commandText(message.text, goal) != message.text.trim()
+        if (setGoal && goalCommand(text) == null)
+            field.setTextAndPlaceCursorAtEnd("/goal ${text.trim()}")
+    }
+
     /** Brings back messages a failed or stopped turn never delivered, ahead of any draft. */
-    fun restore(returned: List<ChatMessage>, currentProvider: String) {
+    fun restore(returned: List<ChatMessage>, currentProvider: String, goal: ChatGoal? = null) {
         // A send whose response was lost and whose message came back starts over with a new
         // identifier.
         if (returned.any { it.id == submissionId }) forgetSubmission()
         // The message comes back as written: its plan request and agent choices included.
         // A draft already written keeps its own agent choices; a plan request stays one.
         val empty = text.isBlank() && attachments.isEmpty()
-        val restored = restoredComposer(returned, text)
+        val restored = restoredComposer(returned, text, goal)
         field.setTextAndPlaceCursorAtEnd(restored.text)
         val kept = attachments.map { it.attachment.id }.toSet()
         attachments =
@@ -233,10 +242,14 @@ private constructor(
         mode: String,
         plan: Boolean,
         planApproval: PlanApproval? = null,
+        /** What the conversation keeps working toward, when this message sets its goal. */
+        objective: String? = null,
     ) {
         vm.perform {
             try {
-                sendingDraft(context.draftKey) { deliver(this, context, mode, plan, planApproval) }
+                sendingDraft(context.draftKey) {
+                    deliver(this, context, mode, plan, planApproval, objective)
+                }
             } catch (e: ApiException) {
                 recover(this, context, e)
                 throw e
@@ -250,6 +263,7 @@ private constructor(
         mode: String,
         plan: Boolean,
         planApproval: PlanApproval?,
+        objective: String?,
     ) {
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
@@ -265,7 +279,7 @@ private constructor(
             EditChatMessage(
                 text =
                     if (planApproval != null) "Implémente le plan que tu as proposé."
-                    else text.trim(),
+                    else objective ?: text.trim(),
                 mode = mode,
                 provider = context.provider,
                 model = model,
@@ -275,7 +289,7 @@ private constructor(
                 attachmentIds = attachments.map { it.attachment.id },
             )
         val key =
-            "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval"
+            "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval/${objective != null}"
         if (key != submissionKey) {
             submissionKey = key
             submissionId = UUID.randomUUID().toString()
@@ -318,6 +332,7 @@ private constructor(
                                 reasoning = content.reasoning,
                                 plan = content.plan == true,
                                 planApproval = planApproval,
+                                goal = objective != null,
                                 speed = content.speed.orEmpty(),
                                 attachmentIds = content.attachmentIds,
                             ),
@@ -335,6 +350,7 @@ private constructor(
                         "plan_approval" to (planApproval != null),
                     ),
                 )
+                if (objective != null) Analytics.track("conversation_goal_set")
                 if (context.resumesOnSend)
                     vm.api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
             } else
@@ -349,7 +365,7 @@ private constructor(
             }
             throw e
         }
-        if (planApproval == null) vm.draftSent(context.draftKey, content.text, context.open())
+        if (planApproval == null) vm.draftSent(context.draftKey, text.trim(), context.open())
         context.sent()
         clear(vm.files)
         if (context.chatId == null) opened(vm, context, chatId, plan)

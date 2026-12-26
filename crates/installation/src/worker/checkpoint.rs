@@ -512,8 +512,11 @@ impl RunCheckpoint {
             let at = now();
             // The current condition snapshot is evidence while the hold is
             // live. After expiry, results may already belong to a later wake.
-            let within_hold = wake.wake_at <= deadline
-                || (at < deadline && crate::waits::observation(db, &chat.id, &run, at)?.is_some());
+            // A goal's next turn does not finish this one: it gets its own time.
+            let within_hold = !crate::chats::goals::owns(&wake.id)
+                && (wake.wake_at <= deadline
+                    || (at < deadline
+                        && crate::waits::observation(db, &chat.id, &run, at)?.is_some()));
             let previous = self
                 .retired_native_wake
                 .as_ref()
@@ -836,10 +839,12 @@ impl RunCheckpoint {
     }
 
     /// Admission claims a wakeup before sending it. Only a proven refusal
-    /// can restore the earlier launch identity and allow another attempt.
+    /// can restore the earlier launch identity and allow another attempt. A goal's
+    /// turn carries no observation to protect: it recovers like one for a message.
     pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
         boundary["waitInputId"].as_str().is_some_and(|id| {
             !id.is_empty()
+                && !crate::chats::goals::owns(id)
                 && boundary["chatExecution"]["messageId"] == id
                 && self.launched_turn.as_deref() == Some(id)
         })

@@ -1953,3 +1953,47 @@ async fn an_older_beacon_receives_no_turn() {
     assert_eq!(app.pushed().await.len(), 1);
     assert_eq!(old().await, 0, "queued for a newer Beacon");
 }
+
+#[tokio::test]
+async fn a_goal_notifies_only_once_it_stops_continuing() {
+    let app = App::new().await;
+    app.get(&app.owner, "/api/chats").await;
+    let (_, chat) = app
+        .request(&app.owner, "POST", "/api/chats", json!({}))
+        .await;
+    let chat = text(&chat, "id").to_owned();
+    let (sent, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": id(), "text": "Ship it", "goal": true }),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK, "{body}");
+    app.service
+        .store
+        .transaction(|db| {
+            db.0.execute("UPDATE chat_messages SET status='delivered'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    assert!(app.pushed().await.is_empty(), "the next turn follows");
+
+    let (paused, body) = app
+        .request(
+            &app.owner,
+            "POST",
+            &format!("/api/chats/{chat}/goal"),
+            json!({ "action": "pause" }),
+        )
+        .await;
+    assert_eq!(paused, StatusCode::OK, "{body}");
+    app.turn(&app.owner, &chat, RunStatus::Succeeded).await;
+    app.elapse().await;
+    assert_eq!(app.pushed().await[0]["turn"], "finished");
+}

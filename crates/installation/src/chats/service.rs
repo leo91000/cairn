@@ -293,6 +293,23 @@ impl Service {
                     if chat.paused {
                         continue;
                     }
+                    // Whatever held the goal when its last turn ended (a question, a pause, a
+                    // withdrawn message) is over: the next tick starts its continuation.
+                    if chat.wakeup.is_none() {
+                        let chat_id = id.clone();
+                        if self
+                            .store
+                            .read(move |db| goals::continues(db, &chat_id))
+                            .await?
+                        {
+                            let chat_id = id.clone();
+                            self.store
+                                .transaction(move |db| goals::advance(db, &chat_id))
+                                .await?;
+                            self.worker.notify();
+                        }
+                        continue;
+                    }
                     let chat = chat.clone();
                     let run = run.clone();
                     let Some(message) = self

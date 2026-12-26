@@ -29,6 +29,11 @@
       "attachmentIds": [
         "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDE2"
       ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "text": "Ship the release",
+      "goal": true
     }
   ],
   "invalidMessages": [
@@ -77,6 +82,20 @@
       "id": "00000000-0000-4000-8000-000000000002",
       "text": "   ",
       "attachmentIds": []
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "text": "",
+      "attachmentIds": [
+        "00000000-0000-4000-8000-000000000001"
+      ],
+      "goal": true
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "text": "Ship the release",
+      "plan": true,
+      "goal": true
     }
   ],
   "views": [

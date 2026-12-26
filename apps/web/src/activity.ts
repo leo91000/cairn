@@ -12,6 +12,7 @@ import {
   samePlan,
 } from './agent-plan'
 import { compactionEnd } from './context-usage'
+import { continuesGoal } from './goal'
 import { noticeArtifact } from './notices'
 import { questionAnswerText } from './question-answer'
 
@@ -162,6 +163,8 @@ export type ActivityEntry
   /** The coding agent compacted its context; the history above stays as it was. */
   | CompactionEntry
   | { kind: 'expiration', id: string, time: number | null }
+  /** Cairn started another turn because the goal was not complete. */
+  | { kind: 'goal', id: string, time: number }
 
 /**
  * A fork can expire before its first run, leaving only the chat timestamp.
@@ -794,6 +797,11 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
 
     if (['chat.wakeup', 'run.wakeup'].includes(event.type)) {
       const wakeup = record(event.payload) as unknown as ChatWakeup
+      if (continuesGoal(wakeup)) {
+        entries.push({ kind: 'goal', id: `goal:${wakeup.id}`, time: event.createdAt })
+        continue
+      }
+
       let wait = wakeup.id ? waits.get(wakeup.id) : undefined
       // Its scheduling may be in an older page of the history.
       if (!wait) {

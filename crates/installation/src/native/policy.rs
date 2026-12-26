@@ -884,6 +884,9 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         && match parts.as_slice() {
             ["chats", _, "stop"] => true,
             ["chats", _, "pause"] => input.body["paused"] == true,
+            ["chats", _, "goal"] => {
+                input.body["action"] == "pause" || input.body["action"] == "clear"
+            }
             _ => false,
         };
     if reduces_execution {

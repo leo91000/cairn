@@ -680,13 +680,22 @@ internal data class RestoredComposer(
 
 /**
  * The composer state returned messages restore: their text ahead of the draft, and the choices of
- * the oldest one. A plan request stays one, so a returned plan never changes files.
+ * the oldest one. A plan request stays one, so a returned plan never changes files, and a returned
+ * goal stays a command, which must come first.
  */
-internal fun restoredComposer(returned: List<ChatMessage>, draft: String): RestoredComposer {
+internal fun restoredComposer(
+    returned: List<ChatMessage>,
+    draft: String,
+    goal: build.cairn.contracts.ChatGoal? = null,
+): RestoredComposer {
     val first = returned.firstOrNull()
     // A restore repeated after a reload does not add a block the draft already holds whole.
     val blocks = draft.split("\n\n").map { it.trim() }.toSet()
-    val texts = returned.map { it.text.trim() }.filter { it.isNotEmpty() && it !in blocks }
+    val texts =
+        returned
+            .map { commandText(it.text, goal) }
+            .filter { it.isNotEmpty() && it !in blocks }
+            .sortedBy { goalCommand(it) == null }
     return RestoredComposer(
         text = (texts + draft.trim()).filter { it.isNotEmpty() }.joinToString("\n\n"),
         attachments = returned.flatMap { it.attachments },

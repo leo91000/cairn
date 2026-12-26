@@ -17,5 +17,11 @@ export interface ChatMessageInput {
    * without plan to implement it. Unavailable with OpenCode.
    */
   plan: boolean
+  /**
+   * Makes the text the conversation's goal, replacing any previous one: Cairn starts
+   * further turns until the agent reports it complete or blocked. At most 4000 characters.
+   * The message waits for its own turn. Incompatible with plan. Ignored when editing.
+   */
+  goal?: boolean
   speed: string
 }

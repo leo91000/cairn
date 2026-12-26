@@ -392,6 +392,8 @@ internal fun TimelineRow(
     else if (entry.plan != null) PlanCard(entry.plan, live = active && livePlan == entry.key)
     else if (entry.planUpdate != null) PlanUpdateRow(entry.planUpdate)
     else if (entry.compaction != null) ContextCompactionRow(entry.compaction)
+    else if (entry.goal)
+        ConversationDivider(GOAL_CONTINUES, "", CairnIcons.Target, "goal-continuation")
     else if (entry.expiration != null) EnvironmentExpirationRow(entry.expiration)
     else if (entry.notice)
         (entry.card?.content as? TimelineContent.C)?.let { ChatNotice(it.notice) }

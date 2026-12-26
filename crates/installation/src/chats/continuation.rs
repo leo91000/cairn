@@ -742,6 +742,9 @@ pub(super) fn message(
     }
     let observation = effective_observation(db, chat, run.unwrap(), time)?;
     let wakeup = chat.wakeup.as_ref().unwrap();
+    if super::goals::owns(&wakeup.id) {
+        return super::goals::message(db, chat, wakeup);
+    }
     let mut text = resume_prompt(&wakeup.reason);
     // A turn that still ended by itself was not stopped.
     if run.unwrap()["status"] != RunStatus::Succeeded && taken_over(db, chat, run.unwrap())? {

@@ -318,6 +318,8 @@ pub(crate) fn stop_descendants_in(
                 .is_some_and(|r| r.status.is_active() || r.recovery_pending)
             || db.has_pending_messages(&child)?
             || pending_continuation(db, &child)?
+            // Held by a question, a goal would start turns again once it closes.
+            || crate::chats::goals::is_active(db, &child)?
         {
             if run.is_some() {
                 before_stop(&child)?;
@@ -337,6 +339,7 @@ pub(crate) fn stop_chat_in(
     executing: &std::collections::HashSet<String>,
 ) -> Result<Value> {
     crate::chats::hold_queued_answers(db, id)?;
+    crate::chats::goals::pause(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
     let chat_id = text(&chat, "id");
     stop_turn_in(db, chat_id, executing.contains(chat_id))?;
