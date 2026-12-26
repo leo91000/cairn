@@ -1,5 +1,6 @@
 //! Messages from people against background work on a saturated node (ADR-0104).
 use super::*;
+use futures_util::StreamExt as _;
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -8,6 +9,8 @@ use std::{
 };
 
 const SLOTS: usize = 8;
+/// A real controller's idle cursor heartbeat and pending receipt long poll.
+const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// A node whose attempts last as long as their prompt says (`lasts <ms>`).
 struct TimedNode {
@@ -46,6 +49,15 @@ impl TimedNode {
             .unwrap()
             .get(attempt)
             .is_some_and(|started| Instant::now() < started.until)
+    }
+
+    /// Waits up to `limit` for `attempt` to end, and answers whether it still runs.
+    async fn busy_for(&self, attempt: &str, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while self.busy(attempt) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.busy(attempt)
     }
 
     /// Ends the current turn of `chat`.
@@ -119,10 +131,36 @@ async fn serve_timed(State(node): State<Arc<TimedNode>>, request: Request) -> Re
     let starting = request.method() == "POST"
         && path.starts_with("/runs/")
         && path.trim_matches('/').split('/').count() == 2;
-    let ending = path.ends_with("/wait")
-        || path.ends_with("/logs")
-        || path.contains("/turn/") && !path.ends_with("/start");
-    if ending {
+    // Like a real controller, keep a running attempt observable however long
+    // it lasts: turn receipts are long polls answered 202 while the turn runs,
+    // and log cursors carry heartbeats until the output can end. A silent
+    // controller is a lost controller after the client's reconnect grace.
+    let receipt = path.contains("/turn/") && !path.ends_with("/start");
+    if receipt && node.busy_for(&attempt, HEARTBEAT).await {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if path.ends_with("/logs") && node.busy(&attempt) {
+        let inner = node.inner.clone();
+        let heartbeats = futures_util::stream::unfold(node, move |node| {
+            let attempt = attempt.clone();
+            async move {
+                let heartbeat = axum::body::Bytes::from_static(b"{\"type\":\"heartbeat\"}\n");
+                node.busy_for(&attempt, HEARTBEAT)
+                    .await
+                    .then_some((Ok(heartbeat), node))
+            }
+        });
+        let output = futures_util::stream::once(async move {
+            serve_controller(State(inner), request)
+                .await
+                .into_body()
+                .into_data_stream()
+        })
+        .flatten()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+        return fixture_log_response(Body::from_stream(heartbeats.chain(output)));
+    }
+    if path.ends_with("/wait") {
         while node.busy(&attempt) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

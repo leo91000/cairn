@@ -485,6 +485,8 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
 
 /// Hold the SQLite writer after the manager reserves an observation and before
 /// its healthy response can be committed. The live deadline must still win.
+/// The worker clock stands still until then: a slow host cannot spend the
+/// budget before the observation starts, and only the held write outlives it.
 #[tokio::test]
 async fn active_observation_expiring_during_result_persistence_fails_without_replay() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -493,13 +495,16 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
     let controller = Arc::new(Controller::new(&fixture));
     let waits = Arc::new(AtomicUsize::new(0));
     let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let response_sent = Arc::new(tokio::sync::Notify::new());
     let app = Router::new()
         .fallback(any({
             let waits = waits.clone();
             let gate = response_gate.clone();
+            let sent = response_sent.clone();
             move |state: State<Arc<Controller>>, request: Request| {
                 let waits = waits.clone();
                 let gate = gate.clone();
+                let sent = sent.clone();
                 async move {
                     if let Some((attempt, turn)) = request
                         .uri()
@@ -513,7 +518,23 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
                     if request.uri().path().ends_with("/wait") {
                         waits.fetch_add(1, Ordering::SeqCst);
                         gate.acquire().await.unwrap().forget();
-                        return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                        let result = json!({ "StatusCode": 0, "PhysicalFinalized": true });
+                        // Report when the whole healthy result has left the controller.
+                        let body = futures_util::stream::unfold(Some(result), move |result| {
+                            let sent = sent.clone();
+                            async move {
+                                let Some(result) = result else {
+                                    sent.notify_one();
+                                    return None;
+                                };
+                                let bytes = axum::body::Bytes::from(result.to_string());
+                                Some((Ok::<_, std::io::Error>(bytes), None))
+                            }
+                        });
+                        return (
+                            [("content-type", "application/json")],
+                            Body::from_stream(body),
+                        )
                             .into_response();
                     }
                     serve_controller(state, request).await
@@ -523,6 +544,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
         .with_state(controller.clone());
     let server = fixture.serve_runner(app).await;
     fixture.seed_codex_home().await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
     let run = fixture
         .enqueue("Test expiry during controller result persistence")
         .await;
@@ -535,7 +557,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
         .unwrap();
     fixture.start().await;
     let saved = eventually(
-        Duration::from_secs(12),
+        WORKER_FIXTURE_TIMEOUT,
         Duration::from_millis(10),
         async || {
             let saved = fixture.checkpoint(&run_id).await;
@@ -547,7 +569,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
     )
     .await;
     let remaining = saved["remainingMs"].as_u64().unwrap();
-    assert!((300..=15000).contains(&remaining), "{saved}");
+    assert_eq!(remaining, 15000, "{saved}");
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let store = fixture.service.store.clone();
@@ -563,7 +585,13 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
     });
     entered_rx.await.unwrap();
     response_gate.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(remaining + 250)).await;
+    tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, response_sent.notified())
+        .await
+        .expect("the controller sent its healthy result");
+    // Let the manager read the result and queue its write behind the held one.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let clock = fixture.clock.as_mut().unwrap();
+    clock.advance(i64::try_from(remaining).unwrap() + 250);
     release_tx.send(()).unwrap();
     blocker.await.unwrap();
     let result = fixture.until_finished(&run_id).await;
