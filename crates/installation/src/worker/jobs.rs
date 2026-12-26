@@ -31,6 +31,11 @@ impl JobContext {
         }
     }
 
+    /// The credentials the run has seen so far.
+    pub(crate) fn secrets(&self) -> std::sync::Arc<Vec<String>> {
+        self.history.snapshot()
+    }
+
     pub(crate) fn display(&self, job_id: &str) -> Option<cairn_contracts::WaitDisplay> {
         let name = self.names.get(job_id)?;
         let safe = crate::run_output::redact(name, &self.history.snapshot());

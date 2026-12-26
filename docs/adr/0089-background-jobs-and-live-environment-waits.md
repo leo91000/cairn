@@ -216,8 +216,9 @@ the environment attempt that was current when the call arrived. It cannot
 outlive or extend that environment's deadline, start a process, or widen its
 sandbox. Ending a keep needs the same `run` scope and conversation authority as
 `stop_chat`, on HTTP, the public MCP and `cairn_installation`. The agent's
-reason is untrusted text: it is bounded, shown as plain text and kept out of
-the stored projection.
+reason is untrusted text: it is bounded, masked like job names (token patterns
+and the credentials the run has seen), shown as plain text and kept out of the
+stored projection.
 
 Like a running job, an active keep means the environment is not idle, so the
 idle-only checks of [ADR-0105: Idle native environments between two messages](0105-idle-native-environments.md) (a removed connection, a paused or moved

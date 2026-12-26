@@ -219,6 +219,14 @@ pub(crate) struct Request {
     pub(crate) reason: String,
 }
 
+impl Request {
+    /// Also mask the credentials the run has seen, as for the names of its jobs.
+    fn masked(mut self, secrets: &[String]) -> Self {
+        self.reason = crate::run_output::redact(&self.reason, secrets);
+        self
+    }
+}
+
 pub(crate) fn parse(args: &Value) -> Result<Request> {
     let invalid = || {
         Error::bad(format!(
@@ -297,8 +305,15 @@ pub(crate) async fn keep(s: &Service, bearer: &str, args: &Value) -> Result<Valu
     if !(call.is_string() || call.is_number()) {
         return Err(Error::bad("A JSON-RPC request identity is required."));
     }
-    let request = parse(args)?;
     let chat = text(&run, "chatId").to_owned();
+    let secrets = s
+        .worker
+        .job_contexts
+        .lock()
+        .await
+        .get(&chat)
+        .map(super::jobs::JobContext::secrets);
+    let request = parse(args)?.masked(secrets.as_deref().map_or(&[], Vec::as_slice));
     let saved = RunCheckpoint::load(&s.store, &chat)
         .await?
         .ok_or_else(|| Error::conflict("No active environment."))?;
@@ -570,6 +585,11 @@ mod tests {
             parse(&json!({ "durationSeconds": 60, "reason": format!("Postgres {token}") }))
                 .unwrap();
         assert_eq!(masked.reason, "Postgres [redacted]");
+        let account = "opaque-account-value".to_owned();
+        let known = parse(&json!({ "durationSeconds": 60, "reason": format!("For {account}") }))
+            .unwrap()
+            .masked(&[account]);
+        assert_eq!(known.reason, "For [redacted]");
         assert_eq!(
             parse(&json!({ "durationSeconds": 0, "reason": "Done" }))
                 .unwrap()
