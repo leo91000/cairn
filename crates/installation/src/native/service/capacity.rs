@@ -390,6 +390,7 @@ impl Controller {
             let directory = self.data.join("runs").join(run).join("chat-input");
             if let Err(error) = crate::nodes::workspace::publish_native_notice(
                 &directory,
+                id,
                 &serde_json::to_vec(&notice)?,
             )
             .await
@@ -402,6 +403,7 @@ impl Controller {
             }
             let event = json!({
                 "type": "runtime.disk_notice", "text": notice["text"],
+                "reason": notice["reason"],
                 "capacity": {
                     "capturedAt": crate::config::now(), "workspaceBytes": workspace,
                     "temporaryBytes": temporary, "allowanceBytes": allowance,

@@ -595,6 +595,86 @@ class TimelineTest {
         assertTrue(calls.any { presentActivity(it).omitted })
     }
 
+    @Test
+    fun `runtime disk notices render as conversation dividers with structured and legacy payloads`() {
+        val gib = 1024L * 1024L * 1024L
+        val events =
+            listOf(
+                ChatEvent(
+                    id = 10,
+                    chatId = "chat",
+                    createdAt = 1000,
+                    type = "status",
+                    text =
+                        "Cairn runtime disk notice. Cairn granted additional shared capacity and is expanding the filesystem.",
+                    payload =
+                        buildJsonObject {
+                            put("type", "runtime.disk_notice")
+                            put(
+                                "capacity",
+                                buildJsonObject {
+                                    put("capturedAt", 1000L)
+                                    put("workspaceBytes", 30L * gib)
+                                    put("temporaryBytes", 64L * 1024L * 1024L)
+                                    put("allowanceBytes", 44L * gib)
+                                },
+                            )
+                        },
+                ),
+                ChatEvent(
+                    id = 11,
+                    chatId = "chat",
+                    createdAt = 1000,
+                    type = "status",
+                    text = "Cairn runtime disk notice.",
+                    payload =
+                        buildJsonObject {
+                            put("type", "runtime.disk_notice")
+                            put("reason", "granted")
+                            put(
+                                "capacity",
+                                buildJsonObject {
+                                    put("capturedAt", 1000L)
+                                    put("workspaceBytes", 30L * gib)
+                                    put("temporaryBytes", 64L * 1024L * 1024L)
+                                    put("allowanceBytes", 44L * gib)
+                                },
+                            )
+                        },
+                ),
+                ChatEvent(
+                    id = 12,
+                    chatId = "chat",
+                    createdAt = 2000,
+                    type = "status",
+                    text = "Cairn runtime disk notice.",
+                    payload =
+                        buildJsonObject {
+                            put("type", "runtime.disk_notice")
+                            put("reason", "task-limit")
+                            put(
+                                "capacity",
+                                buildJsonObject {
+                                    put("capturedAt", 2000L)
+                                    put("workspaceBytes", 60L * gib)
+                                    put("temporaryBytes", 0L)
+                                    put("allowanceBytes", 64L * gib)
+                                },
+                            )
+                        },
+                ),
+            )
+        val dividers = timelineEntries(events, chat = true).mapNotNull { it.diskNotice }
+        assertEquals(
+            listOf(
+                DiskNotice("granted", 30L * gib + 64L * 1024L * 1024L, 44L * gib),
+                DiskNotice("task-limit", 60L * gib, 64L * gib),
+            ),
+            dividers,
+        )
+        assertTrue(timelineEntries(events, chat = false).none { it.diskNotice != null })
+    }
+
     /** The server's UI events and cards for the corpus web renders too. */
     private fun timelineCorpus(): List<Pair<List<ChatEvent>, List<TimelineCard>>> {
         val corpus =

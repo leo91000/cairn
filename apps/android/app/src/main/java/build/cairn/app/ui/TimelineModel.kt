@@ -89,6 +89,45 @@ internal fun proposedPlanApproval(
 
 internal data class EnvironmentExpiration(val at: Long?, val current: Boolean)
 
+internal data class DiskNotice(
+    val reason: String,
+    val usedBytes: Long?,
+    val allowanceBytes: Long?,
+)
+
+private fun diskNoticeReason(payload: JsonObject, text: String): String {
+    val reason = payload.string("reason")
+    if (
+        reason in
+            setOf("granted", "task-limit", "waiting-conversation", "shared-capacity", "checking")
+    ) {
+        return reason
+    }
+    return when {
+        "granted additional shared capacity" in text -> "granted"
+        "automatic growth limit" in text -> "task-limit"
+        "reserved for a conversation waiting to start" in text -> "waiting-conversation"
+        "protects currently granted disk allowances" in text -> "shared-capacity"
+        else -> "checking"
+    }
+}
+
+private fun diskNoticeOf(event: ChatEvent): Pair<DiskNotice, String>? {
+    if (event.type != "status") return null
+    val payload = event.payload ?: return null
+    if (payload.string("type") != "runtime.disk_notice") return null
+    val capacity = payload["capacity"] as? JsonObject
+    val workspace = (capacity?.get("workspaceBytes") as? JsonPrimitive)?.longOrNull
+    val temporary = (capacity?.get("temporaryBytes") as? JsonPrimitive)?.longOrNull
+    val used =
+        if (workspace != null || temporary != null) (workspace ?: 0L) + (temporary ?: 0L) else null
+    val allowance =
+        (capacity?.get("allowanceBytes") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+    val capturedAt = (capacity?.get("capturedAt") as? JsonPrimitive)?.longOrNull ?: event.createdAt
+    val reason = diskNoticeReason(payload, event.text)
+    return DiskNotice(reason, used, allowance) to "$reason:${allowance ?: ""}:$capturedAt"
+}
+
 internal data class TimelineEntry(
     val key: String,
     val events: List<ChatEvent>,
@@ -120,6 +159,8 @@ internal data class TimelineEntry(
     /** The coding agent compacted its context; the history above stays as it was. */
     val compaction: ContextCompaction? = null,
     val expiration: EnvironmentExpiration? = null,
+    /** Cairn expanded or warned about the conversation's runtime disk allowance. */
+    val diskNotice: DiskNotice? = null,
     /** Cairn started another turn because the goal was not complete. */
     val goal: Boolean = false,
 )
@@ -300,6 +341,7 @@ internal fun timelineEntries(
         val compactions = mutableMapOf<String, Int>()
         // A live interruption and the subsequent cleanup report the same expiration.
         val expirations = mutableSetOf<Long>()
+        var lastDiskNoticeKey: String? = null
         fun expirationEntry(at: Long?) =
             TimelineEntry(
                 "expiration:$at",
@@ -334,6 +376,21 @@ internal fun timelineEntries(
                     if (expirations.add(at)) {
                         flushActivity()
                         result.add(expirationEntry(at))
+                    }
+                    continue
+                }
+                diskNoticeOf(event)?.let { (notice, dedupeKey) ->
+                    if (dedupeKey != lastDiskNoticeKey) {
+                        lastDiskNoticeKey = dedupeKey
+                        flushActivity()
+                        result.add(
+                            TimelineEntry(
+                                "disk:${event.chatId}:${event.id}",
+                                listOf(event),
+                                false,
+                                diskNotice = notice,
+                            )
+                        )
                     }
                     continue
                 }

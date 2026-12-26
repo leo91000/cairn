@@ -2726,8 +2726,10 @@ impl Controller {
         atomic_write(&plan_file, &encoded_plan).await?;
         tokio::fs::set_permissions(&plan_file, std::fs::Permissions::from_mode(0o444)).await?;
         // The staging inbox is readonly in the workload's mount namespace.
-        private_dir(&stage.join("chat-input")).await?;
-        crate::nodes::workspace::prepare_native_inbox(&stage.join("chat-input")).await?;
+        let chat_input = stage.join("chat-input");
+        private_dir(&chat_input).await?;
+        crate::nodes::workspace::clear_stale_native_notices(&chat_input, id).await?;
+        crate::nodes::workspace::prepare_native_inbox(&chat_input).await?;
         let mapped = if idmapped {
             Some(
                 super::identity::Mapped::attach(
