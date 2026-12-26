@@ -1,0 +1,48 @@
+[package]
+name = "cairn-installation-core"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+publish = { workspace = true }
+
+[features]
+# Enables test-only performance observation hooks for downstream crate unit tests.
+test-support = []
+
+[dependencies]
+cairn-contracts = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+jsonschema = { version = "0.56", default-features = false }
+libc = { workspace = true }
+rand = { workspace = true }
+rusqlite = { version = "0.40", features = [
+  "bundled",
+  "functions",
+  "serde_json"
+] }
+rustls = { workspace = true, features = [ "aws_lc_rs" ] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true, features = [ "full" ] }
+tokio-util = { workspace = true, features = [ "rt" ] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = [
+  "env-filter",
+  "json"
+] }
+url = { workspace = true }
+uuid = { workspace = true, features = [
+  "v4",
+  "serde"
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [ "test-util" ] }
+
+[lints]
+workspace = true

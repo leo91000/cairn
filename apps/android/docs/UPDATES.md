@@ -1,8 +1,15 @@
 # Android updates from tags
 
-Stable `vMAJOR.MINOR.PATCH` tags run Android tests, lint, debug/release builds and
-emulator checks before publishing a signed `cairn-android.apk` and
-`android-update.json` in a GitHub release. Complete [local validation](../../../docs/agents/pr-validation.md)
+Stable `vMAJOR.MINOR.PATCH` tags run Android change detection first (`scripts/android/android-changes.mjs`).
+When Android-relevant paths (`apps/android/` excluding docs, `crates/contracts/`,
+`packages/contracts/`, `tests/fixtures/`, `scripts/android/`, `.github/workflows/android.yaml`,
+and Android setup actions) changed since the last published Android release, the workflow
+runs Android tests, lint, debug/release builds, and non-twin emulator checks before
+publishing a signed `cairn-android.apk` and `android-update.json` in a GitHub release.
+When a server/web-only tag has no Android-relevant changes, Android jobs and APK publication
+are skipped cleanly so `releases/latest/download/android-update.json` continues pointing at
+the previous published Android release; `gh workflow run android.yaml --ref vX.Y.Z` forces a
+full build and publication on that tag when needed. Complete [local validation](../../../docs/agents/pr-validation.md)
 and merge to main before tagging. Prerelease tags are rejected by the publication job.
 The server/container workflow continues to use the same tags.
 

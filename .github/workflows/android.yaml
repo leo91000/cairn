@@ -20,7 +20,29 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
+  detect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.changes.outputs.should_run }}
+      previous_tag: ${{ steps.changes.outputs.previous_tag }}
+      reason: ${{ steps.changes.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Detect Android-relevant changes since the last published Android release
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/android/android-changes.mjs
+
   check:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     name: check (${{ matrix.task }})
     strategy:
       fail-fast: false
@@ -55,6 +77,8 @@ jobs:
 
   # Device jobs install these APKs instead of compiling the app again.
   build:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -78,13 +102,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Shards are balanced with apps/android/device-test-timings.json. Under Lavapipe
-  # the suite takes about 76 minutes of test time: eight shards keep each one near
-  # 10 minutes. Tests start once the build artifact arrives, up to about 6 minutes
+  # Shards are balanced with apps/android/device-test-timings.json. Pure Robolectric
+  # twins already run in `check (testDebugUnitTest)` and are excluded here via
+  # `--not-annotation build.cairn.app.ui.RobolectricTwin`, leaving ~37 minutes of
+  # real-device and required-capture tests under Lavapipe: four shards keep each one
+  # near 9 minutes. Tests start once the build artifact arrives, up to about 6 minutes
   # in, and slow hosted runners take up to twice as long, so a shard can need
   # 25 minutes. The 35-minute limit leaves room for the five-minute stall watchdog
   # and its adb cleanup to name a test that hangs late in a slow shard.
   device:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     name: device (${{ matrix.shard }}/${{ strategy.job-total }})
     # Not gated on build: the system image download and boot overlap with
     # compilation, then the shard waits for the cairn-android-debug artifact.
@@ -98,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON('[1, 2, 3, 4, 5, 6, 7, 8]') }}
+        shard: ${{ fromJSON('[1, 2, 3, 4]') }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm
@@ -131,7 +159,7 @@ jobs:
           emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim
           script: |
             node scripts/android/android-device-tests.mjs fetch cairn-android-debug --output apks
-            node scripts/android/android-device-tests.mjs run --apk apks/debug/app-debug.apk --test-apk apks/androidTest/debug/app-debug-androidTest.apk --output device-results/shard-${{ matrix.shard }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} --timings apps/android/device-test-timings.json --not-class build.cairn.app.data.DirectTransportDeviceTest
+            node scripts/android/android-device-tests.mjs run --apk apks/debug/app-debug.apk --test-apk apks/androidTest/debug/app-debug-androidTest.apk --output device-results/shard-${{ matrix.shard }} --shard ${{ matrix.shard }}/${{ strategy.job-total }} --timings apps/android/device-test-timings.json --not-class build.cairn.app.data.DirectTransportDeviceTest --not-annotation build.cairn.app.ui.RobolectricTwin
             node scripts/android/android-compose-stability.mjs "$STABILITY_REPETITIONS" device-results/stability
       - uses: actions/upload-artifact@v7.0.1
         if: always()
@@ -143,8 +171,8 @@ jobs:
           overwrite: true
 
   device-report:
-    needs: device
-    if: always() && !cancelled()
+    needs: [detect, device]
+    if: always() && !cancelled() && needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -170,6 +198,8 @@ jobs:
           overwrite: true
 
   release:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -225,8 +255,8 @@ jobs:
           retention-days: 90
           overwrite: true
   publish:
-    needs: [check, device, device-report, release]
-    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'
+    needs: [detect, check, device, device-report, release]
+    if: always() && !cancelled() && needs.detect.outputs.should_run == 'true' && startsWith(github.ref, 'refs/tags/v') && needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:

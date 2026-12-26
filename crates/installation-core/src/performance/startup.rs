@@ -1,6 +1,17 @@
 //! Splits an attempt's start, from its adapter to the session its engine opens,
 //! into phases every engine shares. Records hold durations and IDs, no content.
-use crate::{provider::Provider, validation::text};
+use crate::validation::text;
+use cairn_contracts::AgentProvider;
+
+fn provider_name(provider: AgentProvider) -> &'static str {
+    match provider {
+        AgentProvider::Codex => "codex",
+        AgentProvider::Claude => "claude",
+        AgentProvider::Opencode => "opencode",
+        AgentProvider::Antigravity => "antigravity",
+    }
+}
+
 use serde_json::Value;
 use std::{
     future::Future,
@@ -22,7 +33,7 @@ struct State {
 struct Shared {
     run_id: String,
     attempt_id: String,
-    provider: Provider,
+    provider: AgentProvider,
     started: Instant,
     started_at_ms: u64,
     state: Mutex<State>,
@@ -42,17 +53,17 @@ pub fn unix_ms() -> u64 {
 
 /// Closes the current phase and starts `name`. Does nothing outside
 /// [`Startup::observe`] or once the session is open.
-pub(crate) fn phase(name: &'static str) {
+pub fn phase(name: &'static str) {
     let _ = CURRENT.try_with(|startup| startup.0.next(name));
 }
 
 impl Startup {
-    pub fn new(run_id: &str, attempt_id: &str, provider: Provider) -> Self {
+    pub fn new(run_id: &str, attempt_id: &str, provider: impl Into<AgentProvider>) -> Self {
         let started = Instant::now();
         Self(Arc::new(Shared {
             run_id: super::identity(run_id).to_owned(),
             attempt_id: super::identity(attempt_id).to_owned(),
-            provider,
+            provider: provider.into(),
             started,
             started_at_ms: unix_ms(),
             state: Mutex::new(State {
@@ -98,7 +109,7 @@ impl Shared {
             operation = "engine_startup",
             run_id = self.run_id,
             attempt_id = self.attempt_id,
-            provider = self.provider.as_str(),
+            provider = provider_name(self.provider),
             phase = state.phase,
             event,
             phase_ms = state.phase_started.elapsed().as_millis() as u64,
@@ -178,7 +189,7 @@ mod tests {
         let logs = Logs::default();
         let _capture = logs.capture();
         phase("outside_a_startup");
-        let startup = Startup::new(RUN, ATTEMPT, Provider::Claude);
+        let startup = Startup::new(RUN, ATTEMPT, AgentProvider::Claude);
         let events = startup.clone();
         startup
             .observe(async {
@@ -208,7 +219,7 @@ mod tests {
     async fn an_engine_that_never_opens_a_session_names_the_phase_it_stopped_in() {
         let logs = Logs::default();
         let _capture = logs.capture();
-        let startup = Startup::new(RUN, ATTEMPT, Provider::Codex);
+        let startup = Startup::new(RUN, ATTEMPT, AgentProvider::Codex);
         startup.observe(async { phase("engine_start") }).await;
         drop(startup);
 

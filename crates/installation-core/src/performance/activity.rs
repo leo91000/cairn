@@ -1,6 +1,7 @@
 //! Content-free observations of the normalized Codex/Claude stream. Silence is
 //! an observation, never evidence that a process stalled or permission to stop it.
-use crate::{provider::Provider, validation::text};
+use crate::validation::text;
+use cairn_contracts::AgentProvider;
 use serde_json::Value;
 use std::{collections::HashMap, time::Duration};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -27,7 +28,7 @@ pub struct Activity {
     run_id: String,
     attempt_id: String,
     side: &'static str,
-    provider: Provider,
+    provider: AgentProvider,
     turn_start_source: &'static str,
     started: Instant,
     last_output: Instant,
@@ -46,13 +47,18 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub fn new(run_id: &str, attempt_id: &str, side: &'static str, provider: Provider) -> Self {
+    pub fn new(
+        run_id: &str,
+        attempt_id: &str,
+        side: &'static str,
+        provider: impl Into<AgentProvider>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             run_id: super::identity(run_id).to_owned(),
             attempt_id: super::identity(attempt_id).to_owned(),
             side,
-            provider,
+            provider: provider.into(),
             turn_start_source: "none",
             started: now,
             last_output: now,
@@ -99,7 +105,7 @@ impl Activity {
         // Any other agent event means the agent is active again.
         self.background_tasks = 0;
         match kind {
-            "thread.started" if self.provider == Provider::Claude && self.turn == 0 => {
+            "thread.started" if self.provider == AgentProvider::Claude && self.turn == 0 => {
                 // Claude's adapter has no turn.started notification. Initialization
                 // is the observable boundary; do not invent a protocol event.
                 self.start_turn(now, "thread_initialized");
@@ -369,7 +375,7 @@ mod tests {
     async fn a_silent_open_tool_reports_its_age_without_restarting_or_logging_content() {
         let logs = Logs::default();
         let _subscriber = tracing::subscriber::set_default(logs.subscriber());
-        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", Provider::Codex);
+        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Codex);
         activity.observe(&json!({"type":"turn.started"}));
         tokio::time::advance(Duration::from_secs(5)).await;
         let tool = json!({
@@ -405,7 +411,7 @@ mod tests {
     async fn streaming_deltas_are_quiet_in_logs_and_new_turns_reset_first_message_and_open_items() {
         let logs = Logs::default();
         let _subscriber = tracing::subscriber::set_default(logs.subscriber());
-        let mut activity = Activity::new(RUN, ATTEMPT, "worker", Provider::Codex);
+        let mut activity = Activity::new(RUN, ATTEMPT, "worker", AgentProvider::Codex);
         activity.observe(&json!({"type":"turn.started"}));
         tokio::time::advance(Duration::from_secs(2)).await;
         activity.observe(
@@ -447,7 +453,7 @@ mod tests {
             "secret-invalid-run",
             "secret-invalid-attempt",
             "worker",
-            Provider::Codex,
+            AgentProvider::Codex,
         );
         assert_eq!(activity.run_id, "unknown");
         assert_eq!(activity.attempt_id, "unknown");
@@ -466,7 +472,7 @@ mod tests {
      {
         let logs = Logs::default();
         let _subscriber = tracing::subscriber::set_default(logs.subscriber());
-        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", Provider::Claude);
+        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Claude);
         activity.observe(&json!({"type":"thread.started"}));
         tokio::time::advance(Duration::from_secs(7)).await;
         activity.observe(&json!({"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"private response"}}));
@@ -485,7 +491,7 @@ mod tests {
     async fn background_waits_are_reported_until_the_agent_continues() {
         let logs = Logs::default();
         let _subscriber = tracing::subscriber::set_default(logs.subscriber());
-        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", Provider::Claude);
+        let mut activity = Activity::new(RUN, ATTEMPT, "adapter", AgentProvider::Claude);
         activity.observe(&json!({ "type": "thread.started" }));
         activity.observe(&json!({
             "type": "turn.waiting",

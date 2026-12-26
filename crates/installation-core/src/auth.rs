@@ -4,9 +4,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 // Verified public MCP account identity; this confers no native authority.
-tokio::task_local! { pub(crate) static MCP_ACCOUNT: Option<String>; }
+tokio::task_local! { pub static MCP_ACCOUNT: Option<String>; }
 
-pub(crate) fn public_account() -> Option<String> {
+pub fn public_account() -> Option<String> {
     MCP_ACCOUNT
         .try_with(Clone::clone)
         .ok()
@@ -47,7 +47,7 @@ impl InstallationIdentity {
         }
     }
 
-    pub(crate) fn oauth_binding(&self) -> &str {
+    pub fn oauth_binding(&self) -> &str {
         &self.oauth_binding
     }
 }

@@ -768,6 +768,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-direct-peer"
+version = "0.52.3"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "cairn-installation-core",
+ "cairn-node-transport",
+ "cairn-protocol",
+ "rtc",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "webrtc",
+]
+
+[[package]]
 name = "cairn-installation"
 version = "0.52.3"
 dependencies = [
@@ -779,6 +797,8 @@ dependencies = [
  "bytes",
  "cairn-code-mode",
  "cairn-contracts",
+ "cairn-direct-peer",
+ "cairn-installation-core",
  "cairn-node-transport",
  "cairn-plugin-api",
  "cairn-plugin-host",
@@ -834,6 +854,32 @@ dependencies = [
  "uuid",
  "webrtc",
  "zip",
+]
+
+[[package]]
+name = "cairn-installation-core"
+version = "0.52.3"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "cairn-contracts",
+ "hex",
+ "jsonschema",
+ "libc",
+ "rand 0.9.5",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]

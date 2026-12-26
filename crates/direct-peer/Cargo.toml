@@ -1,0 +1,26 @@
+[package]
+name = "cairn-direct-peer"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+publish = { workspace = true }
+
+[dependencies]
+cairn-installation-core = { workspace = true }
+cairn-node-transport = { workspace = true }
+cairn-protocol = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+rtc = { workspace = true, features = [ "crypto-aws-lc-rs" ] }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = [ "full" ] }
+tokio-util = { workspace = true, features = [ "rt" ] }
+tracing = { workspace = true }
+webrtc = { workspace = true, features = [
+  "runtime-tokio",
+  "crypto-aws-lc-rs"
+] }
+
+[lints]
+workspace = true
