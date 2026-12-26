@@ -456,6 +456,8 @@ test('words given while the home message is being sent never join it', async ({ 
   })
   await page.setViewportSize({ width: 1280, height: 800 })
   await openHome(page)
+  // The composer moves once the conversations are read, which a click must not straddle.
+  await expect(page.getByRole('heading', { name: 'All balanced', level: 1 })).toBeVisible()
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Check the backups')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
