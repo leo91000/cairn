@@ -122,6 +122,11 @@ const RUNTIME: &[Command] = &[
         details: "Used by native-host.py migrate-pool while the node is stopped. Rewrites quota\nrecords; never run it while the native controller is running.",
     },
     Command {
+        usage: "native-disk-measure <directory>",
+        description: "Measure a disk for proportional native sharing.",
+        details: "Loads the disk holding the directory for about 40 seconds and prints the\ndiskShare setting for /etc/cairn/native-io.json. Run it on an idle node.",
+    },
+    Command {
         usage: "native-watchdog <lease-file> <attempt>",
         description: "Watch a native execution lease.",
         details: "Started by the native controller for one execution attempt.",

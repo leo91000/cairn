@@ -11,6 +11,8 @@ pub(super) struct Tuning {
     pub group_max_mib_s: u64,
     pub latency_us: u64,
     pub backing_slack_mib_s: u64,
+    /// Opts in to proportional sharing with this measured disk capacity.
+    pub disk_share: Option<share::Capacity>,
 }
 
 impl Default for Tuning {
@@ -19,6 +21,7 @@ impl Default for Tuning {
             group_max_mib_s: 1024,
             latency_us: 1250,
             backing_slack_mib_s: 160,
+            disk_share: None,
         }
     }
 }
@@ -51,6 +54,7 @@ impl Tuning {
             || !(256..=4096).contains(&settings.group_max_mib_s)
             || !(100..=2000).contains(&settings.latency_us)
             || settings.backing_slack_mib_s > 512
+            || settings.disk_share.is_some_and(|share| !share.valid())
         {
             return Err(Error::other("native IO settings outside allowed range"));
         }
@@ -126,6 +130,9 @@ mod tests {
             r#"{"latencyUs":2001}"#,
             r#"{"backingSlackMibS":513}"#,
             r#"{"unknown":1}"#,
+            r#"{"diskShare":{}}"#,
+            r#"{"diskShare":{"readMibS":1,"writeMibS":900,"readIops":9000,"writeIops":9000}}"#,
+            r#"{"diskShare":{"readMibS":900,"writeMibS":900,"readIops":9000,"writeIops":9000,"x":1}}"#,
             r#"{"latencyUs":100,"latencyUs":200}"#,
             "{",
             "[4096,2000,512]",
@@ -136,6 +143,16 @@ mod tests {
         }
         assert!(reload.update(&mut policy, &path, now + step * 2));
         assert_eq!(policy.tuning.group_max_mib_s, 256);
+        assert!(policy.tuning.disk_share.is_none());
+        fs::write(
+            &path,
+            r#"{"diskShare":{"readMibS":3000,"writeMibS":900,"readIops":9000,"writeIops":8000}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Tuning::read(&path).unwrap().disk_share.unwrap().write_mib_s,
+            900
+        );
         fs::remove_file(&path).unwrap();
         assert!(reload.update(&mut policy, &path, now + step * 3));
         assert_eq!(policy.tuning, Tuning::default());

@@ -17,6 +17,7 @@ use std::{
 mod group;
 mod mixed;
 mod pair;
+mod share;
 pub(super) mod stale;
 mod tuning;
 
@@ -768,6 +769,9 @@ struct Governor {
     // Track these separately. A failure updating the parent must undo
     // both the new child limit and the previous parent limit.
     parent: Pair,
+    /// Where the kernel exposes the per-disk `io.cost` settings.
+    root: PathBuf,
+    share: share::State,
 }
 
 impl Governor {
@@ -798,6 +802,10 @@ impl Governor {
         self.release_guards()?;
         self.parent = [SLICE; 2];
         self.loans.clear();
+        // The caps protect every service again, so the kernel policy can end.
+        if matches!(self.share, share::State::On(_)) {
+            self.share = share::State::Off;
+        }
         Ok(())
     }
 
@@ -864,7 +872,10 @@ fn start_with_settings(
         slice,
         loans: Loans::new(),
         parent: [SLICE; 2],
+        root: "/sys/fs/cgroup".into(),
+        share: share::State::Off,
     };
+    share::release(&governor.pool.disk, &governor.root)?;
     let (stop, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("native-io".into())
@@ -1261,6 +1272,8 @@ mod tests {
                 (other.clone(), [SLICE / 2, ATTEMPT]),
             ]),
             parent: [SLICE; 2],
+            root: PathBuf::new(),
+            share: share::State::Off,
         };
         caps(&other, SLICE / 2, ATTEMPT);
         assert!(governor.restore().is_err());
@@ -1756,6 +1769,8 @@ mod tests {
             slice: slice.to_owned(),
             loans: Loans::from([(path.clone(), [old, ATTEMPT])]),
             parent: [old, SLICE],
+            root: PathBuf::new(),
+            share: share::State::Off,
         };
         caps(&path, old, ATTEMPT);
         // Model a failed parent write after the child has been raised.

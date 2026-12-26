@@ -101,6 +101,8 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
         parent: [SLICE; 2],
         loans: Loans::new(),
         guards: Loans::new(),
+        root: PathBuf::new(),
+        share: share::State::Off,
     };
     mixed
         .apply(Loans::from([
@@ -282,11 +284,44 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
 #[ignore = "requires a disposable cairnlab VM with a dedicated disk or direct loop mounted at /pool"]
 fn bulk_writer_borrows_beside_a_light_reader_without_starving_it() {
     for flags in ["oflag=direct", "conv=notrunc"] {
-        compare_beside_light_peer(flags);
+        let (fixed, lent) = compare_beside_light_peer(flags, "/nonexistent".as_ref());
+        assert!(lent > fixed * 2.0, "the writer did not borrow");
     }
 }
 
-fn compare_beside_light_peer(flags: &str) {
+/// Repeats the comparison under proportional sharing. The guest command line
+/// carries the capacity of its disk as `cairnshare=<read MiB/s>,<write MiB/s>,<read IOPS>,<write IOPS>`.
+#[test]
+#[ignore = "requires a disposable cairnlab VM with io.cost and a disk of known capacity"]
+fn proportional_sharing_uses_the_disk_and_protects_a_light_reader() {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
+    let capacity: Vec<u64> = cmdline
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("cairnshare="))
+        .expect("the disk capacity")
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let settings = tempfile::NamedTempFile::new().unwrap();
+    let share = serde_json::json!({ "diskShare": {
+        "readMibS": capacity[0],
+        "writeMibS": capacity[1],
+        "readIops": capacity[2],
+        "writeIops": capacity[3],
+    }});
+    fs::write(settings.path(), share.to_string()).unwrap();
+    for flags in ["oflag=direct", "conv=notrunc"] {
+        let (_, rate) = compare_beside_light_peer(flags, settings.path());
+        assert!(rate > capacity[1] as f64 * 0.5, "the disk stayed idle");
+        let qos = fs::read_to_string("/sys/fs/cgroup/io.cost.qos").unwrap();
+        assert!(
+            !qos.contains("enable=1"),
+            "sharing outlived its controller: {qos}"
+        );
+    }
+}
+
+fn compare_beside_light_peer(flags: &str, settings: &Path) -> (f64, f64) {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
     assert!(cmdline.split_whitespace().any(|arg| arg == "cairnlab=1"));
 
@@ -412,8 +447,7 @@ for values in samples:
 
     thread::sleep(Duration::from_secs(1));
     let (fixed_rate, fixed, _, fixed_cpu) = measure();
-    let governor =
-        start_with_settings(&mount, slice.to_owned(), ratio, "/nonexistent".into()).unwrap();
+    let governor = start_with_settings(&mount, slice.to_owned(), ratio, settings.into()).unwrap();
     thread::sleep(Duration::from_secs(1));
     let (lent_rate, lent, changes, lent_cpu) = measure();
     eprintln!("{flags} fixed: writer {fixed_rate:.0} MiB/s, peer {fixed:?} us, {fixed_cpu}");
@@ -423,7 +457,6 @@ for values in samples:
     drop(fixture);
     assert!(!slice.exists());
 
-    assert!(lent_rate > fixed_rate * 2.0, "the writer did not borrow");
     assert!(changes <= 8, "the loan keeps toggling");
     // Paced requests must stay interactive. Allow noise on short waits.
     for i in [1, 4] {
@@ -432,4 +465,5 @@ for values in samples:
             "the light peer slowed down"
         );
     }
+    (fixed_rate, lent_rate)
 }
