@@ -772,7 +772,6 @@ jobs:
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" CI_JOB_STARTED_AT="$CI_JOB_STARTED_AT" node scripts/ci/ci-deadline.mjs "$PWD/native-diagnostics/candidate" 90 -- node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
           else
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
-            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_CONNECTOR_REFERENCE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/connector-reference" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --reference --native-runtime reference-native/cairn --qualifier target/debug/examples/native_storage_qualifier
           fi
       - uses: actions/upload-artifact@v7.0.1
@@ -782,6 +781,44 @@ jobs:
           path: |
             native-storage-evidence/
             native-diagnostics/
+          retention-days: 14
+  native-runtime-xfs:
+    name: Native Linux XFS storage smoke
+    needs: [resolve, build]
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: browser-backend
+          path: target/debug/
+      - name: Prepare disposable host block storage
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends e2fsprogs xfsprogs rsync python3-venv sudo uidmap iproute2 iptables libcap2-bin
+          sudo modprobe tun
+          sudo modprobe ip_tables
+          sudo modprobe iptable_nat
+          sudo modprobe ip6_tables
+          sudo modprobe ip6table_nat
+      - name: Qualify native XFS reflink and project quota smoke
+        run: |
+          chmod +x target/debug/cairn target/debug/examples/native_storage_qualifier
+          mkdir -p native-storage-evidence/xfs
+          candidate_fixture="$RUNNER_TEMP/cairn-native-candidate-fixture"
+          mkdir -p "$candidate_fixture"
+          git archive HEAD scripts/tests deploy/nodes/native-host.py | tar -x -C "$candidate_fixture"
+          python3 -B scripts/tests/native_admission_overlay.py "$candidate_fixture" candidate
+          sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: native-storage-evidence-xfs
+          path: native-storage-evidence/xfs/
           retention-days: 14
   browser:
     services:
@@ -1290,8 +1327,8 @@ jobs:
   publish:
     # The Intel nested Android test needs hardware GitHub does not provide; it runs locally
     # before releases when Android or runner changes need it (docs/DEPLOYMENT.md) and does not gate CI.
-    needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, android-direct-build, android-direct, image, beacon-image]
-    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && (needs.resolve.outputs.android_direct_run == 'false' || (needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success')) && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
+    needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, native-runtime-xfs, android-direct-build, android-direct, image, beacon-image]
+    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.native-runtime-xfs.result == 'success' && (needs.resolve.outputs.android_direct_run == 'false' || (needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success')) && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

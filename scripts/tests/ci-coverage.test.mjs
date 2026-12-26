@@ -414,6 +414,7 @@ describe('parallel CI coverage', () => {
       'browser': { result: 'success' },
       'network-bench': { result: 'success' },
       'native-runtime': { result: 'success' },
+      'native-runtime-xfs': { result: 'success' },
       'android-direct-build': { result: 'success' },
       'android-direct': { result: 'success' },
       'image': { result: 'success', outputs: { published: 'true' } },
@@ -479,7 +480,7 @@ describe('parallel CI coverage', () => {
   })
 
   it('keeps every split validation in the image publication gate', () => {
-    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
+    for (const name of ['build', 'quality', 'rust-check', 'backend', 'cli-qualification', 'node-checks', 'browser', 'network-bench', 'native-runtime', 'native-runtime-xfs', 'android-direct-build', 'android-direct', 'image', 'beacon-image']) {
       expect(quality.jobs.publish.needs).toContain(name)
       expect(quality.jobs.publish.if).toContain(`needs.${name}.result == 'success'`)
     }
@@ -562,8 +563,16 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('--repo "$reference_fixture" --native-runtime reference-native/cairn --qualifier reference-native/examples/native_storage_qualifier')
     expect(candidate.run).toContain('--repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
     expect(candidate.run).toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
+    expect(candidate.run).toContain('CAIRN_NATIVE_CONNECTOR_REFERENCE=1')
+    expect(candidate.run).not.toContain('CAIRN_NATIVE_XFS_SMOKE=1')
     expect(reference.run).not.toContain('CAIRN_NATIVE_DOCKER_QUALIFY=1')
     expect(steps.indexOf(candidate)).toBeGreaterThan(steps.indexOf(reference))
+
+    const xfsJob = quality.jobs['native-runtime-xfs']
+    expect(xfsJob.needs).toEqual(['resolve', 'build'])
+    const xfsRun = xfsJob.steps.find(step => step.name === 'Qualify native XFS reflink and project quota smoke')
+    expect(xfsRun.run).toContain('CAIRN_NATIVE_XFS_SMOKE=1')
+    expect(xfsRun.run).toContain('--native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier')
   })
 
   it('keeps all native preparation tests after their verified candidate producer', () => {
