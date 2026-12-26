@@ -11,6 +11,7 @@ use cairn_contracts::{
     HookRuleTrialSource, HookRuleTrigger, HookRuleTriggeringEvent, PluginInstanceId,
     TryHookRuleOutput,
 };
+use conversations::Stored;
 use std::time::Duration;
 
 /// Events tried, among as many kept from the source and as many rules received.
@@ -290,6 +291,7 @@ async fn attempt(
     };
     // An action that would have changed the conversations leaves their state unknown.
     let mut unsure = false;
+    let mut stored = Vec::new();
     let mut skipped = false;
 
     loop {
@@ -366,15 +368,30 @@ async fn attempt(
                 |seconds| json!({ "resumesAt": triggering.created_at + (seconds * 1000.0) as i64 }),
             ),
             RuleAction::CallTool { .. } => Ok(steps::unknown_result()),
-            _ => match foreseen(s, trying, &triggering.event, unsure, action, &acting.input).await?
+            _ => match foreseen(
+                s,
+                trying,
+                &triggering.event,
+                unsure,
+                action,
+                &acting.input,
+                &stored,
+            )
+            .await?
             {
                 Ok(Some(silent)) => {
                     act = false;
                     Ok(silent)
                 }
                 // It changes neither which conversations there are nor whether they work.
-                Ok(None) if matches!(action, RuleAction::StoreValue { .. }) => {
-                    Ok(acting.input["value"].clone())
+                Ok(None) if let RuleAction::StoreValue { name, .. } = action => {
+                    let value = &acting.input["value"];
+                    stored.push(Stored {
+                        key: acting.input["key"].as_str().unwrap_or_default().to_owned(),
+                        name: name.clone(),
+                        bytes: value.to_string().len(),
+                    });
+                    Ok(value.clone())
                 }
                 Ok(None) => {
                     unsure = true;
@@ -425,14 +442,17 @@ async fn foreseen(
     unsure: bool,
     action: &RuleAction,
     input: &Json,
+    stored: &[Stored],
 ) -> Result<std::result::Result<Option<Json>, String>> {
     let met = match creator(trying).filter(|_| !unsure) {
         Some(creator) => {
             let depth = conversations::chain_depth(event).saturating_add(1);
-            let (action, input) = (action.clone(), input.clone());
+            let (action, input, stored) = (action.clone(), input.clone(), stored.to_vec());
             let met = s
                 .store
-                .read(move |db| conversations::foreseen(db, &creator, depth, &action, &input))
+                .read(move |db| {
+                    conversations::foreseen(db, &creator, depth, &action, &input, &stored)
+                })
                 .await;
             match met {
                 Ok(silent) => Ok(silent),

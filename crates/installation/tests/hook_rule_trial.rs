@@ -784,4 +784,35 @@ async fn a_value_the_rule_has_no_room_for_fails_in_a_trial_too() {
         assert_eq!(status, StatusCode::OK, "{output}");
         assert_eq!(output["trials"][0]["outcome"], outcome, "{name}");
     }
+
+    // Together with those the rule would have remembered on the same conversation before.
+    let open = bind(&f, "open", false).await;
+    f.s.store
+        .transaction(move |db| {
+            for index in 0..4 {
+                db.0.execute(
+                    "INSERT INTO hook_rule_conversation_values VALUES(?1,?2,?3,0)",
+                    rusqlite::params![
+                        open,
+                        format!("value{index}"),
+                        json!("x".repeat(60_000)).to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (first, outcome) in [("another", "failed"), ("value0", "acts")] {
+        let store = |name: &str| {
+            json!({
+                "type": "storeValue", "scope": "conversation", "name": name,
+                "key": literal(json!("open")), "value": literal(json!("y".repeat(12_000))),
+            })
+        };
+        let steps = json!([action("one", store(first)), action("two", store("last"))]);
+        let trial = &tried(&f, definition(&f, steps)).await["trials"][0];
+        assert_eq!(trial["outcome"], outcome, "{first}");
+        assert_eq!(kinds(trial), ["storeValue", "storeValue"], "{first}");
+    }
 }

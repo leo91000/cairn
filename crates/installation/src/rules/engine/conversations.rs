@@ -13,6 +13,7 @@ use crate::{
     chats::Conversation, native::policy::Origin, rules::validation::Creator, validation::text,
 };
 use cairn_contracts::{AgentId, QuestionAnswer, QuestionAnswerInput, QuestionStatus};
+use std::collections::BTreeMap;
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS hook_rule_conversations(
@@ -1072,8 +1073,8 @@ fn cancel(
 fn answers(
     question: &cairn_contracts::ChatQuestion,
     answer: &Json,
-) -> Result<std::collections::BTreeMap<String, QuestionAnswer>> {
-    let mut answers = std::collections::BTreeMap::new();
+) -> Result<BTreeMap<String, QuestionAnswer>> {
+    let mut answers = BTreeMap::new();
     for field in &question.fields {
         let value = match answer {
             Json::String(_) => answer,
@@ -1145,17 +1146,32 @@ fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     Ok(json!({ "conversationId": chat.id, "questionId": question.id, "messageId": reply.id }))
 }
 
-/// A value as a conversation keeps it, within what it may hold.
-fn storable(db: &Db<'_>, chat: &str, name: &str, value: &Json) -> Result<String> {
+/// A value as a conversation keeps it, within what it may hold. `written` gives the size of
+/// those a trial supposes it already keeps.
+fn storable(
+    db: &Db<'_>,
+    chat: &str,
+    name: &str,
+    value: &Json,
+    written: &BTreeMap<String, usize>,
+) -> Result<String> {
     let encoded = value.to_string();
     if encoded.len() > 65_536 {
         return Err(Error::bad("A remembered value has at most 64 KiB."));
     }
-    let others: i64 = db.0.query_row(
+    let mut others: i64 = db.0.query_row(
         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_conversation_values WHERE chat_id=?1 AND name<>?2",
         params![chat, name],
         |row| row.get(0),
     )?;
+    for (other, bytes) in written.iter().filter(|(other, _)| *other != name) {
+        let replaced: i64 = db.0.query_row(
+            "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_conversation_values WHERE chat_id=?1 AND name=?2",
+            params![chat, other],
+            |row| row.get(0),
+        )?;
+        others += *bytes as i64 - replaced;
+    }
     if others as usize + encoded.len() > MAX_CONVERSATION_VALUES_BYTES {
         return Err(Error::bad(
             "The values remembered on this conversation exceed 256 KiB.",
@@ -1169,7 +1185,7 @@ fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<J
     let key = text_input(input, "key", "conversation key")?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
     let value = input["value"].clone();
-    let encoded = storable(db, &chat.id, name, &value)?;
+    let encoded = storable(db, &chat.id, name, &value, &BTreeMap::new())?;
     db.0.prepare_cached(
         "INSERT INTO hook_rule_conversation_values VALUES(?1,?2,?3,?4) \
          ON CONFLICT(chat_id,name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
@@ -1200,15 +1216,25 @@ pub(super) fn effect(
     }
 }
 
+/// A value that a trial supposes remembered on the conversation of a key.
+#[derive(Clone)]
+pub(super) struct Stored {
+    pub key: String,
+    pub name: String,
+    pub bytes: usize,
+}
+
 /// What an action would meet in the conversations as they are, without reaching any: the
 /// error it would fail with, or the result of a start that would send nothing. `None` when
-/// nothing here stops it.
+/// nothing here stops it. `stored` are the values that earlier actions would have remembered
+/// on conversations.
 pub(super) fn foreseen(
     db: &Db<'_>,
     creator: &Creator,
     depth: u32,
     action: &RuleAction,
     input: &Json,
+    stored: &[Stored],
 ) -> Result<Option<Json>> {
     if !matches!(action, RuleAction::StoreValue { .. }) {
         require_depth(depth)?;
@@ -1270,7 +1296,15 @@ pub(super) fn foreseen(
             Ok(None)
         }
         RuleAction::StoreValue { name, .. } => {
-            storable(db, &chat.id, name, &input["value"]).map(|_| None)
+            let mut written = BTreeMap::new();
+            for earlier in stored {
+                if self::bound(db, &creator.account, &earlier.key)?
+                    .is_some_and(|other| other.chat == chat.id)
+                {
+                    written.insert(earlier.name.clone(), earlier.bytes);
+                }
+            }
+            storable(db, &chat.id, name, &input["value"], &written).map(|_| None)
         }
         _ => Ok(None),
     }
