@@ -6,7 +6,8 @@ inputs:
     required: true
   cache-hit:
     description: cache-hit output from restore-rust-deps
-    required: true
+    required: false
+    default: ''
 runs:
   using: composite
   steps:

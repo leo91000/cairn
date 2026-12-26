@@ -16,7 +16,11 @@ runs:
   steps:
     - id: meta
       shell: bash
-      run: printf 'key=rust-deps-v1-%s-%s-rust1.97.1-%s\n' "${{ inputs.key }}" "${{ runner.os }}" "${{ hashFiles('Cargo.lock', 'vendor/**') }}" >> "$GITHUB_OUTPUT"
+      env:
+        CACHE_ROLE: ${{ inputs.key }}
+        CACHE_OS: ${{ runner.os }}
+        CACHE_HASH: ${{ hashFiles('Cargo.lock', 'vendor/**') }}
+      run: printf 'key=rust-deps-v1-%s-%s-rust1.97.1-%s\n' "$CACHE_ROLE" "$CACHE_OS" "$CACHE_HASH" >> "$GITHUB_OUTPUT"
     - id: restore
       uses: actions/cache/restore@v6.1.0
       with:

@@ -20,76 +20,130 @@ function extractMembers(rootToml) {
   return [...match[1].matchAll(/"([^"]+)"/g)].map(entry => entry[1])
 }
 
-function extractManifestTargets(manifest) {
-  const names = new Set()
-  const pkgMatch = /\[package\][\s\S]*?(?:\n\[|$)/.exec(manifest)
+function parseAutoFlag(packageSection, flag) {
+  const match = new RegExp(`^\\s*${flag}\\s*=\\s*(true|false)\\b`, 'm').exec(packageSection)
+  return match ? match[1] === 'true' : true
+}
+
+function parseManifest(manifest) {
+  const packageNames = new Set()
+  const targetNames = new Set()
+  const auto = {
+    autobins: true,
+    autoexamples: true,
+    autotests: true,
+    autobenches: true,
+  }
+
+  const pkgMatch = /\[package\][\s\S]*?(?=\n\[|$)/.exec(manifest)
   if (pkgMatch) {
-    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(pkgMatch[0])
+    const pkgSection = pkgMatch[0]
+    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(pkgSection)
+    if (nameMatch) {
+      packageNames.add(nameMatch[1])
+      targetNames.add(nameMatch[1])
+    }
+
+    for (const flag of Object.keys(auto))
+      auto[flag] = parseAutoFlag(pkgSection, flag)
+  }
+
+  const libMatch = /\[lib\][\s\S]*?(?=\n\[|$)/.exec(manifest)
+  if (libMatch) {
+    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(libMatch[0])
     if (nameMatch)
-      names.add(nameMatch[1])
+      targetNames.add(nameMatch[1])
   }
 
   for (const section of manifest.matchAll(/\[\[(?:bin|test|example|bench)\]\][\s\S]*?(?=\n\[|$)/g)) {
     const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(section[0])
     if (nameMatch)
-      names.add(nameMatch[1])
+      targetNames.add(nameMatch[1])
   }
 
-  return names
+  return { packageNames, targetNames, auto }
 }
 
-export function workspaceTargetNames(repoRoot = process.cwd()) {
+function collectAutoTargets(directory) {
+  const found = []
+  if (!existsSync(directory))
+    return found
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith('.rs'))
+      found.push(entry.name.slice(0, -3))
+    else if (entry.isDirectory() && existsSync(path.join(directory, entry.name, 'main.rs')))
+      found.push(entry.name)
+  }
+
+  return found
+}
+
+function expandVariants(names) {
+  const expanded = new Set()
+  for (const name of names) {
+    expanded.add(name)
+    expanded.add(name.replaceAll('-', '_'))
+  }
+
+  return [...expanded].sort()
+}
+
+export function workspaceTargets(repoRoot = process.cwd()) {
   const rootTomlPath = path.join(repoRoot, 'Cargo.toml')
   const members = extractMembers(readFileSync(rootTomlPath, 'utf8'))
-  const names = new Set()
+  const packageNames = new Set()
+  const targetNames = new Set()
 
   for (const member of members) {
     const memberDir = path.join(repoRoot, member)
     const manifestPath = path.join(memberDir, 'Cargo.toml')
-    if (existsSync(manifestPath)) {
-      for (const name of extractManifestTargets(readFileSync(manifestPath, 'utf8')))
-        names.add(name)
-    }
+    if (!existsSync(manifestPath))
+      continue
 
-    for (const sub of ['examples', 'tests', 'benches']) {
-      const subDir = path.join(memberDir, sub)
-      if (!existsSync(subDir))
+    const parsed = parseManifest(readFileSync(manifestPath, 'utf8'))
+    for (const name of parsed.packageNames)
+      packageNames.add(name)
+    for (const name of parsed.targetNames)
+      targetNames.add(name)
+
+    const autoDirs = [
+      ['autobins', path.join(memberDir, 'src', 'bin')],
+      ['autoexamples', path.join(memberDir, 'examples')],
+      ['autotests', path.join(memberDir, 'tests')],
+      ['autobenches', path.join(memberDir, 'benches')],
+    ]
+    for (const [flag, dir] of autoDirs) {
+      if (!parsed.auto[flag])
         continue
-      for (const entry of readdirSync(subDir, { withFileTypes: true })) {
-        if (entry.isFile() && entry.name.endsWith('.rs'))
-          names.add(entry.name.slice(0, -3))
-        else if (entry.isDirectory() && existsSync(path.join(subDir, entry.name, 'main.rs')))
-          names.add(entry.name)
-      }
+      for (const discovered of collectAutoTargets(dir))
+        targetNames.add(discovered)
     }
   }
 
-  const prefixes = new Set()
-  for (const name of names) {
-    prefixes.add(name)
-    prefixes.add(name.replaceAll('-', '_'))
+  return {
+    packagePrefixes: expandVariants(packageNames),
+    targetPrefixes: expandVariants(targetNames),
   }
-
-  return [...prefixes].sort()
 }
 
-function matchesWorkspaceEntry(entryName, workspacePrefixes) {
-  for (const prefix of workspacePrefixes) {
-    if (
-      entryName === prefix
-      || entryName.startsWith(`${prefix}-`)
-      || entryName.startsWith(`${prefix}.`)
-      || entryName.startsWith(`lib${prefix}-`)
-      || entryName.startsWith(`lib${prefix}.`)
-    ) {
-      return true
-    }
-  }
-
-  return false
+function escapeRegExp(value) {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-export function pruneWorkspaceArtifacts(targetProfileDir, workspacePrefixes) {
+function buildEntryMatchers(prefixes, { includeLib = false } = {}) {
+  return prefixes.map((prefix) => {
+    const escaped = escapeRegExp(prefix)
+    const lead = includeLib ? `(?:lib)?${escaped}` : escaped
+    // Cargo hashes target artifacts and build/fingerprint dirs with a 16-hex-char metadata suffix.
+    return new RegExp(`^${lead}(?:-[0-9a-f]{16})?(?:\\..+)?$`)
+  })
+}
+
+function matchesAny(entryName, matchers) {
+  return matchers.some(pattern => pattern.test(entryName))
+}
+
+export function pruneWorkspaceArtifacts(targetProfileDir, { packagePrefixes, targetPrefixes }) {
   let removed = 0
   if (!existsSync(targetProfileDir))
     return { removed }
@@ -110,12 +164,18 @@ export function pruneWorkspaceArtifacts(targetProfileDir, workspacePrefixes) {
     }
   }
 
-  for (const bucket of ['deps', 'build', '.fingerprint']) {
+  const bucketMatchers = [
+    ['deps', buildEntryMatchers(targetPrefixes, { includeLib: true })],
+    ['build', buildEntryMatchers(packagePrefixes)],
+    ['.fingerprint', buildEntryMatchers(packagePrefixes)],
+  ]
+
+  for (const [bucket, matchers] of bucketMatchers) {
     const bucketDir = path.join(targetProfileDir, bucket)
     if (!existsSync(bucketDir))
       continue
     for (const entry of readdirSync(bucketDir, { withFileTypes: true })) {
-      if (matchesWorkspaceEntry(entry.name, workspacePrefixes)) {
+      if (matchesAny(entry.name, matchers)) {
         rmSync(path.join(bucketDir, entry.name), { recursive: true, force: true })
         removed++
       }
@@ -155,8 +215,8 @@ export function evaluateAndPruneCache({
   cargoRegistryCacheDir = path.join(process.env.CARGO_HOME || path.join(os.homedir(), '.cargo'), 'registry', 'cache'),
   maxBytes = MAX_CACHE_BYTES,
 } = {}) {
-  const prefixes = workspaceTargetNames(repoRoot)
-  const { removed } = pruneWorkspaceArtifacts(targetProfileDir, prefixes)
+  const targets = workspaceTargets(repoRoot)
+  const { removed } = pruneWorkspaceArtifacts(targetProfileDir, targets)
   const bytes = directoryBytes([
     cargoRegistryCacheDir,
     path.join(targetProfileDir, 'deps'),
@@ -169,7 +229,8 @@ export function evaluateAndPruneCache({
     bytes,
     maxBytes,
     withinLimit,
-    workspacePrefixCount: prefixes.length,
+    workspacePackageCount: targets.packagePrefixes.length,
+    workspaceTargetCount: targets.targetPrefixes.length,
   }
 }
 
@@ -177,7 +238,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const result = evaluateAndPruneCache()
   const mib = (result.bytes / (1024 * 1024)).toFixed(1)
   const limitMib = (result.maxBytes / (1024 * 1024)).toFixed(0)
-  console.log(`Pruned ${result.removed} workspace entries across ${result.workspacePrefixCount} target prefixes; remaining dependency cache is ${mib} MiB (limit ${limitMib} MiB, should_save=${result.withinLimit})`)
+  console.log(`Pruned ${result.removed} workspace entries (${result.workspacePackageCount} package / ${result.workspaceTargetCount} target prefixes); remaining dependency cache is ${mib} MiB (limit ${limitMib} MiB, should_save=${result.withinLimit})`)
 
   if (process.env.GITHUB_OUTPUT) {
     appendFileSync(
