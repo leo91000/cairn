@@ -60,6 +60,20 @@ async fn service_with(root: &TempDir, binary: &str) -> Arc<Service> {
     .unwrap()
 }
 
+/// The root of a test with a short deadline that includes syncing a receipt or an
+/// outcome, such as the 1.2 seconds of Stop. It is in memory where Linux allows it,
+/// so a busy disk cannot use up that time.
+fn memory_dir() -> TempDir {
+    let memory = TempDir::new_in("/dev/shm").ok().filter(|root| {
+        // Some containers refuse to execute files there, such as this launcher.
+        std::process::Command::new(launcher(root.path(), "true", None))
+            .env("HOME", root.path())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    memory.unwrap_or_else(|| TempDir::new().unwrap())
+}
+
 async fn connect(s: &Service, kind: &str, secret: &str) -> Value {
     serde_json::to_value(
         s.accounts
@@ -510,7 +524,7 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 
 #[tokio::test]
 async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
@@ -540,7 +554,7 @@ async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
 #[tokio::test]
 async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
     for steer in [false, true] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service(&root).await;
         connect(&s, "gemini", KEY).await;
         let pending = "fixture:agy-hold-user-step";
@@ -1041,7 +1055,7 @@ async fn native_configuration_adds_rules_to_ordinary_turns() {
 
 #[tokio::test]
 async fn side_questions_answer_from_a_copy_without_touching_the_conversation() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(
@@ -1245,7 +1259,7 @@ async fn incomplete_native_evidence_prevents_automatic_replay() {
         ("fixture:agy-unknown-native-output", Some(42_000)),
         ("fixture:agy-malformed-diagnostic", Some(42_000)),
     ] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service(&root).await;
         connect(&s, "gemini", KEY).await;
         let prompt = format!("fixture:agy-capacity-429 {suffix}");
@@ -2727,7 +2741,7 @@ async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
 async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
     use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
     for outcome in ["completed", "cancelled", "closed", "late-quota"] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         std::fs::write(root.path().join("compact-test"), "").unwrap();
@@ -2781,7 +2795,7 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
         ("fixture:acp-close-input-on-stop", false),
         ("fixture:acp-close-input-on-stop-with-tool", true),
     ] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         let input = plan(&root, "gemini-4-neon-high", marker);
@@ -2861,7 +2875,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         let held = format!("fixture:hold-acp-steer {marker}");
@@ -3107,7 +3121,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
 #[tokio::test]
 async fn native_stop_reasons_keep_admission_and_resume_from_history() {
     for stop_during_diagnostics in [false, true] {
-        let root = TempDir::new().unwrap();
+        let root = memory_dir();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
         let original = if stop_during_diagnostics {
@@ -3503,13 +3517,14 @@ async fn a_queued_steer_cannot_replace_the_first_quota_diagnostic() {
 
 #[tokio::test]
 async fn a_queued_steers_quota_cannot_be_attributed_to_an_earlier_ambiguous_429() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service(&root).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
-        "fixture:agy-slow=1500 fixture:agy-result-429",
+        // The steer must reach the CLI before this first message is refused.
+        "fixture:agy-slow=4000 fixture:agy-result-429",
     );
     let (result, events) = run_with(&s, input, |event| {
         if event["type"] == "chat.delivered" && event["messageId"] == "initial" {
@@ -5889,7 +5904,7 @@ async fn acp_preserves_last_answer_when_turn_ends_after_a_tool_call() {
 
 #[tokio::test]
 async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
-    let root = TempDir::new().unwrap();
+    let root = memory_dir();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
     connect(&s, "gemini", KEY).await;
     let input = plan(
