@@ -97,6 +97,7 @@ private constructor(
     var planning by mutableStateOf(draft.plan)
 
     private var catalog by mutableStateOf(draft.catalog)
+    private var catalogAsked by mutableStateOf(draft.catalogAsked)
 
     private val choosesAssistant
         get() = model.isNotEmpty() || reasoning.isNotEmpty() || speed.isNotEmpty()
@@ -106,7 +107,7 @@ private constructor(
      * when a choice was made before the agent was read. Empty, the message follows its agent.
      */
     val codingAgent
-        get() = provider.ifEmpty { if (choosesAssistant) catalog else "" }
+        get() = provider.ifEmpty { if (choosesAssistant && catalogAsked) catalog else "" }
 
     /**
      * Applies a choice made in the catalog of [shown]. A model, or a first choice, comes from that
@@ -119,17 +120,26 @@ private constructor(
         reasoning: String = this.reasoning,
         speed: String = this.speed,
     ) {
-        if (!choosesAssistant || model != this.model)
-            catalog = if (shown == agentProvider) "" else shown
+        if (!choosesAssistant || model != this.model) {
+            catalog = shown
+            catalogAsked = shown != agentProvider
+        }
         this.model = model
         this.reasoning = reasoning
         this.speed = speed
     }
 
+    private fun forgetCatalog() {
+        catalog = ""
+        catalogAsked = false
+    }
+
     /** A model belongs to its coding agent: another agent's starts on its own. */
     fun changeAgent(next: String, agents: List<Agent>) {
         fun providerOf(id: String) = agents.find { it.id == id }?.provider
-        val kept = codingAgent.isNotEmpty() || providerOf(agent) == providerOf(next)
+        // An agent deleted since no longer tells its own.
+        val previous = providerOf(agent) ?: catalog.ifEmpty { null }
+        val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
         agent = next
         if (kept) return
         model = ""
@@ -175,6 +185,7 @@ private constructor(
             submissionProvider = submissionProvider,
             provider = provider,
             catalog = catalog,
+            catalogAsked = catalogAsked,
             rejected = rejected,
             plan = planning,
             speed = speed,
@@ -245,7 +256,7 @@ private constructor(
         editing = message.id
         field.setTextAndPlaceCursorAtEnd(message.text)
         provider = message.provider.ifBlank { agentProvider.orEmpty() }
-        catalog = ""
+        forgetCatalog()
         model = message.model
         reasoning = message.reasoning
         planning = message.plan == true
@@ -276,7 +287,7 @@ private constructor(
             attachments + restored.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
         if (empty) {
             provider = restored.provider.ifBlank { agentProvider.orEmpty() }
-            catalog = ""
+            forgetCatalog()
             model = restored.model
             reasoning = restored.reasoning
             speed = restored.speed

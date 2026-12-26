@@ -433,7 +433,8 @@ internal fun ChatPage(
     var writing by rememberSaveable(id) { mutableStateOf(false) }
     var choosingTarget by rememberSaveable(id) { mutableStateOf<TargetChoice?>(null) }
     val targetFocus = remember { TargetChoice.entries.associateWith { FocusRequester() } }
-    // The choice leaves with the row a keyboard was on, which goes back to its chip.
+    // The choice leaves with the row a keyboard was on, which goes back to its chip. A mouse
+    // press has already taken the focus from the text, and a finger leaves it there.
     fun targetChosen() {
         choosingTarget?.let { targetFocus.getValue(it).requestFocus() }
         choosingTarget = null

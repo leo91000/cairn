@@ -216,6 +216,14 @@ class ComposerStateTest {
         assertEquals(claude, composer.agent)
         assertEquals(listOf("", "", ""), composer.run { listOf(model, reasoning, speed) })
 
+        // An agent deleted since used the same coding agent, or another one.
+        composer.choose("claude", agentProvider = "claude", model = "opus")
+        composer.changeAgent(first, agents.filter { it.id != claude })
+        assertEquals("", composer.model)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(second, agents.filter { it.id != first })
+        assertEquals("gpt-5.5", composer.model)
+
         // A coding agent chosen for the message stays with its model.
         composer.provider = "codex"
         composer.model = "gpt-5.5"
@@ -617,6 +625,7 @@ class ComposerStateTest {
                 submissionProvider = "claude",
                 provider = "claude",
                 catalog = "codex",
+                catalogAsked = true,
                 rejected = listOf(RejectedAttachment("two", "two", "text/plain", "Trop lourd")),
                 plan = true,
                 speed = "fast",

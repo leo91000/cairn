@@ -307,10 +307,12 @@ function setResumeReasoningIntent(intent: ResumeReasoningIntent) {
 // Names queued messages' speeds; the composer's picker keeps this catalog current.
 const codexModels = computed(() => modelCatalogs.codex.catalog.models)
 const provider = ref<'' | Provider>('')
-// The coding agent whose catalog a choice was made in while the agent's was not read.
+// The coding agent whose catalog a choice was made in.
 const catalogProvider = ref<'' | Provider>('')
+// It was not the agent's own, or the agent was not read.
+const catalogAsked = ref(false)
 // The coding agent the message asks for; empty, it follows its agent.
-const askedProvider = computed(() => provider.value || catalogProvider.value)
+const askedProvider = computed(() => provider.value || (catalogAsked.value ? catalogProvider.value : ''))
 // The next messages are plan turns until the user turns it off or implements a plan.
 const planning = ref(false)
 const history = ref(false)
@@ -865,12 +867,20 @@ function switchedCodingAgent(value: Provider) {
 // A choice made in a catalog keeps its coding agent, whichever the agent turns out to have.
 // The choice taken back, the message follows its agent again.
 watch([model, reasoning, speed], (choice, previous) => {
-  if (!choice.some(Boolean))
-    catalogProvider.value = ''
+  if (!choice.some(Boolean)) {
+    forgetCatalog()
+  }
   // A model, or a first choice, comes from the catalog shown.
-  else if (!previous.some(Boolean) || choice[0] !== previous[0])
-    catalogProvider.value = chosenProvider.value === knownProvider.value ? '' : chosenProvider.value
+  else if (!previous.some(Boolean) || choice[0] !== previous[0]) {
+    catalogProvider.value = chosenProvider.value
+    catalogAsked.value = catalogProvider.value !== knownProvider.value
+  }
 }, { flush: 'sync' })
+
+function forgetCatalog() {
+  catalogProvider.value = ''
+  catalogAsked.value = false
+}
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
 // A current conversation may arrive before the first page of the Fil.
@@ -1172,7 +1182,9 @@ watch(agentId, validateProject, { flush: 'sync' })
 // A model belongs to its coding agent: another agent's starts on its own.
 watch(agentId, (next, before) => {
   const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
-  if (route.params.id || askedProvider.value || codingAgent(next) === codingAgent(before))
+  // An agent deleted since no longer tells its own.
+  const previous = codingAgent(before) ?? catalogProvider.value
+  if (route.params.id || askedProvider.value || codingAgent(next) === previous)
     return
 
   model.value = ''
@@ -2030,7 +2042,7 @@ function edit(message: ChatMessage) {
   reasoning.value = message.reasoning || ''
   planning.value = message.plan === true
   speed.value = message.speed || ''
-  catalogProvider.value = ''
+  forgetCatalog()
   // The message to edit is in the composer, which an open question may hide.
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
@@ -2080,7 +2092,7 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
     model.value = composer.model
     reasoning.value = composer.reasoning
     speed.value = composer.speed
-    catalogProvider.value = ''
+    forgetCatalog()
   }
 
   planning.value = planning.value || composer.plan

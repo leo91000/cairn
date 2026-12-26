@@ -1139,6 +1139,43 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `out of touch mode a choice gives the focus back to its chip`() {
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            fun chip(agent: String) = compose.onNodeWithContentDescription("Agent : $agent")
+            fun row(agent: String) =
+                compose.onNode(
+                    hasText(agent) and
+                        hasAnyAncestor(hasTestTag("new-conversation-target")) and
+                        hasRequestFocusAction()
+                )
+
+            chip("Agent principal").performMouseInput { click() }
+            waitTag("new-conversation-target")
+            row("Designer").performMouseInput { click() }
+            waitDescription("Agent : Designer")
+            compose.waitForIdle()
+            chip("Designer").assertIsFocused()
+
+            chip("Designer").performClick()
+            waitTag("new-conversation-target")
+            row("Agent principal").performSemanticsAction(SemanticsActions.RequestFocus)
+            row("Agent principal").assertIsFocused().performClick()
+            waitDescription("Agent : Agent principal")
+            compose.waitForIdle()
+            chip("Agent principal").assertIsFocused()
+        }
+    }
+
+    @Test
     fun `a new conversation closes onto the page it unfolded from`() = journey {
         waitText("Choisir la pagination")
         compose.onNodeWithContentDescription("Règles").performClick()
