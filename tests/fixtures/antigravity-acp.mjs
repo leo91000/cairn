@@ -1071,7 +1071,7 @@ async function main() {
         writeFileSync('acp-cancellation-reply', '')
         // Evidence that arrives after Stop's bounded drain cannot prove admission.
         if (interruptedPrompt.afterStopBudget)
-          await delay(2000)
+          await delay(10_000)
         if (interruptedPrompt.warning) {
           if (interruptedPrompt.nativeWarning)
             process.stderr.write(record)
@@ -1211,19 +1211,25 @@ async function main() {
           })
         }
 
-        if (!interruptedPrompt.wait) {
+        if (interruptedPrompt.wait) {
+          // Visible output after the step shows that Stop's drain read the step.
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late answer without a reply' } },
+            },
+          })
+        }
+        else {
           send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.stopReason } })
         }
 
-        // Stop drains late evidence for a bounded time. Record when all of it
-        // was written, so a test can tell a slow host from a lost admission.
-        writeFileSync('acp-stop-evidence-sent', `${Date.now()}`)
         interruptedPrompt = undefined
       }
       else if (request.id === 'stop-permission' && interruptedPrompt !== undefined) {
         writeFileSync('acp-cancelled-permission', request.result?.outcome?.outcome ?? 'error')
         send({ id: interruptedPrompt.id, result: { stopReason: 'cancelled' } })
-        writeFileSync('acp-stop-evidence-sent', `${Date.now()}`)
         interruptedPrompt = undefined
       }
       else if (typeof request.id === 'number') {

@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -2845,22 +2845,19 @@ struct HeldStop {
     events: Vec<Value>,
     /// From cancelling to the stop disposition.
     settled: Duration,
-    /// From cancelling to the fixture's last late evidence, if it wrote that
-    /// time before Stop ended it.
-    evidence: Option<Duration>,
 }
 
 impl HeldStop {
-    /// Stop's 800 ms drain and 1.2 s limit both start after the cancellation.
-    /// Settling sooner than the drain proves that neither expired. A drain
-    /// without a reply always expires: its evidence must then have been
-    /// written well inside it, a margin that also covers clock resolution.
+    /// Stop's 800 ms drain and 1.2 s limit both start after the cancellation,
+    /// so settling sooner than the drain proves that neither expired. A drain
+    /// without a reply always expires. There, the answer the fixture sends
+    /// after its late step proves that the drain read the step: Stop publishes
+    /// that answer only after it has handled the admission evidence.
     fn timely(&self) -> bool {
         self.settled < Duration::from_millis(800)
-            || (self.settled < Duration::from_millis(1200)
-                && self
-                    .evidence
-                    .is_some_and(|delay| delay < Duration::from_millis(600)))
+            || completed(&self.events, "agent_message")
+                .iter()
+                .any(|answer| answer["text"] == "Late answer without a reply")
     }
 }
 
@@ -2889,12 +2886,12 @@ async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
         })
         .await
         .expect("the ACP process received the prompt");
-        let stopped_at = (Instant::now(), SystemTime::now());
+        let stopped_at = Instant::now();
         cancel.cancel();
         stopped_at
     };
     let mut settled_at = None;
-    let ((result, events), (stopped_at, stopped_on_clock)) = tokio::join!(
+    let ((result, events), stopped_at) = tokio::join!(
         run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
             if event["type"] == "antigravity.stop_disposition" {
                 settled_at = Some(Instant::now());
@@ -2904,11 +2901,6 @@ async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
     );
 
     let settled = settled_at.expect("Stop reports its disposition") - stopped_at;
-    let evidence = std::fs::read_to_string(root.path().join("acp-stop-evidence-sent"))
-        .ok()
-        .and_then(|written| written.parse().ok())
-        .map(|written| SystemTime::UNIX_EPOCH + Duration::from_millis(written))
-        .and_then(|written| written.duration_since(stopped_on_clock).ok());
     HeldStop {
         root,
         s,
@@ -2916,7 +2908,6 @@ async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
         result,
         events,
         settled,
-        evidence,
     }
 }
 
@@ -2967,8 +2958,8 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:acp-permission-on-stop", false),
     ] {
         // Late evidence counts only inside Stop's time limits. A busy host can
-        // delay the fixture past them; Stop must then fail closed, and only
-        // an attempt that met them proves what was preserved.
+        // delay the fixture or Stop past them; Stop must then fail closed, and
+        // only an attempt that met them proves what was preserved.
         let case = format!("steering={steering} marker={marker:?}");
         let mut attempts = 0;
         let HeldStop {
@@ -2984,15 +2975,12 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             if stop.timely() {
                 break stop;
             }
-            eprintln!(
-                "{case}: Stop settled in {:?}, with late evidence after {:?}",
-                stop.settled, stop.evidence
-            );
+            eprintln!("{case}: Stop settled in {:?}", stop.settled);
             let notice = stop_disposition(&stop.events);
             assert!(admitted || notice["requiresFreshInput"] == true, "{case}");
             assert!(
                 attempts < 5,
-                "{case}: the fixture missed Stop's time limits in every attempt"
+                "{case}: Stop did not provably meet its time limits in any attempt"
             );
         };
         let accepted = root.path().join("acp-accepted-steering");
@@ -3161,8 +3149,8 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 
 #[tokio::test]
 async fn acp_stop_requires_fresh_input_when_admission_arrives_after_its_drain() {
-    // The terminal reply would prove admission, but agy sends it after the
-    // 1.2 s Stop has ended. Stop cannot wait for it, so it fails closed.
+    // The terminal reply would prove admission, but agy sends it 10 s after
+    // the cancellation, long after the 1.2 s Stop has ended. Stop cannot wait for it, so it fails closed.
     let HeldStop {
         root: _root,
         s,
