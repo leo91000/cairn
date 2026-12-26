@@ -1,4 +1,6 @@
 //! Native workspace ownership, file copying and disk accounting.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     nodes::files,
@@ -17,8 +19,16 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The directory of all workloads. A Linux node mounts its data pool here. A
+/// Mac has no bind mounts, so this links to the path that workloads see.
 pub(super) fn data_root(state: &Path) -> PathBuf {
-    state.join("native-data")
+    let pool = state.join("native-data");
+    if cfg!(target_os = "macos")
+        && let Ok(target) = std::fs::read_link(&pool)
+    {
+        return target;
+    }
+    pool
 }
 
 pub(super) fn workload(state: &Path, run: &str) -> Result<PathBuf> {
@@ -43,6 +53,13 @@ pub(super) fn control_for_workload(workload: &Path) -> Result<PathBuf> {
     let pool = workload
         .parent()
         .ok_or_else(|| Error::bad("Missing native data pool."))?;
+    if cfg!(target_os = "macos") {
+        let state = super::state_dir();
+        if data_root(&state) == pool {
+            let run = workload.file_name().and_then(|name| name.to_str());
+            return directory(&state, run.unwrap_or(""));
+        }
+    }
     if pool.file_name().is_none_or(|name| name != "native-data") {
         return Err(Error::bad("Native workload is outside its data pool."));
     }
@@ -116,6 +133,12 @@ fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
+    crate::host::mount_points().map_err(Into::into)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn mount_points() -> Result<Vec<PathBuf>> {
     Ok(parse_mount_points(&std::fs::read_to_string(
         "/proc/self/mountinfo",
@@ -450,6 +473,94 @@ pub(super) fn extent_usage(
     })
 }
 
+/// Darwin has no path to an open directory's entries. This walk never follows a
+/// link, but the workload can move a directory while the walk reads it.
+#[cfg(target_os = "macos")]
+fn measure_with_seen(
+    root: &Path,
+    basis: Measurement,
+    mut seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    excluded_device: Option<u64>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    check()?;
+    let reclaimable = matches!(basis, Measurement::Reclaimable);
+    let device = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => metadata.dev(),
+        Ok(_) => {
+            return Err(Error::conflict(
+                "Native environment directory cannot be an alias.",
+            ));
+        }
+        Err(error)
+            if (seen.is_some() || matches!(basis, Measurement::ExclusiveCredit))
+                && !reclaimable
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let vanished =
+        |error: &std::io::Error| !reclaimable && error.kind() == std::io::ErrorKind::NotFound;
+    let mut pending = vec![root.to_owned()];
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        check()?;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if vanished(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            check()?;
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if reclaimable && metadata.dev() != device {
+                continue;
+            }
+            let inode = (metadata.dev(), metadata.ino());
+            if metadata.is_dir() {
+                let skipped = match basis {
+                    Measurement::Logical => seen.as_ref().is_some_and(|seen| seen.contains(&inode)),
+                    Measurement::Allocated => false,
+                    Measurement::ExclusiveCredit | Measurement::Reclaimable => {
+                        seen.as_mut().is_some_and(|seen| !seen.insert(inode))
+                    }
+                };
+                if !skipped {
+                    pending.push(entry.path());
+                }
+                continue;
+            }
+            if !metadata.is_file()
+                || Some(metadata.dev()) == excluded_device
+                || seen.as_mut().is_some_and(|seen| !seen.insert(inode))
+            {
+                continue;
+            }
+            let allocated = metadata.blocks().saturating_mul(512);
+            total = total.saturating_add(match basis {
+                Measurement::Logical => metadata.len(),
+                Measurement::Allocated => allocated,
+                Measurement::ExclusiveCredit if metadata.nlink() == 1 => {
+                    metadata.len().min(allocated)
+                }
+                // A clone can share these blocks. Never promise to free them.
+                Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
+            });
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn measure_with_seen(
     root: &Path,
     basis: Measurement,

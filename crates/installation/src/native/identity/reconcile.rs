@@ -1,6 +1,8 @@
 //! Ownership changes clear set-ID bits and file capabilities. Journal original
 //! metadata before chown, then replay it after a crash before advancing the map.
 use super::{Identity, translate};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::native::bootstrap::{Cost, Counter, Trace};
 use crate::{
     error::{Error, Result},
@@ -311,6 +313,10 @@ pub(in crate::native) fn assign_seed(
     trace: &Trace,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+
     let transition = Transition {
         previous: None,
         target: target.clone(),
@@ -428,6 +434,11 @@ pub(in crate::native) async fn reconcile(
     identity: &Identity,
     observation: &Trace,
 ) -> Result<()> {
+    // One account owns the node and every file of a workload.
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+
     match tokio::fs::read(data.join(TRANSITION)).await {
         Ok(bytes) => {
             observation.add(Counter::ReplayTransition, 1);

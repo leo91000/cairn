@@ -1,4 +1,6 @@
 //! One build of a base at a time, shared by every start that waits for it.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use std::{
     collections::HashMap,
     sync::{

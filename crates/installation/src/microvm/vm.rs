@@ -7,6 +7,8 @@ use super::{
     protocol::{Event, GuestRequest, GuestStatus, Reply},
     wire,
 };
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     nodes::Resources,

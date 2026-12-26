@@ -1,5 +1,7 @@
 //! Node-wide disk limits.
 use crate::error::{Error, Result};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 

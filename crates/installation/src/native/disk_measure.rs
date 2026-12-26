@@ -1,4 +1,6 @@
 //! Measures what a disk sustains, for the `diskShare` native IO setting.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use std::{
     alloc::{Layout, alloc, dealloc, handle_alloc_error},
     fs::{self, File},

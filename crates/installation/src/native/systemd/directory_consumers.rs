@@ -1,6 +1,8 @@
 //! Directory consumers are attributed by a pinned tree and its filesystem root,
 //! never by the shared device number used by every conversation on this node.
 use crate::error::{Error, Result};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::native::workspace::mount_path as unescape;
 use std::{
     collections::BTreeMap,

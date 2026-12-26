@@ -221,6 +221,8 @@ struct TerminalMetadata {
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 const NATIVE_START_REFUSAL_FILE: &str = "startup-refusal";
 
+/// macOS offers no equivalent of the protected sandbox.
+pub(super) const PROTECTED_UNAVAILABLE: &str = "macOS nodes run conversations only in Native administrator mode. Turn it on for this machine first.";
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
 
@@ -552,16 +554,11 @@ impl Controller {
         let before = crate::recovery::process_identity(pid)
             .await?
             .ok_or_else(|| Error::forbidden("Environment process exited."))?;
-        let membership = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup")).await?;
-        let expected_group = systemd::attempt_cgroup(id)?;
-        if !membership.lines().any(|line| {
-            line.strip_prefix("0::").is_some_and(|group| {
-                group == expected_group || group.starts_with(&format!("{expected_group}/"))
-            })
-        }) || crate::recovery::process_identity(pid).await?.as_ref() != Some(&before)
+        if !systemd::contains(id, pid).await?
+            || crate::recovery::process_identity(pid).await?.as_ref() != Some(&before)
         {
             return Err(Error::forbidden(
-                "Environment process is outside its attempt cgroup.",
+                "Environment process is outside its attempt.",
             ));
         }
         let (channel, mut events, _event_reader) = Channel::attach_native(stream);
@@ -1347,6 +1344,9 @@ impl Controller {
         super::cleanup::check(&self.state, text(&plan, "runId"))?;
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
+        if cfg!(target_os = "macos") && !mode::administrator(&plan) {
+            return Err(Error::conflict(PROTECTED_UNAVAILABLE));
+        }
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
         super::validate_launch_resources(&resources)?;
         let budget = self.budget.lock().await.limits.clone();
@@ -2376,6 +2376,11 @@ impl Controller {
             .await?;
             let view = directory::view(&controller.state, text(&plan, "runId"))?;
             let administrator = mode::administrator(&plan);
+            // No node on macOS manages Docker.
+            if cfg!(target_os = "macos") {
+                return Ok(bindings);
+            }
+
             let docker_data = view.docker_data(administrator);
             check.lock().map_err(Error::internal)?.admit(5120)?;
             tokio::fs::create_dir_all(&docker_data).await?;
@@ -2546,7 +2551,11 @@ impl Controller {
         if runtime.exists() {
             tokio::fs::remove_dir_all(&runtime).await?;
         }
-        for name in ["runtime", "rootlesskit", "plugins", "containerd"] {
+        let managed_docker = cfg!(target_os = "linux");
+        for name in ["runtime", "rootlesskit", "plugins", "containerd"]
+            .into_iter()
+            .filter(|_| managed_docker)
+        {
             let path = runtime.join(name);
             private_dir(&path).await?;
             std::os::unix::fs::lchown(
@@ -2562,13 +2571,14 @@ impl Controller {
                 tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o710)).await?;
             }
         }
-        if administrator {
+        if administrator && managed_docker {
             let activation = runtime
                 .join("runtime")
                 .join(super::docker::administrator::ACTIVATION_DIRECTORY);
             private_dir(&activation).await?;
             std::os::unix::fs::lchown(&activation, Some(identity.uid()), Some(identity.gid()))?;
             atomic_write(&runtime.join("runtime/daemon.json"), b"{}").await?;
+            #[cfg(target_os = "linux")]
             if plan["chat"]["provider"] == "codex" {
                 let bwrap = runtime.join("bwrap");
                 atomic_write(&bwrap, systemd::BWRAP).await?;
@@ -2624,7 +2634,11 @@ impl Controller {
         }
         plan["nativeHomeBindings"] = serde_json::to_value(&bindings)?;
         if plan["chat"]["provider"] == "claude" {
-            plan["chat"]["claudeCredentialsDirectory"] = super::home::CLAUDE_AUTH_DIRECTORY.into();
+            plan["chat"]["claudeCredentialsDirectory"] =
+                super::home::claude_auth_directory(&stage.join("home"))
+                    .to_string_lossy()
+                    .into_owned()
+                    .into();
         }
         let mcp_stop = stop.child_token();
         let _mcp_guard = mcp_stop.clone().drop_guard();
@@ -2746,7 +2760,9 @@ impl Controller {
             .as_ref()
             .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
+        #[cfg(target_os = "linux")]
         let docker_data = launch_view.docker_data(administrator);
+        #[cfg(target_os = "linux")]
         let launch = systemd::Launch {
             id,
             plan: &plan,
@@ -2759,6 +2775,18 @@ impl Controller {
             conversation: (!administrator).then_some(&identity),
             docker_data: Some(docker_data.as_path()),
             docker_runtime: Some(runtime.as_path()),
+            temporary: &temporary,
+            auth: auth.as_deref(),
+            startup_pool: &startup_pool,
+        };
+        #[cfg(target_os = "macos")]
+        let launch = systemd::Launch {
+            id,
+            plan: &plan,
+            data: &self.data,
+            root: &container,
+            home: &launch_view.home,
+            identity: &self.identity,
             temporary: &temporary,
             auth: auth.as_deref(),
             startup_pool: &startup_pool,
@@ -3070,6 +3098,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     )?;
     let pool = super::quota::require(&state)?;
     // Keep the validated mount pinned through restoration, before releasing the lock.
+    #[cfg(target_os = "linux")]
     let writeback = systemd::bound_pool_writeback(&pool);
     super::quota::migration::require_settled(&state).await?;
     disk::recover_exports(&state).await?;
@@ -3161,12 +3190,15 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     let budget_path = state.join(crate::microvm::budget::FILE);
     let budget = load_budget(&budget_path).await?;
     systemd::apply_startup_budget(&budget, &pool).await?;
+    #[cfg(target_os = "linux")]
     let slice =
         Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
     // Do this whether or not sharing can start again.
+    #[cfg(target_os = "linux")]
     if let Err(error) = super::io_sharing::release_stale(&slice) {
         tracing::warn!(%error, "Cannot turn off earlier proportional disk sharing");
     }
+    #[cfg(target_os = "linux")]
     let _sharing = writeback.as_ref().and_then(|bound| {
         super::io_sharing::start(&pool, slice, bound.ratio())
             .inspect_err(|error| tracing::info!(%error, "Using conservative native IO caps"))

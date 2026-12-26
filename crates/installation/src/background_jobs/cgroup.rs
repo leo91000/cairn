@@ -1,4 +1,6 @@
 //! Optional cgroup v2 containment inside the existing VM / systemd boundary.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use std::{
     fs::{self, File},
     io::{self, Write},

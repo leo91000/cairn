@@ -1,6 +1,8 @@
 //! Opportunistic sharing between retained native trees. The index is ephemeral.
 //! Names and lengths only nominate pairs. The kernel compares every byte.
 use super::{capacity::Targets, workspace};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     file_lock,

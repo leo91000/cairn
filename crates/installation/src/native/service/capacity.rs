@@ -39,6 +39,17 @@ struct DiskRecoverySample {
 /// How long a waiting start leaves an archive cache alone that could not help it.
 const ARCHIVES_RECHECK: Duration = Duration::from_secs(60);
 
+/// A Linux workload sees its temporary directory at `/tmp`. macOS shares `/tmp`
+/// with every program, so only the workload's own directory counts there.
+fn temporary_path<'a>(path: &'a Path, temporary: &Path) -> Option<&'a Path> {
+    let visible = if cfg!(target_os = "macos") {
+        temporary
+    } else {
+        Path::new("/tmp")
+    };
+    path.strip_prefix(visible).ok()
+}
+
 impl Controller {
     pub(super) async fn attempt_storage(
         &self,
@@ -1153,6 +1164,7 @@ impl Controller {
                 let view = directory::view(&controller.state, &run)?;
                 let path = Path::new(text(&value, "path"));
                 let project_root = Path::new(text(&plan, "projectRoot"));
+                let temporary = directory::temporary(&controller.state, &run)?;
                 let (source, allowed) = if let Ok(relative) = path.strip_prefix(project_root) {
                     (view.workspace.join(relative), view.workspace.clone())
                 } else if let Ok(relative) = path.strip_prefix(
@@ -1162,8 +1174,7 @@ impl Controller {
                         .join("output"),
                 ) {
                     (view.output.join(relative), view.output.clone())
-                } else if let Ok(relative) = path.strip_prefix("/tmp") {
-                    let temporary = directory::temporary(&controller.state, &run)?;
+                } else if let Some(relative) = temporary_path(path, &temporary) {
                     (temporary.join(relative), temporary)
                 } else {
                     return Err(Error::forbidden(

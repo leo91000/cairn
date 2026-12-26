@@ -1,6 +1,8 @@
 //! Reconcile the path-based systemd budget with the kernel's device-based
 //! limits after a pool migration. Only run before workload admission.
 use super::*;
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 
 pub(in crate::native) struct Previous {
     inode: u64,

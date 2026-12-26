@@ -199,9 +199,7 @@ fn publish(state: &Path, run: &str, attempt: &str) -> Result<Record> {
         run: run.into(),
         attempt: attempt.into(),
         message: "Native disk cleanup is still in progress; ownership retained.".into(),
-        boot: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .into(),
+        boot: crate::host::boot_id()?,
     };
     let mut file = tempfile::NamedTempFile::new_in(&root)?;
     file.write_all(&serde_json::to_vec(&record)?)?;

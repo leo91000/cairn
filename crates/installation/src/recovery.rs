@@ -21,26 +21,13 @@ pub struct ProcessIdentity {
 }
 
 pub async fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
-    let stat = match tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let fields = stat
-        .rsplit_once(") ")
-        .map(|(_, s)| s.split(' ').collect::<Vec<_>>())
-        .ok_or_else(|| Error::internal("Invalid process status"))?;
-    if fields.first() == Some(&"Z") {
+    let Some(start) = crate::host::process_start(pid).await? else {
         return Ok(None);
-    }
-    let start = fields
-        .get(19)
-        .ok_or_else(|| Error::internal("Invalid process status"))?;
-    let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await?;
+    };
     Ok(Some(ProcessIdentity {
         pid: pid.into(),
-        start: (*start).to_owned(),
-        boot: boot.trim().to_owned(),
+        start,
+        boot: crate::host::boot_id()?,
     }))
 }
 

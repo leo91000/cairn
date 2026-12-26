@@ -12,6 +12,8 @@ use super::{
     disk,
     spares::{self, Spare, SpareUse, Withdrawn},
 };
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     microvm::budget::Budget,

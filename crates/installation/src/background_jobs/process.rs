@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -17,6 +19,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "macos")]
+#[path = "process/darwin.rs"]
+mod darwin;
 
 pub(super) const MAX_REQUEST: usize = 256 * 1024;
 pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
@@ -216,13 +222,13 @@ fn send_pidfds(socket: &UnixStream, batch: &[(u32, &Process)]) -> io::Result<()>
     message.msg_iov = &raw mut byte;
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = space;
+    message.msg_controllen = space as _;
 
     let sent = unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
         (*header).cmsg_level = libc::SOL_SOCKET;
         (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+        (*header).cmsg_len = libc::CMSG_LEN(size) as _;
         let descriptors = libc::CMSG_DATA(header).cast::<RawFd>();
         for (index, (_, process)) in batch.iter().enumerate() {
             descriptors.add(index).write(process.descriptor.as_raw_fd());
@@ -271,11 +277,13 @@ fn run_helper(
     if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // The workload must not steal the private receipt socket with ptrace or
     // /proc access merely because it executes under the same unprivileged UID.
+    #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -570,10 +578,7 @@ fn supervise(
         let pool = request
             .native_startup_space
             .filter(|_| request.startup_project.is_some())
-            .map(|reserve| {
-                directory(std::path::Path::new("/run/cairn-pool-capacity"))
-                    .map(|directory| (directory, reserve))
-            })
+            .map(|reserve| directory(&crate::guest::pool()).map(|directory| (directory, reserve)))
             .transpose();
         let project = request
             .startup_project
@@ -583,7 +588,7 @@ fn supervise(
         let startup = request
             .native_startup_space
             .is_some()
-            .then(|| directory(std::path::Path::new("/run/cairn-environment")))
+            .then(|| directory(&crate::guest::environment()))
             .transpose();
         let (Ok(project), Ok(pool), Ok(startup)) = (project, pool, startup) else {
             return Ok(stopped_startup(false));
@@ -598,6 +603,9 @@ fn supervise(
             report_quota,
         );
     }
+    // Descendants that outlive their parent keep this group on macOS.
+    #[cfg(target_os = "macos")]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = loop {
         match command.spawn() {
             Err(error)
@@ -658,6 +666,11 @@ fn supervise(
     for stream in &output {
         nonblocking(stream.as_raw_fd())?;
     }
+    #[cfg(target_os = "macos")]
+    if cfg!(target_os = "macos") {
+        return darwin::watch(control, request, root, &output, start, allow_sudo);
+    }
+
     let mut descriptors = Vec::new();
 
     let mut known = HashMap::new();

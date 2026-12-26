@@ -11,6 +11,37 @@ pub(super) const CLAUDE_AUTH_DIRECTORY: &str = "/run/cairn-claude-auth";
 const CLAUDE_CREDENTIALS: &str = ".claude/.credentials.json";
 const FROZEN_SKILLS: &str = ".agents/skills";
 
+/// macOS has no bind mounts. The durable home links to the generated files there.
+const LINKED: bool = cfg!(target_os = "macos");
+
+/// The transient, writable parent of Claude's credentials, as the engine sees it.
+pub(super) fn claude_auth_directory(source: &Path) -> PathBuf {
+    if LINKED {
+        return source.join(".claude");
+    }
+    CLAUDE_AUTH_DIRECTORY.into()
+}
+
+/// The home directory's path inside the workload.
+fn guest_home(home: &Path) -> &Path {
+    if LINKED {
+        return home;
+    }
+    Path::new("/home/node")
+}
+
+/// Replaces an earlier attempt's link, or the empty directory of a new home.
+async fn link(source: &Path, destination: &Path) -> Result<()> {
+    match tokio::fs::symlink_metadata(destination).await {
+        Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir(destination).await?,
+        Ok(_) => tokio::fs::remove_file(destination).await?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    tokio::fs::symlink(source, destination).await?;
+    Ok(())
+}
+
 /// The durable home contains directories and empty bind targets. The skill
 /// bundle uses one directory target and Claude credentials have no target.
 pub(crate) fn persists_target(relative: &Path) -> bool {
@@ -117,6 +148,7 @@ async fn prepare_admitted(
             Err(error) => return Err(error.into()),
         }
     }
+    let guest = guest_home(home);
     let mut bindings = Vec::new();
     let mut pending = vec![source.to_owned()];
     while let Some(path) = pending.pop() {
@@ -132,6 +164,11 @@ async fn prepare_admitted(
             if !metadata.is_file() {
                 return Err(Error::bad("Native Claude credential seed was redirected."));
             }
+            continue;
+        }
+        if LINKED && relative == Path::new(FROZEN_SKILLS) {
+            admit(5120)?;
+            link(&path, &destination).await?;
             continue;
         }
         if metadata.is_dir() {
@@ -153,14 +190,14 @@ async fn prepare_admitted(
                 // for atomic replacements by the broker and CLI.
                 bindings.push(Binding {
                     source: path.clone(),
-                    target: CLAUDE_AUTH_DIRECTORY.into(),
+                    target: claude_auth_directory(source),
                     read_only: false,
                 });
             }
             if relative == Path::new(FROZEN_SKILLS) {
                 bindings.push(Binding {
                     source: path.clone(),
-                    target: Path::new("/home/node").join(relative),
+                    target: guest.join(relative),
                     read_only: true,
                 });
                 continue;
@@ -179,11 +216,15 @@ async fn prepare_admitted(
             // Only an empty mount target reaches the persistent filesystem.
             // Config bytes, credentials and frozen skills remain in staging.
             admit(5120)?;
-            tokio::fs::File::create(&destination).await?;
-            std::os::unix::fs::lchown(&destination, Some(uid), Some(gid))?;
+            if LINKED {
+                tokio::fs::symlink(&path, &destination).await?;
+            } else {
+                tokio::fs::File::create(&destination).await?;
+                std::os::unix::fs::lchown(&destination, Some(uid), Some(gid))?;
+            }
             bindings.push(Binding {
                 source: path.clone(),
-                target: Path::new("/home/node").join(relative),
+                target: guest.join(relative),
                 read_only: true,
             });
         }

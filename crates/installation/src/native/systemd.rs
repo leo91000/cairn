@@ -1,4 +1,6 @@
 //! Linux process ownership lives in systemd, including when the node daemon crashes.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     validation::text,
@@ -10,6 +12,11 @@ use std::{
     time::Duration,
 };
 use tokio::process::{Child, Command};
+
+use super::bundles::browser_bundle;
+#[cfg(test)]
+use super::bundles::browser_bundle_from;
+pub(super) use super::bundles::tools;
 
 mod diagnostics;
 pub(super) mod directory_consumers;
@@ -264,6 +271,16 @@ pub(super) async fn memory_current() -> Result<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|value| *value != u64::MAX)
         .ok_or_else(|| Error::unavailable("Native shared memory usage is unavailable."))
+}
+
+/// Whether a process runs inside its attempt, including in a nested group.
+pub(super) async fn contains(attempt: &str, pid: u32) -> Result<bool> {
+    let membership = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup")).await?;
+    let expected = attempt_cgroup(attempt)?;
+    Ok(membership.lines().any(|line| {
+        line.strip_prefix("0::")
+            .is_some_and(|group| group == expected || group.starts_with(&format!("{expected}/")))
+    }))
 }
 
 pub(super) async fn wait_started(
@@ -1182,51 +1199,6 @@ pub(super) fn spawn_prepared(arguments: Vec<String>) -> Result<Child> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(Error::from)
-}
-
-pub fn tools(runtime: &str) -> Result<PathBuf> {
-    let current = PathBuf::from(
-        std::env::var("CAIRN_NATIVE_TOOLS")
-            .map_err(|_| Error::bad("Missing native tool bundle."))?,
-    );
-    let release_path = current
-        .parent()
-        .ok_or_else(|| Error::bad("Invalid native tool bundle path."))?
-        .join("release.json");
-    let release: Value = serde_json::from_slice(&std::fs::read(release_path)?)?;
-    let expected_runtime = crate::nodes::component_runtime();
-    if release["runtimeId"] != expected_runtime
-        || release["os"] != "linux"
-        || release["arch"] != "x86_64"
-        || !current.join("manifest.json").is_file()
-    {
-        return Err(Error::conflict(
-            "Native tool version mismatch; reinstall the current component bundle.",
-        ));
-    }
-    if runtime != expected_runtime {
-        return Err(Error::unavailable(
-            "The pinned coding-engine runtime is not installed on this native node.",
-        ));
-    }
-    Ok(current)
-}
-
-pub fn browser_bundle() -> Result<Option<PathBuf>> {
-    browser_bundle_from(std::env::var("CAIRN_NATIVE_BROWSER").ok().as_deref())
-}
-
-fn browser_bundle_from(configured: Option<&str>) -> Result<Option<PathBuf>> {
-    let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(configured);
-    if !path.join("manifest.json").is_file() || !path.join("mcp-server.mjs").is_file() {
-        return Err(Error::conflict(
-            "Native browser bundle is incomplete; reinstall the current component bundle.",
-        ));
-    }
-    Ok(Some(path))
 }
 
 const FREEZER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);

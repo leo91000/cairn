@@ -87,6 +87,21 @@ where
             }
         };
     }
+    #[cfg(target_os = "macos")]
+    if let Some(job) = args.first().and_then(|arg| match arg.as_str() {
+        "native-launch" => Some(cairn_installation::native::launch_job as fn(&[String]) -> _),
+        "native-attach" => Some(cairn_installation::native::attach_job as fn(&[String]) -> _),
+        _ => None,
+    }) {
+        let result: std::io::Result<i32> = job(&args[1..]);
+        return match result {
+            Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+            Err(error) => {
+                eprintln!("Native job failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().is_some_and(|arg| arg == "plugin-worker") {
         return match cairn_plugin_runtime::worker() {
             Ok(()) => ExitCode::SUCCESS,
@@ -354,13 +369,17 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
             }
             tokio::net::UnixStream::from_std(stream)?
         } else {
-            tokio::net::UnixStream::connect("/run/cairn-environment/control.sock").await?
+            tokio::net::UnixStream::connect(
+                cairn_installation::guest::environment().join("control.sock"),
+            ).await?
         };
+    #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(Error::internal(std::io::Error::last_os_error()));
     }
-    let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let _docker_activation = if cairn_installation::native::administrator(&plan) {
+    let plan: Value = serde_json::from_slice(&tokio::fs::read(cairn_installation::guest::plan()).await?)?;
+    let _docker_activation = if cfg!(target_os = "linux")
+        && cairn_installation::native::administrator(&plan) {
         Some(cairn_installation::native::docker::administrator::activate_on_request()?)
     } else {
         None
@@ -414,7 +433,10 @@ async fn provider_launch(
     let started_at_ms = cairn_installation::performance::unix_ms();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let home = Path::new("/home/node");
+    let mut plan = plan.clone();
+    cairn_installation::guest::localize(&mut plan);
+    let plan = &plan;
+    let home = &cairn_installation::guest::home();
     let inherited = std::env::vars().collect();
     let resumes_firecracker_session =
         plan["backend"] == "firecracker" && !text(&plan["chat"], "sessionId").is_empty();
@@ -438,12 +460,12 @@ async fn provider_launch(
     let binary = std::env::current_exe()?;
     let provider = cairn_installation::provider::Provider::of_agent(&plan["chat"])?;
     let adapter = provider.adapter();
-    let state_home = Path::new("/home/node").join(adapter.state_directory());
+    let state_home = home.join(adapter.state_directory());
     for engine in cairn_installation::provider::Provider::ALL {
         let adapter = engine.adapter();
         adapter.isolate_environment(
             &mut env,
-            &Path::new("/home/node").join(adapter.state_directory()),
+            &home.join(adapter.state_directory()),
         );
     }
 

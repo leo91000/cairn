@@ -1,4 +1,6 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     nodes::disk_capacity::{WorkQuotaGeometry, XfsStartBudget},

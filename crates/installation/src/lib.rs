@@ -41,8 +41,12 @@ pub mod environment_expiration;
 pub mod error;
 pub mod execution;
 pub mod file_lock;
+pub mod guest;
+mod host;
 pub mod http;
 mod installation_mcp;
+#[cfg(not(target_os = "linux"))]
+mod linux_abi;
 pub mod live;
 mod live_sessions;
 pub mod mcp_client;

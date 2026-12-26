@@ -1,5 +1,7 @@
 //! Retained native directories.
 use super::{atomic_write, quota, workspace};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -30,12 +32,26 @@ pub(crate) struct View {
     pub output: PathBuf,
 }
 
+/// Bind mounts give a Linux workload its own paths. On a Mac the same files are
+/// at the path that the workload sees, so their names follow that path.
+#[cfg(not(target_os = "macos"))]
+const WORKSPACES: &str = "workspaces";
+#[cfg(target_os = "macos")]
+const WORKSPACES: &str = "workspace";
+
+fn data_directory(workload: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return workload.to_owned();
+    }
+    workload.join("data")
+}
+
 impl View {
     pub(super) fn at(data: &Path) -> Self {
         Self {
             data: data.to_owned(),
             home: data.join("home"),
-            workspace: data.join("workspaces"),
+            workspace: data.join(WORKSPACES),
             output: data.join("output"),
         }
     }
@@ -52,7 +68,7 @@ impl View {
 
 /// Earlier nodes also recorded this layout in `view.json`, which is never read.
 pub(crate) fn view(state: &Path, run: &str) -> Result<View> {
-    Ok(View::at(&workspace::workload(state, run)?.join("data")))
+    Ok(View::at(&data_directory(&workspace::workload(state, run)?)))
 }
 
 pub(crate) const DISK_BUSY: &str = "Native disk is active.";
@@ -173,7 +189,7 @@ where
         }
         admit.lock().map_err(Error::internal)?(5120)?;
         private_dir(&staged).await?;
-        let workspace_target = data.join("workspaces");
+        let workspace_target = data.join(WORKSPACES);
         let prepared = async {
             let seed = crate::microvm::plan::Plan::new(plan.clone());
             let source = seed
@@ -183,7 +199,7 @@ where
             if !crate::project_archives::initialize_admitted(
                 plan,
                 source.source,
-                &staged.join("workspaces"),
+                &staged.join(WORKSPACES),
                 budget,
                 admit.clone(),
             )
@@ -191,7 +207,7 @@ where
             {
                 workspace::copy_admitted(
                     source.source,
-                    &staged.join("workspaces"),
+                    &staged.join(WORKSPACES),
                     budget,
                     // `writeback` is synced before the completion marker.
                     workspace::CopyDurability::CallerBarrier,
@@ -202,7 +218,7 @@ where
             if let Some(owner) = &owner {
                 owner.trace.phase(super::bootstrap::Phase::SeedOwnership);
                 super::identity::assign_seed(
-                    &staged.join("workspaces"),
+                    &staged.join(WORKSPACES),
                     owner.identity,
                     owner.trace,
                     owner.stop,
@@ -218,7 +234,7 @@ where
             if workspace_target.try_exists()? {
                 tokio::fs::remove_dir_all(&workspace_target).await?;
             }
-            tokio::fs::rename(staged.join("workspaces"), &workspace_target).await?;
+            tokio::fs::rename(staged.join(WORKSPACES), &workspace_target).await?;
             Ok::<_, Error>(())
         }
         .await;
@@ -531,7 +547,7 @@ pub async fn mount(
         ));
     }
     quota::prepare(state, &workload, bytes).await?;
-    private_dir(&workload.join("data")).await?;
+    private_dir(&data_directory(&workload)).await?;
     publish_format(&owner.directory, &root, plan, bytes).await?;
     if !root.join("block-initialized").exists() {
         atomic_write(&root.join("block-seeding"), b"1").await?;
@@ -557,8 +573,8 @@ pub(super) fn format(plan: &Value) -> Value {
     json!({
         "backend": "native",
         "storage": STORAGE,
-        "os": "linux",
-        "arch": "x86_64",
+        "os": crate::host::OS,
+        "arch": crate::host::ARCH,
         "runtimeId": plan["runtimeId"]
     })
 }
@@ -1058,7 +1074,7 @@ async fn recover_unpublished_seed(state: &Path, run: &str) -> Result<()> {
     // The staging directory survives the rename until after publication.
     // Keep it as evidence until cleanup of the renamed copy is durable.
     let directory = tokio::fs::File::open(&data).await?;
-    remove_temporary(&data.join("workspaces")).await?;
+    remove_temporary(&data.join(WORKSPACES)).await?;
     directory.sync_all().await?;
     remove_temporary(&staged).await?;
     directory.sync_all().await?;
@@ -1228,9 +1244,15 @@ pub(super) fn require_fresh(saved: &Path, control: &Path, workload: &Path) -> Re
 }
 
 pub(super) fn require_retained_tree(workload: &Path) -> Result<()> {
-    for name in ["", "data", "data/home", "data/workspaces", "data/output"] {
-        let path = workload.join(name);
-        match std::fs::symlink_metadata(&path) {
+    let view = View::at(&data_directory(workload));
+    for path in [
+        workload,
+        &view.data,
+        &view.home,
+        &view.workspace,
+        &view.output,
+    ] {
+        match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
                 return Err(Error::conflict(

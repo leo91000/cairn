@@ -7,6 +7,8 @@
 //! in `native-bases/<key>` on the controller filesystem: pins remain hard links
 //! beside attempt staging and environment intents.
 use super::{atomic_write, bases_flight::Urgency, disk, workspace};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     parallel::{Foreground, Pace},

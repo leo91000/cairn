@@ -1419,10 +1419,13 @@ fn build_mcp_command(dir: &Path, check: bool) -> Result<std::process::Command> {
             dir.display()
         )));
     }
-    let node = ["/opt/cairn-native-tools/bin/node", "/usr/local/bin/node"]
-        .into_iter()
-        .find(|candidate| Path::new(candidate).is_file())
-        .unwrap_or("node");
+    let node = [
+        crate::guest::tools().join("bin/node"),
+        "/usr/local/bin/node".into(),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+    .unwrap_or_else(|| "node".into());
     let mut command = std::process::Command::new(node);
     command.arg(&script);
     if check {

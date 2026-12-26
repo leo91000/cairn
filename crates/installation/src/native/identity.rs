@@ -11,7 +11,9 @@ mod mounts;
 mod reconcile;
 
 pub(super) use mounts::{Mapped, supported as idmapped_mounts_supported};
-pub(super) use reconcile::{assign_seed, mark_base_owner, rebind_pending, reconcile, stored_owner};
+#[cfg(target_os = "linux")]
+pub(super) use reconcile::rebind_pending;
+pub(super) use reconcile::{assign_seed, mark_base_owner, reconcile, stored_owner};
 use tokio::process::Command;
 
 const COUNT: u32 = 65536;
@@ -34,6 +36,18 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    /// macOS executions run in the owner's own account, never in a separate one.
+    fn owner(account: &super::systemd::Identity) -> Self {
+        Self {
+            user: account.user.clone(),
+            root_uid: account.uid,
+            root_gid: account.gid,
+            subuid: account.uid,
+            subgid: account.gid,
+            host_engine: Some((account.uid, account.gid)),
+        }
+    }
+
     /// Keep the template engine owner on disk, and set aside a disjoint range
     /// for rootless Docker's other IDs. The retained marker records the actual
     /// range, including when this environment travels to another node.
@@ -277,6 +291,10 @@ pub(super) async fn provision(
     stop: &CancellationToken,
 ) -> Result<Identity> {
     crate::validation::uuid(run_id)?;
+    if cfg!(target_os = "macos") {
+        return Ok(Identity::owner(&super::systemd::identity().await?));
+    }
+
     let user = format!("cairn-c-{}", run_id.replace('-', ""));
     // Linux account names are bounded to 32 characters. Keep 96 UUID bits and
     // verify the full conversation binding in root-private metadata below.

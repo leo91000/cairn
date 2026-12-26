@@ -213,6 +213,7 @@ impl Registry {
             ]),
             Some(&self.cwd),
         );
+        process.envs(crate::guest::inherited());
         if self.allow_sudo {
             process.env(super::process::SUDO_FALLBACK, "1");
         }

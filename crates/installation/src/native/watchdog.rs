@@ -2,25 +2,27 @@
 use super::atomic_write;
 use crate::error::{Error, Result};
 use serde_json::json;
-use std::{os::linux::net::SocketAddrExt, path::Path, time::Duration};
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+use std::{path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub async fn grant(path: &Path, until: u64) -> Result<()> {
-    let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await?;
+    let boot = crate::host::boot_id()?;
     atomic_write(
         path,
-        &serde_json::to_vec(&json!({ "boot": boot.trim(), "until": until }))?,
+        &serde_json::to_vec(&json!({ "boot": boot, "until": until }))?,
     )
     .await
 }
 
+#[cfg(target_os = "linux")]
 fn notify() -> Result<()> {
     let socket = std::env::var("NOTIFY_SOCKET")
         .map_err(|_| Error::bad("Missing systemd watchdog socket."))?;
-    let address = if let Some(name) = socket.strip_prefix('@') {
-        std::os::unix::net::SocketAddr::from_abstract_name(name)?
-    } else {
-        std::os::unix::net::SocketAddr::from_pathname(socket)?
+    let address = match socket.strip_prefix('@') {
+        Some(name) => std::os::unix::net::SocketAddr::from_abstract_name(name)?,
+        _ => std::os::unix::net::SocketAddr::from_pathname(socket)?,
     };
     let socket = std::os::unix::net::UnixDatagram::unbound()?;
     socket.send_to_addr(b"READY=1\nWATCHDOG=1", &address)?;
@@ -96,29 +98,32 @@ async fn controller_alive(owner: &str) -> Result<bool> {
 
 pub async fn serve(path: &Path, attempt: &str, stop: CancellationToken) -> Result<()> {
     crate::validation::uuid(attempt)?;
-    if unsafe { libc::geteuid() } != 0 {
+    // On macOS the node and its guardian share the owner's account.
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0 {
         return Err(Error::forbidden(
             "The native lease guardian requires its root-owned service.",
         ));
     }
-    let boot = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await?;
+    let boot = crate::host::boot_id()?;
     let owner = std::env::var("CAIRN_NATIVE_CONTROLLER")
         .map_err(|_| Error::bad("Missing native controller identity."))?;
     loop {
-        if let Some(reason) = lease_stop_reason(path, boot.trim(), crate::nodes::boot_ms).await {
+        if let Some(reason) = lease_stop_reason(path, &boot, crate::nodes::boot_ms).await {
             record_lease_stop(path, attempt, reason).await;
             break;
         }
         if stop.is_cancelled() || !controller_alive(&owner).await? {
             break;
         }
+        // launchd restarts a guardian that dies, but has no liveness protocol.
+        #[cfg(target_os = "linux")]
         notify()?;
         tokio::select! {
             () = stop.cancelled() => break,
             () = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
-    // BindsTo also stops the workload if this guardian dies or its own 5 s
+    // On Linux, BindsTo also stops the workload if this guardian dies or its own 5 s
     // systemd watchdog expires, even if this explicit stop cannot complete.
     super::systemd::stop_workload_in(
         path.parent()

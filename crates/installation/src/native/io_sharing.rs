@@ -4,6 +4,8 @@
 //! systemd retains the conservative configuration on both units. Only the
 //! running kernel cgroups change, never the loop or backing disk's queue. The
 //! optional proportional mode also configures `io.cost` on the backing disk.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use std::{
     collections::HashMap,
     fs,

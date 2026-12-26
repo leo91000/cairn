@@ -429,6 +429,10 @@ fn exchange(a: &Path, b: &Path) -> Result<bool> {
         CString::new(b.as_os_str().as_bytes()).map_err(|_| Error::bad("Invalid path."))?,
     );
     // SAFETY: both paths are valid NUL-terminated strings for the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+    // SAFETY: both paths are valid NUL-terminated strings for the call.
+    #[cfg(not(target_os = "macos"))]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,

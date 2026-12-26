@@ -1,5 +1,7 @@
 //! Bounded project archives. Extraction never follows repository symlinks and
 //! durability is committed once by the caller, rather than once per file.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     execution::PRIVATE_STATE,

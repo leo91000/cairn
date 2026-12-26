@@ -90,10 +90,18 @@ pub struct NodeCapabilities {
     pub disk_total_mi_b: u64,
 }
 
+/// Systems with a published node runtime.
+pub fn node_platform(os: &str, arch: &str) -> bool {
+    matches!((os, arch), ("linux", "x86_64") | ("macos", "arm64"))
+}
+
 impl NodeCapabilities {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.os != "linux" || self.arch != "x86_64" {
-            return Err("Nodes require Linux x86-64.");
+        if !node_platform(&self.os, &self.arch) {
+            return Err("Nodes require Linux x86-64 or macOS on Apple silicon.");
+        }
+        if self.os == "macos" && self.backend != NodeBackend::Native {
+            return Err("macOS nodes run only the native backend.");
         }
         if self.disk_total_mi_b > 1_099_511_627_776 {
             return Err("Invalid detected disk capacity.");
@@ -125,7 +133,7 @@ impl NodeCapabilities {
     }
 
     pub fn tags(&self) -> Vec<String> {
-        let mut tags = vec!["linux".into(), "x86_64".into()];
+        let mut tags = vec![self.os.clone(), self.arch.clone()];
         if self.kvm {
             tags.push("kvm".into());
         }

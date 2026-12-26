@@ -1,6 +1,8 @@
 //! Admission for a single owned preparation tree. Call before allocating, not
 //! after extraction: workload suspension does not stop controller writers.
 use super::{disk, workspace};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     storage,

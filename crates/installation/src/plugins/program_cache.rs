@@ -337,7 +337,7 @@ impl Daemon {
                     ));
                 }
                 if let Ok(stream) = tokio::net::UnixStream::connect(&daemon.socket).await {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if stream
                         .peer_cred()
                         .ok()

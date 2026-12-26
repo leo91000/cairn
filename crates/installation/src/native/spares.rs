@@ -9,6 +9,8 @@ use super::{
     bases::{Bases, Ready},
     directory, disk, quota, workspace,
 };
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     skills::private_dir,

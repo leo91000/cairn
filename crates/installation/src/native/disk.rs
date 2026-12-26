@@ -1,5 +1,7 @@
 //! One logical disk pool includes retained conversations, archives and transfer
 //! staging. Controller and connector mutations share the same process-safe lock.
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
     nodes::disk_capacity::StagingCommitment,
@@ -193,6 +195,11 @@ pub(super) fn physical_reserve(
 }
 
 pub(crate) fn active_allowances_only(state: &Path) -> bool {
+    // An APFS volume takes its free space from the disk that macOS itself uses.
+    // Keep the operating reserve there instead of spending it on allowances.
+    if cfg!(target_os = "macos") {
+        return false;
+    }
     std::fs::read_to_string(state.join(ACTIVE_ALLOWANCES))
         .is_ok_and(|saved| saved == crate::nodes::component_runtime())
 }
@@ -249,6 +256,12 @@ impl From<u64> for Usage {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn pool_usage(path: &Path) -> Result<u64> {
+    super::quota::volume_used(path)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn pool_usage(path: &Path) -> Result<u64> {
     let filesystem = super::workspace::filesystem(path)?;
     Ok(filesystem
@@ -419,8 +432,7 @@ fn measure_usage(
                         // A bounded tree may gain files or move into place
                         // between passes. Count its maximum once and retain
                         // the inode so it cannot be reused under the scan.
-                        use std::os::fd::AsRawFd;
-                        let pinned = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
+                        let pinned = crate::host::open_directory_path(&root)?;
                         let bytes = size(&pinned, false, &mut seen)?;
                         seen.insert((root.metadata()?.dev(), staging.inode));
                         staged_roots.push(root);
