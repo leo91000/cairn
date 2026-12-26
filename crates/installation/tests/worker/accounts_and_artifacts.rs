@@ -319,6 +319,7 @@ async fn sleeping_chat_survives_worker_restart_and_releases_capacity_before_waki
     .await
     .unwrap()["wakeup"]
         .clone();
+    fixture.finish_slow_turn(&run);
     let first = fixture.until_finished(&run).await;
     assert_eq!(first["status"], "succeeded");
     let conversation = fixture
@@ -448,6 +449,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
     .await
     .unwrap();
     assert_eq!(wait["deferred"], true);
+    fixture.finish_slow_turn(&run);
     assert_eq!(
         fixture.until_finished(&other_id).await["status"],
         "succeeded"
