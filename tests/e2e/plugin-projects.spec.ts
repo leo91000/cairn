@@ -159,7 +159,7 @@ test('project rows keep readable names beside the sidebar at 680 px', async ({ p
     await page.setViewportSize({ width: 680, height: 900 })
     await page.goto(workspacePath('/projects'))
     await authenticateWorkspace(page)
-    const name = page.getByRole('button', { name: 'Platform Workspace Service', exact: true })
+    const name = page.getByRole('link', { name: 'Platform Workspace Service', exact: true })
     await expect(name).toBeVisible()
     expect((await name.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)

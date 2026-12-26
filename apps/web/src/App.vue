@@ -91,7 +91,7 @@ import {
   trackLayoutFocus,
   workspaceShortcutDestination,
 } from './navigation-focus'
-import { nextAgent } from './new-conversation'
+import { nextAgent, projectOpen } from './new-conversation'
 import { localReads } from './reads'
 import { preloadWorkspacePages, startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
@@ -513,8 +513,8 @@ async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEve
 
   await navigate(event)
   await nextTick()
-  if (keyboard && route.path === path)
-    focusDestination(path)
+  if (keyboard && route.path === router.resolve(path).path)
+    focusDestination(route.path)
 }
 
 function followSettings(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
@@ -689,7 +689,7 @@ watch(() => route.path, async () => {
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/') || /^\/skills\/./.test(route.path))
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path.startsWith('/projects/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/') || /^\/skills\/./.test(route.path))
 const chats = useChatList()
 const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
 
@@ -850,9 +850,11 @@ function key(event: KeyboardEvent) {
   }
   else if (letter === 'c') {
     event.preventDefault()
-    // On an agent's page a new conversation is with that agent.
-    const agent = route.path.startsWith('/agents/') && route.params.id !== 'new' ? { agent: route.params.id } : undefined
-    void openNewConversation('', true, document.activeElement as HTMLElement | null, agent)
+    // On the page of an agent or a project, a new conversation is with that agent or in that project.
+    const query = route.path.startsWith('/agents/') && route.params.id !== 'new'
+      ? { agent: route.params.id }
+      : route.path.startsWith('/projects/') && projectOpen(String(route.params.id)) ? { project: route.params.id } : undefined
+    void openNewConversation('', true, document.activeElement as HTMLElement | null, query)
   }
   else if (letter === 'r') {
     // An open question has the composer's place.

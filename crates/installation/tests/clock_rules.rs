@@ -560,6 +560,14 @@ async fn clock_rules_prevent_removing_their_selected_project() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{rule}");
+    // The list names the project, so its page can show the rules that start work there.
+    let (_, listed) = app
+        .request(&app.owner, "GET", "/api/hook-rules", Value::Null)
+        .await;
+    assert_eq!(
+        listed["rules"][0]["startedProjectIds"],
+        json!([project["id"]])
+    );
     let path = format!("/api/projects/{}", text(&project, "id"));
     let (status, refused) = app.request(&app.owner, "DELETE", &path, Value::Null).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");

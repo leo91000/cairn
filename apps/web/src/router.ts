@@ -119,6 +119,7 @@ export function workspaceRouter(base = '/') {
       { path: '/agents/:id', component: () => import('./views/AgentPage.vue') },
       { path: '/agents/:id/configuration/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
       { path: '/projects', component: () => import('./views/Projects.vue') },
+      { path: '/projects/:id', component: () => import('./views/ProjectPage.vue') },
       { path: '/skills/:scope?/:name?', component: () => import('./views/Skills.vue') },
       {
         path: '/connections',

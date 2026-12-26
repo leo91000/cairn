@@ -434,6 +434,7 @@ async fn the_owner_creates_versions_and_lists_a_rule_without_running_it() {
     let (_, listed) = f.get(OWNER, "/api/hook-rules").await;
     assert_eq!(listed["rules"].as_array().unwrap().len(), 1);
     assert_eq!(listed["rules"][0]["name"], "Support replies");
+    assert_eq!(listed["rules"][0]["startedProjectIds"], json!([]));
     let path = format!("/api/hook-rules?instanceId={}", f.instance);
     let (_, by_instance) = f.get(OWNER, &path).await;
     assert_eq!(by_instance["rules"].as_array().unwrap().len(), 1);

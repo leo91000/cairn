@@ -176,7 +176,20 @@ internal fun ProjectsScreen(
     if (creating) ProjectEditor(vm, state, null) { creating = false }
 }
 
-/** One project: its conversations, who may work in it, and where it comes from. */
+/** The rules that start a conversation in the project; null while they are not read. */
+internal fun projectRules(rules: List<JsonObject>?, project: String): List<JsonObject>? =
+    rules?.filter { rule ->
+        rule.list("startedProjectIds").any { (it as? JsonPrimitive)?.contentOrNull == project }
+    }
+
+/** Whether the installation is too old to say where its rules start work. */
+internal fun rulesHideProjects(rules: List<JsonObject>?): Boolean =
+    rules?.any { it["startedProjectIds"] !is JsonArray } == true
+
+/**
+ * One project: its conversations, the rules that start work in it, who may work in it, and where it
+ * comes from.
+ */
 @Composable
 internal fun ProjectScreen(
     vm: CairnViewModel,
@@ -218,6 +231,8 @@ internal fun ProjectScreen(
         state.agents.filter {
             canUseAgent(state.usableAgents, it.id) && allows(it, id)
         }
+    // With its agent left blank, the list opens above this page: Back returns here.
+    val rules = rememberUsedRules(vm, "projects", "/hook-rules", "rules?agent=", navigate)
     val starter = agents.find { it.id == agentFor(state.agents, state.usableAgents, id) }
 
     Column(Modifier.fillMaxSize().testTag("project")) {
@@ -240,6 +255,15 @@ internal fun ProjectScreen(
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
             projectConversations(browser, everyChat == null, live.error, showInFil)
+            val untold = rulesHideProjects(rules.listed)
+            usedRules(
+                rules,
+                "Règles qui lancent un travail ici",
+                "Aucune règle ne désigne ce projet.",
+                projectRules(rules.listed, id).takeUnless { untold },
+                "Cette installation n’indique pas encore quelles règles lancent un travail ici. Mettez-la à jour pour les voir."
+                    .takeIf { untold },
+            )
             item(key = "agents") {
                 ProjectAgents(agents, state.agentsLoaded, failed, state.isOwner) {
                     navigate("agents/${segment(it)}")
@@ -433,7 +457,14 @@ private fun ProjectRepository(
             RowDivider()
             Place("Dépôt distant", project.origin, CairnIcons.External) {
                 if (project.origin.startsWith("https://"))
-                    TextButton(onClick = { browse(context, project.origin) }) { Text("Ouvrir") }
+                    TextButton(
+                        onClick = {
+                            browse(context, project.origin)
+                            Analytics.track("project_repository_opened")
+                        }
+                    ) {
+                        Text("Ouvrir")
+                    }
             }
         }
         val skills = state.skills.filter { it.scope == project.id }
