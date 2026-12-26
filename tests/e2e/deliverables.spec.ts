@@ -658,6 +658,7 @@ test('the active thumbnail stays visible after rotation and an immersive swipe',
 
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
   test.setTimeout(60000)
+  await useRelayForHttpMocks(page)
   const { chat, publish } = await deliverableChat(workspace)
   await publish('Report draft', 'draft.txt', 'file', new TextEncoder().encode('First draft'), 'report', 1)
   await publish('Report final', 'final.txt', 'file', new TextEncoder().encode('Final report'), 'report', 2)
@@ -665,12 +666,64 @@ test('conversation sharing defaults to one day, includes every private revision 
   await authenticateWorkspace(page)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const details = await openChatDetails(page)
+  await page.route('**/share', route => route.fulfill({ status: 500, json: { error: 'The link could not be read.' } }), { times: 1 })
   await details.action('Share conversation').click()
   const dialog = page.getByRole('dialog', { name: 'Share conversation', exact: true })
-  await expect(dialog.getByRole('spinbutton')).toHaveValue('24')
-  await dialog.getByRole('button', { name: 'Create link', exact: true }).click()
+  // A link that could not be read is not taken for none.
+  await expect(dialog.getByRole('alert')).toHaveText('The link could not be read.')
+  await expect(dialog.getByRole('button', { name: 'Create link', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '1 day', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  // Wrong hours take the focus that the button cannot keep.
+  await dialog.getByRole('button', { name: 'Other', exact: true }).click()
+  await dialog.getByRole('spinbutton').fill('721')
+  await dialog.getByRole('button', { name: 'Retry', exact: true }).press('Enter')
+  await expect(dialog.getByRole('spinbutton')).toBeFocused()
+  await expect(dialog.getByRole('button', { name: 'Create link', exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: '1 day', exact: true }).click()
+  await expect(dialog.getByRole('button', { name: '1 day', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  const create = dialog.getByRole('button', { name: 'Create link', exact: true })
+  await expect(create).toBeEnabled()
+  await expect(dialog.getByRole('alert')).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath('share-dialog.png'), animations: 'disabled' })
+  await create.press('Enter')
   const link = dialog.getByRole('textbox', { name: 'Conversation public link' })
   await expect(link).toBeVisible()
+  const replace = dialog.getByRole('button', { name: 'Replace link', exact: true })
+  await expect(replace).toBeFocused()
+  await expect(dialog.getByRole('status')).toHaveText('The link is ready.')
+  const first = await link.inputValue()
+
+  // Any other whole number of hours, up to 30 days.
+  await dialog.getByRole('button', { name: 'Other', exact: true }).click()
+  const hours = dialog.getByRole('spinbutton', { name: 'hours, from 1 to 720' })
+  await hours.fill('721')
+  await expect(replace).toBeDisabled()
+  await hours.fill('36')
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect.poll(() => dialog.locator('.modal-inner').evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0)
+    // Every duration stays readable in full.
+    await expect.poll(() => dialog.getByRole('group', { name: 'Expires after' }).locator('span').evaluateAll(labels => labels.filter(label => label.scrollWidth > label.clientWidth).length)).toBe(0)
+  }
+
+  await page.screenshot({ path: test.info().outputPath('share-dialog-phone.png'), animations: 'disabled' })
+  await page.setViewportSize({ width: 1280, height: 720 })
+  // Nothing else acts on a link that is being replaced.
+  const answer = Promise.withResolvers<void>()
+  await page.route('**/share', async (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({ expiresInHours: 36 })
+    await answer.promise
+    await route.continue()
+  }, { times: 1 })
+  await replace.click()
+  await expect(dialog.getByRole('button', { name: 'Replacing…', exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Copy link', exact: true })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Revoke link', exact: true })).toBeDisabled()
+  answer.resolve()
+  await expect(link).not.toHaveValue(first)
+  const ends = await page.evaluate(() => [-1, 0].map(minute => new Date(Date.now() + 36 * 3_600_000 + minute * 60_000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })))
+  expect(ends.map(end => `Works until ${end}`)).toContain((await dialog.getByText('Works until').textContent())!.trim())
+  await page.screenshot({ path: test.info().outputPath('share-dialog-link.png'), animations: 'disabled' })
   const url = await link.inputValue()
   const anonymous = await browser.newContext()
   try {
@@ -683,8 +736,15 @@ test('conversation sharing defaults to one day, includes every private revision 
     const fileUrl = (await file.getAttribute('href'))!
     expect(await (await anonymous.request.get(fileUrl)).text()).toBe('Final report')
     await recipient.screenshot({ path: test.info().outputPath('shared-conversation.png') })
+    // An answer lost on the way leaves the link as the installation has it.
+    await page.route('**/share', async (route) => {
+      await route.fetch()
+      await route.fulfill({ status: 500, json: { error: 'The answer was lost.' } })
+    }, { times: 1 })
     await dialog.getByRole('button', { name: 'Revoke link', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toHaveText('The answer was lost.')
     await expect(link).toBeHidden()
+    await expect(create).toBeFocused()
     expect((await anonymous.request.get(url)).status()).toBe(404)
     expect((await anonymous.request.get(fileUrl)).status()).toBe(404)
   }

@@ -2836,7 +2836,7 @@ internal fun ChatPage(
             if (showLive && chat?.lifecycle == "active" && state.isOwner)
                 key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
-                ConversationSharingDialog(vm, chat.id) { sharing = false }
+                ConversationSharing(vm, chat.id) { sharing = false }
             if (forking && chat != null && !readOnly) {
                 val points =
                     remember(live.entries) {

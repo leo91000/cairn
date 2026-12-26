@@ -49,22 +49,31 @@ abstract class ChatJourneyCases {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
+            // The next answers about the link that are lost, though the server acted.
+            val lostShareAnswers = java.util.concurrent.atomic.AtomicInteger()
             fun shareConversation() {
+                lostShareAnswers.set(1)
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Partager").performClick()
 
                 val inSharingDialog = hasAnyAncestor(isDialog())
-                val expirationEditor = hasSetTextAction() and isEnabled() and inSharingDialog
+                // A link that could not be read is not taken for none.
+                waitText("Réessayer")
+                compose.onNodeWithText("Réponse perdue").assertExists()
+                compose.onNodeWithText("Créer le lien").assertDoesNotExist()
+                compose.onNodeWithText("Réessayer").performScrollTo().performClick()
+                val create = hasText("Créer le lien") and isEnabled() and inSharingDialog
                 compose.waitUntil(10000) {
-                    compose.onAllNodes(expirationEditor).fetchSemanticsNodes().isNotEmpty()
+                    compose.onAllNodes(create).fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNode(expirationEditor).assert(hasText("24")).performTextReplacement("72")
-
-                compose
-                    .onNode(hasText("Créer le lien") and inSharingDialog)
-                    .performScrollTo()
-                    .assertIsEnabled()
-                    .performClick()
+                compose.onNodeWithText("1 jour").assertIsSelected()
+                screenshot("conversation-sharing-new", dialog = true)
+                compose.onNodeWithText("Autre").performScrollTo().performClick()
+                val hours = compose.onNodeWithTag("share-hours")
+                hours.performScrollTo().performTextReplacement("721")
+                compose.onNodeWithText("Créer le lien").assertIsNotEnabled()
+                hours.performTextReplacement("72")
+                compose.onNode(create).performScrollTo().performClick()
                 waitText("https://example.test/conversations/fixture-link")
                 val shareBody =
                     calls.last { it.first == "PUT" && it.second.endsWith("/share") }.third
@@ -77,10 +86,24 @@ abstract class ChatJourneyCases {
                         ?.int,
                 )
                 screenshot("conversation-sharing", dialog = true)
+                // A lost answer leaves the link as the installation has it.
+                lostShareAnswers.set(1)
                 compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
+                waitText("Réponse perdue")
                 waitText("Créer le lien")
+                compose
+                    .onNodeWithText("https://example.test/conversations/fixture-link")
+                    .assertDoesNotExist()
+                compose.onNode(create).performScrollTo().performClick()
+                waitText("https://example.test/conversations/fixture-link")
+                compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
+                waitText("Le lien ne fonctionne plus.")
+                compose.onNodeWithText("Réponse perdue").assertDoesNotExist()
+                waitText("Créer le lien")
+                compose
+                    .onNodeWithText("https://example.test/conversations/fixture-link")
+                    .assertDoesNotExist()
                 assertTrue(calls.any { it.first == "DELETE" && it.second.endsWith("/share") })
-                compose.onNodeWithText("Fermer").performClick()
             }
             var shared = false
             var answered = false
@@ -291,6 +314,10 @@ abstract class ChatJourneyCases {
                                 "/api/installations/fixture/api/chats/$chatId/share" -> {
                                     if (method == "PUT") shared = true
                                     if (method == "DELETE") shared = false
+                                    if (lostShareAnswers.getAndUpdate { maxOf(0, it - 1) } > 0)
+                                        return MockResponse()
+                                            .setResponseCode(500)
+                                            .setBody("{\"error\":\"Réponse perdue\"}")
                                     if (shared)
                                         """{"token":"fixture-link","publicUrl":"https://example.test/conversations/fixture-link","expiresAt":1893456000000}"""
                                     else """{"token":null,"publicUrl":null,"expiresAt":null}"""
