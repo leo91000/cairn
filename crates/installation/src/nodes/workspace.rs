@@ -1735,7 +1735,7 @@ pub(super) async fn seed_with_stop(
     if target.exists() {
         tokio::fs::remove_dir_all(target).await?;
     }
-    tokio::fs::rename(temp.path(), target).await?;
+    crate::platform::fs::rename_fresh_async(temp.path(), target).await?;
     if staged {
         crate::platform::fs::sync_directory_async(parent).await?;
     }
@@ -1762,7 +1762,7 @@ async fn publish_project(
         if exists {
             crate::skills::bundle::replace_directory(temp.path(), &target)
         } else {
-            std::fs::rename(temp.path(), target).map_err(Into::into)
+            crate::platform::fs::rename_fresh(temp.path(), &target).map_err(Into::into)
         }
     })
     .await

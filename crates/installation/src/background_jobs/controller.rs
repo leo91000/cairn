@@ -266,8 +266,19 @@ impl NativeBinding {
         if bytes.len() > 2_000_000 {
             return Err(std::io::Error::other("Runtime source exceeds its limit."));
         }
+        // The workload can delete its copy, or put a link in its place.
+        if std::fs::symlink_metadata(&self.target)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            std::fs::remove_file(&self.target).or_else(|_| std::fs::remove_dir(&self.target))?;
+        }
+        if let Some(parent) = self.target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let mut target = std::fs::OpenOptions::new()
             .write(true)
+            .create(true)
+            .truncate(false)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.target)?;
         if !target.metadata()?.is_file() {
@@ -1854,5 +1865,34 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_runtime_copy_that_the_workload_removed_is_restored() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let binding = NativeBinding {
+            source: at("source"),
+            target: at("home").join(".config").join("hosts.yml"),
+        };
+        std::fs::write(&binding.source, b"first").unwrap();
+        binding.refresh().unwrap();
+        assert_eq!(std::fs::read(&binding.target).unwrap(), b"first");
+
+        std::fs::write(&binding.source, b"new").unwrap();
+        binding.refresh().unwrap();
+        assert_eq!(std::fs::read(&binding.target).unwrap(), b"new");
+
+        std::fs::write(at("foreign"), b"foreign").unwrap();
+        std::fs::remove_file(&binding.target).unwrap();
+        std::os::windows::fs::symlink_file(at("foreign"), &binding.target).unwrap();
+        binding.refresh().unwrap();
+        assert_eq!(std::fs::read(&binding.target).unwrap(), b"new");
+        assert_eq!(std::fs::read(at("foreign")).unwrap(), b"foreign");
     }
 }

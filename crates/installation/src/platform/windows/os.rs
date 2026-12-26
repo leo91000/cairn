@@ -185,10 +185,7 @@ pub(crate) mod unix {
             // Windows does not resolve a stored target that holds `/`.
             let target = target.as_ref().to_string_lossy().replace('/', "\\");
             let (target, link) = (Path::new(&target), link.as_ref());
-            let resolved = link
-                .parent()
-                .map_or_else(|| target.to_owned(), |parent| parent.join(target));
-            if !crate::platform::fs::remote(target) && resolved.is_dir() {
+            if crate::platform::fs::leads_to_directory(link, target) {
                 std::os::windows::fs::symlink_dir(target, link)
             } else {
                 std::os::windows::fs::symlink_file(target, link)

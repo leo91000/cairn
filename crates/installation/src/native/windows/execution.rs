@@ -83,6 +83,17 @@ pub(super) fn locations(controller: &Controller, run: &str) -> Result<Locations>
     })
 }
 
+/// Files that exist only while an attempt runs.
+struct AttemptFiles([PathBuf; 2]);
+
+impl Drop for AttemptFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 impl Paths {
     /// Makes a plan of the manager usable here, for a first or a later turn.
     pub fn localize(&self, plan: &mut Value) {
@@ -143,8 +154,10 @@ impl Controller {
 
         control.bind_native_files(&bindings).await?;
         let plan_file = self.file(id, "plan.json");
-        super::super::atomic_write(&plan_file, &serde_json::to_vec(&plan)?).await?;
         let socket = self.file(id, "control.sock");
+        // The plan holds credentials, so a failed start must not leave it either.
+        let _files = AttemptFiles([plan_file.clone(), socket.clone()]);
+        super::super::atomic_write(&plan_file, &serde_json::to_vec(&plan)?).await?;
         let listener = UnixListener::bind(&socket)?;
         let mut environment = tools::environment(&bundle, &at.home, &at.temporary)?;
         for (name, path) in [
@@ -193,9 +206,6 @@ impl Controller {
         // Nothing may still write to these files when the attempt is released.
         terminate(id, &job).await;
         let _ = child.wait().await;
-        for file in [&plan_file, &socket] {
-            let _ = tokio::fs::remove_file(file).await;
-        }
         code
     }
 

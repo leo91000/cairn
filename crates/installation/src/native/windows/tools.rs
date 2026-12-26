@@ -101,6 +101,11 @@ pub(super) fn environment(bundle: &Path, home: &Path, temporary: &Path) -> Resul
         ("USERPROFILE".into(), spelled(home)),
         ("APPDATA".into(), spelled(&profile.join("Roaming"))),
         ("LOCALAPPDATA".into(), spelled(&profile.join("Local"))),
+        // GitHub access is installed here. The CLI would look in `APPDATA`.
+        (
+            "GH_CONFIG_DIR".into(),
+            spelled(&home.join(".config").join("gh")),
+        ),
         ("TEMP".into(), spelled(temporary)),
         ("TMP".into(), spelled(temporary)),
         ("TMPDIR".into(), spelled(temporary)),
@@ -114,4 +119,20 @@ pub(super) fn environment(bundle: &Path, home: &Path, temporary: &Path) -> Resul
         environment.insert("CAIRN_BROWSER_DIR".into(), browser);
     }
     Ok(environment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_access_is_read_where_grants_install_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let environment = environment(root.path(), &home, root.path()).unwrap();
+        assert_eq!(
+            Path::new(&environment["GH_CONFIG_DIR"]),
+            home.join(".config").join("gh")
+        );
+    }
 }

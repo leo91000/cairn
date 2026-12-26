@@ -453,7 +453,7 @@ impl Controller {
             if stop.is_cancelled() {
                 return Err(Error::conflict("Native project import stopped."));
             }
-            tokio::fs::rename(received, &target).await?;
+            crate::platform::fs::rename_fresh_async(&received, &target).await?;
         }
         Ok(json!({ "ok": true }))
     }

@@ -294,12 +294,7 @@ impl Store {
         std::fs::write(candidate.join(RELEASE), serde_json::to_vec_pretty(release)?)?;
         crate::platform::fs::sync_tree(candidate)?;
         let destination = self.destination(release);
-        #[cfg(windows)]
-        crate::platform::fs::rename_directory(candidate, &destination)?;
-
-        #[cfg(not(windows))]
-        std::fs::rename(candidate, &destination)?;
-
+        crate::platform::fs::rename_fresh(candidate, &destination)?;
         crate::platform::fs::sync_directory(self.versions())?;
         Ok(destination)
     }

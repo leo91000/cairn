@@ -155,7 +155,7 @@ async fn fill(
         private_dir(path).await?;
     }
     remove(&view.workspace).await?;
-    tokio::fs::rename(&project, &view.workspace).await?;
+    crate::platform::fs::rename_fresh_async(&project, &view.workspace).await?;
     Ok(())
 }
 

@@ -464,7 +464,7 @@ fn exchange(a: &Path, b: &Path) -> Result<bool> {
 /// skill, never a mix.
 fn swap(staging: &Path, target: &Path, exists: bool) -> Result<()> {
     if !exists {
-        return std::fs::rename(staging, target).map_err(|error| {
+        return crate::platform::fs::rename_fresh(staging, target).map_err(|error| {
             if matches!(
                 error.kind(),
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
@@ -490,9 +490,9 @@ pub(crate) fn replace_directory(staging: &Path, target: &Path) -> Result<()> {
         target.file_name().unwrap().to_string_lossy(),
         crate::config::id()
     ));
-    std::fs::rename(target, &previous)?;
-    if let Err(error) = std::fs::rename(staging, target) {
-        std::fs::rename(&previous, target)?;
+    crate::platform::fs::rename_fresh(target, &previous)?;
+    if let Err(error) = crate::platform::fs::rename_fresh(staging, target) {
+        crate::platform::fs::rename_fresh(&previous, target)?;
         return Err(error.into());
     }
     std::fs::remove_dir_all(previous)?;

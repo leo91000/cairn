@@ -199,6 +199,55 @@ pub(crate) fn remote(target: &Path) -> bool {
     }
 }
 
+/// Whether a link at `link` to `target` leads to a directory of this computer.
+/// Each link on the way is read by itself, because Windows would follow a whole
+/// chain, also to another computer.
+pub(crate) fn leads_to_directory(link: &Path, target: &Path) -> bool {
+    use std::path::Component;
+
+    const LINKS: usize = 40;
+    let names = |path: &Path| -> Vec<PathBuf> {
+        path.components()
+            .rev()
+            .map(|component| component.as_os_str().into())
+            .collect()
+    };
+    let mut current = link.parent().unwrap_or(Path::new("")).to_owned();
+    let mut pending = names(target);
+    let mut links = 0;
+    if remote(target) {
+        return false;
+    }
+    while let Some(name) = pending.pop() {
+        match name.components().next() {
+            Some(Component::Normal(_)) => {}
+            Some(Component::ParentDir) => {
+                current.pop();
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            Some(Component::Prefix(_) | Component::RootDir) => {
+                current.push(name);
+                continue;
+            }
+        }
+        let next = current.join(name);
+        let Ok(metadata) = std::fs::symlink_metadata(&next) else {
+            return false;
+        };
+        if !metadata.file_type().is_symlink() {
+            current = next;
+            continue;
+        }
+        links += 1;
+        match std::fs::read_link(&next) {
+            Ok(target) if links <= LINKS && !remote(&target) => pending.extend(names(&target)),
+            _ => return false,
+        }
+    }
+    std::fs::symlink_metadata(current).is_ok_and(|metadata| metadata.is_dir())
+}
+
 /// Spelling of a link target in archives and on the wire, as Git stores it.
 pub(crate) fn portable_target(target: PathBuf) -> PathBuf {
     target.to_string_lossy().replace('\\', "/").into()
@@ -213,8 +262,7 @@ pub(crate) fn settle_links(mut links: Vec<PathBuf>) -> io::Result<()> {
         let mut pending = Vec::new();
         for link in links {
             let target = std::fs::read_link(&link)?;
-            let parent = link.parent().unwrap_or(Path::new(""));
-            if remote(&target) || !parent.join(&target).is_dir() {
+            if !leads_to_directory(&link, &target) {
                 pending.push(link);
                 continue;
             }
@@ -232,9 +280,10 @@ pub(crate) fn settle_links(mut links: Vec<PathBuf>) -> io::Result<()> {
     }
 }
 
-/// Security software can hold a file that was just written. Windows then refuses
-/// to rename its directory for a moment.
-pub(crate) fn rename_directory(from: &Path, to: &Path) -> io::Result<()> {
+/// Gives a freshly written tree its final name. Security software can hold a file
+/// that was just written, and Windows then refuses to rename its directory for a
+/// moment.
+pub(crate) fn rename_fresh(from: &Path, to: &Path) -> io::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         match std::fs::rename(from, to) {
@@ -247,6 +296,13 @@ pub(crate) fn rename_directory(from: &Path, to: &Path) -> io::Result<()> {
             result => return result,
         }
     }
+}
+
+pub(crate) async fn rename_fresh_async(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    tokio::task::spawn_blocking(move || rename_fresh(&from, &to))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Removes a tree whose files may be read-only, as Git makes its objects.
@@ -352,6 +408,40 @@ mod tests {
             r"\\?\C:\directory",
         ] {
             assert!(!remote(Path::new(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_chain_of_links_is_followed_only_on_this_computer() {
+        use crate::platform::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        std::fs::create_dir_all(at("outer/inner")).unwrap();
+        std::fs::write(at("file"), b"content").unwrap();
+        symlink("outer", at("directory")).unwrap();
+        symlink(r"\\host\share", at("away")).unwrap();
+        symlink("away", at("chain")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+
+        let leads = |target: &str| leads_to_directory(&at("link"), Path::new(target));
+        for target in [
+            "outer",
+            r"outer\..\directory\inner",
+            "directory",
+            at("outer").to_str().unwrap(),
+        ] {
+            assert!(leads(target), "{target}");
+        }
+        for target in [
+            "file",
+            "missing",
+            "loop",
+            "chain",
+            r"chain\directory",
+            r"\\host\share",
+        ] {
+            assert!(!leads(target), "{target}");
         }
     }
 

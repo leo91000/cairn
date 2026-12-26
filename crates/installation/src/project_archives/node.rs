@@ -156,7 +156,7 @@ async fn download_admitted(
         &mut |bytes| admit(temporary.path(), bytes),
     )
     .await?;
-    tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
+    crate::platform::fs::rename_fresh_async(temporary.path(), &descriptor.path(root)).await?;
     crate::platform::fs::sync_directory_async(&directory).await?;
     Ok(tokio::fs::File::open(descriptor.path(root))
         .await?

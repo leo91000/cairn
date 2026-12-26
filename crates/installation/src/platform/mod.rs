@@ -74,6 +74,15 @@ pub(crate) mod fs {
         Ok(())
     }
 
+    /// Gives a freshly written tree its final name.
+    pub(crate) fn rename_fresh(from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    pub(crate) async fn rename_fresh_async(from: &Path, to: &Path) -> io::Result<()> {
+        tokio::fs::rename(from, to).await
+    }
+
     pub(crate) fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
 
