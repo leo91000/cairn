@@ -54,17 +54,18 @@ abstract class ChatJourneyCases {
                 compose.onNodeWithText("Partager").performClick()
 
                 val inSharingDialog = hasAnyAncestor(isDialog())
-                val expirationEditor = hasSetTextAction() and isEnabled() and inSharingDialog
+                val create = hasText("Créer le lien") and isEnabled() and inSharingDialog
                 compose.waitUntil(10000) {
-                    compose.onAllNodes(expirationEditor).fetchSemanticsNodes().isNotEmpty()
+                    compose.onAllNodes(create).fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNode(expirationEditor).assert(hasText("24")).performTextReplacement("72")
-
-                compose
-                    .onNode(hasText("Créer le lien") and inSharingDialog)
-                    .performScrollTo()
-                    .assertIsEnabled()
-                    .performClick()
+                compose.onNodeWithText("1 jour").assertIsSelected()
+                screenshot("conversation-sharing-new", dialog = true)
+                compose.onNodeWithText("Autre").performScrollTo().performClick()
+                val hours = compose.onNodeWithTag("share-hours")
+                hours.performScrollTo().performTextReplacement("721")
+                compose.onNodeWithText("Créer le lien").assertIsNotEnabled()
+                hours.performTextReplacement("72")
+                compose.onNode(create).performScrollTo().performClick()
                 waitText("https://example.test/conversations/fixture-link")
                 val shareBody =
                     calls.last { it.first == "PUT" && it.second.endsWith("/share") }.third
@@ -79,8 +80,10 @@ abstract class ChatJourneyCases {
                 screenshot("conversation-sharing", dialog = true)
                 compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
                 waitText("Créer le lien")
+                compose
+                    .onNodeWithText("https://example.test/conversations/fixture-link")
+                    .assertDoesNotExist()
                 assertTrue(calls.any { it.first == "DELETE" && it.second.endsWith("/share") })
-                compose.onNodeWithText("Fermer").performClick()
             }
             var shared = false
             var answered = false
