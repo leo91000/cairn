@@ -123,8 +123,9 @@ An agent that needs its services for the next message asks for it explicitly
 with the `cairn_workspace` tool `keep_environment`:
 
 - `durationSeconds` (0 to 46,800) and a `reason` (1 to 200 characters, no
-  control characters, direction overrides or zero-width characters) are both
-  required, and no other argument is accepted.
+  control characters, direction overrides, line separators, tags or
+  zero-width characters) are both required, and no other argument is accepted.
+  Only Cairn writes keep notices: a runtime status event cannot carry one.
 - The keep ends at `now + durationSeconds`, cut to the environment's fixed
   deadline. It never moves that deadline; the answer says when it was cut.
   A keep does not override the run's other limits: an agent time limit or an

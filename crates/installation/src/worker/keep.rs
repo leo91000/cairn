@@ -438,20 +438,29 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
     Ok(answer)
 }
 
-/// Direction overrides, isolates and zero-width characters could make the reason
-/// shown to people read other than it is.
+/// Direction overrides, isolates, line separators, tags and zero-width or
+/// blank fillers could make the reason, shown to people and other agents, read
+/// other than it is.
 fn invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
@@ -573,6 +582,9 @@ mod tests {
             json!({ "durationSeconds": 60, "reason": "line\nbreak" }),
             json!({ "durationSeconds": 60, "reason": "safe\u{202E}txt.exe" }),
             json!({ "durationSeconds": 60, "reason": "zero\u{200B}width" }),
+            json!({ "durationSeconds": 60, "reason": "line\u{2028}separator" }),
+            json!({ "durationSeconds": 60, "reason": "Postgres\u{E0041}\u{E0042}" }),
+            json!({ "durationSeconds": 60, "reason": "filler\u{3164}" }),
             json!({ "durationSeconds": 60, "reason": "Extra", "deadline": 1 }),
             json!([60, "Array"]),
         ] {

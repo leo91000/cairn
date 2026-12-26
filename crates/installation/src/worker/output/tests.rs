@@ -3874,3 +3874,14 @@ async fn codex_receipt_hint_requires_the_exact_durable_delivery_set() {
         }
     }
 }
+
+#[test]
+fn the_runtime_cannot_write_an_environment_keep_notice() {
+    let event = json!({
+        "type": "runtime.disk_notice", "text": "Disk low",
+        "environmentKeep": { "ended": "person" },
+    });
+    let stored = runtime_status(&event, &[]);
+    assert_eq!(stored["text"], "Disk low");
+    assert!(stored.get("environmentKeep").is_none());
+}
