@@ -46,6 +46,56 @@ pub(super) fn observation_transport_failed(error: &Error) -> bool {
     error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
 }
 
+/// Consecutive read-only queries that could not reach the controller.
+#[derive(Default)]
+pub(super) struct TransportOutage {
+    since: Option<Instant>,
+}
+
+impl TransportOutage {
+    /// Records one query result. An answer, even a refusal, ends the outage.
+    pub(super) fn observe(&mut self, unreachable: bool, at: Instant) {
+        self.since = unreachable.then(|| self.since.unwrap_or(at));
+    }
+
+    pub(super) fn ongoing(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Whether the caller may repeat its query.
+    pub(super) fn tolerated(&self, at: Instant) -> bool {
+        self.until().is_some_and(|until| at < until)
+    }
+
+    /// When a query sent at `at` stops waiting for its answer. A repeated query
+    /// ends with the outage, as for other observations.
+    pub(super) fn query_deadline(&self, at: Instant) -> Instant {
+        let answer = at + READINESS_TIMEOUT;
+        self.until().map_or(answer, |until| answer.min(until))
+    }
+
+    fn until(&self) -> Option<Instant> {
+        self.since.map(|since| since + READINESS_RETRY_GRACE)
+    }
+}
+
+/// A node relay gives up on its controller after the same time. Within a quota
+/// wait, this limit leaves time to ask again.
+#[cfg(not(test))]
+const READINESS_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const READINESS_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(test))]
+const READINESS_RETRY_GRACE: Duration = OBSERVATION_RETRY_GRACE;
+#[cfg(test)]
+const READINESS_RETRY_GRACE: Duration = Duration::from_secs(10);
+
+pub(super) fn readiness_unreachable() -> Error {
+    observation_transport_interrupted(
+        "Cairn could not confirm with the node that this workspace can continue. The message was not sent.",
+    )
+}
+
 fn observation_retry_deadline(until: Instant, expires_at: i64) -> Instant {
     let remaining = expires_at.saturating_sub(now()).max(0) as u64;
     until.min(Instant::now() + Duration::from_millis(remaining))
@@ -1379,7 +1429,18 @@ async fn environment_response(
             .headers()
             .get(crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER)
             .is_some_and(|value| value == "1");
-        return Err(environment_request_rejected(status, transport_unavailable));
+        let error = environment_request_rejected(status, transport_unavailable);
+        // The error shown in the conversation does not say which refusal ended the
+        // turn. Closing and observing repeat their requests, so they stay silent.
+        if matches!(request, Request::ResumeTurn { .. }) && !observation_transport_failed(&error) {
+            tracing::warn!(
+                run_id = id,
+                %attempt,
+                status = status.as_u16(),
+                "Continuation request rejected"
+            );
+        }
+        return Err(error);
     }
     crate::process::read_bounded(
         tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
@@ -1686,6 +1747,26 @@ mod tests {
 
         let short_hold = observation_retry_deadline(until, now() + 1_000);
         assert!(short_hold > start && short_hold < until);
+    }
+
+    #[test]
+    fn a_transport_outage_is_bounded_until_the_controller_answers() {
+        let start = Instant::now();
+        let almost = start + READINESS_RETRY_GRACE - Duration::from_millis(1);
+        let mut outage = TransportOutage::default();
+        assert!(!outage.ongoing() && !outage.tolerated(start));
+        assert_eq!(outage.query_deadline(start), start + READINESS_TIMEOUT);
+
+        outage.observe(true, start);
+        outage.observe(true, almost);
+        assert!(outage.tolerated(almost));
+        assert_eq!(outage.query_deadline(almost), start + READINESS_RETRY_GRACE);
+        assert!(!outage.tolerated(start + READINESS_RETRY_GRACE));
+
+        outage.observe(false, almost);
+        assert!(!outage.ongoing() && !outage.tolerated(almost));
+        outage.observe(true, start + READINESS_RETRY_GRACE);
+        assert!(outage.tolerated(start + READINESS_RETRY_GRACE));
     }
 
     #[test]

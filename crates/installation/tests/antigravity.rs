@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -2836,6 +2836,88 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
     }
 }
 
+/// A held ACP prompt, stopped as soon as the fixture received it.
+struct HeldStop {
+    root: TempDir,
+    s: Arc<Service>,
+    input: Value,
+    result: cairn_installation::error::Result<()>,
+    events: Vec<Value>,
+    /// From cancelling to the stop disposition.
+    settled: Duration,
+}
+
+impl HeldStop {
+    /// Stop's 800 ms drain and 1.2 s limit both start after the cancellation,
+    /// so settling sooner than the drain proves that neither expired. A drain
+    /// without a reply always expires. There, the answer the fixture sends
+    /// after its late step proves that the drain read the step: Stop publishes
+    /// that answer only after it has handled the admission evidence.
+    fn timely(&self) -> bool {
+        self.settled < Duration::from_millis(800)
+            || completed(&self.events, "agent_message")
+                .iter()
+                .any(|answer| answer["text"] == "Late answer without a reply")
+    }
+}
+
+async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
+    let root = memory_dir();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let held = format!("fixture:hold-acp-steer {marker}");
+    let body = if steering {
+        "fixture:accept-acp-steer"
+    } else {
+        &held
+    };
+    let mut input = plan(&root, "gemini-4-neon-high", body);
+    input["attemptId"] = "fixture-attempt".into();
+    if steering {
+        write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
+    }
+    let accepted = root.path().join("acp-accepted-steering");
+    let cancel = CancellationToken::new();
+    let stopped = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !accepted.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ACP process received the prompt");
+        let stopped_at = Instant::now();
+        cancel.cancel();
+        stopped_at
+    };
+    let mut settled_at = None;
+    let ((result, events), stopped_at) = tokio::join!(
+        run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+            if event["type"] == "antigravity.stop_disposition" {
+                settled_at = Some(Instant::now());
+            }
+        }),
+        stopped
+    );
+
+    let settled = settled_at.expect("Stop reports its disposition") - stopped_at;
+    HeldStop {
+        root,
+        s,
+        input,
+        result,
+        events,
+        settled,
+    }
+}
+
+fn stop_disposition(events: &[Value]) -> &Value {
+    events
+        .iter()
+        .find(|e| e["type"] == "antigravity.stop_disposition")
+        .expect("Stop reports its disposition")
+}
+
 #[tokio::test]
 async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
     for (steering, marker, admitted) in [
@@ -2875,59 +2957,61 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:late-acp-step-without-reply", true),
         (false, "fixture:acp-permission-on-stop", false),
     ] {
-        let root = memory_dir();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
-        let held = format!("fixture:hold-acp-steer {marker}");
-        let body = if steering {
-            "fixture:accept-acp-steer"
-        } else {
-            &held
+        // Late evidence counts only inside Stop's time limits. A busy host can
+        // delay the fixture or Stop past them. Such an attempt may or may not
+        // have read admitted input's evidence, but input without evidence must
+        // still fail closed. Only an attempt within the limits proves what was
+        // preserved.
+        let case = format!("steering={steering} marker={marker:?}");
+        let mut attempts = 0;
+        let HeldStop {
+            root,
+            s,
+            mut input,
+            result,
+            events,
+            ..
+        } = loop {
+            attempts += 1;
+            let stop = stop_held_acp_prompt(steering, marker).await;
+            if stop.timely() {
+                break stop;
+            }
+            eprintln!("{case}: Stop settled in {:?}", stop.settled);
+            let notice = stop_disposition(&stop.events);
+            assert!(admitted || notice["requiresFreshInput"] == true, "{case}");
+            assert!(
+                attempts < 5,
+                "{case}: Stop did not provably meet its time limits in any attempt"
+            );
         };
-        let mut input = plan(&root, "gemini-4-neon-high", body);
-        input["attemptId"] = "fixture-attempt".into();
-        if steering {
-            write_inbox(&root, &json!([{ "id": "steer", "text": held }]));
-        }
         let accepted = root.path().join("acp-accepted-steering");
-        let cancel = CancellationToken::new();
-        let stopped = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !accepted.exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .expect("the ACP process received the prompt");
-            cancel.cancel();
-        };
-        let ((result, events), ()) = tokio::join!(
-            run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
-            stopped
-        );
         let stopped = result.unwrap_err();
-        assert!(stopped.message.contains("execution stopped"));
+        assert!(stopped.message.contains("execution stopped"), "{case}");
         let terminal = marker.contains("late-acp-completion") || marker.contains("late-acp-stop=");
         if terminal || marker.contains("without-reply") {
             assert_ne!(
                 stopped.code.as_deref(),
-                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
+                "{case}"
             );
         } else if marker == "fixture:late-acp-step" {
             assert_eq!(
                 stopped.code.as_deref(),
-                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
+                "{case}"
             );
         }
-        let notice = events
-            .iter()
-            .find(|e| e["type"] == "antigravity.stop_disposition")
-            .unwrap();
-        assert_eq!(notice["requiresFreshInput"], !admitted);
-        assert_eq!(notice["inputNeverStarted"], false);
-        assert_eq!(notice["messageId"], "initial");
-        assert_eq!(notice["attemptId"], "fixture-attempt");
-        assert_eq!(delivered(&events, "initial"), steering || admitted);
+        let notice = stop_disposition(&events);
+        assert_eq!(notice["requiresFreshInput"], !admitted, "{case}");
+        assert_eq!(notice["inputNeverStarted"], false, "{case}");
+        assert_eq!(notice["messageId"], "initial", "{case}");
+        assert_eq!(notice["attemptId"], "fixture-attempt", "{case}");
+        assert_eq!(
+            delivered(&events, "initial"),
+            steering || admitted,
+            "{case}"
+        );
         if marker == "fixture:acp-permission-on-stop" {
             let outcome =
                 std::fs::read_to_string(root.path().join("acp-cancelled-permission")).unwrap();
@@ -3063,6 +3147,45 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         }
         assert_eq!(std::fs::read_to_string(accepted).unwrap(), "received\n");
     }
+}
+
+#[tokio::test]
+async fn acp_stop_requires_fresh_input_when_admission_arrives_after_its_drain() {
+    // The terminal reply would prove admission, but agy sends it 10 s after
+    // the cancellation, long after the 1.2 s Stop has ended. Stop cannot
+    // wait for it, so it fails closed.
+    let HeldStop {
+        root: _root,
+        s,
+        mut input,
+        result,
+        events,
+        ..
+    } = stop_held_acp_prompt(
+        false,
+        "fixture:late-acp-completion fixture:late-acp-after-stop-budget",
+    )
+    .await;
+    assert!(result.unwrap_err().message.contains("execution stopped"));
+    let notice = stop_disposition(&events);
+    assert_eq!(notice["requiresFreshInput"], true);
+    assert_eq!(notice["inputNeverStarted"], false);
+    assert!(!delivered(&events, "initial"));
+
+    input["sessionId"] = thread(&events).into();
+    input["execution"]["recovery"] = true.into();
+    input["antigravityManualResume"] = true.into();
+    let (result, events) = run(&s, input).await;
+    assert_eq!(
+        result.unwrap_err().code.as_deref(),
+        Some("antigravity_acp_unconfirmed")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["error"]["requiresFreshInput"] == true)
+    );
+    assert!(!delivered(&events, "initial"));
 }
 
 #[tokio::test]
