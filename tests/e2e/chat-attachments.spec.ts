@@ -138,7 +138,8 @@ test('download failures stay visible inside the attachment viewer', async ({ pag
 })
 
 test('uploads images and files, previews them and preserves attachments while editing the queue', async ({ page, workspace }) => {
-  test.setTimeout(60000)
+  // WebKit alone needs about 46 seconds on CI for this whole journey.
+  test.setTimeout(90000)
   await useRelayForHttpMocks(page)
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'canShare', { configurable: true, value: () => true })

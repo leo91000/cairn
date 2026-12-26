@@ -690,6 +690,12 @@ async fn record_failure_for_revision(
                 "Recovering after worker restart."
             } else if native_uncertain {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+            } else if status == RunStatus::Failed {
+                let message = saved.native_start_failure(&summary);
+                if message != summary {
+                    tracing::warn!(run_id = id, reason = %summary, "A native reconciliation could not start");
+                }
+                message
             } else {
                 &summary
             };

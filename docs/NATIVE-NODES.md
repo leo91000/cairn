@@ -578,6 +578,62 @@ Check both levels of `io.max`, block latency and memory pressure under
 the same workload before raising them further. In particular, increasing
 these rates cannot restore a file cache lost to memory pressure.
 
+### Share the whole disk proportionally (experimental)
+
+The limits above are fixed rates, so a lone transfer often leaves a fast disk
+mostly idle. On a node whose kernel has `CONFIG_BLK_CGROUP_IOCOST`, Cairn can
+instead lift the ceilings of running services and let the kernel's `io.cost`
+controller share the disk. An idle disk goes to whoever asks. A busy one is
+split by cgroup weight. This is off by default and applies to the entire disk,
+including the desktop and other services of the machine.
+
+It depends on the real capacity of the disk. Measure it while the node is idle,
+using a directory on the disk that holds the pool image:
+
+```sh
+sudo /opt/cairn-native/current/cairn native-disk-measure /var/lib/cairn-native
+```
+
+The command loads the disk for about 40 seconds and needs 16 GiB of free space. It
+writes at full speed for 20 of them, so up to about 100 GiB on a fast disk. Many
+SSDs absorb such a burst in a cache and then slow down. A second argument
+extends the bulk write phase to up to 600 seconds to get past that cache, at the
+cost of wear. The cache can inflate both `writeMibS` and `writeIops`. Without a
+long run, lower both to the rates the disk keeps afterwards.
+Remove `diskShare` before measuring again. Merge the printed object into
+`/etc/cairn/native-io.json`:
+
+```json
+{
+  "diskShare": {
+    "readMibS": 3000,
+    "writeMibS": 1200,
+    "readIops": 300000,
+    "writeIops": 150000
+  }
+}
+```
+
+Cairn uses three quarters of these values and a 5 ms latency target. When in
+doubt, lower them: a low value only wastes throughput, while a value above the
+real capacity removes the protection of light services. All four keys are
+required. Bandwidth accepts 50–65536 and operations 1000–20000000.
+
+The setting takes effect within two seconds. While it is active the group
+settings are unused, and each ceiling stays at 8 GiB/s. Cairn refuses to replace
+another `io.cost` policy on the disk. If that happens, if the kernel lacks the
+controller or if someone changes the settings, Cairn logs a warning and returns
+to the ordinary limits. It tries again when `diskShare` changes, or after five
+minutes. Removing the key or stopping
+the controller restores the limits first and then disables `io.cost` on the
+disk. `/run/cairn-native-io-cost.json` records the policy, so the next startup
+disables it after an unclean stop, even if the pool has moved to another disk. It
+first restores the limits of any service that survived.
+
+An invalid settings file also ends proportional sharing until it is fixed.
+Settings prepared for `io.cost` on this disk with `ctrl=user` count as another
+policy even while disabled.
+
 ### Migration and updates
 
 After a migration or update, the shared slice can still carry ceilings from an
@@ -795,5 +851,11 @@ while the readers run. The second test runs a direct and then a buffered bulk
 writer beside a peer issuing paced 4 KiB direct reads and synchronous writes. It
 requires the writer to exceed twice its fixed-limit throughput with at most eight
 limit changes, and each peer p99 to stay within 5 ms or twice its fixed-limit
-value, whichever is larger. The separate systemd qualification verifies recovery
+value, whichever is larger.
+
+`native::io_sharing::qualification::proportional_sharing_uses_the_disk_and_protects_a_light_reader`
+repeats that comparison under `io.cost`. Throttle the guest's disk to a known
+rate and pass it as `cairnshare=<read MiB/s>,<write MiB/s>,<read IOPS>,<write IOPS>`
+on the kernel command line. The writer must use more than half of the disk, and
+no `io.cost` policy may remain afterwards. The separate systemd qualification verifies recovery
 after supervisor loss and preservation of queue settings.

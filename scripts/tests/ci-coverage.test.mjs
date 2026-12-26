@@ -755,7 +755,7 @@ describe('parallel CI coverage', () => {
     const groups = quality.jobs.browser.strategy.matrix.include
     expect(new Set(groups.map(group => group.group)).size).toBe(groups.length)
     for (const projects of ['journeys*', 'layout-webkit-*'])
-      expect(groups.filter(group => group.projects === projects).map(group => group.shard).sort()).toEqual(['1/4', '2/4', '3/4', '4/4'])
+      expect(groups.filter(group => group.projects === projects).map(group => group.shard).sort()).toEqual(['1/6', '2/6', '3/6', '4/6', '5/6', '6/6'])
     expect(groups.filter(group => group.projects === 'layout-chromium-*')).toHaveLength(1)
   })
 
@@ -786,19 +786,8 @@ describe('parallel CI coverage', () => {
   it('keeps the browser execution deadline independent of slow preparation and evidence upload', () => {
     const job = quality.jobs.browser
     const tests = job.steps.find(step => step.run?.includes('pnpm test:e2e'))
-    expect(tests['timeout-minutes']).toBe(`\${{ matrix.test-timeout-minutes || 10 }}`)
-    const groups = job.strategy.matrix.include
-    const overrides = groups.filter(group => Object.hasOwn(group, 'test-timeout-minutes'))
-    expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([
-      ['journeys-1', 14],
-      ['journeys-3', 14],
-      ['journeys-4', 14],
-      ['webkit-1', 14],
-      ['webkit-2', 14],
-      ['webkit-3', 14],
-      ['webkit-4', 14],
-    ])
-    const executionMinutes = Math.max(...groups.map(group => group['test-timeout-minutes'] ?? 10))
+    const executionMinutes = tests['timeout-minutes']
+    expect(executionMinutes).toBe(14)
 
     // Run 41079506538 reached its first test after this preparation interval.
     // Replaying that delay must leave the complete execution budget and time
