@@ -457,7 +457,14 @@ private fun ProjectRepository(
             RowDivider()
             Place("Dépôt distant", project.origin, CairnIcons.External) {
                 if (project.origin.startsWith("https://"))
-                    TextButton(onClick = { browse(context, project.origin) }) { Text("Ouvrir") }
+                    TextButton(
+                        onClick = {
+                            browse(context, project.origin)
+                            Analytics.track("project_repository_opened")
+                        }
+                    ) {
+                        Text("Ouvrir")
+                    }
             }
         }
         val skills = state.skills.filter { it.scope == project.id }

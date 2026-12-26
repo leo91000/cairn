@@ -108,6 +108,15 @@ test('a project page gathers its conversations, rules, agents and code', async (
   const agents = main.getByRole('region', { name: 'Agents', exact: true })
   await expect(agents.getByRole('link', { name: 'Designer' })).toHaveAttribute('href', workspacePath(`/agents/${designer.id}`))
   await expect(agents.getByText(outside.name, { exact: true })).toHaveCount(0)
+  // Opened from the keyboard, a page takes the focus its link leaves.
+  const focusKept = () => page.evaluate(() => !!document.querySelector('#main-content')?.contains(document.activeElement))
+  await agents.getByRole('link', { name: 'Designer' }).press('Enter')
+  await expect(page.getByRole('heading', { name: 'Designer', level: 1 })).toBeFocused()
+  await page.goBack()
+  await rules.getByRole('link').press('Enter')
+  await expect(page.getByRole('heading', { name: 'Morning check' })).toBeVisible()
+  expect(await focusKept()).toBe(true)
+  await page.goBack()
   await expect(main.getByRole('region', { name: 'Code', exact: true })).toContainText('The local branch main')
   await page.screenshot({ path: test.info().outputPath('project-page.png'), animations: 'disabled' })
 

@@ -6,7 +6,7 @@ import {
   nextTick,
   ref,
 } from 'vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { deleteProject } from '../../../../packages/contracts/generated/deleteProject'
 import { listHookRules } from '../../../../packages/contracts/generated/listHookRules'
@@ -205,7 +205,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
             >
               {{ project.name }}
             </h1>
-            <p v-if="project.description" class="mt-0.5 line-clamp-2 text-[15px] leading-snug text-muted phone:text-sm">
+            <p v-if="project.description" class="mt-0.5 wrap-anywhere text-[15px] leading-snug text-muted phone:text-sm">
               {{ project.description }}
             </p>
           </div>
@@ -231,9 +231,9 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
               </template>
               <template v-else>
                 No rule names this project.
-                <RouterLink to="/rules/new" class="font-semibold text-accent hover:underline">
+                <WorkspaceLink to="/rules/new" class="font-semibold text-accent hover:underline">
                   Add a rule
-                </RouterLink>
+                </WorkspaceLink>
               </template>
             </ActivityRules>
 
@@ -245,7 +245,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
               <ul v-if="agents.length" class="-mx-2.5 grid grid-cols-1">
                 <li v-for="agent in agents" :key="agent.id">
                   <component
-                    :is="owner ? RouterLink : 'span'"
+                    :is="owner ? WorkspaceLink : 'span'"
                     :to="owner ? `/agents/${agent.id}` : undefined"
                     class="flex min-h-10 min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-1 text-[13px] font-semibold text-ink phone:min-h-11"
                     :class="{ 'hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent': owner }"
@@ -267,7 +267,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
               <ResourceListStatus kind="skills" errors-only />
               <ul class="-mx-2.5 grid grid-cols-1">
                 <li v-for="skill in skills" :key="skill.name">
-                  <RouterLink :to="skillPath(skill)" class="flex min-h-9 min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-ink hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent phone:min-h-11">
+                  <WorkspaceLink :to="skillPath(skill)" class="flex min-h-9 min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-ink hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent phone:min-h-11">
                     <Icon
                       :name="skill.valid ? BookOpen : TriangleAlert"
                       :size="16"
@@ -275,7 +275,7 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
                       :class="skill.valid ? 'text-muted' : 'text-warning'"
                     />
                     <span class="min-w-0 truncate" :title="skillTitle(skill)">{{ skillTitle(skill) }}</span>
-                  </RouterLink>
+                  </WorkspaceLink>
                 </li>
               </ul>
             </section>

@@ -513,8 +513,8 @@ async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEve
 
   await navigate(event)
   await nextTick()
-  if (keyboard && route.path === path)
-    focusDestination(path)
+  if (keyboard && route.path === router.resolve(path).path)
+    focusDestination(route.path)
 }
 
 function followSettings(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {

@@ -22,6 +22,7 @@ import { upcomingTime } from '../time'
 import { workspaceFilKey } from '../workspace-actions'
 import UiAlert from './UiAlert.vue'
 import UiSwitch from './UiSwitch.vue'
+import WorkspaceLink from './WorkspaceLink.vue'
 
 // The rules that start work for one agent or in one project, with their switch. The slot says what none means.
 const props = defineProps<{
@@ -131,10 +132,10 @@ async function toggle(rule: HookRuleSummary) {
     </UiAlert>
     <ul v-else-if="rules.length" class="divide-y divide-line">
       <li v-for="rule in all ? rules.slice(0, SHOWN) : rules" :key="rule.id" class="flex min-h-14 items-center gap-3 py-2">
-        <RouterLink :to="{ path: '/rules', query: { rule: rule.id } }" class="min-w-0 flex-1 rounded-lg hover:text-accent">
+        <WorkspaceLink :to="`/rules?rule=${rule.id}`" class="min-w-0 flex-1 rounded-lg hover:text-accent">
           <span class="block truncate text-[13px] font-semibold">{{ rule.name }}</span>
           <span class="block truncate text-xs text-muted">{{ ruleState(rule) }}</span>
-        </RouterLink>
+        </WorkspaceLink>
         <UiSwitch
           v-if="canToggleRule(rule)"
           :label="`Enable ${rule.name}`"
