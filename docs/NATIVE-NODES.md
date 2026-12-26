@@ -232,7 +232,8 @@ therefore bounds quota credit by an independent project inventory.
   the full grant of a start or resume, or the added part of a growth step. The
   controller repeats the calculation under its storage lock. A missing breakdown
   or a combined pre-deletion inventory keeps the pool-wide bound. Independent
-  copies also retain that bound, because no project quota limits their inodes.
+  copies, archives and spares also retain that bound: no live grant covers their
+  inodes.
   Existing workspace quotas never shrink.
   When no authorized node can start a queued conversation, early expiration
   uses the same verified XFS backing as admission. A logical quota charge

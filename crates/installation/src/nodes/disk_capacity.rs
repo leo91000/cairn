@@ -2788,7 +2788,8 @@ mod tests {
                 // fixed overhead use 90 GB. Inode chunks for the whole pool could need
                 // 149 GB more, but only 125 GB for the 505 GB granted here.
                 let (pool, inodes) = (751_350_841_344_u64, 186_025_771_008_u64);
-                let capacity = |free: u64, verified: bool, start: bool| {
+                let capacity = |owned: [u64; 2], verified: bool, start: bool| {
+                    let free = 400 * gb;
                     let mut node = json!({
                         "id": id, "capabilities": {"backend": "native"},
                         "limits": {"diskMiB": 700 * 1024},
@@ -2807,7 +2808,7 @@ mod tests {
                         &mut node,
                         &json!({
                             "capturedAt": now(), "usedBytes": pool - free, "freeBytes": free,
-                            "ownedBytes": {"busy": 90 * gb, "live": 140 * gb}, "requests": [],
+                            "ownedBytes": {"busy": owned[0] * gb, "live": owned[1] * gb}, "requests": [],
                             "stamp": {"bootId": "node", "bootMs": 1},
                             "independentStorageGeneration": "", "reflinkPool": true,
                             "reflinkPoolVerified": verified, "exclusivePoolUsage": usage,
@@ -2823,10 +2824,10 @@ mod tests {
                         STEP_MIB,
                     ))
                 };
-                let start_fits = |node: &Value, attempts: &[_]| {
+                let start_fits = |node: &Value, attempts: &[_], mib: u64| {
                     let capacity = admission_capacity(db, node)?.unwrap();
                     let sample = observation(node).unwrap();
-                    let bytes = STEP_MIB * MIB;
+                    let bytes = mib * MIB;
                     let model = capacity
                         .pressure
                         .unwrap()
@@ -2836,24 +2837,35 @@ mod tests {
                     Ok::<_, crate::error::Error>(short == 0)
                 };
 
-                let node = capacity(400 * gb, true, true)?;
-                assert!(start_fits(&node, &attempts)?);
+                let owned = [90, 140];
+                let node = capacity(owned, true, true)?;
+                assert!(start_fits(&node, &attempts, STEP_MIB)?);
                 assert_eq!(step(&node, &attempts)?, STEP_MIB);
 
                 // Every granted step is a promise that the next one must respect.
                 let mut grown = attempts.clone();
                 let mut steps = 0;
                 while step(&node, &grown)? == STEP_MIB {
-                    assert!(start_fits(&node, &grown)?);
+                    assert!(start_fits(&node, &grown, STEP_MIB)?);
                     grown[1].resources.disk_mi_b += STEP_MIB;
                     steps += 1;
                 }
                 assert_eq!(steps, 2);
-                assert!(!start_fits(&node, &grown)?);
+                assert!(!start_fits(&node, &grown, STEP_MIB)?);
+
+                // A small grant takes the largest part of its step that a start could.
+                let mut small = attempts.clone();
+                small[0].resources.disk_mi_b = 500_000;
+                small[1].resources.disk_mi_b = 4096;
+                let node = capacity([226, 4], true, true)?;
+                let partial = step(&node, &small)?;
+                assert!((1..STEP_MIB).contains(&partial), "{partial}");
+                assert!(start_fits(&node, &small, partial)?);
+                assert!(!start_fits(&node, &small, partial + 4)?);
 
                 // Reports without a verified split keep the pool-wide bound.
-                assert_eq!(step(&capacity(400 * gb, true, false)?, &attempts)?, 0);
-                assert_eq!(step(&capacity(400 * gb, false, true)?, &attempts)?, 0);
+                assert_eq!(step(&capacity(owned, true, false)?, &attempts)?, 0);
+                assert_eq!(step(&capacity(owned, false, true)?, &attempts)?, 0);
                 Ok(())
             })
             .await

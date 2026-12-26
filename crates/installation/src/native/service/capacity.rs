@@ -1565,7 +1565,7 @@ struct StartupCommitment {
 
 /// What a headroom measurement is about to commit.
 enum Commitment {
-    /// Copies and archives have no project quota that would bound their inodes.
+    /// Copies, archives and spares: no live grant covers their inodes.
     Independent,
     /// Quota added to live grants.
     Growth(u64),
@@ -1763,6 +1763,13 @@ fn growth_counts_its_grant_like_a_start_while_copies_keep_the_pool_bound() {
     // The 100 new bytes add their own inode chunks: 800 - 100 - 400 / 2.
     assert_eq!(backed(&basis, Commitment::Growth(100)), 500);
     assert_eq!(backed(&basis, Commitment::Growth(200)), 450);
+    let start = Commitment::Start(StartupCommitment {
+        run: "new".into(),
+        granted: 200,
+        incoming: 0,
+        usage: disk::Usage::default(),
+    });
+    assert_eq!(backed(&basis, start), 450);
 
     // Without the split, growth cannot claim more than a copy.
     basis.xfs_start = None;
