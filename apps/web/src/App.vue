@@ -588,11 +588,13 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
 
 const layoutFocus = trackLayoutFocus(document)
 
-async function closeConnection() {
+async function closeConnection(handingOffFocus = false) {
   // WebKit can apply phone CSS before updating the existing MediaQueryList.
   // Read the breakpoint afresh so Vue mounts the opener before focus returns.
   phone.value = window.matchMedia(phoneQuery.media).matches
-  await nextTick()
+  // A keyboard handoff needs the dialog closed before the destination takes focus on the next tick.
+  if (!handingOffFocus)
+    await nextTick()
   connectionOpen.value = false
 }
 

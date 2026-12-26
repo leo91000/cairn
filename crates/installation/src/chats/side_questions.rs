@@ -10,8 +10,8 @@
 //! Antigravity's tool-less copy (ADR-0093). OpenCode has none, so its adapter never
 //! announces it. Adapters that do not announce it never receive side questions in their
 //! inbox and cannot mistake one for steering.
-use crate::platform::libc;
 use super::{Conversation, conversation, is_compaction, require_live};
+use crate::platform::libc;
 use crate::{
     config::now,
     error::{Error, Result, required},

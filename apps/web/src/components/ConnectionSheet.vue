@@ -23,7 +23,7 @@ const props = defineProps<{
   project?: string | null
   returnFocus?: HTMLElement | (() => HTMLElement | undefined)
 }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: [handingOffFocus?: boolean] }>()
 const router = useRouter()
 const focusDestination = inject(focusSettingsDestinationKey)
 const installation = inject(installationKey, null)
@@ -48,7 +48,7 @@ function select(id: string) {
 async function add(event: MouseEvent) {
   handingOffFocus = event.detail === 0
   try {
-    emit('close')
+    emit('close', handingOffFocus)
     await nextTick()
     await installation?.add(event)
   }
@@ -69,7 +69,7 @@ async function openSettings(event: MouseEvent) {
     const failure = await router.push(destination)
     const arrived = !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)
     if (arrived && keyboard && router.currentRoute.value.path === destination) {
-      emit('close')
+      emit('close', handingOffFocus)
       await nextTick()
       if (router.currentRoute.value.path === destination)
         focusDestination?.()

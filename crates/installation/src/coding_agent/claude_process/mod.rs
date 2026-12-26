@@ -1,6 +1,6 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
-use crate::platform::libc;
 use super::compacting;
+use crate::platform::libc;
 use crate::{
     accounts::claude::Client,
     chat_inbox::MessageKind,

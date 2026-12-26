@@ -72,6 +72,7 @@ pub(crate) use mode::matches as mode_matches;
 pub(crate) use node_budget::native_budget;
 pub(crate) use storage::ROOM_SHARE;
 
+pub(crate) use layout::data_root as data_path;
 #[cfg(unix)]
 pub use quota::migration::command as pool_migration;
 #[cfg(unix)]
@@ -84,7 +85,6 @@ pub(crate) use service::tests::{
 };
 #[cfg(unix)]
 pub use watchdog::serve as watchdog;
-pub(crate) use layout::data_root as data_path;
 
 #[cfg(windows)]
 pub(crate) use windows::{bases, directory, disk, ingress, limits};

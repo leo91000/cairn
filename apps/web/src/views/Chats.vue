@@ -1623,9 +1623,10 @@ function closeCompaction() {
   void refocus(compactionOpener.value)
 }
 
-function closeConnection() {
+function closeConnection(handingOffFocus = false) {
   connectionOpen.value = false
-  void refocus(connectionOpener.value)
+  if (!handingOffFocus)
+    void refocus(connectionOpener.value)
 }
 
 function closeDeletion() {
