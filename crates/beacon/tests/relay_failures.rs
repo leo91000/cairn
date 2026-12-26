@@ -80,7 +80,9 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
             Body::from_stream(progress)
         }),
     );
-    let relay = RelayedInstallation::new(routes).await;
+    let app = common::Fixture::new().await;
+    app.relay.set_request_timeout(Duration::from_secs(2));
+    let relay = RelayedInstallation::with_app(routes, String::new(), app).await;
     let file = format!(
         "/chats/{}/artifacts/{}",
         uuid::Uuid::new_v4(),
@@ -100,7 +102,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
     // The next file queues for the account's share and is admitted when one ends.
     let mut next = tokio::spawn(relay.get(&file).send());
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), &mut next)
+        tokio::time::timeout(Duration::from_millis(300), &mut next)
             .await
             .is_err()
     );
@@ -115,12 +117,12 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
 
     // Progressing transfers are never cut, so the queue answers within its deadline.
     let started = tokio::time::Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(60), relay.get(&file).send())
+    let response = tokio::time::timeout(Duration::from_secs(10), relay.get(&file).send())
         .await
         .expect("A queued file must be answered within the request deadline")
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(started.elapsed() >= Duration::from_secs(25));
+    assert!(started.elapsed() >= Duration::from_millis(1500));
     relay.get("/chats").expect_status(StatusCode::OK).await;
 
     for transfer in transfers {

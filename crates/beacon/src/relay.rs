@@ -122,6 +122,24 @@ pub struct Relay {
     closing: Arc<AtomicBool>,
     mcp_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     account_stream_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
+    request_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Relay {
+    /// Override the relay request and file-inactivity timeout (defaults to `REQUEST_TIMEOUT`).
+    pub fn set_request_timeout(&self, timeout: Duration) {
+        let millis = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.request_timeout_ms.store(millis, Ordering::Relaxed);
+    }
+
+    fn request_timeout(&self) -> Duration {
+        match self.request_timeout_ms.load(Ordering::Relaxed) {
+            0 => REQUEST_TIMEOUT,
+            millis => Duration::from_millis(millis),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -473,7 +491,9 @@ async fn serve_socket(
     let mut pending = HashMap::<String, Pending>::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut deadline_sweep = tokio::time::interval(Duration::from_secs(1));
+    let sweep_interval = (service.relay.request_timeout() / 4)
+        .clamp(Duration::from_millis(50), Duration::from_secs(1));
+    let mut deadline_sweep = tokio::time::interval(sweep_interval);
     deadline_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut received = tokio::time::Instant::now();
     let mut notification_jobs = tokio::task::JoinSet::new();
@@ -602,9 +622,10 @@ async fn serve_socket(
                 });
                 // Expire file bodies independently of downstream polling,
                 // including readers that stopped granting stream credit.
+                let file_timeout = service.relay.request_timeout();
                 let expired: Vec<_> = pending.iter()
                     .filter(|(_, request)| {
-                        request.file_activity.is_some_and(|activity| activity.elapsed() >= REQUEST_TIMEOUT)
+                        request.file_activity.is_some_and(|activity| activity.elapsed() >= file_timeout)
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
@@ -1308,7 +1329,7 @@ async fn send(
     // A private file holds a file slot until its transfer ends, so every private
     // file request queues for the account's share of this installation's file
     // slots rather than failing at once, within the request deadline.
-    let waits_until = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let waits_until = tokio::time::Instant::now() + service.relay.request_timeout();
     let file_permit = if private_file && browser_session.is_some() {
         let share = active_slots(&tunnel.account_file_slots, &account, MAX_FILES_PER_ACCOUNT);
         let permit = tokio::time::timeout_at(waits_until, share.acquire_owned())
@@ -1533,7 +1554,8 @@ async fn send(
                 "Installation busy or unavailable",
             )
         })?;
-    let response = installation_response(response).await?;
+    let response =
+        installation_response_with_timeout(response, service.relay.request_timeout()).await?;
     let status = StatusCode::from_u16(response.status)
         .map_err(|_| ApiError::Http(StatusCode::BAD_GATEWAY, "Invalid installation response"))?;
     let is_stream = streaming && response.body.is_empty();
@@ -1605,15 +1627,23 @@ async fn send(
     Ok(output)
 }
 
+#[cfg(test)]
 async fn installation_response(
     response: oneshot::Receiver<ApiResponse>,
+) -> Result<ApiResponse, ApiError> {
+    installation_response_with_timeout(response, REQUEST_TIMEOUT).await
+}
+
+async fn installation_response_with_timeout(
+    response: oneshot::Receiver<ApiResponse>,
+    timeout: Duration,
 ) -> Result<ApiResponse, ApiError> {
     // The deadline must win if a stalled runtime observes both expiry and a
     // response (or connection loss) on the same poll.
     tokio::select! {
         biased;
 
-        () = tokio::time::sleep(REQUEST_TIMEOUT) => Err(ApiError::Http(
+        () = tokio::time::sleep(timeout) => Err(ApiError::Http(
             StatusCode::GATEWAY_TIMEOUT,
             "Installation request timed out",
         )),

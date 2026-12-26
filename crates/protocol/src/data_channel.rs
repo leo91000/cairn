@@ -158,25 +158,45 @@ struct Assembly {
     last_progress: Instant,
 }
 
-#[derive(Default)]
 pub struct FrameDecoder {
     pending: HashMap<u32, Assembly>,
     discarded: HashMap<u32, Discarded>,
     buffered: usize,
     budget: ReassemblyBudget,
+    request_timeout: std::time::Duration,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            discarded: HashMap::new(),
+            buffered: 0,
+            budget: ReassemblyBudget::default(),
+            request_timeout: REQUEST_TIMEOUT,
+        }
+    }
 }
 
 impl FrameDecoder {
     pub fn with_budget(budget: ReassemblyBudget) -> Self {
+        Self::with_budget_and_timeout(budget, REQUEST_TIMEOUT)
+    }
+
+    pub fn with_budget_and_timeout(
+        budget: ReassemblyBudget,
+        request_timeout: std::time::Duration,
+    ) -> Self {
         Self {
             budget,
+            request_timeout,
             ..Self::default()
         }
     }
 
     pub fn expire(&mut self) {
         self.pending.retain(|id, frame| {
-            if frame.last_progress.elapsed() < REQUEST_TIMEOUT {
+            if frame.last_progress.elapsed() < self.request_timeout {
                 return true;
             }
 
@@ -350,4 +370,28 @@ fn request_id_prefix(packet: &[u8]) -> Option<String> {
         Prefix(&mut id),
     );
     id
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn frame_decoder_respects_configured_request_timeout_and_defaults_to_protocol_constant() {
+        assert_eq!(FrameDecoder::default().request_timeout, REQUEST_TIMEOUT);
+        let budget = ReassemblyBudget::default();
+        let mut decoder = FrameDecoder::with_budget_and_timeout(budget, Duration::from_millis(20));
+        let mut packet = vec![1];
+        packet.extend(1_u32.to_be_bytes());
+        packet.extend(100_u32.to_be_bytes());
+        packet.extend(0_u32.to_be_bytes());
+        packet.extend_from_slice(b"partial");
+        assert!(decoder.push(&packet).unwrap().is_none());
+        assert_eq!(decoder.pending.len(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+        decoder.expire();
+        assert!(decoder.pending.is_empty());
+        assert!(decoder.discarded.contains_key(&1));
+    }
 }
