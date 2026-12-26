@@ -1819,12 +1819,66 @@ async fn inbox_directory(path: &Path) -> Result<()> {
 
 /// Publish controller information into an already mounted read-only inbox.
 /// Its directory stays traversable and final bytes are readable before rename.
-pub(crate) async fn publish_native_notice(root: &Path, bytes: &[u8]) -> Result<()> {
-    publish_notice_file(root, "disk-notice.json".into(), bytes).await
+pub(crate) async fn publish_native_notice(root: &Path, attempt: &str, bytes: &[u8]) -> Result<()> {
+    publish_notice_file(
+        root,
+        crate::chat_inbox::capacity_notice_name(attempt)?,
+        bytes,
+    )
+    .await
 }
 
 pub(crate) async fn publish_disk_recovery(root: &Path, attempt: &str, bytes: &[u8]) -> Result<()> {
     publish_notice_file(root, crate::chat_inbox::recovery_name(attempt)?, bytes).await
+}
+
+/// Remove legacy unscoped and prior-attempt notice files before launching `active_attempt`.
+pub(crate) async fn clear_stale_native_notices(root: &Path, active_attempt: &str) -> Result<()> {
+    let keep_capacity = crate::chat_inbox::capacity_notice_name(active_attempt)?;
+    let keep_recovery = crate::chat_inbox::recovery_name(active_attempt)?;
+    match tokio::fs::symlink_metadata(root).await {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(Error::bad("Native inbox directory was redirected.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io_at("stat native inbox", root)(error)),
+    }
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io_at("read native inbox", root)(error)),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let stale = name == "disk-notice.json"
+            || (name.starts_with("disk-notice-")
+                && name.ends_with(".json")
+                && name != keep_capacity)
+            || (name.starts_with("disk-recovery-")
+                && name.ends_with(".json")
+                && name != keep_recovery);
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(Error::io_at("stat stale native notice", &path)(error)),
+        };
+        if metadata.is_file() && !metadata.file_type().is_symlink() {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::io_at("remove stale native notice", &path)(error));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<()> {
@@ -1967,8 +2021,10 @@ mod native_inbox_tests {
             .unwrap();
         prepare_native_inbox(&inbox).await.unwrap();
         let inode = tokio::fs::metadata(&inbox).await.unwrap().ino();
+        let attempt = crate::config::id();
+        let notice_name = crate::chat_inbox::capacity_notice_name(&attempt).unwrap();
         for text in [b"first notice".as_slice(), b"updated notice".as_slice()] {
-            publish_native_notice(&inbox, text).await.unwrap();
+            publish_native_notice(&inbox, &attempt, text).await.unwrap();
             assert_eq!(tokio::fs::metadata(&inbox).await.unwrap().ino(), inode);
             assert_eq!(
                 tokio::fs::metadata(&inbox)
@@ -1979,7 +2035,7 @@ mod native_inbox_tests {
                     & 0o777,
                 0o755
             );
-            for name in ["disk-notice.json", "messages.json"] {
+            for name in [notice_name.as_str(), "messages.json"] {
                 assert_eq!(
                     tokio::fs::metadata(inbox.join(name))
                         .await
@@ -1995,12 +2051,45 @@ mod native_inbox_tests {
                 b"[]"
             );
             assert_eq!(
-                tokio::fs::read(inbox.join("disk-notice.json"))
-                    .await
-                    .unwrap(),
+                tokio::fs::read(inbox.join(&notice_name)).await.unwrap(),
                 text
             );
         }
+
+        tokio::fs::write(inbox.join("disk-notice.json"), b"legacy")
+            .await
+            .unwrap();
+        let old_recovery = crate::chat_inbox::recovery_name(&attempt).unwrap();
+        publish_disk_recovery(&inbox, &attempt, b"old recovery")
+            .await
+            .unwrap();
+        let next_attempt = crate::config::id();
+        let next_recovery = crate::chat_inbox::recovery_name(&next_attempt).unwrap();
+        publish_native_notice(&inbox, &next_attempt, b"next notice")
+            .await
+            .unwrap();
+        publish_disk_recovery(&inbox, &next_attempt, b"next recovery")
+            .await
+            .unwrap();
+        clear_stale_native_notices(&inbox, &next_attempt)
+            .await
+            .unwrap();
+        assert!(!inbox.join("disk-notice.json").exists());
+        assert!(!inbox.join(&notice_name).exists());
+        assert!(!inbox.join(&old_recovery).exists());
+        assert!(inbox.join("messages.json").exists());
+        assert_eq!(
+            tokio::fs::read(
+                inbox.join(crate::chat_inbox::capacity_notice_name(&next_attempt).unwrap())
+            )
+            .await
+            .unwrap(),
+            b"next notice"
+        );
+        assert_eq!(
+            tokio::fs::read(inbox.join(&next_recovery)).await.unwrap(),
+            b"next recovery"
+        );
     }
 
     #[tokio::test]

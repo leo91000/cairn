@@ -163,8 +163,72 @@ export type ActivityEntry
   /** The coding agent compacted its context; the history above stays as it was. */
   | CompactionEntry
   | { kind: 'expiration', id: string, time: number | null }
+  /** Cairn expanded or warned about the conversation's runtime disk allowance. */
+  | DiskNoticeEntry
   /** Cairn started another turn because the goal was not complete. */
   | { kind: 'goal', id: string, time: number }
+
+export type DiskNoticeReason = 'granted' | 'task-limit' | 'waiting-conversation' | 'shared-capacity' | 'checking'
+
+export interface DiskNoticeEntry {
+  kind: 'disk'
+  id: string
+  time: number
+  reason: DiskNoticeReason
+  usedBytes?: number
+  allowanceBytes?: number
+}
+
+function diskNoticeReason(payload: Record<string, unknown>, message: string): DiskNoticeReason {
+  const reason = payload.reason
+  if (
+    reason === 'granted'
+    || reason === 'task-limit'
+    || reason === 'waiting-conversation'
+    || reason === 'shared-capacity'
+    || reason === 'checking'
+  ) {
+    return reason
+  }
+
+  if (message.includes('granted additional shared capacity'))
+    return 'granted'
+  if (message.includes('automatic growth limit'))
+    return 'task-limit'
+  if (message.includes('reserved for a conversation waiting to start'))
+    return 'waiting-conversation'
+  if (message.includes('protects currently granted disk allowances'))
+    return 'shared-capacity'
+  return 'checking'
+}
+
+function diskNoticeEntry(event: ChatEvent): { entry: DiskNoticeEntry, dedupeKey: string } | null {
+  const payload = record(event.payload)
+  if (event.type !== 'status' || payload.type !== 'runtime.disk_notice')
+    return null
+  const capacity = record(payload.capacity)
+  const workspaceBytes = typeof capacity.workspaceBytes === 'number' ? capacity.workspaceBytes : undefined
+  const temporaryBytes = typeof capacity.temporaryBytes === 'number' ? capacity.temporaryBytes : undefined
+  const usedBytes = workspaceBytes != null || temporaryBytes != null
+    ? (workspaceBytes ?? 0) + (temporaryBytes ?? 0)
+    : undefined
+  const allowanceBytes = typeof capacity.allowanceBytes === 'number' && capacity.allowanceBytes > 0
+    ? capacity.allowanceBytes
+    : undefined
+  const capturedAt = typeof capacity.capturedAt === 'number' ? capacity.capturedAt : event.createdAt
+  const reason = diskNoticeReason(payload, event.text)
+  return {
+    entry: {
+      kind: 'disk',
+      id: `disk:${event.chatId}:${event.id}`,
+      time: capturedAt,
+      reason,
+      ...(usedBytes !== undefined ? { usedBytes } : {}),
+      ...(allowanceBytes !== undefined ? { allowanceBytes } : {}),
+    },
+    dedupeKey: `${reason}:${allowanceBytes ?? ''}:${capturedAt}`,
+  }
+}
 
 /**
  * A fork can expire before its first run, leaving only the chat timestamp.
@@ -631,6 +695,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
   const compactions = new Map<string, CompactionEntry>()
   // A live interruption and the subsequent cleanup report the same expiration.
   const expirations = new Set<number>()
+  let lastDiskNoticeKey: string | undefined
   for (const [eventIndex, stored] of events.entries()) {
     const event = stored
     placeCards(event.id)
@@ -654,6 +719,16 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
       if (!expirations.has(expiredAt)) {
         expirations.add(expiredAt)
         entries.push({ kind: 'expiration', id: `expiration:${expiredAt}`, time: expiredAt })
+      }
+
+      continue
+    }
+
+    const disk = chat ? diskNoticeEntry(event) : null
+    if (disk) {
+      if (disk.dedupeKey !== lastDiskNoticeKey) {
+        lastDiskNoticeKey = disk.dedupeKey
+        entries.push(disk.entry)
       }
 
       continue

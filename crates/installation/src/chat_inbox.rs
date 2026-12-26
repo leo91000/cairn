@@ -142,6 +142,11 @@ pub(crate) async fn publish(run: &Path, target: &Path, bytes: Vec<u8>) -> Result
     .map_err(Error::internal)?
 }
 
+pub(crate) fn capacity_notice_name(attempt: &str) -> Result<String> {
+    crate::validation::uuid(attempt)?;
+    Ok(format!("disk-notice-{attempt}.json"))
+}
+
 pub(crate) fn recovery_name(attempt: &str) -> Result<String> {
     crate::validation::uuid(attempt)?;
     Ok(format!("disk-recovery-{attempt}.json"))
@@ -230,9 +235,16 @@ pub(crate) async fn with_notices(
     attempt: Option<&str>,
     original: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>> {
-    let current_notice = notice_json(&directory.join("disk-notice.json"))
-        .await
-        .filter(valid_notice);
+    let capacity_path = match attempt {
+        Some(id) => capacity_notice_name(id)
+            .ok()
+            .map(|name| directory.join(name)),
+        None => Some(directory.join("disk-notice.json")),
+    };
+    let current_notice = match capacity_path {
+        Some(path) => notice_json(&path).await.filter(valid_notice),
+        None => None,
+    };
     let mut recovery = Vec::new();
     if let Some(name) = attempt.and_then(|id| recovery_name(id).ok())
         && let Some(serde_json::Value::Array(reports)) = notice_json(&directory.join(name)).await
@@ -299,10 +311,18 @@ mod tests {
         let attempt = crate::config::id();
         let capacity =
             serde_json::json!({"id":"capacity","operationalNotice":true,"text":"Capacity advice"});
+        let legacy =
+            serde_json::json!({"id":"legacy","operationalNotice":true,"text":"Legacy advice"});
         let recovery =
             serde_json::json!({"id":"recovery","operationalNotice":true,"text":"Quota verified"});
         let later = serde_json::json!({"id":"later","operationalNotice":true,"text":"Pool full"});
-        tokio::fs::write(root.path().join("disk-notice.json"), capacity.to_string())
+        tokio::fs::write(
+            root.path().join(capacity_notice_name(&attempt).unwrap()),
+            capacity.to_string(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(root.path().join("disk-notice.json"), legacy.to_string())
             .await
             .unwrap();
         tokio::fs::write(
@@ -318,7 +338,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap(),
-            [capacity.clone(), recovery, later.clone()]
+            [capacity, recovery, later.clone()]
         );
         let later_only = serde_json::to_vec(&[later]).unwrap();
         let bytes = read_at_attempt(root.path(), later_only.len(), Some(&attempt))
@@ -328,28 +348,42 @@ mod tests {
         assert_eq!(bytes, later_only);
 
         let replacement = crate::config::id();
-        let bytes = read_at_attempt(root.path(), ADAPTER_LIMIT, Some(&replacement))
+        assert!(
+            read_at_attempt(root.path(), ADAPTER_LIMIT, Some(&replacement))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let unscoped = read_at_attempt(root.path(), ADAPTER_LIMIT, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap(),
-            [capacity]
+            serde_json::from_slice::<Vec<serde_json::Value>>(&unscoped).unwrap(),
+            [legacy]
         );
     }
 
     #[tokio::test]
     async fn operational_notices_survive_steering_replacement_without_becoming_user_messages() {
         let root = tempfile::tempdir().unwrap();
+        let attempt = crate::config::id();
         let notice = serde_json::json!({ "id": "notice", "operationalNotice": true, "text": "Disk pressure" });
-        tokio::fs::write(root.path().join("disk-notice.json"), notice.to_string())
-            .await
-            .unwrap();
+        tokio::fs::write(
+            root.path().join(capacity_notice_name(&attempt).unwrap()),
+            notice.to_string(),
+        )
+        .await
+        .unwrap();
         for messages in ["[]", "[{\"id\":\"user\",\"text\":\"Continue\"}]"] {
             tokio::fs::write(root.path().join("messages.json"), messages)
                 .await
                 .unwrap();
-            let bytes = read(root.path(), ADAPTER_LIMIT).await.unwrap().unwrap();
+            let bytes = read_at_attempt(root.path(), ADAPTER_LIMIT, Some(&attempt))
+                .await
+                .unwrap()
+                .unwrap();
             let inbox: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(inbox.last(), Some(&notice));
             assert_eq!(

@@ -621,21 +621,30 @@ impl Capacity {
             attempt.notice = Some(state);
             attempt.last_notice_at = now;
             let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let outcome = match attempt.reason.as_str() {
-                "task-limit" => format!(
-                    "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
-                    self.max_task_bytes / (1024 * MIB),
+            let (reason, outcome) = match attempt.reason.as_str() {
+                "task-limit" => (
+                    "task-limit",
+                    format!(
+                        "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
+                        self.max_task_bytes / (1024 * MIB),
+                    ),
                 ),
-                "waiting-conversation" => {
-                    "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into()
-                }
-                "granted" => {
-                    "Cairn granted additional shared capacity and is expanding the filesystem.".into()
-                }
-                "shared-capacity" => {
-                    "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
-                }
-                _ => "Cairn is checking shared capacity for automatic growth.".into(),
+                "waiting-conversation" => (
+                    "waiting-conversation",
+                    "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into(),
+                ),
+                "granted" => (
+                    "granted",
+                    "Cairn granted additional shared capacity and is expanding the filesystem.".into(),
+                ),
+                "shared-capacity" => (
+                    "shared-capacity",
+                    "Additional capacity is unavailable while the node protects currently granted disk allowances.".into(),
+                ),
+                _ => (
+                    "checking",
+                    "Cairn is checking shared capacity for automatic growth.".into(),
+                ),
             };
             let message = format!(
                 "Cairn runtime disk notice (operational information, not a new user request or authorization). \
@@ -647,7 +656,12 @@ impl Capacity {
                 gib(temporary),
                 gib(attempt.bytes),
             );
-            Some(json!({ "id": crate::config::id(), "operationalNotice": true, "text": message }))
+            Some(json!({
+                "id": crate::config::id(),
+                "operationalNotice": true,
+                "reason": reason,
+                "text": message,
+            }))
         };
         Some((attempt.bytes, notice))
     }
@@ -2122,6 +2136,7 @@ mod tests {
             .unwrap();
         let notice = notice.unwrap();
         assert_eq!(notice["operationalNotice"], true);
+        assert_eq!(notice["reason"], "checking");
         assert!(notice["text"].as_str().unwrap().contains("Moving files"));
         assert!(capacity.attempts["attempt"].requested);
         assert!(
@@ -2132,7 +2147,12 @@ mod tests {
                 .is_none()
         );
         capacity.apply(&json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
-        capacity.observe("attempt", 29 * gib, 0, 32 * gib).unwrap();
+        let granted = capacity
+            .observe("attempt", 29 * gib, 0, 32 * gib)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(granted["reason"], "granted");
         assert!(
             !capacity.attempts["attempt"].requested,
             "An unapplied grant must not compound every heartbeat"

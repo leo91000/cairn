@@ -1041,3 +1041,79 @@ it('keeps side question identity from timeline cards even without raw reply even
     ['reused', [30, 35]],
   ])
 })
+
+it('shows runtime disk notices as conversation dividers for both structured and legacy payloads', () => {
+  const gib = 1024 ** 3
+  const events: ChatEvent[] = [
+    {
+      id: 10,
+      chatId: 'r',
+      createdAt: 1000,
+      type: 'status',
+      text: 'Cairn runtime disk notice. Cairn granted additional shared capacity and is expanding the filesystem.',
+      payload: {
+        type: 'runtime.disk_notice',
+        capacity: {
+          capturedAt: 1000,
+          workspaceBytes: 30 * gib,
+          temporaryBytes: Math.round(0.06 * gib),
+          allowanceBytes: 44 * gib,
+        },
+      },
+    },
+    {
+      id: 11,
+      chatId: 'r',
+      createdAt: 1000,
+      type: 'status',
+      text: 'Cairn runtime disk notice. Cairn granted additional shared capacity and is expanding the filesystem.',
+      payload: {
+        type: 'runtime.disk_notice',
+        reason: 'granted',
+        capacity: {
+          capturedAt: 1000,
+          workspaceBytes: 30 * gib,
+          temporaryBytes: Math.round(0.06 * gib),
+          allowanceBytes: 44 * gib,
+        },
+      },
+    },
+    {
+      id: 12,
+      chatId: 'r',
+      createdAt: 2000,
+      type: 'status',
+      text: 'Cairn runtime disk notice.',
+      payload: {
+        type: 'runtime.disk_notice',
+        reason: 'task-limit',
+        capacity: {
+          capturedAt: 2000,
+          workspaceBytes: 60 * gib,
+          temporaryBytes: 0,
+          allowanceBytes: 64 * gib,
+        },
+      },
+    },
+  ]
+  const dividers = activityEntries(events, true).filter(entry => entry.kind === 'disk')
+  expect(dividers).toEqual([
+    {
+      kind: 'disk',
+      id: 'disk:r:10',
+      time: 1000,
+      reason: 'granted',
+      usedBytes: 30 * gib + Math.round(0.06 * gib),
+      allowanceBytes: 44 * gib,
+    },
+    {
+      kind: 'disk',
+      id: 'disk:r:12',
+      time: 2000,
+      reason: 'task-limit',
+      usedBytes: 60 * gib,
+      allowanceBytes: 64 * gib,
+    },
+  ])
+  expect(activityEntries(events, false).filter(entry => entry.kind === 'disk')).toEqual([])
+})
