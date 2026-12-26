@@ -459,8 +459,8 @@ async fn run_to_end(c: &Config, p: Value) -> (Result<()>, Vec<Value>) {
 fn messages_response(
     model: &Value,
     id: &str,
-    block: Value,
-    delta: Value,
+    block: &Value,
+    delta: &Value,
     stop: &str,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -549,7 +549,7 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                         "end_turn",
                     )
                 };
-                messages_response(&request["model"], "msg_local", block, delta, stop)
+                messages_response(&request["model"], "msg_local", &block, &delta, stop)
             }),
         )
         .route(
@@ -899,8 +899,8 @@ async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
             messages_response(
                 &json!("claude-local"),
                 &format!("msg_{delegated}_{delegates}"),
-                block,
-                delta,
+                &block,
+                &delta,
                 stop,
             )
         }
