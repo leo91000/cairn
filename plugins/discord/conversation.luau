@@ -11,6 +11,8 @@ local text, truncate, chunks, title = textual.withoutMention, textual.truncate, 
 local WAITING = "Thanks! The owner of this bot needs to approve you first. Mention me again once they have."
 local SILENT = "NO_REPLY"
 local UPLOAD_LIMIT = 10 * 1024 * 1024
+local STORAGE_LIMIT = 64 * 1024
+local QUESTION_HEADING = "**The agent has a question**"
 local FAILURES = {
     rate_limited = "I’ve reached my message limit for this hour. Try again a bit later.",
     invalid = "I couldn’t read that message or one of its attachments (10 MB at most each).",
@@ -23,29 +25,41 @@ local function stopButton(conversation: string): any
     } }
 end
 
--- Where a reply goes. Unmentioned messages in a support channel get their thread only
--- once the agent decides to answer, so chatter never creates threads.
-local function destination(reply: any): string?
-    if not reply.deferred then
-        return reply.channel
-    end
-    local key = "thread:" .. reply.message
-    local existing = cairn.storage.get(key)
+local function createThread(channel: string, message: string, name: string): string?
+    local ok, response = pcall(request, "POST", "/channels/" .. channel .. "/messages/" .. message .. "/threads", {
+        name = name,
+        auto_archive_duration = 1440,
+    })
+    return if ok and response.status < 300 and response.json then response.json.id else nil
+end
+
+-- Progress and silent replies must never open a deferred thread.
+local function currentChannel(reply: any): string?
+    return if reply.deferred then cairn.storage.get("thread:" .. reply.message) else reply.channel
+end
+
+local function destination(reply: any): string
+    local existing = currentChannel(reply)
     if existing then
         return existing
     end
-    local ok, response = pcall(request, "POST", "/channels/" .. reply.channel .. "/messages/" .. reply.message .. "/threads", {
-        name = reply.title or "Support request",
-        auto_archive_duration = 1440,
-    })
-    local thread = if ok and response.status < 300 and response.json then response.json.id else reply.channel
-    cairn.storage.set(key, thread)
+
+    local thread = createThread(reply.channel, reply.message, reply.title or "Support request") or reply.channel
+    cairn.storage.set("thread:" .. reply.message, thread)
     return thread
 end
 
 -- A question waits for answers to all its fields before it goes back to the agent.
 local function questionKey(channel: string, id: string): string
     return "question:" .. channel .. ":" .. id
+end
+
+local function saveQuestion(pending: any)
+    -- Only the confirmation edit needs the preview. Keep the fields and answers intact.
+    if #cairn.json.encode(pending) > STORAGE_LIMIT then
+        pending.content = QUESTION_HEADING
+    end
+    cairn.storage.set(pending.key, pending)
 end
 
 local function complete(pending: any): boolean
@@ -67,11 +81,11 @@ local function submitAnswers(channel: string, pending: any, who: string)
     if closed then
         cairn.storage.delete(pending.key)
     else
-        cairn.storage.set(pending.key, pending)
+        saveQuestion(pending)
     end
     local note = if ok
         then "\n\n✅ Answered by " .. who
-        elseif code and string.find(tostring(code), "conflict") then "\n\nThis question was already answered."
+        elseif closed then "\n\nThis question was already answered."
         else "\n\nI couldn’t send this answer. Reply in Cairn instead."
     if pending.message then
         quietly(request, "PATCH", "/channels/" .. channel .. "/messages/" .. pending.message, {
@@ -92,7 +106,7 @@ local function record(channel: string, pending: any, field: any, value: string, 
     if complete(pending) then
         submitAnswers(channel, pending, who)
     else
-        cairn.storage.set(pending.key, pending)
+        saveQuestion(pending)
     end
     return true
 end
@@ -170,13 +184,7 @@ return {
         end
         if not thread then
             -- Each new request gets its own thread; without permission, stay in the channel.
-            local ok, response = pcall(request, "POST", "/channels/" .. event.channelId .. "/messages/" .. event.id .. "/threads", {
-                name = title(value),
-                auto_archive_duration = 1440,
-            })
-            if ok and response.status < 300 and response.json then
-                thread = response.json.id
-            end
+            thread = createThread(event.channelId, event.id, title(value))
         end
         local files = {}
         for _, file in attachments do
@@ -246,10 +254,10 @@ return {
     -- Every few seconds while the agent works: keep "typing…" visible and show the step.
     progress = function(event)
         -- Quiet requests stay invisible until the agent decides to answer.
-        if event.reply.deferred and not cairn.storage.get("thread:" .. event.reply.message) then
+        local channel = currentChannel(event.reply)
+        if not channel then
             return nil
         end
-        local channel = destination(event.reply)
         quietly(request, "POST", "/channels/" .. channel .. "/typing")
         if event.state ~= "working" or not event.step then
             return nil
@@ -257,11 +265,14 @@ return {
         local key = "status:" .. event.deliveryId
         local status = cairn.storage.get(key)
         local content = "⏳ " .. event.step
-        if status and status.content == content then
-            return nil
-        end
-        if status then
-            quietly(request, "PATCH", "/channels/" .. channel .. "/messages/" .. status.id, { content = content })
+        if status and status.id then
+            if status.content == content then
+                return nil
+            end
+            local ok, response = pcall(request, "PATCH", "/channels/" .. channel .. "/messages/" .. status.id, { content = content })
+            if not ok or response.status >= 300 then
+                return nil
+            end
             status.content = content
         else
             local ok, response = pcall(post, channel, {
@@ -269,7 +280,7 @@ return {
                 components = stopButton(event.conversation),
                 allowed_mentions = { parse = cairn.array() },
             })
-            if not ok or not response.json then
+            if not ok or response.status >= 300 or not response.json or not response.json.id then
                 return nil
             end
             status = { id = response.json.id, content = content }
@@ -281,29 +292,36 @@ return {
     question = function(event)
         local channel = destination(event.reply)
         local question = event.question
-        local lines, rows, secret = { "**The agent has a question**" }, {}, false
+        local lines, rows, secret = { QUESTION_HEADING }, {}, false
         for index, field in question.fields do
             table.insert(lines, "")
             table.insert(lines, "**" .. field.title .. "**")
             if field.secret then
                 secret = true
-            elseif field.options and #field.options > 0 and #rows < 5 then
+            elseif field.options and #field.options > 0 then
                 local buttons = {}
                 for option, choice in field.options do
-                    if option > 5 then
-                        break
+                    local button = option <= 5 and #rows < 5
+                    if button then
+                        table.insert(buttons, {
+                            type = 2,
+                            style = if #rows == 0 then 1 else 2,
+                            label = truncate(choice.label, 80),
+                            custom_id = "a:" .. question.id .. ":" .. (index - 1) .. ":" .. (option - 1),
+                        })
                     end
-                    table.insert(buttons, {
-                        type = 2,
-                        style = if #rows == 0 then 1 else 2,
-                        label = truncate(choice.label, 80),
-                        custom_id = "a:" .. question.id .. ":" .. (index - 1) .. ":" .. (option - 1),
-                    })
                     if choice.description and choice.description ~= "" then
                         table.insert(lines, "• " .. choice.label .. " — " .. choice.description)
+                    elseif not button then
+                        table.insert(lines, "• " .. choice.label)
                     end
                 end
-                table.insert(rows, { type = 1, components = buttons })
+                if #buttons > 0 then
+                    table.insert(rows, { type = 1, components = buttons })
+                end
+                if #buttons < #field.options then
+                    table.insert(lines, "_Open Cairn to select options without buttons._")
+                end
             else
                 table.insert(lines, "_Reply in this thread to answer._")
             end
@@ -314,8 +332,12 @@ return {
             rows = {}
         end
         local content = table.concat(lines, "\n")
+        local preview = truncate(content, 1900)
+        if preview ~= content then
+            preview ..= "…\n\n_Open Cairn to see the full question and all options._"
+        end
         local ok, response = pcall(post, channel, {
-            content = truncate(content, 1900),
+            content = preview,
             nonce = string.sub(question.id, 1, 24),
             enforce_nonce = true,
             components = if #rows > 0 then rows else cairn.array(),
@@ -328,16 +350,15 @@ return {
             error("question_unavailable")
         end
         if not secret then
-            local key = questionKey(channel, question.id)
-            cairn.storage.set(key, {
-                key = key,
+            saveQuestion({
+                key = questionKey(channel, question.id),
                 id = question.id,
                 userId = event.userId,
                 deliveryId = event.deliveryId,
                 conversation = event.conversation,
                 fields = question.fields,
                 answers = {},
-                message = if ok and response.json then response.json.id else nil,
+                message = response.json.id,
                 content = truncate(content, 1800),
             })
         end
@@ -345,29 +366,28 @@ return {
     end,
 
     reply = function(event)
+        local silent = string.match(event.text, "^%s*" .. SILENT .. "%s*$") ~= nil
+        local channel = if silent then currentChannel(event.reply) else destination(event.reply)
         local key = "status:" .. event.deliveryId
-        -- The agent decided this message needs no answer: say nothing.
-        if string.match(event.text, "^%s*" .. SILENT .. "%s*$") then
-            local status = cairn.storage.get(key)
-            if status then
-                quietly(request, "DELETE", "/channels/" .. destination(event.reply) .. "/messages/" .. status.id)
-                cairn.storage.delete(key)
+        local status = cairn.storage.get(key)
+        if status then
+            if channel and status.id then
+                quietly(request, "DELETE", "/channels/" .. channel .. "/messages/" .. status.id)
             end
+            cairn.storage.delete(key)
+        end
+        if channel then
+            for _, question in cairn.storage.list("question:" .. channel .. ":") do
+                local pending = cairn.storage.get(question)
+                if pending and pending.deliveryId == event.deliveryId then
+                    cairn.storage.delete(question)
+                end
+            end
+        end
+        if silent then
             react(event.reply.source or event.reply.channel, event.reply.message, EMOJI.seen, false)
             cairn.storage.delete("thread:" .. event.reply.message)
             return { done = true }
-        end
-        local channel = destination(event.reply)
-        local status = cairn.storage.get(key)
-        if status then
-            quietly(request, "DELETE", "/channels/" .. channel .. "/messages/" .. status.id)
-            cairn.storage.delete(key)
-        end
-        for _, key in cairn.storage.list("question:" .. channel .. ":") do
-            local pending = cairn.storage.get(key)
-            if pending and pending.deliveryId == event.deliveryId then
-                cairn.storage.delete(key)
-            end
         end
 
         local parts = chunks(event.text)

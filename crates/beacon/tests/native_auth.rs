@@ -35,38 +35,8 @@ async fn passkey_app_links_advertise_only_the_configured_android_signing_certifi
     app.close().await;
 }
 
-#[tokio::test]
-async fn credential_manager_google_uses_the_existing_verified_email_account_and_one_use_nonce() {
-    let key = RS256KeyPair::generate(2048)
-        .unwrap()
-        .with_key_id("fixture-key");
-    let components = key.public_key().to_components();
-    let keys = json!({
-        "keys": [{
-            "kid": "fixture-key",
-            "kty": "RSA",
-            "alg": "RS256",
-            "n": URL_SAFE_NO_PAD.encode(components.n),
-            "e": URL_SAFE_NO_PAD.encode(components.e),
-        }],
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let jwks = format!("http://{}/keys", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route(
-                "/keys",
-                get(move || {
-                    let keys = keys.clone();
-                    async { Json(keys) }
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
-    let app = Fixture::with_oauth(cairn_beacon::OAuthProviders {
+async fn google_fixture(jwks: String) -> Fixture {
+    Fixture::with_oauth(cairn_beacon::OAuthProviders {
         google: Some(cairn_beacon::OAuthProvider {
             client_id: "fixture-client".into(),
             client_secret: "fixture-secret".into(),
@@ -78,24 +48,54 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
         google_jwks_url: Some(jwks),
         ..Default::default()
     })
-    .await;
-    let (_, original) = login(&app, "alice@gmail.com").await;
-    let response = app
-        .client
-        .post(format!("{}/api/account/oauth/google/start", app.url))
-        .header("origin", &app.url)
-        .json(&json!({"native": true}))
-        .response()
-        .await;
-    assert_eq!(response.status(), 200);
-    let cookie = response.headers()["set-cookie"]
+    .await
+}
+
+fn first_cookie(response: &reqwest::Response) -> String {
+    response.headers()["set-cookie"]
         .to_str()
         .unwrap()
         .split(';')
         .next()
         .unwrap()
-        .to_owned();
-    let challenge: Value = response.json().await.unwrap();
+        .to_owned()
+}
+
+async fn start_google(app: &Fixture) -> (String, Value) {
+    let response = app
+        .client
+        .post(format!("{}/api/account/oauth/google/start", app.url))
+        .header("origin", &app.url)
+        .json(&json!({"native": true}))
+        .expect_status(reqwest::StatusCode::OK)
+        .await;
+    let cookie = first_cookie(&response);
+    let challenge = response.json().await.unwrap();
+    (cookie, challenge)
+}
+
+fn google_callback(
+    app: &Fixture,
+    cookie: &str,
+    challenge: &Value,
+    credential: &str,
+) -> reqwest::RequestBuilder {
+    app.client
+        .post(format!("{}/api/account/oauth/google/callback", app.url))
+        .header("origin", &app.url)
+        .header("cookie", cookie)
+        .json(&json!({
+            "challenge": challenge["challenge"],
+            "credential": credential,
+        }))
+}
+
+#[tokio::test]
+async fn credential_manager_google_uses_the_existing_verified_email_account_and_one_use_nonce() {
+    let (key, jwks, server) = common::jwks_server("fixture-key").await;
+    let app = google_fixture(jwks).await;
+    let (_, original) = login(&app, "alice@gmail.com").await;
+    let (cookie, challenge) = start_google(&app).await;
     let nonce = challenge["nonce"].as_str().unwrap();
     assert_eq!(challenge["clientId"], "fixture-client");
     let credential = key
@@ -113,16 +113,7 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
             .with_nonce(nonce),
         )
         .unwrap();
-    let request = || {
-        app.client
-            .post(format!("{}/api/account/oauth/google/callback", app.url))
-            .header("origin", &app.url)
-            .header("cookie", &cookie)
-            .json(&json!({
-                "challenge": challenge["challenge"],
-                "credential": credential,
-            }))
-    };
+    let request = || google_callback(&app, &cookie, &challenge, &credential);
     let response = request().response().await;
     assert_eq!(response.status(), 200);
     assert!(
@@ -149,21 +140,7 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
         "verified-email",
         "missing-expiration",
     ] {
-        let response = app
-            .client
-            .post(format!("{}/api/account/oauth/google/start", app.url))
-            .header("origin", &app.url)
-            .json(&json!({"native": true}))
-            .response()
-            .await;
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let challenge: Value = response.json().await.unwrap();
+        let (cookie, challenge) = start_google(&app).await;
         let mut claims = Claims::with_custom_claims(
             json!({
                 "email": "alice@gmail.com",
@@ -199,15 +176,7 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
             &key
         };
         let credential = signing_key.sign(claims).unwrap();
-        let response = app
-            .client
-            .post(format!("{}/api/account/oauth/google/callback", app.url))
-            .header("origin", &app.url)
-            .header("cookie", cookie)
-            .json(&json!({
-                "challenge": challenge["challenge"],
-                "credential": credential,
-            }))
+        let response = google_callback(&app, &cookie, &challenge, &credential)
             .response()
             .await;
         assert_eq!(response.status(), 401, "invalid {invalid}");
@@ -218,7 +187,6 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
 
 #[tokio::test]
 async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_the_account() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use cairn_beacon::OAuthProviders;
     use reqwest::StatusCode;
     use sha2::{Digest, Sha256};
@@ -290,13 +258,7 @@ async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_th
     let start = app
         .post("/api/account/passkeys/login/start", json!({}))
         .await;
-    let browser = start.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let browser = first_cookie(&start);
     let challenge: Value = start.json().await.unwrap();
     let mut options: RequestChallengeResponse =
         serde_json::from_value(challenge["options"].clone()).unwrap();
@@ -346,19 +308,7 @@ async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_th
 async fn native_google_linking_rechecks_proof_and_session_after_identity_verification() {
     for revoke_session in [false, true] {
         use std::sync::Arc;
-        let key = RS256KeyPair::generate(2048)
-            .unwrap()
-            .with_key_id("fixture-key");
-        let components = key.public_key().to_components();
-        let keys = json!({
-            "keys": [{
-                "kid": "fixture-key",
-                "kty": "RSA",
-                "alg": "RS256",
-                "n": URL_SAFE_NO_PAD.encode(components.n),
-                "e": URL_SAFE_NO_PAD.encode(components.e),
-            }],
-        });
+        let (key, keys) = common::signing_key_and_jwks("fixture-key");
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -385,19 +335,7 @@ async fn native_google_linking_rechecks_proof_and_session_after_identity_verific
             .await
             .unwrap();
         });
-        let app = Fixture::with_oauth(cairn_beacon::OAuthProviders {
-            google: Some(cairn_beacon::OAuthProvider {
-                client_id: "fixture-client".into(),
-                client_secret: "fixture-secret".into(),
-                authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-                token_url: "https://oauth2.googleapis.com/token".into(),
-                userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo".into(),
-                emails_url: None,
-            }),
-            google_jwks_url: Some(jwks),
-            ..Default::default()
-        })
-        .await;
+        let app = google_fixture(jwks).await;
         let (cookie, session) = login(&app, "link@example.test").await;
         let start = app
             .authenticated(
@@ -409,13 +347,7 @@ async fn native_google_linking_rechecks_proof_and_session_after_identity_verific
             .json(&json!({ "native": true }))
             .response()
             .await;
-        let browser = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let browser = first_cookie(&start);
         let challenge: Value = start.json().await.unwrap();
         let token = key
             .sign(

@@ -760,6 +760,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
     for hook in [
         "pushed",
         "pull-request-closed",
+        "pull-request-reviewed",
         "issue-commented",
         "workflow-run-completed",
         "notification",
@@ -817,6 +818,20 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         common::provider_event(&f.s.store, &connection, "provider-webhook", event.clone()).await;
         common::provider_event(&f.s.store, &connection, "provider-webhook", event).await;
     }
+    for action in ["submitted", "edited", "dismissed"] {
+        let event = json!({
+            "id": format!("review-{action}"),
+            "name": "pull_request_review",
+            "repository": "octo/app",
+            "payload": {
+                "action": action,
+                "sender": { "login": "ada" },
+                "pull_request": { "number": 12 },
+                "review": { "state": "APPROVED" },
+            },
+        });
+        common::provider_event(&f.s.store, &connection, "provider-webhook", event).await;
+    }
     common::provider_event(&f.s.store, &connection, "provider-webhook", json!({
         "id":"unwatched", "name":"push", "repository":"octo/other", "payload":{"ref":"refs/heads/main"}
     })).await;
@@ -837,7 +852,8 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .find(|event| event["id"] == id)
             .unwrap_or_else(|| panic!("{id} in {queued:?}"))
     };
-    assert_eq!(queued.len(), 6, "queued hooks: {queued:?}");
+    assert_eq!(queued.len(), 7, "queued hooks: {queued:?}");
+    assert_eq!(hook("review-submitted")["payload"]["state"], "approved");
     assert_eq!(
         hook("github:delivery-0")["payload"]["commits"][0]["sha"],
         "a".repeat(40)

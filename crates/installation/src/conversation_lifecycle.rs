@@ -154,8 +154,8 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
                 .is_some_and(|saved| saved.held_environment.is_some());
         if has_turn
             || crate::worker::control::pending_continuation(db, &child.id)?
-            || crate::chats::continuation::has_pending_input(db, &child)?
             || crate::chats::followups::has_scheduled(db, &child.id)?
+            || db.has_pending_messages(&child.id)?
         {
             delegated_busy = true;
             crate::chats::hold_queued_answers(db, &child.id)?;

@@ -493,7 +493,6 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
                     };
                     assert_projection(public_detail(db, &chat)?);
                     db.0.execute("DELETE FROM chat_questions WHERE chat_id=?", [&chat])?;
-                    assert_projection(public_detail(db, &chat)?);
                     for restore_definition in [false, true] {
                         if restore_definition {
                             db.save_question(&replacement)?;

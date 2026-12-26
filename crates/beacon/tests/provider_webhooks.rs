@@ -11,19 +11,30 @@ use sqlx_core::query_as::query_as;
 use std::time::Duration;
 
 fn use_plugin_worker(relay: &RelayedInstallation) {
-    let worker = std::env::var_os("CAIRN_TEST_CODE_WORKER").map_or_else(
-        || {
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("cairn")
-        },
-        std::path::PathBuf::from,
-    );
+    let worker = if std::env::var_os("CAIRN_TEST_CODE_WORKERS").is_some()
+        || std::env::var_os("CAIRN_TEST_CODE_WORKER").is_some()
+    {
+        common::code_worker()
+    } else {
+        std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("cairn")
+    };
     relay.installation.plugins.use_worker(worker);
+}
+
+fn github_signature(secret: &str, body: &str) -> String {
+    format!(
+        "sha256={}",
+        hex::encode(hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+            body.as_bytes()
+        ))
+    )
 }
 
 #[tokio::test]
@@ -101,25 +112,13 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let other_body =
         json!({"repository":{"full_name":"octo/other"},"ref":"refs/heads/main","commits":[],"head_commit":{"message":"x".repeat(8_000_000)}})
             .to_string();
-    let other_signature = format!(
-        "sha256={}",
-        hex::encode(hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA256, other_secret.as_bytes()),
-            other_body.as_bytes()
-        ))
-    );
+    let other_signature = github_signature(other_secret, &other_body);
     let url = result["view"][1]["text"].as_str().unwrap().to_owned();
     let delivery_id = uuid::Uuid::new_v4().to_string();
     let body = json!({"repository":{"full_name":"Octo/App"},"ref":"refs/heads/main","after":"a".repeat(40),
         "commits":[{"id":"a".repeat(40),"message":"private commit message","unknown":"excluded"}],
         "sender":{"login":"ada","email":"excluded@example.test"}}).to_string();
-    let signature = format!(
-        "sha256={}",
-        hex::encode(hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
-            body.as_bytes()
-        ))
-    );
+    let signature = github_signature(&secret, &body);
     let send_delivery = |delivery_id: &str, signature: &str| {
         relay
             .app
@@ -292,13 +291,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let hint =
         json!({"repository":{"full_name":"Octo/App"},"action":"ready_for_review","number":42})
             .to_string();
-    let hint_signature = format!(
-        "sha256={}",
-        hex::encode(hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
-            hint.as_bytes()
-        ))
-    );
+    let hint_signature = github_signature(&secret, &hint);
     let hint_id = uuid::Uuid::new_v4().to_string();
     relay
         .app
@@ -493,32 +486,11 @@ async fn a_reclaimed_installation_cannot_register_a_previous_owners_webhook() {
 
 #[tokio::test]
 async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
-    use axum::{Json, Router, routing::get};
+    use axum::Router;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use jwt_simple::prelude::*;
 
-    let key = RS256KeyPair::generate(2048)
-        .unwrap()
-        .with_key_id("fixture-pubsub-key");
-    let components = key.public_key().to_components();
-    let keys = json!({"keys":[{"kid":"fixture-pubsub-key","kty":"RSA","alg":"RS256",
-        "n":URL_SAFE_NO_PAD.encode(components.n),"e":URL_SAFE_NO_PAD.encode(components.e)}]});
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let key_url = format!("http://{}/keys", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route(
-                "/keys",
-                get(move || {
-                    let keys = keys.clone();
-                    async { Json(keys) }
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
+    let (key, key_url, server) = common::jwks_server("fixture-pubsub-key").await;
     let app = Fixture::with_webhooks(cairn_beacon::OAuthProviders {
         google_jwks_url: Some(key_url),
         ..Default::default()

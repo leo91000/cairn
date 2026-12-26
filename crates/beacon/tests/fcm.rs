@@ -7,6 +7,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+fn fcm_sender(key: &RS256KeyPair, origin: &str) -> FcmPushSender {
+    let account = json!({
+        "project_id": "fixture-project",
+        "client_email": "fixture@example.test",
+        "private_key": key.to_pem().unwrap(),
+    });
+    FcmPushSender::with_endpoints(
+        &account.to_string(),
+        &format!("{origin}/token"),
+        &format!("{origin}/send"),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn only_unregistered_device_tokens_are_removed_not_payload_errors_or_provider_outages() {
     let key = RS256KeyPair::generate(2048).unwrap();
@@ -49,17 +63,7 @@ async fn only_unregistered_device_tokens_are_removed_not_payload_errors_or_provi
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let account = json!({
-        "project_id": "fixture-project",
-        "client_email": "fixture@example.test",
-        "private_key": key.to_pem().unwrap(),
-    });
-    let sender = FcmPushSender::with_endpoints(
-        &account.to_string(),
-        &format!("{origin}/token"),
-        &format!("{origin}/send"),
-    )
-    .unwrap();
+    let sender = fcm_sender(&key, &origin);
     for (code, gone) in [
         (400, false),
         (404, true),
@@ -142,17 +146,7 @@ async fn native_sender_authenticates_and_sends_only_data_with_a_cached_access_to
             ),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let account = json!({
-        "project_id": "fixture-project",
-        "client_email": "fixture@example.test",
-        "private_key": key.to_pem().unwrap(),
-    });
-    let sender = FcmPushSender::with_endpoints(
-        &account.to_string(),
-        &format!("{origin}/token"),
-        &format!("{origin}/send"),
-    )
-    .unwrap();
+    let sender = fcm_sender(&key, &origin);
     let subscription: PushSubscription = serde_json::from_value(json!({
         "endpoint": "fcm:fixture-device",
         "keys": { "p256dh": "", "auth": "" },

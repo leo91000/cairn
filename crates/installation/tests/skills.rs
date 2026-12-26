@@ -1650,6 +1650,52 @@ fn commit(github: &Github, commit: &str, tree: char, files: &[(&str, &str, &str)
 }
 
 #[tokio::test]
+async fn github_tree_links_use_the_full_explicit_ref_and_report_listing_errors() {
+    let (api, github) = with_github().await;
+    let version = sha('1');
+    let revision = json!({ "sha": version, "commit": { "tree": { "sha": sha('3') } } });
+    github.respond("repos/fixture/skills/commits/feature%2Ffoo", &revision);
+    github.respond(
+        &format!("repos/fixture/skills/commits/{version}"),
+        &revision,
+    );
+
+    // The commit exists, but its recursive tree request returns 404.
+    let location = json!({
+        "repository": "https://github.com/fixture/skills/tree/feature/foo",
+        "ref": "feature/foo",
+    });
+    let (code, error) = api
+        .call(
+            "POST",
+            "/skills/global/import",
+            Some(import(&location, None)),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY, "{error}");
+    assert!(error.to_string().contains("could not find"), "{error}");
+    let recursive = format!("repos/fixture/skills/git/trees/{}?recursive=1", sha('3'));
+    assert!(github.calls().iter().any(|call| call["path"] == recursive));
+
+    blob(&github, &sha('a'), SKILL);
+    commit(&github, &version, '3', &[("SKILL.md", "100644", &sha('a'))]);
+    let location = json!({
+        "repository": "https://github.com/fixture/skills/tree/feature/foo/skills/review",
+        "ref": "feature/foo",
+    });
+    let result = api
+        .ok(
+            "POST",
+            "/skills/global/import",
+            Some(import(&location, None)),
+        )
+        .await;
+    let source = &result["imported"]["source"];
+    assert_eq!(source["location"]["ref"], "feature/foo");
+    assert_eq!(source["folder"], "skills/review");
+}
+
+#[tokio::test]
 async fn source_discovery_limits_only_selected_skill_relative_paths() {
     for folder in ["skills/review", "a/b/c/d/e/f/g/h/skills/review"] {
         let (api, github) = with_github().await;

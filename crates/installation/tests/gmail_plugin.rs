@@ -158,6 +158,22 @@ async fn answer(google: Arc<Google>, request: Request<Body>) -> Response {
     if path.ends_with("/attachments/large") {
         return axum::Json(json!({ "data": URL_SAFE_NO_PAD.encode(vec![0xa5; 3 * 1024 * 1024]), "size": 3 * 1024 * 1024 })).into_response();
     }
+    if path.ends_with("/messages/long-parent") {
+        let references = (1..=101)
+            .map(|n| format!("<ref{n}@example.test>"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return axum::Json(json!({
+            "id": "long-parent",
+            "threadId": "thread-long",
+            "payload": { "headers": [
+                { "name": "Subject", "value": "Long thread" },
+                { "name": "Message-ID", "value": "<parent@example.test>" },
+                { "name": "References", "value": references },
+            ] },
+        }))
+        .into_response();
+    }
     if path.ends_with("/messages/parent") {
         return axum::Json(json!({ "id": "parent", "threadId": "thread-one", "payload": { "headers": [
             { "name": "Subject", "value": "Facture été" }, { "name": "Message-ID", "value": "<parent@example.test>" },
@@ -582,6 +598,39 @@ async fn oauth_rejects_wrong_owner_replay_and_missing_offline_access() {
             .unwrap()["state"],
         "failed"
     );
+}
+
+#[tokio::test]
+async fn reply_keeps_the_newest_hundred_references_including_the_parent() {
+    let f = fixture().await;
+    let account = connect(&f, "alice").await;
+    let result = tool(
+        &f,
+        std::slice::from_ref(&account),
+        json!({
+            "operation": "reply",
+            "accountId": account.id,
+            "messageId": "long-parent",
+            "requestId": "long-thread-reply",
+            "message": { "to": ["bob@example.test"], "text": "Thanks" },
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["ok"], true);
+
+    let calls = f.google.calls.lock().unwrap();
+    let send = calls
+        .iter()
+        .find(|call| text(call, "path").ends_with("/messages/send"))
+        .unwrap();
+    let raw = URL_SAFE_NO_PAD.decode(text(&send["body"], "raw")).unwrap();
+    let raw = String::from_utf8(raw).unwrap();
+    let references = raw.split_once("References: ").unwrap().1;
+    let ids = references.split_whitespace().take(100).collect::<Vec<_>>();
+    assert_eq!(ids[0], "<ref3@example.test>");
+    assert_eq!(ids[98], "<ref101@example.test>");
+    assert_eq!(ids[99], "<parent@example.test>");
 }
 
 #[tokio::test]
@@ -1470,11 +1519,16 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
 
     let change =
         |message: &str, thread: &str| json!({ "message": { "id": message, "threadId": thread } });
+    let many_labels = |system: &[&str]| {
+        let mut labels = (1..=50).map(|n| format!("Label_{n}")).collect::<Vec<_>>();
+        labels.extend(system.iter().map(|label| label.to_string()));
+        labels
+    };
     *f.google.history.lock().unwrap() = json!({
         "historyId": "18446744073709551615",
         "history": [
-            { "id": "18446744073709551611", "messagesAdded": [{ "message": { "id": "m-in", "threadId": "t1", "labelIds": ["INBOX", "UNREAD"] } }] },
-            { "id": "18446744073709551612", "messagesAdded": [{ "message": { "id": "m-out", "threadId": "t1", "labelIds": ["SENT"] } }] },
+            { "id": "18446744073709551611", "messagesAdded": [{ "message": { "id": "m-in", "threadId": "t1", "labelIds": many_labels(&["INBOX", "UNREAD"]) } }] },
+            { "id": "18446744073709551612", "messagesAdded": [{ "message": { "id": "m-out", "threadId": "t1", "labelIds": many_labels(&["SENT"]) } }] },
             { "id": "18446744073709551613",
               "labelsAdded": [{ "message": { "id": "m-in", "threadId": "t1" }, "labelIds": ["STARRED", "Label_1"] }],
               "labelsRemoved": [{ "message": { "id": "m-in", "threadId": "t1" }, "labelIds": ["UNREAD"] }] },
@@ -1567,7 +1621,9 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
         received["payload"]["labelIds"],
         json!(["INBOX", "UNREAD", "IMPORTANT"])
     );
-    assert_eq!(hook("sent:m-out")["name"], "message-sent");
+    let sent = hook("sent:m-out");
+    assert_eq!(sent["name"], "message-sent");
+    assert_eq!(sent["payload"]["labelIds"], json!(many_labels(&[])));
     let labelled = hook("labels:18446744073709551613:m-in:add");
     assert_eq!(
         labelled["payload"]["labelNames"],

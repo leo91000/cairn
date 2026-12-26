@@ -438,28 +438,10 @@ mod tests {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/skill-contracts.json"))
                 .unwrap();
-        for input in corpus["imports"].as_array().unwrap() {
-            let command: ImportSkillInput = serde_json::from_value(input.clone()).unwrap();
-            assert_eq!(
-                serde_json::from_value::<ImportSkillInput>(serde_json::to_value(&command).unwrap())
-                    .unwrap(),
-                command
-            );
-        }
-        for input in corpus["changes"].as_array().unwrap() {
-            let change: SkillChange = serde_json::from_value(input.clone()).unwrap();
-            assert_eq!(
-                serde_json::from_value::<SkillChange>(serde_json::to_value(&change).unwrap())
-                    .unwrap(),
-                change
-            );
-        }
-        for input in corpus["invalidImports"].as_array().unwrap() {
-            assert!(serde_json::from_value::<ImportSkillInput>(input.clone()).is_err());
-        }
-        for input in corpus["invalidChanges"].as_array().unwrap() {
-            assert!(serde_json::from_value::<SkillChange>(input.clone()).is_err());
-        }
+        fixtures::normalized_round_trip::<ImportSkillInput>(&corpus["imports"]);
+        fixtures::normalized_round_trip::<SkillChange>(&corpus["changes"]);
+        fixtures::rejected::<ImportSkillInput>(&corpus["invalidImports"]);
+        fixtures::rejected::<SkillChange>(&corpus["invalidChanges"]);
         let bundle: SkillBundle = serde_json::from_value(corpus["bundle"].clone()).unwrap();
         assert_eq!(serde_json::to_value(bundle).unwrap(), corpus["bundle"]);
     }

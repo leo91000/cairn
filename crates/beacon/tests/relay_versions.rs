@@ -13,18 +13,7 @@ async fn peer(
     relay: &RelayedInstallation,
     hello: Value,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let identity: serde_json::Value = serde_json::from_slice(
-        &tokio::fs::read(
-            relay
-                .installation
-                .config
-                .data_dir
-                .join("installation-relay/identity.json"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
+    let identity = common::read_persisted_identity(&relay).await;
     let url = format!(
         "{}/api/relay/{}/connect",
         relay.app.url.replace("http:", "ws:"),

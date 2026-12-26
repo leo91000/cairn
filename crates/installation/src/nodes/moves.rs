@@ -422,7 +422,7 @@ async fn requested(
         }
         let record = require_destination(db, &current, &chosen, &required_tags)?;
         if let Some(grant) = &grant {
-            if let Some(mut chat) = crate::chats::chat_for_run(db, &owner)? {
+            if let Some(mut chat) = db.conversation_boundary(&owner)? {
                 crate::native::policy::apply(&mut chat, grant);
                 db.save_conversation_boundary(&chat)?;
             }

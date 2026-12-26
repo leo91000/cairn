@@ -6,9 +6,17 @@ use cairn_beacon::{BeaconConfig, InstallationHosts, router};
 use common::Fixture;
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use sqlx_core::query::query;
+use sqlx_core::{query::query, transaction::Transaction};
+use sqlx_postgres::Postgres;
 use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
+
+fn no_redirect_client() -> Client {
+    Fixture::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
 
 #[tokio::test]
 async fn fixture_requests_reach_its_bound_listener_when_localhost_is_dual_stack() {
@@ -25,13 +33,14 @@ async fn fixture_requests_reach_its_bound_listener_when_localhost_is_dual_stack(
         .await
         .unwrap();
     });
-    let response = app
-        .client
-        .get(format!("{}/api/account/session", app.url))
-        .response()
-        .await;
+    for client in [&app.client, &no_redirect_client()] {
+        client
+            .get(format!("{}/api/account/session", app.url))
+            .expect_status(StatusCode::OK)
+            .await;
+    }
     other.abort();
-    assert_eq!(response.status(), StatusCode::OK);
+    app.close().await;
 }
 
 // SoftPasskey signs real WebAuthn proofs but lacks resident-key storage. This client
@@ -167,8 +176,18 @@ async fn foreign_and_missing_origins_cannot_start_or_complete_sign_in() {
     app.close().await;
 }
 
+#[track_caller]
+fn first_cookie(response: &reqwest::Response) -> &str {
+    response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+}
+
 impl Fixture {
-    async fn code(&self, email: &str) -> (Value, String) {
+    pub(super) async fn code(&self, email: &str) -> (Value, String) {
         let response = self
             .post("/api/account/email-code", json!({ "email": email }))
             .await;
@@ -185,21 +204,33 @@ impl Fixture {
         )
         .await
     }
+
+    async fn checked_login(&self, email: &str) -> (String, Value) {
+        let (challenge, code) = self.code(email).await;
+        let response = self.verify(&challenge, &code).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = first_cookie(&response).to_owned();
+        (cookie, response.json().await.unwrap())
+    }
+
+    async fn lock_accounts(&self) -> (Transaction<'static, Postgres>, i32) {
+        let mut barrier = self.pool.begin().await.unwrap();
+        let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
+            .fetch_one(&mut *barrier)
+            .await
+            .unwrap();
+        query("SELECT id FROM cairn_accounts FOR UPDATE")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        (barrier, pid)
+    }
 }
 
 #[tokio::test]
 async fn logout_requires_origin_and_csrf_and_revokes_the_server_session() {
     let app = Fixture::new().await;
-    let (challenge, code) = app.code("logout@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = response.json().await.unwrap();
+    let (cookie, session) = app.checked_login("logout@example.test").await;
     for (origin, csrf) in [
         ("https://attacker.test", session["csrf"].as_str().unwrap()),
         (app.url.as_str(), "wrong"),
@@ -397,13 +428,7 @@ async fn expired_codes_and_sessions_cannot_authenticate_and_sign_in_reuses_the_a
     let (challenge, code) = app.code("expired@example.test").await;
     let response = app.verify(&challenge, &code).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = first_cookie(&response).to_owned();
     let first: Value = response.json().await.unwrap();
     query("UPDATE web_sessions SET expires_at = now() - interval '1 second'")
         .execute(&app.pool)
@@ -432,16 +457,7 @@ async fn expired_codes_and_sessions_cannot_authenticate_and_sign_in_reuses_the_a
 #[tokio::test]
 async fn the_last_sign_in_method_cannot_be_removed() {
     let app = Fixture::new().await;
-    let (challenge, code) = app.code("methods@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = response.json().await.unwrap();
+    let (cookie, session) = app.checked_login("methods@example.test").await;
     let response = app
         .client
         .get(format!("{}/api/account/methods", app.url))
@@ -503,13 +519,7 @@ async fn native_github_finish_recovers_a_lost_response_with_a_fresh_session() {
         StatusCode::OK,
         "a lost response must be recoverable"
     );
-    let cookie = retry.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = first_cookie(&retry).to_owned();
     let session: Value = retry.json().await.unwrap();
     let authenticated: Value = app
         .client
@@ -702,10 +712,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 }))
         };
         exchange().expect_status(StatusCode::ACCEPTED).await;
-        let browser_client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        let browser_client = no_redirect_client();
         let launch = browser_client
             .get(start["url"].as_str().unwrap())
             .expect_status(StatusCode::SEE_OTHER)
@@ -714,12 +721,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             .get(start["url"].as_str().unwrap())
             .expect_status(StatusCode::UNAUTHORIZED)
             .await;
-        let browser_cookie = launch.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
+        let browser_cookie = first_cookie(&launch);
         let authorization =
             url::Url::parse(launch.headers()["location"].to_str().unwrap()).unwrap();
         provider.expect_authorization(
@@ -734,12 +736,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 .1,
             "user:email"
         );
-        let state = authorization
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .to_string();
+        let state = oauth_state(&authorization);
         if expire_at == "callback" {
             query("UPDATE web_sessions SET last_proof_at = NULL")
                 .execute(&app.pool)
@@ -768,69 +765,33 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                     .load(std::sync::atomic::Ordering::SeqCst),
                 0
             );
-            let methods: Value = app
-                .authenticated(
-                    &cookie,
-                    &session,
-                    reqwest::Method::GET,
-                    "/api/account/methods",
-                )
-                .response_json()
-                .await;
-            assert!(
-                methods["methods"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|method| method["kind"] != "github")
-            );
+            assert_github_unlinked(app.authenticated(
+                &cookie,
+                &session,
+                reqwest::Method::GET,
+                "/api/account/methods",
+            ))
+            .await;
             provider.server.abort();
             app.close().await;
             continue;
         }
 
         assert_eq!(callback.status(), StatusCode::OK);
-        assert!(
-            callback
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-        );
-        // Opening an beacon URL received from someone else must not authorize
+        assert_no_session_cookie(&callback);
+
+        // Opening a Beacon URL received from someone else must not authorize
         // their Android session, even after GitHub silently authenticates us.
         exchange().expect_status(StatusCode::ACCEPTED).await;
-        let methods: Value = app
-            .client
-            .get(format!("{}/api/account/methods", app.url))
-            .header("cookie", &cookie)
-            .response_json()
-            .await;
-        assert!(
-            methods["methods"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|method| method["kind"] != "github")
-        );
+        assert_github_unlinked(
+            app.client
+                .get(format!("{}/api/account/methods", app.url))
+                .header("cookie", &cookie),
+        )
+        .await;
 
-        let confirmation_cookie = callback
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .find(|value| {
-                value
-                    .to_str()
-                    .unwrap()
-                    .starts_with("cairn_native_confirmation=")
-            })
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let confirmation_cookie = native_confirmation_cookie(&callback);
+
         // Signal pages may style inline but never run script or post elsewhere.
         assert_eq!(
             callback.headers()["content-security-policy"],
@@ -839,13 +800,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
         let html = callback.text().await.unwrap();
         assert!(html.contains("application Cairn pour Android"));
         assert!(html.contains("alice@example.test"));
-        let proof = html
-            .split("name=proof value='")
-            .nth(1)
-            .unwrap()
-            .split('\'')
-            .next()
-            .unwrap();
+        let proof = native_confirmation_proof(&html);
         let confirmation_url = format!("{}/api/account/oauth/github/native/confirm", app.url);
         for (supplied_cookie, supplied_proof) in [
             (cookie.as_str(), proof),
@@ -894,15 +849,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 ])
         };
         if matches!(expire_at, "consent_locked" | "session_locked") {
-            let mut barrier = app.pool.begin().await.unwrap();
-            let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-                .fetch_one(&mut *barrier)
-                .await
-                .unwrap();
-            query("SELECT id FROM cairn_accounts FOR UPDATE")
-                .execute(&mut *barrier)
-                .await
-                .unwrap();
+            let (barrier, pid) = app.lock_accounts().await;
             let pending_request = confirm();
             let pending = tokio::spawn(async move { pending_request.response().await });
             app.wait_for_blocked_request(pid).await;
@@ -933,22 +880,13 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
 
         if expire_at == "consent" {
             confirm().expect_status(StatusCode::FORBIDDEN).await;
-            let methods: Value = app
-                .authenticated(
-                    &cookie,
-                    &session,
-                    reqwest::Method::GET,
-                    "/api/account/methods",
-                )
-                .response_json()
-                .await;
-            assert!(
-                methods["methods"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|method| method["kind"] != "github")
-            );
+            assert_github_unlinked(app.authenticated(
+                &cookie,
+                &session,
+                reqwest::Method::GET,
+                "/api/account/methods",
+            ))
+            .await;
             provider.server.abort();
             app.close().await;
             continue;
@@ -969,13 +907,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
         }
 
         let response = exchange().expect_status(StatusCode::OK).await;
-        let new_cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let new_cookie = first_cookie(&response).to_owned();
         let new_session: Value = response.json().await.unwrap();
         assert_eq!(new_session["account"]["id"], session["account"]["id"]);
         exchange().expect_status(StatusCode::OK).await;
@@ -1012,15 +944,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             "UPDATE web_sessions SET last_proof_at = NULL"
         };
         let refused = if expire_at.starts_with("retry_") {
-            let mut barrier = app.pool.begin().await.unwrap();
-            let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-                .fetch_one(&mut *barrier)
-                .await
-                .unwrap();
-            query("SELECT id FROM cairn_accounts FOR UPDATE")
-                .execute(&mut *barrier)
-                .await
-                .unwrap();
+            let (barrier, pid) = app.lock_accounts().await;
             let request = exchange();
             let pending = tokio::spawn(async move { request.response().await });
             app.wait_for_blocked_request(pid).await;
@@ -1175,32 +1099,19 @@ impl OAuthMock {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let start: Value = response.json().await.unwrap();
-        let browser = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        let browser = no_redirect_client();
         let launch = browser
             .get(start["url"].as_str().unwrap())
             .expect_status(StatusCode::SEE_OTHER)
             .await;
-        let cookie = launch.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
+        let cookie = first_cookie(&launch);
         let authorization =
             url::Url::parse(launch.headers()["location"].to_str().unwrap()).unwrap();
         self.expect_authorization(
             &authorization,
             format!("{}/api/account/oauth/github/callback", app.url),
         );
-        let state = authorization
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .to_string();
+        let state = oauth_state(&authorization);
         let callback = browser
             .get(format!(
                 "{}/api/account/oauth/github/callback?state={state}&code=verified",
@@ -1209,31 +1120,9 @@ impl OAuthMock {
             .header("cookie", cookie)
             .expect_status(StatusCode::OK)
             .await;
-        let cookie = callback
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .find(|value| {
-                value
-                    .to_str()
-                    .unwrap()
-                    .starts_with("cairn_native_confirmation=")
-            })
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let cookie = native_confirmation_cookie(&callback);
         let html = callback.text().await.unwrap();
-        let proof = html
-            .split("name=proof value='")
-            .nth(1)
-            .unwrap()
-            .split('\'')
-            .next()
-            .unwrap();
+        let proof = native_confirmation_proof(&html);
         browser
             .post(format!(
                 "{}/api/account/oauth/github/native/confirm",
@@ -1267,32 +1156,18 @@ impl OAuthMock {
                 .header("x-csrf-token", csrf);
         }
         let start = request.expect_status(StatusCode::OK).await;
-        let browser = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let browser = first_cookie(&start).to_owned();
         let start: Value = start.json().await.unwrap();
         let authorize = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
         self.expect_authorization(
             &authorize,
             format!("{}/api/account/oauth/{name}/callback", app.url),
         );
-        let state = authorize
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .to_string();
+        let state = oauth_state(&authorize);
         let cookie = session.map_or(browser.clone(), |(cookie, _)| {
             format!("{browser}; {cookie}")
         });
-        Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap()
+        no_redirect_client()
             .get(format!(
                 "{}/api/account/oauth/{name}/callback?state={state}&code=verified",
                 app.url
@@ -1311,6 +1186,63 @@ impl OAuthMock {
 }
 
 #[track_caller]
+fn oauth_state(authorization: &url::Url) -> String {
+    authorization
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned()
+}
+
+#[track_caller]
+fn native_confirmation_cookie(callback: &reqwest::Response) -> String {
+    callback
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .find(|cookie| cookie.starts_with("cairn_native_confirmation="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[track_caller]
+fn native_confirmation_proof(html: &str) -> &str {
+    html.split("name=proof value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+}
+
+async fn assert_github_unlinked(request: reqwest::RequestBuilder) {
+    let methods = request.response_json().await;
+    assert!(
+        methods["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| method["kind"] != "github")
+    );
+}
+
+#[track_caller]
+fn assert_no_session_cookie(response: &reqwest::Response) {
+    assert!(
+        response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
+    );
+}
+
+#[track_caller]
 fn assert_oauth_rejected(response: &reqwest::Response) {
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert!(matches!(
@@ -1319,13 +1251,7 @@ fn assert_oauth_rejected(response: &reqwest::Response) {
             | "/?sign_in_error=oauth_link_required"
             | "/?sign_in_error=oauth_proof"
     ));
-    assert!(
-        response
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-    );
+    assert_no_session_cookie(response);
     assert!(
         response.headers()["set-cookie"]
             .to_str()
@@ -1431,13 +1357,7 @@ async fn native_google_linking_requires_recent_proof_before_reading_the_credenti
         .json(&json!({ "native": true }))
         .expect_status(StatusCode::OK)
         .await;
-    let browser = started.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let browser = first_cookie(&started).to_owned();
     let challenge: Value = started.json().await.unwrap();
 
     query("UPDATE web_sessions SET last_proof_at = NULL")
@@ -1488,15 +1408,7 @@ async fn oauth_linking_rechecks_proof_and_session_after_waiting_for_the_account_
                     .json(&json!({ "native": phase == "native_start" }))
             };
 
-            let mut barrier = app.pool.begin().await.unwrap();
-            let (pid,): (i32,) = sqlx_core::query_as::query_as("SELECT pg_backend_pid()")
-                .fetch_one(&mut *barrier)
-                .await
-                .unwrap();
-            query("SELECT id FROM cairn_accounts FOR UPDATE")
-                .execute(&mut *barrier)
-                .await
-                .unwrap();
+            let (barrier, pid) = app.lock_accounts().await;
             let pending = tokio::spawn(async move { request.response().await });
             app.wait_for_blocked_request(pid).await;
 
@@ -1564,12 +1476,7 @@ async fn a_linked_oauth_identity_keeps_its_cairn_account_when_the_provider_email
     for name in ["google", "github"] {
         let response = provider.attempt(app, name, None).await;
         assert_oauth_signed_in(&response);
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
+        let cookie = first_cookie(&response);
         let session: Value = app
             .client
             .get(format!("{}/api/account/session", app.url))
@@ -1605,13 +1512,7 @@ async fn github_tokens_are_revoked_after_identity_reads_including_rejected_ident
     provider.state.fail_revocation.store(true, Ordering::SeqCst);
     let unavailable = provider.attempt(&app, "github", None).await;
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        unavailable
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-    );
+    assert_no_session_cookie(&unavailable);
     assert_eq!(provider.state.revocations.load(Ordering::SeqCst), 3);
 
     provider.state.profiles.lock().unwrap()["emails"][1]["verified"] = json!(false);
@@ -1635,13 +1536,7 @@ async fn oauth_distinguishes_required_linking_expired_proof_and_provider_outages
             refused.headers()["location"],
             "/?sign_in_error=oauth_link_required"
         );
-        assert!(
-            refused
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-        );
+        assert_no_session_cookie(&refused);
     }
 
     let callback = provider
@@ -1664,13 +1559,7 @@ async fn oauth_distinguishes_required_linking_expired_proof_and_provider_outages
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let unavailable = provider.attempt(&app, "google", None).await;
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        unavailable
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-    );
+    assert_no_session_cookie(&unavailable);
     let text = unavailable.text().await.unwrap();
     assert!(text.contains("Sign-in provider unavailable"));
     assert!(!text.contains("private-provider-body"));
@@ -1685,13 +1574,7 @@ async fn github_sign_in_requires_an_acknowledged_revocation_not_a_redirect() {
     let app = Fixture::with_oauth(provider.providers()).await;
     let response = provider.attempt(&app, "github", None).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        response
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .all(|value| !value.to_str().unwrap().starts_with("cairn_session="))
-    );
+    assert_no_session_cookie(&response);
     app.close().await;
     provider.server.abort();
 }
@@ -1700,20 +1583,8 @@ async fn github_sign_in_requires_an_acknowledged_revocation_not_a_redirect() {
 async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
     let provider = OAuthMock::new().await;
     let app = Fixture::with_oauth(provider.providers()).await;
-    let (challenge, code) = app.code("alice@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let initial_cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let account: Value = response.json().await.unwrap();
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let (initial_cookie, account) = app.checked_login("alice@example.test").await;
+    let client = no_redirect_client();
     for (name, scope) in [("google", "openid email"), ("github", "user:email")] {
         let response = if name == "github" {
             app.client
@@ -1729,13 +1600,7 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
                 .await
         };
         assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let cookie = first_cookie(&response).to_owned();
         let start: Value = response.json().await.unwrap();
         let authorize = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
         provider.expect_authorization(
@@ -1765,12 +1630,7 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             .response()
             .await;
         assert_oauth_signed_in(&response);
-        let session_cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
+        let session_cookie = first_cookie(&response);
         let session: Value = app
             .client
             .get(format!("{}/api/account/session", app.url))
@@ -1812,74 +1672,16 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             .json(&json!({ "id": method["id"] }))
             .expect_status(StatusCode::NO_CONTENT)
             .await;
-        let start = app
-            .post(&format!("/api/account/oauth/{name}/start"), json!({}))
-            .await;
-        let removed_cookie = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let start: Value = start.json().await.unwrap();
-        let authorize = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
-        provider.expect_authorization(
-            &authorize,
-            format!("{}/api/account/oauth/{name}/callback", app.url),
-        );
-        let params: std::collections::HashMap<_, _> =
-            authorize.query_pairs().into_owned().collect();
-        let removed_callback = format!(
-            "{}/api/account/oauth/{name}/callback?state={}&code=verified",
-            app.url, params["state"]
-        );
-        assert_oauth_rejected(
-            &client
-                .get(removed_callback)
-                .header("cookie", removed_cookie)
-                .response()
-                .await,
-        );
+        assert_oauth_rejected(&provider.attempt(&app, name, None).await);
 
         // Re-linking is an explicit mutation of an authenticated account.
-        let linked = app
-            .client
-            .post(format!("{}/api/account/oauth/{name}/start", app.url))
-            .header("origin", &app.url)
-            .header("cookie", session_cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .json(&json!({}))
-            .expect_status(StatusCode::OK)
-            .await;
-        let browser = linked.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let linked: Value = linked.json().await.unwrap();
-        let url = url::Url::parse(linked["url"].as_str().unwrap()).unwrap();
-        provider.expect_authorization(
-            &url,
-            format!("{}/api/account/oauth/{name}/callback", app.url),
-        );
-        let state = url
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .to_string();
-        let link_callback = format!(
-            "{}/api/account/oauth/{name}/callback?state={state}&code=verified",
-            app.url
-        );
         assert_oauth_signed_in(
-            &client
-                .get(&link_callback)
-                .header("cookie", format!("{browser}; {session_cookie}"))
-                .response()
+            &provider
+                .attempt(
+                    &app,
+                    name,
+                    Some((session_cookie, session["csrf"].as_str().unwrap())),
+                )
                 .await,
         );
 
@@ -1895,25 +1697,14 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
         let start = app
             .post(&format!("/api/account/oauth/{name}/start"), json!({}))
             .await;
-        let browser = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let browser = first_cookie(&start).to_owned();
         let start: Value = start.json().await.unwrap();
         let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
         provider.expect_authorization(
             &url,
             format!("{}/api/account/oauth/{name}/callback", app.url),
         );
-        let state = url
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .to_string();
+        let state = oauth_state(&url);
         let callback = format!(
             "{}/api/account/oauth/{name}/callback?state={state}&code=unverified",
             app.url
@@ -1942,45 +1733,9 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
     for connections in [1, 5] {
         let app =
             Fixture::with_pool_size(cairn_beacon::OAuthProviders::default(), connections).await;
-        let (challenge, code) = app.code("passkey@example.test").await;
-        let response = app.verify(&challenge, &code).await;
-        let cookie = response.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let session: Value = response.json().await.unwrap();
-        let response = app
-            .client
-            .post(format!("{}/api/account/passkeys/register/start", app.url))
-            .header("origin", &app.url)
-            .header("cookie", &cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .json(&json!({}))
-            .expect_status(StatusCode::OK)
-            .await;
-        let registration: Value = response.json().await.unwrap();
-        let mut authenticator = SoftwarePasskey::new(true);
-        let credential = authenticator
-            .do_registration(
-                url::Url::parse(&app.url).unwrap(),
-                serde_json::from_value(registration["options"].clone()).unwrap(),
-            )
-            .unwrap();
-        app.client
-            .post(format!("{}/api/account/passkeys/register/finish", app.url))
-            .header("origin", &app.url)
-            .header("cookie", &cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
-            .json(&json!({
-                "challenge": registration["challenge"],
-                "credential": credential,
-                "label": "Laptop",
-            }))
-            .expect_status(StatusCode::CREATED)
-            .await;
+        let (cookie, session) = app.checked_login("passkey@example.test").await;
+        let mut authenticator =
+            register_passkey(&app, &cookie, &session, "Laptop", Some(json!({}))).await;
 
         let known = app
             .post(
@@ -2016,13 +1771,7 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
             )
             .await;
         assert_eq!(start.status(), StatusCode::OK);
-        let browser = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let browser = first_cookie(&start).to_owned();
         let login: Value = start.json().await.unwrap();
         let assertion = authenticator
             .do_authentication(
@@ -2121,16 +1870,7 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
 async fn passkeys_require_user_verification_origin_session_binding_and_current_credentials() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let app = Fixture::new().await;
-    let (challenge, code) = app.code("proofs@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = response.json().await.unwrap();
+    let (cookie, session) = app.checked_login("proofs@example.test").await;
     let signed = |route: &str, body: Value| {
         app.client
             .post(format!("{}{route}", app.url))
@@ -2196,22 +1936,15 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
             serde_json::from_value(start["options"].clone()).unwrap(),
         )
         .unwrap();
+    // The full 80-character label must survive registration even in multibyte UTF-8.
+    let label = "鍵".repeat(80);
     let registration = json!({
         "challenge": start["challenge"],
         "credential": credential,
-        "label": "Verified",
+        "label": label,
     });
 
-    let (other_challenge, other_code) = app.code("other@example.test").await;
-    let response = app.verify(&other_challenge, &other_code).await;
-    let other_cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let other: Value = response.json().await.unwrap();
+    let (other_cookie, other) = app.checked_login("other@example.test").await;
     app.client
         .post(format!("{}/api/account/passkeys/register/finish", app.url))
         .header("origin", &app.url)
@@ -2245,13 +1978,7 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
                 json!({ "email": "proofs@example.test" }),
             )
             .await;
-        let browser = start.headers()["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
+        let browser = first_cookie(&start).to_owned();
         let start: Value = start.json().await.unwrap();
         let assertion = authenticator
             .do_authentication(
@@ -2289,6 +2016,7 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
                     .iter()
                     .find(|method| method["kind"] == "passkey")
                     .unwrap();
+                assert_eq!(passkey["label"], label);
                 assert_eq!(
                     signed(
                         "/api/account/methods/remove",
@@ -2349,16 +2077,7 @@ async fn existing_accounts_require_authoritative_google_email_or_authenticated_l
     let provider = OAuthMock::new().await;
     provider.state.profiles.lock().unwrap()["google"]["hd"] = Value::Null;
     let app = Fixture::with_oauth(provider.providers()).await;
-    let (challenge, code) = app.code("alice@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: Value = response.json().await.unwrap();
+    let (cookie, session) = app.checked_login("alice@example.test").await;
     let csrf = session["csrf"].as_str().unwrap();
 
     for name in ["google", "github"] {
@@ -2370,16 +2089,7 @@ async fn existing_accounts_require_authoritative_google_email_or_authenticated_l
         assert_oauth_signed_in(&signed_in);
     }
 
-    let (challenge, code) = app.code("other@example.test").await;
-    let response = app.verify(&challenge, &code).await;
-    let other_cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let other: Value = response.json().await.unwrap();
+    let (other_cookie, other) = app.checked_login("other@example.test").await;
     provider.state.profiles.lock().unwrap()["google"]["email"] = json!("other@example.test");
     provider.state.profiles.lock().unwrap()["emails"][1]["email"] = json!("other@example.test");
     for name in ["google", "github"] {
@@ -2421,25 +2131,11 @@ async fn oauth_denials_redirect_to_sign_in_and_clear_the_browser_cookie() {
     let provider = OAuthMock::new().await;
     let app = Fixture::with_oauth(provider.providers()).await;
     let start = app.post("/api/account/oauth/google/start", json!({})).await;
-    let browser = start.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let browser = first_cookie(&start).to_owned();
     let start: Value = start.json().await.unwrap();
     let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
-    let state = url
-        .query_pairs()
-        .find(|(key, _)| key == "state")
-        .unwrap()
-        .1
-        .to_string();
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let state = oauth_state(&url);
+    let client = no_redirect_client();
     let response = client
         .get(format!(
             "{}/api/account/oauth/google/callback?state={state}&error=access_denied",
@@ -2472,32 +2168,7 @@ async fn oauth_denials_redirect_to_sign_in_and_clear_the_browser_cookie() {
 async fn a_verified_passkey_confirms_only_its_bound_session_before_account_deletion() {
     let relay = common::RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
-    let mut authenticator = SoftwarePasskey::new(true);
-    let registration: Value = relay
-        .owner_request(
-            reqwest::Method::POST,
-            "/api/account/passkeys/register/start",
-        )
-        .response_json()
-        .await;
-    let credential = authenticator
-        .do_registration(
-            url::Url::parse(&app.url).unwrap(),
-            serde_json::from_value(registration["options"].clone()).unwrap(),
-        )
-        .unwrap();
-    relay
-        .owner_request(
-            reqwest::Method::POST,
-            "/api/account/passkeys/register/finish",
-        )
-        .json(&json!({
-            "challenge": registration["challenge"],
-            "credential": credential,
-            "label": "Confirmation key",
-        }))
-        .expect_status(StatusCode::CREATED)
-        .await;
+    let mut authenticator = register_confirmation_key(app, &relay.cookie, &relay.session).await;
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (other_cookie, other_session) = common::login(app, "relay-owner@example.test").await;
@@ -2561,12 +2232,7 @@ async fn oauth_sign_in_requires_an_email_confirmation_before_account_deletion() 
     let app = Fixture::with_oauth(provider.providers()).await;
     let response = provider.attempt(&app, "google", None).await;
     assert_oauth_signed_in(&response);
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
+    let cookie = first_cookie(&response);
     let session: Value = app
         .client
         .get(format!("{}/api/account/session", app.url))
@@ -2646,19 +2312,10 @@ async fn a_session_alone_cannot_register_a_passkey_to_fabricate_a_deletion_proof
         .await;
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "relay-owner@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
+    let (challenge, code) = app.code("relay-owner@example.test").await;
     relay
         .owner_request(reqwest::Method::POST, "/api/account/reauth/email")
-        .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+        .json(&json!({ "challenge": challenge, "code": code }))
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     let registration: Value = start().response_json().await;
@@ -2680,16 +2337,29 @@ async fn register_confirmation_key(
     cookie: &str,
     session: &Value,
 ) -> SoftwarePasskey {
+    register_passkey(app, cookie, session, "Confirmation key", None).await
+}
+
+async fn register_passkey(
+    app: &Fixture,
+    cookie: &str,
+    session: &Value,
+    label: &str,
+    start_body: Option<Value>,
+) -> SoftwarePasskey {
+    let mut start = app.authenticated(
+        cookie,
+        session,
+        reqwest::Method::POST,
+        "/api/account/passkeys/register/start",
+    );
+    if let Some(body) = start_body {
+        start = start.json(&body);
+    }
+    let response = start.expect_status(StatusCode::OK).await;
+    let registration: Value = response.json().await.unwrap();
+
     let mut authenticator = SoftwarePasskey::new(true);
-    let registration: Value = app
-        .authenticated(
-            cookie,
-            session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/register/start",
-        )
-        .response_json()
-        .await;
     let credential = authenticator
         .do_registration(
             url::Url::parse(&app.url).unwrap(),
@@ -2705,7 +2375,7 @@ async fn register_confirmation_key(
     .json(&json!({
         "challenge": registration["challenge"],
         "credential": credential,
-        "label": "Confirmation key",
+        "label": label,
     }))
     .expect_status(StatusCode::CREATED)
     .await;
@@ -2808,13 +2478,7 @@ async fn a_fresh_passkey_sign_in_can_delete_the_account_without_another_confirma
     let start = app
         .post("/api/account/passkeys/login/start", json!({}))
         .await;
-    let browser_cookie = start.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let browser_cookie = first_cookie(&start).to_owned();
     let start: Value = start.json().await.unwrap();
     let credential = key
         .do_authentication(
@@ -2830,13 +2494,7 @@ async fn a_fresh_passkey_sign_in_can_delete_the_account_without_another_confirma
         .json(&json!({ "challenge": start["challenge"], "credential": credential }))
         .expect_status(StatusCode::OK)
         .await;
-    let cookie = response.headers()["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = first_cookie(&response).to_owned();
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["account"], relay.session["account"]);
     app.authenticated(

@@ -121,10 +121,6 @@ impl Db<'_> {
             .query_row(params![chat, id], |row| row.get(0))?)
     }
 
-    pub fn questions(&self, chat: &str) -> Result<Vec<ChatQuestion>> {
-        self.load_questions(chat)
-    }
-
     pub(crate) fn has_open_questions(&self, chat: &str) -> Result<bool> {
         Ok(self
             .0
@@ -202,7 +198,7 @@ impl Db<'_> {
         Ok(loaded)
     }
 
-    fn load_questions(&self, chat: &str) -> Result<Vec<ChatQuestion>> {
+    pub fn questions(&self, chat: &str) -> Result<Vec<ChatQuestion>> {
         self.read_consistent(|db| {
             let filter = "q.chat_id=?1";
             let mut questions = db.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -256,14 +252,14 @@ impl Db<'_> {
     }
 
     pub fn save_question(&self, question: &ChatQuestion) -> Result<()> {
-        self.write_atomic(|db| db.savepoint(|| db.write_question(question, true)))
+        self.write_atomic(|db| db.savepoint(|| db.write_question(question)))
     }
 
-    fn write_question(&self, q: &ChatQuestion, validate_new: bool) -> Result<()> {
+    fn write_question(&self, q: &ChatQuestion) -> Result<()> {
         let existing = self.question(&q.chat_id, &q.id)?;
         // Imported retired-engine definitions can have label-only options. Their
         // delivery status must still advance without inventing selection IDs.
-        if existing.is_none() && validate_new {
+        if existing.is_none() {
             cairn_contracts::validate_question_fields(&q.fields).map_err(Error::bad)?;
         }
         let question_key:i64=self.0.prepare_cached("INSERT INTO chat_questions(id,chat_id,blocking,source,status,created_at,message_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocking=excluded.blocking,status=excluded.status,message_id=excluded.message_id WHERE chat_questions.chat_id=excluded.chat_id RETURNING key")?

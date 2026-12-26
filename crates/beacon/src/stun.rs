@@ -141,10 +141,7 @@ pub async fn serve_with_status(socket: UdpSocket, status: Status) -> io::Result<
         // Dual-stack sockets receive IPv4 peers as ::ffff:a.b.c.d. Report the
         // actual IPv4 address, while retaining the socket address for send_to.
         let address = source.ip().to_canonical();
-        // No unbounded IP tracking, tasks, retransmissions or amplification loop.
-        if !counts.contains_key(&address) && counts.len() >= 1000 {
-            continue;
-        }
+        // Every new address increments total, so the global cap also bounds this map.
         let count = counts.entry(address).or_default();
         if *count >= 20 {
             continue;

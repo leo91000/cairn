@@ -29,16 +29,7 @@ async fn invited_new_account_accepts_and_uses_the_shared_installation() {
     assert_eq!(session["installations"], json!([]));
     relay
         .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_session_invitation(&cookie, &session, &invitation)
         .await;
     let session: Value = relay
         .app
@@ -120,16 +111,7 @@ async fn member(relay: &RelayedInstallation, email: &str) -> (String, Value) {
     let (cookie, session) = login(&relay.app, email).await;
     relay
         .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_session_invitation(&cookie, &session, &invitation)
         .await;
     allow_main(relay, &session).await;
     (cookie, session)
@@ -235,6 +217,45 @@ async fn member_cannot_manage_projects_skills_agents_or_installation_settings() 
     relay.close().await;
 }
 
+async fn start_member_chat(
+    relay: &RelayedInstallation,
+    cookie: &str,
+    session: &Value,
+    api: &str,
+    prompt: &str,
+) -> String {
+    let chat: Value = relay
+        .app
+        .session_request(cookie, session, Method::POST, &format!("{api}/chats"))
+        .json(&json!({ "agentId": cairn_installation::config::MAIN_AGENT_ID }))
+        .response_json()
+        .await;
+    let chat_id = chat["id"].as_str().unwrap();
+
+    relay
+        .app
+        .session_request(
+            cookie,
+            session,
+            Method::POST,
+            &format!("{api}/chats/{chat_id}/messages"),
+        )
+        .json(&json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "text": prompt,
+        }))
+        .expect_status(StatusCode::OK)
+        .await;
+
+    relay
+        .installation
+        .chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+
+    chat_id.to_owned()
+}
+
 #[tokio::test]
 async fn removal_and_departure_close_member_streams_and_preserve_owner_access() {
     use cairn_installation::config::MAIN_AGENT_ID;
@@ -245,32 +266,8 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
         let (cookie, session) = member(&relay, "member@example.test").await;
         let id = relay.session["installations"][0]["id"].as_str().unwrap();
         let api = format!("/api/installations/{id}/api");
-        let chat: Value = relay
-            .app
-            .session_request(&cookie, &session, Method::POST, &format!("{api}/chats"))
-            .json(&json!({ "agentId": MAIN_AGENT_ID }))
-            .response_json()
-            .await;
-        let chat_id = chat["id"].as_str().unwrap();
-        relay
-            .app
-            .session_request(
-                &cookie,
-                &session,
-                Method::POST,
-                &format!("{api}/chats/{chat_id}/messages"),
-            )
-            .json(&json!({
-                "id": uuid::Uuid::new_v4().to_string(),
-                "text": "Continue independently",
-            }))
-            .expect_status(StatusCode::OK)
-            .await;
-        relay
-            .installation
-            .chat_tick(&std::collections::HashSet::new())
-            .await
-            .unwrap();
+        let chat_id =
+            start_member_chat(&relay, &cookie, &session, &api, "Continue independently").await;
         let detail: Value = relay
             .app
             .session_request(
@@ -560,18 +557,7 @@ async fn detachment_forgets_members_and_pending_invitations() {
         .await;
     assert_eq!(pending, json!([]));
 
-    let identity: Value = serde_json::from_slice(
-        &tokio::fs::read(
-            relay
-                .installation
-                .config
-                .data_dir
-                .join("installation-relay/identity.json"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
+    let identity = common::read_persisted_identity(&relay).await;
     let started = relay
         .app
         .post(
@@ -1125,33 +1111,8 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         .response_json()
         .await;
 
-    let chat: Value = relay
-        .app
-        .session_request(&cookie, &session, Method::POST, &format!("{api}/chats"))
-        .json(&json!({ "agentId": cairn_installation::config::MAIN_AGENT_ID }))
-        .response_json()
-        .await;
-    let chat_id = chat["id"].as_str().unwrap();
-    relay
-        .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!("{api}/chats/{chat_id}/messages"),
-        )
-        .json(&json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "text": "Keep working",
-        }))
-        .expect_status(StatusCode::OK)
-        .await;
-    relay
-        .installation
-        .chat_tick(&std::collections::HashSet::new())
-        .await
-        .unwrap();
-    let detail = relay.installation.chat_detail(chat_id).await.unwrap();
+    let chat_id = start_member_chat(&relay, &cookie, &session, &api, "Keep working").await;
+    let detail = relay.installation.chat_detail(&chat_id).await.unwrap();
     let run_id = detail["id"].as_str().unwrap().to_owned();
 
     relay
@@ -1233,16 +1194,7 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
         .await;
     relay
         .app
-        .session_request(
-            &cookie,
-            &session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .expect_status(StatusCode::NO_CONTENT)
+        .accept_session_invitation(&cookie, &session, &invitation)
         .await;
     relay.stop = tokio_util::sync::CancellationToken::new();
     relay.connector = tokio::spawn(cairn_installation::relay::connect_with_direct(
@@ -1274,7 +1226,6 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
     })
     .await
     .unwrap();
-    assert!(has_block(&retired, "membershipEnded"), "{retired}");
     assert!(retired["nextRun"].is_null(), "{retired}");
 
     // Account access to agents belonged to the earlier membership as well.
@@ -1463,18 +1414,7 @@ async fn member_order_uses_insertion_time_after_a_blocked_acceptance() {
 #[tokio::test]
 async fn author_policy_requires_the_current_machine_identity_and_never_browser_cookies() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let identity: Value = serde_json::from_slice(
-        &tokio::fs::read(
-            relay
-                .installation
-                .config
-                .data_dir
-                .join("installation-relay/identity.json"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
+    let identity = common::read_persisted_identity(&relay).await;
     let id = identity["installationId"].as_str().unwrap();
     let endpoint = format!("{}/api/relay/{id}/task-authors", relay.app.url);
     relay

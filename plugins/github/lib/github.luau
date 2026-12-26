@@ -1,6 +1,7 @@
 -- GitHub's REST and GraphQL APIs with the instance's token, added by Cairn and never
 -- seen here, and the helpers every part of the package shares.
 local API = "https://api.github.com"
+local TOO_LARGE = "GitHub returned more than Cairn reads at once."
 local HEADERS = {
     accept = "application/vnd.github+json",
     ["user-agent"] = "Cairn",
@@ -27,7 +28,7 @@ end
 local function problem(response: any, code: string?): string?
     if not response then
         if code and string.find(code, "invalid", 1, true) then
-            return "GitHub returned more than Cairn reads at once."
+            return TOO_LARGE
         end
         return "GitHub is unavailable. Try again in a moment."
     end
@@ -115,6 +116,25 @@ local function segment(value: string): string
     end))
 end
 
+-- At most `limit` bytes, never splitting a UTF-8 character.
+local function truncate(value: string, limit: number): string
+    if #value <= limit then
+        return value
+    end
+    -- The start of the character holding the first byte past the limit.
+    local cut = utf8.offset(value, 0, limit + 1) or (limit + 1)
+    return string.sub(value, 1, cut - 1)
+end
+
+local function text(value: any, limit: number?): string?
+    return if type(value) == "string" then truncate(value, limit or 4000) else nil
+end
+
+-- A full commit SHA, or nil.
+local function sha(value: any): string?
+    return if type(value) == "string" and #value == 40 and string.match(value, "^%x+$") then string.lower(value) else nil
+end
+
 local function shortSha(value: any): string
     return if type(value) == "string" then string.sub(value, 1, 7) else ""
 end
@@ -127,6 +147,7 @@ end
 
 return {
     API = API,
+    TOO_LARGE = TOO_LARGE,
     HEADERS = HEADERS,
     request = request,
     problem = problem,
@@ -135,6 +156,9 @@ return {
     repository = repository,
     remote = remote,
     segment = segment,
+    truncate = truncate,
+    text = text,
+    sha = sha,
     shortSha = shortSha,
     first = first,
 }

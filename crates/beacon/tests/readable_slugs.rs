@@ -13,30 +13,10 @@ async fn installation_slugs_are_unique_stable_and_only_listed_for_authorized_acc
     let (cookie, session) = login(&app, "slugs-owner@example.test").await;
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let code: Value = app
-            .authenticated(
-                &cookie,
-                &session,
-                Method::POST,
-                "/api/installations/claim-code",
-            )
-            .json(&json!({}))
-            .response_json()
-            .await;
-        let identity: Value = app
-            .post(
-                "/api/relay/claim",
-                json!({
-                    "code": code["code"],
-                    "name": "Same display name",
-                    "protocol": cairn_protocol::PROTOCOL_VERSION,
-                }),
-            )
-            .await
-            .json()
-            .await
-            .unwrap();
-        ids.push(identity["installationId"].as_str().unwrap().to_owned());
+        ids.push(
+            app.claim_installation(&cookie, &session, "Same display name")
+                .await,
+        );
     }
     let installations: Value = app
         .authenticated(&cookie, &session, Method::GET, "/api/installations")

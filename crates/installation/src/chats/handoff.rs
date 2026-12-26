@@ -28,29 +28,22 @@ SELECT e.type,
     ),
     'attachments',json_extract(e.payload,'$.attachments')
   ),
-  CASE WHEN e.type='item.completed' AND json_extract(e.payload,'$.item.type')='proposed_plan'
-    THEN json_extract(e.payload,'$.item.id') END
+  json_extract(e.payload,'$.item.id'),
+  json_extract(e.payload,'$.item.type')='proposed_plan'
 FROM events e
 WHERE e.chat_id=? AND (
-  e.type='chat.user' OR (
-    e.type='item.completed'
-    AND json_extract(e.payload,'$.item.type')='agent_message'
-    AND NOT EXISTS (
-      SELECT 1 FROM events n
-      WHERE n.chat_id=e.chat_id AND n.id>e.id
-        AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='agent_message'
-        AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-    )
-  ) OR (
-    e.type='item.completed'
-    AND json_extract(e.payload,'$.item.type')='proposed_plan'
-    AND COALESCE(json_extract(e.payload,'$.item.parent_id'),'')=''
-  )
+  e.type IN ('chat.user','turn.started','turn.completed','turn.failed')
+  OR (e.type='status' AND json_type(e.payload,'$.attempt')='true')
+  OR (e.type='item.completed' AND (
+    json_extract(e.payload,'$.item.type')='agent_message'
+    OR (json_extract(e.payload,'$.item.type')='proposed_plan'
+        AND COALESCE(json_extract(e.payload,'$.item.parent_id'),'')='')
+  ))
 )
 ORDER BY e.id DESC";
 
 #[derive(Eq, Hash, PartialEq)]
-enum PlanId {
+enum ItemId {
     Text(Vec<u8>),
     Integer(i64),
     Real(u64),
@@ -59,18 +52,18 @@ enum PlanId {
 // Match SQLite equality on json_extract results. NULL never supersedes another
 // NULL. Integral reals compare equal to integers, but rounding an integer to a
 // double here could collapse distinct IDs above 2^53.
-fn plan_id(value: ValueRef<'_>) -> Option<PlanId> {
+fn item_id(value: ValueRef<'_>) -> Option<ItemId> {
     match value {
         ValueRef::Null => None,
-        ValueRef::Text(bytes) => Some(PlanId::Text(bytes.to_vec())),
-        ValueRef::Integer(id) => Some(PlanId::Integer(id)),
+        ValueRef::Text(bytes) => Some(ItemId::Text(bytes.to_vec())),
+        ValueRef::Integer(id) => Some(ItemId::Integer(id)),
         ValueRef::Real(id) => {
             if id.fract() == 0.0
                 && let Ok(integer) = i64::try_from(id as i128)
             {
-                return Some(PlanId::Integer(integer));
+                return Some(ItemId::Integer(integer));
             }
-            Some(PlanId::Real(id.to_bits()))
+            Some(ItemId::Real(id.to_bits()))
         }
         ValueRef::Blob(_) => unreachable!("json_extract returns SQL scalars or JSON text"),
     }
@@ -117,37 +110,35 @@ fn first_user_request(db: &Db<'_>, run: &str) -> Result<String> {
 pub(crate) fn handoff_context(db: &Db<'_>, run: &str) -> Result<String> {
     let mut statement = db.0.prepare_cached(TRANSCRIPT)?;
     let mut rows = statement.query([run])?;
-    let mut plans = HashSet::new();
+    let mut items = HashSet::new();
     let mut entries = Vec::new();
 
-    // Agent messages have an item ID index. For plans, keep the newest row
-    // here instead of scanning newer events again for each proposal. Apply
-    // the original 201-row limit after deduplication, before empty bodies drop.
+    // Native item IDs can repeat across turns and attempts. Keep only the newest
+    // snapshot of each kind within each boundary, before counting empty bodies.
     while entries.len() <= HISTORY_ENTRIES {
         let Some(row) = rows.next()? else {
             break;
         };
-        if let Some(id) = plan_id(row.get_ref(3)?)
-            && !plans.insert(id)
-        {
+        let kind: String = row.get(0)?;
+        if kind == "item.completed" {
+            let is_plan: bool = row.get(4)?;
+            if let Some(id) = item_id(row.get_ref(3)?)
+                && !items.insert((is_plan, id))
+            {
+                continue;
+            }
+        } else if kind != "chat.user" {
+            items.clear();
             continue;
         }
-        entries.push((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<String>>(2)?,
-        ));
+        entries.push((kind, row.get::<_, String>(1)?, row.get::<_, String>(2)?));
     }
 
     let mut remaining = HISTORY_CHARS;
     let mut parts = Vec::new();
     let mut truncated = false;
     for (kind, visible, payload) in entries {
-        let payload: Value = payload
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or(Value::Null);
+        let payload: Value = serde_json::from_str(&payload)?;
         let mut body = transcript_entry(&kind, visible, &payload);
         if body.is_empty() {
             continue;
@@ -158,7 +149,6 @@ pub(crate) fn handoff_context(db: &Db<'_>, run: &str) -> Result<String> {
                 "[Beginning of this message omitted.]\n{}",
                 last_chars(&body, remaining)
             );
-            truncated = true;
         }
         remaining = remaining.saturating_sub(size);
         let speaker = if kind == "chat.user" {
@@ -500,6 +490,43 @@ mod tests {
     }
 
     #[test]
+    fn handoff_keeps_reused_reply_and_plan_ids_across_turns_and_attempts() {
+        let connection = transcript_fixture();
+        let db = Db(&connection);
+        let write_items = |label: &str| {
+            for kind in ["agent_message", "proposed_plan"] {
+                for text in ["draft", label] {
+                    let payload = json!({
+                        "item": { "id": "reused", "type": kind, "text": text },
+                    });
+                    db.event("run", &EventKind::ItemCompleted, "", Some(&payload))
+                        .unwrap();
+                }
+            }
+        };
+
+        write_items("first");
+        db.event("run", &EventKind::TurnCompleted, "", None)
+            .unwrap();
+        write_items("second");
+        db.event(
+            "run",
+            &EventKind::Status,
+            "",
+            Some(&json!({ "attempt": true })),
+        )
+        .unwrap();
+        write_items("retry");
+
+        assert_eq!(
+            handoff_context(&db, "run").unwrap(),
+            ["first", "second", "retry"]
+                .map(|label| format!("Assistant:\n{label}\n\nAssistant (proposed plan):\n{label}"))
+                .join("\n\n")
+        );
+    }
+
+    #[test]
     fn only_a_newer_plan_with_a_matching_sqlite_id_supersedes_a_plan() {
         let connection = transcript_fixture();
         let db = Db(&connection);
@@ -616,7 +643,7 @@ mod tests {
         assert!(explicit.contains("/project"));
         assert!(!explicit.contains("/global"));
         let agent = with_invoked_skills(request, &skills);
-        assert!(!agent.contains("/project"));
+        assert!(!agent.contains("- deploy"));
         assert!(agent.contains("- review"));
     }
 

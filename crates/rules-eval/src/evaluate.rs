@@ -72,19 +72,48 @@ impl Variables {
 
 type Outcome<T> = std::result::Result<T, String>;
 
+/// Count the encoded bytes without materializing another copy of a collection.
 fn size(value: &Value) -> usize {
+    fn collection_size(items: impl ExactSizeIterator<Item = usize>) -> usize {
+        let mut bytes = 2 + items.len().saturating_sub(1); // brackets and commas
+        for item in items {
+            bytes += item;
+            if bytes > MAX_BYTES {
+                break;
+            }
+        }
+        bytes
+    }
+
+    fn string_size(text: &str) -> usize {
+        2 + text
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                control if control < 32 => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+    }
+
     match value {
-        Value::String(text) => text.len() + 2,
-        Value::Bytes(bytes) => bytes.len() * 4 / 3 + 2,
-        Value::List(items) => items.iter().map(size).sum::<usize>() + items.len() + 2,
-        Value::Map(map) => {
+        Value::String(text) => string_size(text),
+        Value::Bytes(bytes) => bytes.len().div_ceil(3) * 4 + 2,
+        Value::List(items) => collection_size(items.iter().map(size)),
+        Value::Map(map) => collection_size(
             map.map
                 .iter()
-                .map(|(key, value)| key.to_string().len() + 4 + size(value))
-                .sum::<usize>()
-                + 2
+                .map(|(key, value)| string_size(&key.to_string()) + 1 + size(value)),
+        ),
+        Value::Int(number) => {
+            let digits = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+            digits + usize::from(*number < 0)
         }
-        _ => 8,
+        Value::UInt(number) => number.checked_ilog10().unwrap_or(0) as usize + 1,
+        Value::Bool(false) => 5,
+        Value::Bool(true) | Value::Null => 4,
+        // Keep the fixed charge for CEL-only values without a JSON representation.
+        _ => value.json().map_or(8, |scalar| scalar.to_string().len()),
     }
 }
 
@@ -197,13 +226,13 @@ fn truncate(
     let text = text(&this, ftx)?;
     let length = usize::try_from(int(argument(ftx, &arguments, 0)?, ftx)?)
         .map_err(|_| ftx.error("length must not be negative"))?;
+    if length == 0 {
+        return Ok(Value::String(Arc::new(String::new())));
+    }
     if text.chars().count() <= length {
         return Ok(Value::String(text));
     }
-    let kept = text
-        .chars()
-        .take(length.saturating_sub(1))
-        .collect::<String>();
+    let kept = text.chars().take(length - 1).collect::<String>();
     Ok(Value::String(Arc::new(format!("{}…", kept.trim_end()))))
 }
 
@@ -225,14 +254,14 @@ fn chunks(
     while start < characters.len() {
         let mut end = (start + size).min(characters.len());
         if end < characters.len() {
-            let window = &characters[start..end];
+            let half = start + size / 2;
+            let window = &characters[half..end];
             let cut = window
                 .iter()
                 .rposition(|c| *c == '\n')
-                .or_else(|| window.iter().rposition(|c| c.is_whitespace()))
-                .filter(|cut| *cut >= size / 2);
+                .or_else(|| window.iter().rposition(|c| c.is_whitespace()));
             if let Some(cut) = cut {
-                end = start + cut + 1;
+                end = half + cut + 1;
             }
         }
         let piece = characters[start..end].iter().collect::<String>();
@@ -348,7 +377,8 @@ fn replace(
         text.matches(pattern.as_str()).count()
     };
     let matches = limit.map_or(matches, |limit| matches.min(limit));
-    let length = text.len() + matches * replacement.len();
+    let unmatched = text.len() - matches * pattern.len();
+    let length = unmatched.saturating_add(matches.saturating_mul(replacement.len()));
     if length > MAX_BYTES {
         return Err(too_large());
     }
@@ -373,11 +403,14 @@ fn join(
         Some(separator) => text(separator, ftx)?,
         None => Arc::new(String::new()),
     };
-    let mut length = 0;
+    let mut length = items
+        .len()
+        .saturating_sub(1)
+        .saturating_mul(separator.len());
     let mut parts = Vec::with_capacity(items.len());
     for item in items.iter() {
         let part = text(item, ftx)?;
-        length += part.len() + separator.len();
+        length = length.saturating_add(part.len());
         if length > MAX_BYTES {
             return Err(too_large());
         }
@@ -405,26 +438,26 @@ fn split(
         ftx,
     )?;
     let limit = match rest.get(1) {
-        Some(limit) => Some(int(limit, ftx)?),
-        None => None,
+        Some(limit) => usize::try_from(int(limit, ftx)?).unwrap_or(usize::MAX),
+        None => usize::MAX,
     };
-    let pieces: Vec<Value> = match limit {
-        Some(0) => Vec::new(),
-        Some(limit) if limit > 0 => text
-            .splitn(
-                usize::try_from(limit).unwrap_or(usize::MAX),
-                separator.as_str(),
-            )
+    let pieces = if separator.is_empty() {
+        text.char_indices()
+            .take(limit)
+            .enumerate()
+            .map(|(index, (byte, character))| {
+                let piece = if index + 1 == limit {
+                    text[byte..].to_owned()
+                } else {
+                    character.to_string()
+                };
+                Value::String(Arc::new(piece))
+            })
+            .collect()
+    } else {
+        text.splitn(limit, separator.as_str())
             .map(|piece| Value::String(Arc::new(piece.to_owned())))
-            .collect(),
-        _ if separator.is_empty() => text
-            .chars()
-            .map(|c| Value::String(Arc::new(c.to_string())))
-            .collect(),
-        _ => text
-            .split(separator.as_str())
-            .map(|piece| Value::String(Arc::new(piece.to_owned())))
-            .collect(),
+            .collect()
     };
     Ok(Value::List(Arc::new(pieces)))
 }
@@ -916,6 +949,8 @@ mod tests {
             ("steps.post.messageId", json!("m1")),
             ("payload.items.map(i, i * 2)", json!([2, 4, 6])),
             ("truncate(payload.content, 9)", json!("Hello wo…")),
+            ("truncate('a', 0)", json!("")),
+            ("truncate('abc', 1)", json!("…")),
             (
                 "payload.content.truncate(200)",
                 json!("Hello world, this is a long message."),
@@ -924,6 +959,7 @@ mod tests {
                 "chunks('aaaa bbbb cccc', 10)",
                 json!(["aaaa bbbb ", "cccc"]),
             ),
+            ("chunks('a\\nbc dfg', 6)", json!(["a\nbc ", "dfg"])),
             ("upper('été')", json!("ÉTÉ")),
             ("lower(payload.author)", json!("alice")),
             (
@@ -935,6 +971,12 @@ mod tests {
             ("fromJson('{\"a\":[1]}').a[0]", json!(1)),
             ("'a-b-c'.replace('-', '+')", json!("a+b+c")),
             ("'a-b-c'.split('-')", json!(["a", "b", "c"])),
+            ("'a-b-c'.split('-', 2)", json!(["a", "b-c"])),
+            ("'ab'.split('', 10)", json!(["a", "b"])),
+            ("'ébc'.split('', 2)", json!(["é", "bc"])),
+            ("'ab'.split('', 0)", json!([])),
+            ("'ab'.split('', -1)", json!(["a", "b"])),
+            ("''.split('', 1)", json!([])),
             ("['a', 'b'].join(', ')", json!("a, b")),
             ("'  x '.trim()", json!("x")),
             ("'héllo'.indexOf('l')", json!(2)),
@@ -973,6 +1015,38 @@ mod tests {
     }
 
     #[test]
+    fn intermediate_values_count_compact_json_bytes() {
+        let value = json!({
+            "a\n": [null, true, false, 0, i64::MIN, u64::MAX, 1.25, [], {}],
+            "b": "é\t\u{0000}\\\"",
+        });
+        assert_eq!(size(&to_cel(&value)), value.to_string().len());
+
+        let mut variables = Variables::default();
+        let text = json!(vec![0; 30_000]).to_string();
+        variables.insert("payload", json!({ "text": text }));
+        assert_eq!(
+            formula("size(fromJson(payload.text))", &variables),
+            Ok(json!(30_000))
+        );
+    }
+
+    #[test]
+    fn replace_and_join_count_only_the_bytes_they_emit() {
+        let mut variables = Variables::default();
+        variables.insert("long", json!("x".repeat(196_607)));
+        for source in ["size(long.replace('x', 'y'))", "size([long].join(long))"] {
+            assert_eq!(formula(source, &variables), Ok(json!(196_607)), "{source}");
+        }
+
+        // Check join directly so the surrounding result bound cannot hide a missing guard.
+        let evaluator = Evaluator::new(&variables).unwrap();
+        let program = formula::check("['', '', ''].join(long)", &evaluator.scope).unwrap();
+        let error = Value::resolve(&program, &evaluator.context).unwrap_err();
+        assert!(error.to_string().contains("grew above"), "{error}");
+    }
+
+    #[test]
     fn growth_and_iterations_stop_at_their_limits() {
         let mut v = variables();
         v.insert("big", json!((0..30_000).collect::<Vec<_>>()));
@@ -983,10 +1057,6 @@ mod tests {
         assert!(error.contains("iterated over more than"), "{error}");
         let error = formula("payload.items.map(x, big.exists(y, y == x))", &v).unwrap_err();
         assert!(error.contains("iterated over more than"), "{error}");
-        let grown = "payload.content.replace('', 'xxxxxxxx').replace('', 'xxxxxxxx').replace('', 'xxxxxxxx')";
-        let joined = format!("[{}].join('')", [grown; 10].join(", "));
-        let error = formula(&joined, &v).unwrap_err();
-        assert!(error.contains("grew above"), "{error}");
         v.insert("long", json!("y".repeat(200_000)));
         v.insert("mid", json!((0..200).collect::<Vec<_>>()));
         let error = formula("mid.map(x, long + 'z').size()", &v).unwrap_err();

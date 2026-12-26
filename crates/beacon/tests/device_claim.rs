@@ -3,7 +3,7 @@ use crate::common;
 use common::TestRequest;
 
 use common::{RelayedInstallation, login};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -43,13 +43,9 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         .json(&json!({}))
         .response_json()
         .await;
+    let detach = format!("/api/installations/{id}/detach");
     relay
-        .app
-        .client
-        .post(format!("{}/api/installations/{id}/detach", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", &relay.cookie)
-        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .owner_session_request(Method::POST, &detach)
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     (&mut relay.connector).await.unwrap().unwrap();
@@ -64,13 +60,11 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     };
     assert_eq!(poll().await.status(), StatusCode::ACCEPTED);
     let (cookie, session) = login(&relay.app, "next-owner@example.test").await;
+    let approve_path = "/api/installations/device-claim";
+    let preview_path = "/api/installations/device-claim/preview";
     let blind_approval = relay
         .app
-        .client
-        .post(format!("{}/api/installations/device-claim", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", &cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .session_request(&cookie, &session, Method::POST, approve_path)
         .json(&json!({ "code": device["userCode"] }))
         .response()
         .await;
@@ -81,14 +75,7 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     );
     let reviewed = relay
         .app
-        .client
-        .post(format!(
-            "{}/api/installations/device-claim/preview",
-            relay.app.url
-        ))
-        .header("origin", &relay.app.url)
-        .header("cookie", &cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .session_request(&cookie, &session, Method::POST, preview_path)
         .json(&json!({ "code": device["userCode"] }))
         .expect_status(StatusCode::OK)
         .await;
@@ -104,11 +91,12 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         login(&relay.app, "foreign-reviewer@example.test").await;
     let foreign_approval = relay
         .app
-        .client
-        .post(format!("{}/api/installations/device-claim", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", foreign_cookie)
-        .header("x-csrf-token", foreign_session["csrf"].as_str().unwrap())
+        .session_request(
+            &foreign_cookie,
+            &foreign_session,
+            Method::POST,
+            approve_path,
+        )
         .json(&json!({
             "code": device["userCode"],
             "confirmation": reviewed["confirmation"],
@@ -125,7 +113,7 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
         relay
             .app
             .client
-            .post(format!("{}/api/installations/device-claim", relay.app.url))
+            .post(format!("{}{approve_path}", relay.app.url))
             .header("origin", &relay.app.url)
             .header("cookie", &cookie)
             .header("x-csrf-token", csrf)
@@ -154,11 +142,7 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     // After detaching, the machine must still recover with the file it owns.
     relay
         .app
-        .client
-        .post(format!("{}/api/installations/{id}/detach", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", &cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .session_request(&cookie, &session, Method::POST, &detach)
         .expect_status(StatusCode::NO_CONTENT)
         .await;
     let recovery = start().await;
@@ -170,24 +154,13 @@ async fn device_claim_reclaims_a_detached_installation_and_preserves_its_data() 
     let recovery: Value = recovery.json().await.unwrap();
     let reviewed: Value = relay
         .app
-        .client
-        .post(format!(
-            "{}/api/installations/device-claim/preview",
-            relay.app.url
-        ))
-        .header("origin", &relay.app.url)
-        .header("cookie", &cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .session_request(&cookie, &session, Method::POST, preview_path)
         .json(&json!({ "code": recovery["userCode"] }))
         .response_json()
         .await;
     relay
         .app
-        .client
-        .post(format!("{}/api/installations/device-claim", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", &cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .session_request(&cookie, &session, Method::POST, approve_path)
         .json(&json!({
             "code": recovery["userCode"],
             "confirmation": reviewed["confirmation"],

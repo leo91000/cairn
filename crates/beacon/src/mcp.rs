@@ -282,9 +282,6 @@ pub(super) fn unauthorized(service: &Service) -> Response {
         .unwrap(),
     );
     response
-        .headers_mut()
-        .insert("cache-control", HeaderValue::from_static("no-store"));
-    response
 }
 
 pub(super) async fn handle(
@@ -447,23 +444,24 @@ async fn authorization(
     let client_id = text(params, "client_id");
     let redirect = text(params, "redirect_uri");
     let challenge = text(params, "code_challenge");
-    let resource = text(params, "resource");
     let valid_pkce = params["code_challenge_method"] == "S256"
         && challenge.len() == 43
         && challenge
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
-    let valid_resource = resource.is_empty() || resource == format!("{}/mcp", service.origin);
+    let invalid_redirect = || {
+        ApiError::Http(
+            StatusCode::BAD_REQUEST,
+            "Authorization requires a registered redirect, MCP resource and S256 PKCE",
+        )
+    };
 
     if params["response_type"] != "code"
         || !valid_pkce
-        || !valid_resource
+        || !resource_matches(service, params)
         || text(params, "state").len() > 2048
     {
-        return Err(ApiError::Http(
-            StatusCode::BAD_REQUEST,
-            "Authorization requires a registered redirect, MCP resource and S256 PKCE",
-        ));
+        return Err(invalid_redirect());
     }
     if url::Url::parse(redirect).is_ok_and(|url| has_issuer_parameter(&url)) {
         return Err(ApiError::Http(
@@ -479,12 +477,6 @@ async fn authorization(
     valid_scopes(&scopes)?;
     let invalid_client =
         || ApiError::Http(StatusCode::BAD_REQUEST, "Unknown client or redirect URI");
-    let invalid_redirect = || {
-        ApiError::Http(
-            StatusCode::BAD_REQUEST,
-            "Authorization requires a registered redirect, MCP resource and S256 PKCE",
-        )
-    };
     let (name, client_domain) = if let Some(client) = client {
         let document = client.document(service).await?;
         if !document

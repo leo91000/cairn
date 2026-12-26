@@ -1228,8 +1228,9 @@ the bot. The event worker does the rest:
   create threads); attachments go to the agent with the message;
 - while the agent works, keeps “typing…” visible and edits one status message with
   the current step and a Stop button; “stop” or “cancel” in the thread does the same;
-- posts the agent's questions with one button per option (free-text fields are
-  answered by replying in the thread; private fields must be answered in Cairn);
+- shows up to five rows of five option buttons for agent questions. Thread
+  replies provide free text. Open Cairn to select options without buttons or
+  answer a question with private fields.
 - posts the final answer in Discord-sized chunks with deterministic nonces, uploads
   the turn's deliverables as files (up to 10 MB each, otherwise noted as available
   in Cairn), then marks the request ✅, ❌ or ⏹;

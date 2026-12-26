@@ -64,18 +64,7 @@ async fn claimed_installation_discovers_live_and_beacon_fences_worker_tickets_on
     let server = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
     let app = Fixture::with_live(&origin, secret).await;
     let relay = RelayedInstallation::with_app(Router::new(), String::new(), app).await;
-    let identity: Value = serde_json::from_slice(
-        &tokio::fs::read(
-            relay
-                .installation
-                .config
-                .data_dir
-                .join("installation-relay/identity.json"),
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
+    let identity = common::read_persisted_identity(&relay).await;
     let installation = identity["installationId"].as_str().unwrap();
     let token = identity["token"].as_str().unwrap();
     let endpoint = format!("{}/api/relay/{installation}/live", relay.app.url);
@@ -188,7 +177,9 @@ async fn claimed_installation_discovers_live_and_beacon_fences_worker_tickets_on
     let command = requests.recv().await.unwrap();
     assert_eq!(command["scope"], scope);
     assert_eq!(command["domain"], "live.example");
-    assert_eq!(command["ticket"], created["ticket"]);
+    let worker_ticket = created["ticket"].as_str().unwrap();
+    assert!(!worker_ticket.is_empty());
+    assert_eq!(command["ticket"], worker_ticket);
     assert_eq!(
         created["endpoint"],
         format!("wss://live.example/connect/{id}")
@@ -200,7 +191,7 @@ async fn claimed_installation_discovers_live_and_beacon_fences_worker_tickets_on
     let grant = requests.recv().await.unwrap();
     let ticket = grant["ticket"].as_str().unwrap();
     assert_eq!(grant["human"], true);
-    assert_ne!(created["ticket"], ticket);
+    assert_ne!(worker_ticket, ticket);
     assert_eq!(
         response["url"],
         format!("https://{id}.live.example/_live/enter#{ticket}")

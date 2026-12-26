@@ -5,8 +5,7 @@ use common::TestRequest;
 use axum::{Router, body::Body, routing::get};
 use common::RelayedInstallation;
 use reqwest::StatusCode;
-use std::{sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use std::time::Duration;
 
 #[tokio::test]
 async fn a_full_size_attachment_streams_without_the_buffered_response_limit() {
@@ -182,33 +181,8 @@ async fn an_oversized_response_fails_only_its_request() {
 
 #[tokio::test]
 async fn a_panicking_handler_leaves_another_in_flight_request_and_the_tunnel_alive() {
-    let started = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
-    let routes = Router::new()
-        .route(
-            "/api/fixture/panic",
-            get(|| async {
-                panic!("fixture handler failure");
-                #[allow(unreachable_code)]
-                "unreachable"
-            }),
-        )
-        .route(
-            "/api/fixture/held",
-            get({
-                let started = started.clone();
-                let release = release.clone();
-                move || {
-                    let started = started.clone();
-                    let release = release.clone();
-                    async move {
-                        started.add_permits(1);
-                        release.acquire().await.unwrap().forget();
-                        "completed"
-                    }
-                }
-            }),
-        );
+    let (routes, started, release) = common::held_route();
+    let routes = routes.route("/api/fixture/panic", get(common::panicking_handler));
     let relay = RelayedInstallation::new(routes).await;
     let held = tokio::spawn(relay.get("/fixture/held").send());
     tokio::time::timeout(Duration::from_secs(5), started.acquire())

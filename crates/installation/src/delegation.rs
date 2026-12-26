@@ -332,8 +332,8 @@ fn task_message(run: &Value, agent: &Value, input: &DelegateTaskInput) -> Result
         "speed": speed,
     }))?;
 
-    // Inherited caller models (e.g. OpenCode route IDs with `@` or `+`) may use characters
-    // outside ChatMessageInput's narrow allowlist and are checked by select_engine instead.
+    // Inherited caller models may use characters outside ChatMessageInput's allowlist
+    // and are checked by select_engine instead.
     if inherits_caller && explicit_model.is_none() {
         message["model"] = text(caller, "model").into();
         if explicit_reasoning.is_none() {

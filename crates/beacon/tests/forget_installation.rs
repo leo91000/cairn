@@ -100,21 +100,7 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
     .response_json()
     .await;
     assert_eq!(member_installations, json!([]));
-    assert_eq!(
-        relay
-            .app
-            .post(
-                "/api/relay/device-claim/start",
-                json!({
-                    "name": "Old proof",
-                    "protocol": cairn_protocol::PROTOCOL_VERSION,
-                    "identity": identity,
-                })
-            )
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    common::assert_old_proof_refused(&relay.app, &identity).await;
 
     // Claim the same physical installation anew, through the beacon API and real connector.
     let code: Value = request(

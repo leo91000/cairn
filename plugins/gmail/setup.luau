@@ -35,8 +35,7 @@ return {
         local settings = input.instance.settings
         local status = if input.instance.enabled == false or settings.watchMail ~= true then "Paused"
             elseif type(watch.errorTopic) == "string" and watch.errorTopic == settings.pushTopic then "Gmail watch renewal failed. Check the topic and OAuth access."
-            elseif watch.topic ~= settings.pushTopic then "Awaiting webhook setup"
-            elseif type(watch.expiresAt) ~= "number" then "Awaiting webhook setup"
+            elseif watch.topic ~= settings.pushTopic or type(watch.expiresAt) ~= "number" then "Awaiting webhook setup"
             elseif watch.expiresAt <= os.time() * 1000 then "Watch expired. Waiting for renewal."
             else "Watch active · expires " .. os.date("!%Y-%m-%d %H:%M UTC", watch.expiresAt / 1000)
         return { { type = "facts", items = {

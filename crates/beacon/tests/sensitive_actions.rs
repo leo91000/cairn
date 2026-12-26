@@ -57,19 +57,10 @@ async fn confirm_owner(relay: &RelayedInstallation) {
         .execute(&app.pool)
         .await
         .unwrap();
-    let challenge: Value = app
-        .post(
-            "/api/account/email-code",
-            json!({ "email": "relay-owner@example.test" }),
-        )
-        .await
-        .json()
-        .await
-        .unwrap();
-    let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
+    let (challenge, code) = app.code("relay-owner@example.test").await;
     relay
         .owner_request(Method::POST, "/api/account/reauth/email")
-        .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+        .json(&json!({ "challenge": challenge, "code": code }))
         .expect_status(StatusCode::NO_CONTENT)
         .await;
 }
@@ -96,19 +87,10 @@ async fn detachment_and_forgetting_require_recent_proof_without_disrupting_live_
             .execute(&app.pool)
             .await
             .unwrap();
-        let challenge: Value = app
-            .post(
-                "/api/account/email-code",
-                json!({ "email": "relay-owner@example.test" }),
-            )
-            .await
-            .json()
-            .await
-            .unwrap();
-        let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
+        let (challenge, code) = app.code("relay-owner@example.test").await;
         relay
             .owner_request(Method::POST, "/api/account/reauth/email")
-            .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+            .json(&json!({ "challenge": challenge, "code": code }))
             .expect_status(StatusCode::NO_CONTENT)
             .await;
         relay
@@ -174,17 +156,8 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                         .json(&json!({ "email": "blocked-member@example.test" }))
                         .response_json()
                         .await;
-                    app.authenticated(
-                        &cookie,
-                        &session,
-                        Method::POST,
-                        &format!(
-                            "/api/account/invitations/{}/accept",
-                            invitation["id"].as_str().unwrap()
-                        ),
-                    )
-                    .expect_status(StatusCode::NO_CONTENT)
-                    .await;
+                    app.accept_browser_invitation(&cookie, &session, &invitation)
+                        .await;
                     route.push('/');
                     route.push_str(session["account"]["id"].as_str().unwrap());
                     None
@@ -214,9 +187,7 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                     }))
                 }
                 "/api/account/sessions/other" => {
-                    query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
-                        .execute(&app.pool).await.unwrap();
-                    let _ = login(app, "relay-owner@example.test").await;
+                    let _ = relay.fresh_owner_session().await;
                     let sessions: Value = relay
                         .owner_request(Method::GET, "/api/account/sessions")
                         .response_json()
@@ -252,15 +223,8 @@ async fn sensitive_actions_recheck_proof_and_session_after_waiting_for_locks() {
                 request = request.json(&body);
             }
             let pending = tokio::spawn(async move { request.response().await });
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let (waiting,): (bool,) = sqlx_core::query_as::query_as(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                    ).bind(barrier_pid).fetch_one(&app.pool).await.unwrap();
-                    if waiting { break; }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }).await.expect("the real HTTP action must reach the lock barrier");
+            app.wait_for_blocked_request_with_timeout(barrier_pid, Duration::from_secs(3))
+                .await;
             let expiry = if expire_session {
                 "UPDATE web_sessions SET expires_at = clock_timestamp() - interval '1 millisecond' WHERE csrf = $1"
             } else {

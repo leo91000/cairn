@@ -427,13 +427,11 @@ fn main() {
         serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json")).unwrap();
     let states: Vec<ExecutionState> = serde_json::from_value(corpus["states"].clone()).unwrap();
     let retries: Vec<Retry> = serde_json::from_value(corpus["retries"].clone()).unwrap();
-    fs::write(
-        root.join("run-wire.json"),
-        serde_json::to_string_pretty(&serde_json::json!({"states": states, "retries": retries}))
-            .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "run-wire.json",
+        &json!({ "states": states, "retries": retries }),
+    );
     export!(Deserialize, ChatEvent);
     export!(Serialize, ChatHistoryWindowOutput);
     export!(
@@ -582,12 +580,7 @@ fn main() {
     );
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/mcp-contracts.json")).unwrap();
-    let creates: Vec<McpInput> = corpus["creates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| serde_json::from_value(v.clone()).unwrap())
-        .collect();
+    let creates: Vec<McpInput> = serde_json::from_value(corpus["creates"].clone()).unwrap();
     let replacements: Vec<UpdateMcpInput> = creates
         .iter()
         .map(|input| {
@@ -599,16 +592,11 @@ fn main() {
             .unwrap()
         })
         .collect();
-    fs::write(
-        root.join("mcp-wire.json"),
-        serde_json::to_string_pretty(&serde_json::json!({
-            "creates": creates,
-            "replacements": replacements,
-        }))
-        .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "mcp-wire.json",
+        &json!({ "creates": creates, "replacements": replacements }),
+    );
     clients!(root, "mcp-clients.json",
         GET "/mcps" => listMcps(ListMcpsInput) -> ListMcpsOutput;
         POST "/mcps" => createMcp(McpInput) -> McpView;
@@ -675,12 +663,8 @@ fn main() {
         "../../../tests/fixtures/plugin-contracts.json"
     ))
     .unwrap();
-    let plugin_inputs: Vec<ManagePluginInput> = plugin_corpus["inputs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| serde_json::from_value(value.clone()).unwrap())
-        .collect();
+    let plugin_inputs: Vec<ManagePluginInput> =
+        serde_json::from_value(plugin_corpus["inputs"].clone()).unwrap();
     let plugin_instance = PluginConnection {
         id: "00000000-0000-4000-8000-000000000013".into(),
         plugin_id: "fixture".into(),
@@ -742,15 +726,11 @@ fn main() {
         },
         ManagePluginOutput::Deleted { deleted: true },
     ];
-    fs::write(
-        root.join("plugin-wire.json"),
-        serde_json::to_string_pretty(
-            &serde_json::json!({ "inputs": plugin_inputs, "outputs": plugin_outputs }),
-        )
-        .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "plugin-wire.json",
+        &json!({ "inputs": plugin_inputs, "outputs": plugin_outputs }),
+    );
     clients!(root, "plugin-clients.json",
         GET "/plugins" => listPluginPackages(ListPluginPackagesInput) -> PluginCatalog;
         POST "/plugins/packages" => installPluginPackage(InstallPluginPackageInput) -> PackageVersion;
@@ -789,12 +769,7 @@ fn main() {
 
     let agents: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/agent-contracts.json")).unwrap();
-    let creates: Vec<CreateAgentInput> = agents["creates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| serde_json::from_value(value.clone()).unwrap())
-        .collect();
+    let creates: Vec<CreateAgentInput> = serde_json::from_value(agents["creates"].clone()).unwrap();
     let views: Vec<Agent> = creates
         .iter()
         .enumerate()
@@ -820,23 +795,17 @@ fn main() {
             },
         })
         .collect();
-    fs::write(
-        root.join("agent-wire.json"),
-        serde_json::to_string_pretty(&serde_json::json!({ "creates": creates, "views": views }))
-            .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "agent-wire.json",
+        &json!({ "creates": creates, "views": views }),
+    );
     let projects: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/project-contracts.json"
     ))
     .unwrap();
-    let creates: Vec<CreateProjectInput> = projects["creates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| serde_json::from_value(value.clone()).unwrap())
-        .collect();
+    let creates: Vec<CreateProjectInput> =
+        serde_json::from_value(projects["creates"].clone()).unwrap();
     let views: Vec<Project> = creates
         .iter()
         .enumerate()
@@ -858,13 +827,11 @@ fn main() {
             created_at: 9007199254740991,
         })
         .collect();
-    fs::write(
-        root.join("project-wire.json"),
-        serde_json::to_string_pretty(&serde_json::json!({ "creates": creates, "views": views }))
-            .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "project-wire.json",
+        &json!({ "creates": creates, "views": views }),
+    );
     clients!(root, "project-clients.json",
         GET "/projects" => listProjects(ListProjectsInput) -> ListProjectsOutput;
         GET "/projects/{projectId}" => getProject(ProjectInput) -> Project;
@@ -873,13 +840,11 @@ fn main() {
         DELETE "/projects/{projectId}" => deleteProject(ProjectInput) -> DeleteProjectOutput;
     );
     export!(Serialize, ListAccountMethodsOutput);
-    fs::write(
-        root.join("list-account-methods.json"),
-        serde_json::to_string_pretty(&serde_json::json!({ "path": LIST_ACCOUNT_METHODS_PATH }))
-            .unwrap()
-            + "\n",
-    )
-    .unwrap();
+    write_json(
+        root,
+        "list-account-methods.json",
+        &json!({ "path": LIST_ACCOUNT_METHODS_PATH }),
+    );
     // Canonical wire values come from the Rust serializer, including omission/null semantics.
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/resume-contracts.json"
@@ -894,11 +859,7 @@ fn main() {
             serde_json::to_value(model).unwrap()
         })
         .collect();
-    fs::write(
-        root.join("qualification-wire.json"),
-        serde_json::to_string_pretty(&wire).unwrap() + "\n",
-    )
-    .unwrap();
+    write_json(root, "qualification-wire.json", &Value::Array(wire));
     export!(Deserialize, ReadTarget, ReadMark, MarkReadInput);
     export!(Serialize, MarkReadOutput);
     export!(
@@ -1027,9 +988,5 @@ fn main() {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "definitions": definitions,
     });
-    fs::write(
-        root.join("models.json"),
-        serde_json::to_string_pretty(&schema).unwrap() + "\n",
-    )
-    .unwrap();
+    write_json(root, "models.json", &schema);
 }

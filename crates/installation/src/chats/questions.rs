@@ -1,5 +1,5 @@
 //! Typed questionnaire lifecycle, backed by the owning question tables.
-use super::{chat, chat_for_run, find_message, send};
+use super::{chat, find_message, send};
 use crate::{
     config::now,
     error::{Error, Result, required},
@@ -19,18 +19,6 @@ use cairn_contracts::{
     QuestionAnswer as FieldAnswer, QuestionAnswerInput as AnswerInput, WithdrawQuestionInput,
 };
 pub use cairn_contracts::{ChatQuestion as Question, QuestionField, QuestionStatus};
-
-pub(super) fn questions(db: &Db<'_>, chat: &str) -> Result<Vec<Question>> {
-    db.questions(chat)
-}
-
-pub(super) fn find_question(db: &Db<'_>, chat: &str, id: &str) -> Result<Option<Question>> {
-    db.question(chat, id)
-}
-
-pub(super) fn save_question(db: &Db<'_>, question: &Question) -> Result<()> {
-    db.save_question(question)
-}
 
 /// Agent-generated question identifiers are lowercase SHA-256 digests.
 fn valid_question_id(id: &str) -> bool {
@@ -90,36 +78,35 @@ pub(crate) fn validate_answers(
     Ok(())
 }
 
-fn receive(db: &Db<'_>, mut question: Question) -> Result<()> {
+fn receive(db: &Db<'_>, question: &Question) -> Result<()> {
     let Some(chat) = db.conversation(&question.chat_id)? else {
         return Ok(());
     };
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Ok(());
     }
-    question.chat_id.clone_from(&chat.id);
-    if let Some(mut existing) = find_question(db, &question.chat_id, &question.id)? {
+    if let Some(mut existing) = db.question(&question.chat_id, &question.id)? {
         existing.blocking = existing.status == QuestionStatus::Pending && question.blocking;
-        return save_question(db, &existing);
+        return db.save_question(&existing);
     }
-    save_question(db, &question)?;
-    crate::rules::engine::record_question(db, &question)?;
-    notifications::enqueue(db, &question)
+    db.save_question(question)?;
+    crate::rules::engine::record_question(db, question)?;
+    notifications::enqueue(db, question)
 }
 
 /// Closes every open question of the conversation, including Cairn's own.
 pub(crate) fn close_open(db: &Db<'_>, chat_id: &str) -> Result<()> {
-    let Some(chat) = chat_for_run(db, chat_id)? else {
+    let Some(chat) = db.conversation_boundary(chat_id)? else {
         return Ok(());
     };
-    for mut question in questions(db, text(&chat, "id"))? {
+    for mut question in db.questions(text(&chat, "id"))? {
         let pending = question.status == QuestionStatus::Pending;
         if pending || question.blocking {
             if pending {
                 question.status = QuestionStatus::Cancelled;
             }
             question.blocking = false;
-            save_question(db, &question)?;
+            db.save_question(&question)?;
         }
     }
     Ok(())
@@ -128,19 +115,19 @@ pub(crate) fn close_open(db: &Db<'_>, chat_id: &str) -> Result<()> {
 /// Implicit completion (ADR-0099): a turn that ends without a blocked report no longer waits on
 /// questions asked before it started. Its own questions stay, and a scheduled wait keeps them all.
 fn close_earlier(db: &Db<'_>, run_id: &str, turn_started_at: i64) -> Result<()> {
-    let Some(chat) = chat_for_run(db, run_id)? else {
+    let Some(chat) = db.conversation_boundary(run_id)? else {
         return Ok(());
     };
     if !chat["wakeup"].is_null() {
         return Ok(());
     }
 
-    for mut question in questions(db, text(&chat, "id"))? {
+    for mut question in db.questions(text(&chat, "id"))? {
         let earlier = question.created_at.is_none_or(|at| at < turn_started_at);
         if earlier && question.status == QuestionStatus::Pending {
             question.status = QuestionStatus::Cancelled;
             question.blocking = false;
-            save_question(db, &question)?;
+            db.save_question(&question)?;
         }
     }
     Ok(())
@@ -149,7 +136,7 @@ fn close_earlier(db: &Db<'_>, run_id: &str, turn_started_at: i64) -> Result<()> 
 fn cancel(db: &Db<'_>, chat_id: &str, id: &str) -> Result<Question> {
     let chat = chat(db, chat_id)?;
     crate::conversation_lifecycle::require_active(&chat)?;
-    let mut question = required(find_question(db, chat_id, id)?, "Question not found")?;
+    let mut question = required(db.question(chat_id, id)?, "Question not found")?;
     if question.status == QuestionStatus::Cancelled {
         return Ok(question);
     }
@@ -158,7 +145,7 @@ fn cancel(db: &Db<'_>, chat_id: &str, id: &str) -> Result<Question> {
     }
     question.status = QuestionStatus::Cancelled;
     question.blocking = false;
-    save_question(db, &question)?;
+    db.save_question(&question)?;
     Ok(question)
 }
 
@@ -184,13 +171,13 @@ pub async fn ask(s: &Service, bearer: &str, input: Value) -> Result<Value> {
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
             let chat_id = text(&run, "chatId");
             let chat = required(
-                chat_for_run(db, chat_id)?,
+                db.conversation_boundary(chat_id)?,
                 "This execution has no conversation.",
             )?;
             crate::conversation_lifecycle::require_active(&chat)?;
             let chat_id = text(&chat, "id");
             let id = crate::auth::hex_digest(&format!("{chat_id}:{}", input.request_id));
-            if let Some(existing) = find_question(db, chat_id, &id)? {
+            if let Some(existing) = db.question(chat_id, &id)? {
                 if serde_json::to_value(&existing.fields)? != serde_json::to_value(&fields)? {
                     return Err(Error::conflict(
                         "This requestId has already been used for different questions.",
@@ -203,7 +190,7 @@ pub async fn ask(s: &Service, bearer: &str, input: Value) -> Result<Value> {
             }
             receive(
                 db,
-                Question {
+                &Question {
                     id: id.clone(),
                     chat_id: chat_id.to_owned(),
                     blocking: false,
@@ -272,18 +259,19 @@ pub async fn for_agent(s: &Service, bearer: &str, input: Option<&Value>) -> Resu
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
             let chat_id = text(&run, "chatId");
             let chat = required(
-                chat_for_run(db, chat_id)?,
+                db.conversation_boundary(chat_id)?,
                 "This execution has no conversation.",
             )?;
             let chat_id = text(&chat, "id");
 
             if let Some(input) = input {
                 let id = &input.question_id;
-                required(find_question(db, chat_id, id)?, "Question not found")?;
+                required(db.question(chat_id, id)?, "Question not found")?;
                 return Ok(serde_json::to_value(cancel(db, chat_id, id)?)?);
             }
 
-            let pending = questions(db, chat_id)?
+            let pending = db
+                .questions(chat_id)?
                 .into_iter()
                 .filter(|question| question.status == QuestionStatus::Pending)
                 .map(|question| PendingQuestion {
@@ -343,7 +331,7 @@ pub(crate) fn answer(
     origin: &crate::native::policy::Origin,
 ) -> Result<Question> {
     chat(db, chat_id)?;
-    let question = required(find_question(db, chat_id, id)?, "Question not found")?;
+    let question = required(db.question(chat_id, id)?, "Question not found")?;
     let answers = serde_json::to_value(&input.answers)?;
     let message_id = input.id.clone();
     let previous = find_message(db, chat_id, &message_id)?;
@@ -381,7 +369,7 @@ pub(crate) fn answer(
     // independently of the 50,000-character ordinary chat-composer limit.
     message["text"] = answer_text(&question.fields, &input.answers).into();
     send(db, chat_id, message, Some((question, answers)), origin)?;
-    required(find_question(db, chat_id, id)?, "Question not found")
+    required(db.question(chat_id, id)?, "Question not found")
 }
 
 impl Service {
@@ -409,7 +397,7 @@ impl Service {
             message_id: None,
         };
         self.store
-            .transaction(move |db| receive(db, question))
+            .transaction(move |db| receive(db, &question))
             .await
     }
 

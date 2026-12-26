@@ -55,7 +55,6 @@ local function connect()
         cairn.socket.connect({ url = (gateway.resume or GATEWAY) .. QUERY, after = wait, oversized = OVERSIZED })
         return
     end
-    local url = GATEWAY
     local observed = os.clock()
     local ok, response = pcall(discord.request, "GET", "/gateway/bot")
     if ok and response.status == 401 then
@@ -69,7 +68,7 @@ local function connect()
         cairn.socket.after("connect", 5000)
         return
     end
-    url = safeUrl(response.json.url) or GATEWAY
+    local url = safeUrl(response.json.url) or GATEWAY
     if limit.remaining == 0 then
         wait = math.max(1, observed + math.min(limit.reset_after / 1000, 86400) - os.clock())
         cairn.instance.status(

@@ -1,5 +1,16 @@
 #![allow(dead_code)]
 
+mod accounts;
+mod direct;
+mod jwks;
+mod mcp;
+mod relay;
+
+pub use accounts::assert_old_proof_refused;
+pub use jwks::{jwks_server, signing_key_and_jwks};
+pub use mcp::{WorkerGate, code_worker, code_worker_for_target, invalidate_mcp_grant};
+pub use relay::{held_route, panicking_handler};
+
 use async_trait::async_trait;
 use cairn_beacon::EmailSender;
 use reqwest::Client;
@@ -108,11 +119,14 @@ impl Fixture {
         connections: u32,
         push: Option<Arc<dyn cairn_beacon::PushSender>>,
     ) -> Self {
-        Self::with_network_and_push(
+        Self::with_server(
             oauth,
             connections,
             cairn_beacon::TrustedProxies::default(),
             push,
+            None,
+            false,
+            cairn_beacon::Relay::default(),
         )
         .await
     }
@@ -122,38 +136,40 @@ impl Fixture {
         connections: u32,
         proxies: cairn_beacon::TrustedProxies,
     ) -> Self {
-        Self::with_network_and_push(oauth, connections, proxies, None).await
-    }
-
-    async fn with_network_and_push(
-        oauth: cairn_beacon::OAuthProviders,
-        connections: u32,
-        proxies: cairn_beacon::TrustedProxies,
-        push: Option<Arc<dyn cairn_beacon::PushSender>>,
-    ) -> Self {
-        Self::with_socket_buffer(oauth, connections, proxies, push, None, false).await
+        Self::with_server(
+            oauth,
+            connections,
+            proxies,
+            None,
+            None,
+            false,
+            cairn_beacon::Relay::default(),
+        )
+        .await
     }
 
     pub async fn with_small_socket_buffer() -> Self {
-        Self::with_socket_buffer(
+        Self::with_server(
             cairn_beacon::OAuthProviders::default(),
             5,
             cairn_beacon::TrustedProxies::default(),
             None,
             Some(1024),
             false,
+            cairn_beacon::Relay::default(),
         )
         .await
     }
 
     pub async fn with_subdomains() -> Self {
-        Self::with_socket_buffer(
+        Self::with_server(
             cairn_beacon::OAuthProviders::default(),
             5,
             cairn_beacon::TrustedProxies::default(),
             None,
             None,
             true,
+            cairn_beacon::Relay::default(),
         )
         .await
     }
@@ -192,24 +208,10 @@ impl Fixture {
         .await
     }
 
-    async fn with_socket_buffer(
-        oauth: cairn_beacon::OAuthProviders,
-        connections: u32,
-        proxies: cairn_beacon::TrustedProxies,
-        push: Option<Arc<dyn cairn_beacon::PushSender>>,
-        send_buffer: Option<u32>,
-        subdomains: bool,
-    ) -> Self {
-        Self::with_server(
-            oauth,
-            connections,
-            proxies,
-            push,
-            send_buffer,
-            subdomains,
-            cairn_beacon::Relay::default(),
-        )
-        .await
+    // Preserve localhost origins and cookies while targeting the fixture's IPv4 listener.
+    // Another process can own the same port on IPv6 loopback.
+    pub fn client_builder() -> reqwest::ClientBuilder {
+        Client::builder().resolve("localhost", (std::net::Ipv4Addr::LOCALHOST, 0).into())
     }
 
     async fn with_server(
@@ -279,12 +281,7 @@ impl Fixture {
         Self {
             url,
             browser_origin,
-            // Preserve localhost origins/cookies while targeting this IPv4 listener.
-            // Another process can own the same port on IPv6 loopback.
-            client: Client::builder()
-                .resolve("localhost", std::net::SocketAddr::new(address.ip(), 0))
-                .build()
-                .unwrap(),
+            client: Self::client_builder().build().unwrap(),
             mail,
             pool,
             push_pool,
@@ -346,10 +343,46 @@ impl Fixture {
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
     }
 
+    pub async fn claim_installation(&self, cookie: &str, session: &Value, name: &str) -> String {
+        let code: Value = self
+            .authenticated(
+                cookie,
+                session,
+                reqwest::Method::POST,
+                "/api/installations/claim-code",
+            )
+            .json(&json!({}))
+            .response_json()
+            .await;
+        let identity: Value = self
+            .post(
+                "/api/relay/claim",
+                json!({
+                    "code": code["code"],
+                    "name": name,
+                    "protocol": cairn_protocol::PROTOCOL_VERSION,
+                }),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        identity["installationId"].as_str().unwrap().to_owned()
+    }
+
     pub async fn wait_for_blocked_request(&self, barrier_pid: i32) {
         // This is an infrastructure watchdog, not an account-lock latency assertion.
         // Allow scheduling stalls while still requiring an observed PostgreSQL waiter.
-        tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        self.wait_for_blocked_request_with_timeout(barrier_pid, std::time::Duration::from_secs(35))
+            .await;
+    }
+
+    pub async fn wait_for_blocked_request_with_timeout(
+        &self,
+        barrier_pid: i32,
+        timeout: std::time::Duration,
+    ) {
+        tokio::time::timeout(timeout, async {
             loop {
                 let (waiting,): (bool,) = sqlx_core::query_as::query_as(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
@@ -438,6 +471,27 @@ pub struct RelayedInstallation {
     pub root: tempfile::TempDir,
 }
 
+fn persisted_identity_path(relay: &RelayedInstallation) -> std::path::PathBuf {
+    relay
+        .installation
+        .config
+        .data_dir
+        .join("installation-relay/identity.json")
+}
+
+pub fn persisted_identity(relay: &RelayedInstallation) -> Value {
+    serde_json::from_slice(&std::fs::read(persisted_identity_path(relay)).unwrap()).unwrap()
+}
+
+pub async fn read_persisted_identity(relay: &RelayedInstallation) -> Value {
+    serde_json::from_slice(
+        &tokio::fs::read(persisted_identity_path(relay))
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
 impl RelayedInstallation {
     pub async fn with_oauth(oauth: cairn_beacon::OAuthProviders) -> Self {
         Self::with_app(
@@ -501,18 +555,15 @@ impl RelayedInstallation {
 
         let (cookie, session) = login(&app, "relay-owner@example.test").await;
         let claim: Value = app
-            .client
-            .post(format!("{}/api/installations/claim-code", app.url))
-            .header("origin", &app.url)
-            .header("cookie", &cookie)
-            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .session_request(
+                &cookie,
+                &session,
+                reqwest::Method::POST,
+                "/api/installations/claim-code",
+            )
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let root = tempfile::tempdir().unwrap();
         let codex_bin =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/codex.mjs");
@@ -555,12 +606,8 @@ impl RelayedInstallation {
             .client
             .get(format!("{}/api/account/session", app.url))
             .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let id = session["installations"][0]["id"].as_str().unwrap();
         let stop = CancellationToken::new();
         let direct = cairn_installation::direct::DirectConnections::default();
@@ -601,6 +648,14 @@ impl RelayedInstallation {
         .await
         .expect("installation must become accessible through the relay");
         fixture
+    }
+
+    pub async fn fresh_owner_session(&self) -> (String, Value) {
+        query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
+            .execute(&self.app.pool)
+            .await
+            .unwrap();
+        login(&self.app, "relay-owner@example.test").await
     }
 
     pub fn owner_session_request(

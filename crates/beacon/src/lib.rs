@@ -571,27 +571,20 @@ async fn request_code(
             .into_response());
     }
 
-    consume_limit_on(
-        &mut transaction,
-        &format!("email:{}", digest(&email)),
-        1,
-        60,
-    )
-    .await?;
-    consume_limit_on(
-        &mut transaction,
-        &format!("email-hour:{}", digest(&email)),
-        6,
-        3600,
-    )
-    .await?;
-    consume_limit_on(
-        &mut transaction,
-        &format!("email-day:{}", digest(&email)),
-        20,
-        86400,
-    )
-    .await?;
+    let email_digest = digest(&email);
+    for (prefix, limit, window) in [
+        ("email", 1, 60),
+        ("email-hour", 6, 3600),
+        ("email-day", 20, 86400),
+    ] {
+        consume_limit_on(
+            &mut transaction,
+            &format!("{prefix}:{email_digest}"),
+            limit,
+            window,
+        )
+        .await?;
+    }
 
     query("DELETE FROM email_codes WHERE email = $1")
         .bind(&email)
@@ -844,27 +837,26 @@ async fn create_session(
     query("INSERT INTO web_sessions (digest, account_id, csrf, expires_at, device, last_proof_at) VALUES ($1, $2, $3, now() + interval '7 days', $4, CASE WHEN $5 THEN clock_timestamp() END)")
         .bind(digest(&token)).bind(account_id).bind(&csrf).bind(device).bind(recent_proof).execute(&mut *connection).await?;
 
-    let mut body = json!({
+    let body = json!({
         "authenticated": true,
         "account": { "id": account_id, "email": email },
         "csrf": csrf,
         "installationSubdomains": service.hosts.enabled(),
         "installations": installations::list(&mut *connection, account_id, &service.relay).await?,
     });
-    if let Some(posthog) = service.posthog.client_config()
-        && let Some(object) = body.as_object_mut()
-    {
-        object.insert("posthog".into(), posthog);
-    }
 
-    Ok((service.hosts.session_cookies(&token, 604800), Json(body)).into_response())
+    Ok((
+        service.hosts.session_cookies(&token, 604800),
+        with_posthog(service, body),
+    )
+        .into_response())
 }
 
 async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<Response, ApiError> {
     let token = session_token(&headers);
     let row: Option<(String, String, String)> = query_as("SELECT a.id, a.email, s.csrf FROM web_sessions s JOIN cairn_accounts a ON a.id = s.account_id WHERE s.digest = $1 AND s.expires_at > clock_timestamp()")
         .bind(digest(token)).fetch_optional(&service.pool).await?;
-    let mut body = match row {
+    let body = match row {
         Some((id, email, csrf)) => json!({
             "authenticated": true,
             "account": { "id": id, "email": email },
@@ -879,12 +871,14 @@ async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<R
             "installations": [],
         }),
     };
-    if let Some(posthog) = service.posthog.client_config()
-        && let Some(object) = body.as_object_mut()
-    {
-        object.insert("posthog".into(), posthog);
+    Ok(with_posthog(&service, body).into_response())
+}
+
+fn with_posthog(service: &Service, mut body: Value) -> Json<Value> {
+    if let Some(posthog) = service.posthog.client_config() {
+        body["posthog"] = posthog;
     }
-    Ok(Json(body).into_response())
+    Json(body)
 }
 
 async fn browser_security(

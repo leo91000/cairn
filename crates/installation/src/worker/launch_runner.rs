@@ -825,7 +825,7 @@ impl Execution<'_> {
             let attachments = s
                 .store
                 .read(move |db| {
-                    let Some(chat) = crate::chats::chat_for_run(db, &run_id)? else {
+                    let Some(chat) = db.conversation_boundary(&run_id)? else {
                         return Ok(Vec::new());
                     };
                     db.attachments(text(&chat, "id"))?

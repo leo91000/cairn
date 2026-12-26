@@ -1,5 +1,6 @@
 //! Attempt lifecycle on the VM controller.
 use super::{CONTROLLER_FAILED, CONTROLLER_INTERRUPTED, normalized, validate};
+pub(super) use crate::accounts::remove_file as remove_if_present;
 use crate::runner::exclusive::Reservations;
 use crate::{
     config::now,
@@ -76,14 +77,6 @@ pub(super) struct ProjectImport {
     pub source: PathBuf,
     #[serde(default)]
     pub target: String,
-}
-
-pub(super) async fn remove_if_present(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
 }
 
 impl Broker {
@@ -655,13 +648,9 @@ mod ownership_tests {
         id
     }
 
-    async fn log_response(
-        broker: &Broker,
-        id: &str,
-        offset: u64,
-    ) -> Result<axum::response::Response> {
+    async fn authorized_get(broker: &Broker, uri: String) -> Result<axum::response::Response> {
         let request = axum::extract::Request::builder()
-            .uri(format!("/runs/{id}/logs?cursor=1&offset={offset}"))
+            .uri(uri)
             .header("authorization", "Bearer fixture")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -697,7 +686,7 @@ mod ownership_tests {
             .await
             .unwrap();
         broker.start(&id).await.unwrap();
-        let response = log_response(&broker, &id, 0).await;
+        let response = authorized_get(&broker, format!("/runs/{id}/logs?cursor=1&offset=0")).await;
         if response.is_err() {
             cancel_startup_fixture(&broker, &id, owner).await;
             panic!("accepted attempts must expose their log before guest preparation");
@@ -746,7 +735,9 @@ mod ownership_tests {
 
         // Reconnecting from the acknowledged boundary must omit the first event,
         // then deliver the controller's startup failure and an explicit end.
-        let response = log_response(&broker, &id, offset).await.unwrap();
+        let response = authorized_get(&broker, format!("/runs/{id}/logs?cursor=1&offset={offset}"))
+            .await
+            .unwrap();
         cancel_startup_fixture(&broker, &id, owner).await;
         let bytes = tokio::time::timeout(
             Duration::from_secs(3),
@@ -803,15 +794,9 @@ mod ownership_tests {
             ("/start", json!({ "offset": 64 })),
             ("", serde_json::to_value(&receipt).unwrap()),
         ] {
-            let request = axum::extract::Request::builder()
-                .uri(format!("/runs/{attempt}/turn/{turn}{suffix}"))
-                .header("authorization", "Bearer fixture")
-                .body(axum::body::Body::empty())
+            let response = authorized_get(&broker, format!("/runs/{attempt}/turn/{turn}{suffix}"))
+                .await
                 .unwrap();
-            let response =
-                super::super::routes::handler(axum::extract::State(broker.clone()), request)
-                    .await
-                    .unwrap();
             let bytes = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
@@ -845,12 +830,7 @@ mod ownership_tests {
         drop(admission);
         assert!(broker.active.lock().await.is_empty());
         assert!(started.await.unwrap().is_err());
-        let request = axum::extract::Request::builder()
-            .uri(format!("/runs/{id}/turn/{turn}/start"))
-            .header("authorization", "Bearer fixture")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let error = super::super::routes::handler(axum::extract::State(broker), request)
+        let error = authorized_get(&broker, format!("/runs/{id}/turn/{turn}/start"))
             .await
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some(ANTIGRAVITY_TURN_NOT_ADMITTED));
@@ -946,12 +926,7 @@ mod ownership_tests {
             .unwrap()
             .unwrap();
 
-        let request = axum::extract::Request::builder()
-            .uri(format!("/runs/{id}/turn/{turn}/start"))
-            .header("authorization", "Bearer fixture")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let error = super::super::routes::handler(axum::extract::State(broker.clone()), request)
+        let error = authorized_get(&broker, format!("/runs/{id}/turn/{turn}/start"))
             .await
             .unwrap_err();
         assert_eq!(error.code.as_deref(), Some(super::super::VM_DISK_REFUSED));
@@ -1061,25 +1036,13 @@ mod ownership_tests {
         physical_teardown: Option<watch::Receiver<bool>>,
     ) -> String {
         let id = crate::config::id();
-        let (done, receiver) = watch::channel(false);
+        let (done, mut attempt) = super::super::tests::starting_attempt(run);
         drop(done);
         atomic_write(&broker.state_file(&id, "active"), b"1")
             .await
             .unwrap();
-        broker.active.lock().await.insert(
-            id.clone(),
-            Attempt {
-                stop: CancellationToken::new(),
-                done: receiver,
-                physical_teardown,
-                socket: Arc::default(),
-                plan: Plan::new(json!({ "runId": run })),
-                imports: Arc::default(),
-                control: Arc::default(),
-                paging: Arc::default(),
-                environment: crate::background_jobs::controller::Control::default(),
-            },
-        );
+        attempt.physical_teardown = physical_teardown;
+        broker.active.lock().await.insert(id.clone(), attempt);
         id
     }
 
