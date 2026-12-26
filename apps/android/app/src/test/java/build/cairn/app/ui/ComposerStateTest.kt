@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.SaverScope
 import androidx.compose.ui.text.TextRange
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.contracts.PlanApproval
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -57,12 +58,7 @@ class ComposerStateTest {
 
     @Before
     fun connect() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
         server.dispatcher =
             object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
@@ -601,6 +597,25 @@ class ComposerStateTest {
         assertEquals("haiku", composer.model)
         assertTrue(composer.planning)
         assertEquals("", composer.submissionId)
+    }
+
+    @Test
+    fun `returned messages sharing files keep a single attachment per id`() {
+        val draft = staged("draft")
+        val composer = composer(files = listOf(draft))
+        val shared = file("shared")
+        composer.restore(
+            listOf(
+                ChatMessage(id = "one", attachments = listOf(shared, file("draft"))),
+                ChatMessage(id = "two", attachments = listOf(shared, file("other"))),
+            ),
+            agentProvider = "claude",
+        )
+
+        assertEquals(
+            listOf(draft, DraftAttachment(shared), DraftAttachment(file("other"))),
+            composer.attachments,
+        )
     }
 
     @Test

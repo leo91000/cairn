@@ -74,6 +74,9 @@ class EngineStatusTest {
         val now = 1_000_000L
         val applies = notice("usageLimit").copy(usageLimit = limit("rejected", true, now + 60_000))
         assertTrue(applies.shown(now))
+        assertEquals(now + 60_000, applies.usageResetAt(now))
+        assertNull(applies.usageResetAt(now + 60_000))
+        assertNull(applies.copy(prominent = false).usageResetAt(now))
         assertFalse(applies.shown(now + 120_000))
         assertFalse(applies.copy(prominent = false).shown(now))
     }
@@ -102,30 +105,7 @@ class EngineStatusTest {
                 chatId = "chat",
                 status = "running",
                 accountWaitReason = "Usage exhausted.",
-                snapshot =
-                    Snapshot(
-                        agent =
-                            Agent(
-                                exclusiveNodes = emptyList(),
-                                plugins = emptyList(),
-                                id = "00000000-0000-4000-8000-000000000000",
-                                name = "",
-                                revision = "",
-                                createdAt = 0,
-                                access =
-                                    AccessPolicy(
-                                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                        projects = null,
-                                        skills = null,
-                                        mcps = null,
-                                    ),
-                                provider = "claude",
-                            ),
-                        task =
-                            build.cairn.contracts.ConversationTaskSnapshot(
-                                id = "00000000-0000-4000-8000-000000000003"
-                            ),
-                    ),
+                snapshot = quotaSnapshot("claude"),
             )
         fun failure(current: Boolean) =
             TimelineCard(

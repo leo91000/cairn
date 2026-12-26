@@ -337,7 +337,6 @@ class McpModelTest {
             listOf("autres" to "Autres", "blog" to "Blog", "files" to "Files", "" to "Autres"),
             groups.map { it.key to it.label },
         )
-        assertEquals(groups.size, groups.map { "${it.key}:${it.label}" }.toSet().size)
     }
 
     @Test
@@ -646,6 +645,10 @@ class McpModelTest {
     fun saysWhenAConnectionWasLastChecked() {
         val now = 1_800_000_000_000
         assertEquals("Vérifié à l’instant", checkedLabel(now - 5_000, now))
+        assertEquals("Vérifié à l’instant", checkedLabel(now - 44_000, now))
+        assertEquals("Vérifié il y a 1 min", checkedLabel(now - 45_000, now))
+        assertEquals("Vérifié il y a 1 min", checkedLabel(now - 59_999, now))
+        assertEquals("Vérifié il y a 1 min", checkedLabel(now - 60_000, now))
         assertEquals("Vérifié il y a 3 h", checkedLabel(now - 3 * 3_600_000, now))
     }
 

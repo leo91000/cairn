@@ -49,7 +49,6 @@ import org.junit.Test
 /** MCP journeys (list, connection page, add sheet), run under Robolectric and on a device. */
 abstract class McpJourneyCases {
     @get:Rule val compose = createComposeRule()
-    private lateinit var fixtureUi: FixtureUi
     private lateinit var captureBrowser: () -> McpBrowserTarget
 
     private val writer = "00000000-0000-4000-8000-0000000000a1"
@@ -140,6 +139,30 @@ abstract class McpJourneyCases {
             revision = 5,
         )
 
+    private val stdioTool =
+        Mcp(
+            signedIn = false,
+            id = "00000000-0000-4000-8000-00000000b006",
+            checkedAt = null,
+            name = "Mon outil",
+            transport = "stdio",
+            command = "node",
+            envKeys = listOf("TOKEN"),
+            enabled = true,
+            state = "connected",
+            enabledTools = null,
+        )
+
+    private fun publicProbe(auth: String, name: String, toolCount: Int? = null) =
+        ProbeMcpOutput(
+            auth = auth,
+            error = "",
+            name = name,
+            privateNetwork = false,
+            reachable = true,
+            toolCount = toolCount,
+        )
+
     private fun agent(
         id: String,
         name: String,
@@ -174,7 +197,6 @@ abstract class McpJourneyCases {
             agent(researcher, "Chercheur", null),
         )
 
-    /** The fixture's connections and every write the screens send, as "METHOD path body". */
     private class HeldMcpList(val failsAfterRelease: Boolean = false) {
         val started = java.util.concurrent.atomic.AtomicBoolean(false)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -575,14 +597,13 @@ abstract class McpJourneyCases {
     ) {
         MockWebServer().use { server ->
             FixtureUi(compose).use { ui ->
-                fixtureUi = ui
                 val fixture = Fixture(mcps).apply(prepare)
                 server.dispatcher = dispatcher(fixture)
                 val origin = server.startLoopback().toString()
                 val vm =
                     CairnViewModel(
                         ApplicationProvider.getApplicationContext<Application>(),
-                        McpVault(),
+                        MemoryVault(),
                         beaconOrigin = "",
                     )
                 model = vm
@@ -591,7 +612,7 @@ abstract class McpJourneyCases {
                 val owner = RetainedOwner()
                 retainedOwner = owner
                 restoration = StateRestorationTester(compose)
-                fixtureUi.setContent(vm, restoration) {
+                ui.setContent(vm, restoration) {
                     val state by vm.state.collectAsStateWithLifecycle()
                     val context = LocalContext.current
                     val localBrowser =
@@ -645,15 +666,32 @@ abstract class McpJourneyCases {
         }
     }
 
+    private fun waitForNode(matcher: SemanticsMatcher) =
+        compose.waitUntil(15000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+
     private fun waitForText(text: String, substring: Boolean = false) =
+        waitForNode(hasText(text, substring = substring))
+
+    private fun waitForTag(tag: String) = waitForNode(hasTestTag(tag))
+
+    private fun waitForTagAbsent(tag: String) =
         compose.waitUntil(15000) {
-            compose.onAllNodesWithText(text, substring).fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty()
         }
 
-    private fun waitForTag(tag: String) =
+    private fun waitWithRootFetch(condition: () -> Boolean) =
         compose.waitUntil(15000) {
-            compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+            // Reading the tree lets the main looper resume the screens' requests.
+            compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            condition()
         }
+
+    private fun waitForBusyToClear() = waitWithRootFetch { !model.state.value.busy }
+
+    private fun waitForSaveToFinish() = waitWithRootFetch {
+        !model.state.value.busy &&
+            compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
+    }
 
     // HTTP responses may post ViewModel work to the Android main looper between Compose frames.
     private fun waitForModel(condition: () -> Boolean) =
@@ -691,11 +729,7 @@ abstract class McpJourneyCases {
 
     private fun waitForWrite(fixture: Fixture, write: String) =
         try {
-            compose.waitUntil(15000) {
-                // Reading the tree lets the main looper resume the screens' requests.
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                fixture.writes.any { it.first == write }
-            }
+            waitWithRootFetch { fixture.writes.any { it.first == write } }
         } catch (e: Throwable) {
             compose.onAllNodes(isRoot()).printToLog("MCPDEBUG")
             throw AssertionError(
@@ -703,6 +737,18 @@ abstract class McpJourneyCases {
                 e,
             )
         }
+
+    private fun openAddSheet(rowId: String = files.id) {
+        waitForTag("mcp-$rowId")
+        compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
+        waitForTag("mcp-paste")
+    }
+
+    private fun startLinearSignIn(fixture: Fixture, waitFor: String) {
+        waitForTag("mcp-${linear.id}")
+        compose.onNodeWithText("Se connecter").performClick()
+        waitForWrite(fixture, "POST /mcps/${linear.id}/$waitFor")
+    }
 
     private fun waitForLostCreateReply(fixture: Fixture) {
         waitForWrite(fixture, "POST /mcps")
@@ -784,15 +830,10 @@ abstract class McpJourneyCases {
                 "POST /mcps/00000000-0000-4000-8000-00000000b003/test-at-revision",
             )
             // Tested, it joins the ready connections.
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(
-                        hasTestTag("mcp-00000000-0000-4000-8000-00000000b003") and
-                            hasAnyAncestor(hasTestTag("mcps-Connected"))
-                    )
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(
+                hasTestTag("mcp-00000000-0000-4000-8000-00000000b003") and
+                    hasAnyAncestor(hasTestTag("mcps-Connected"))
+            )
 
             compose.onNodeWithTag("mcp-00000000-0000-4000-8000-00000000b002").performClick()
             assertEquals("mcps/00000000-0000-4000-8000-00000000b002?section=&oauth=", opened.last())
@@ -804,9 +845,7 @@ abstract class McpJourneyCases {
     fun aPendingSignInSurvivesOpeningTheConnectionAndGoingBack() =
         journey("mcps", mcps = listOf(linear), prepare = { holdCallback = true }) { fixture, opened
             ->
-            waitForTag("mcp-${linear.id}")
-            compose.onNodeWithText("Se connecter").performClick()
-            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            startLinearSignIn(fixture, waitFor = "callback")
             compose.onNodeWithTag("mcp-${linear.id}").performClick()
             waitForTag("mcp-page")
             assertEquals(mcpRoute(linear.id, signingIn = true), opened.last())
@@ -830,9 +869,7 @@ abstract class McpJourneyCases {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                startLinearSignIn(fixture, waitFor = "connect")
                 compose.onNodeWithTag("mcp-${linear.id}").performClick()
                 waitForTag("mcp-page")
                 compose.onNodeWithContentDescription("Retour").performClick()
@@ -840,10 +877,7 @@ abstract class McpJourneyCases {
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             assertTrue(fixture.browserUrls.isEmpty())
             assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
         }
@@ -854,9 +888,7 @@ abstract class McpJourneyCases {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                startLinearSignIn(fixture, waitFor = "connect")
                 rotate()
                 waitForTag("mcp-${linear.id}")
             } finally {
@@ -872,28 +904,19 @@ abstract class McpJourneyCases {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(linear), prepare = { holdConnect = release }) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/connect")
+                startLinearSignIn(fixture, waitFor = "connect")
                 fixture.mcps[0] = linear.copy(auth = "none", revision = linear.revision + 1)
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    model.state.value.mcps.singleOrNull()?.auth == "none"
-                }
+                waitWithRootFetch { model.state.value.mcps.singleOrNull()?.auth == "none" }
                 fixture.frozenList = listOf(linear)
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                waitWithRootFetch {
                     model.state.value.mcps.singleOrNull()?.revision == linear.revision
                 }
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             assertTrue(fixture.browserUrls.isEmpty())
             assertTrue(fixture.bodies("POST /mcps/${linear.id}/callback").isEmpty())
         }
@@ -921,10 +944,7 @@ abstract class McpJourneyCases {
                 waitForTag("mcps-Connected")
                 assertNull(applied.get())
                 held.release.countDown()
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    applied.get() != null
-                }
+                waitWithRootFetch { applied.get() != null }
                 assertEquals(false, applied.get())
                 val item = model.state.value.mcps.single()
                 assertEquals(notes.revision, item.revision)
@@ -951,10 +971,7 @@ abstract class McpJourneyCases {
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             compose.onNodeWithTag("mcp-${notes.id}").assertDoesNotExist()
             assertTrue(model.state.value.mcps.isEmpty())
         }
@@ -967,25 +984,17 @@ abstract class McpJourneyCases {
             fixture,
             opened ->
             try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose.onNodeWithTag("mcp-paste").performTextInput("printf delayed-create")
                 compose.onNodeWithText("Ajouter et tester").performEnabledClick()
                 waitForWrite(fixture, "POST /mcps")
                 compose.waitUntil(15000) { fixture.mcps.size == 2 }
                 val created = fixture.mcps.last()
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    model.state.value.mcps.any { it.id == created.id }
-                }
+                waitWithRootFetch { model.state.value.mcps.any { it.id == created.id } }
                 fixture.mcps.remove(created)
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    model.state.value.mcps.none { it.id == created.id }
-                }
+                waitWithRootFetch { model.state.value.mcps.none { it.id == created.id } }
                 fixture.failList = true
             } finally {
                 release.countDown()
@@ -999,19 +1008,14 @@ abstract class McpJourneyCases {
     @Test
     fun aBatchDisplaysGuardedTestResultsWhenTheListRefreshFails() =
         journey("mcps", mcps = listOf(files), prepare = { failListAfterCreate = true }) { _, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
                     """{"mcpServers":{"first":{"command":"printf","args":["first"]},"second":{"command":"printf","args":["second"]}}}"""
                 )
             compose.onNodeWithText("Ajouter 2 MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             val tested = model.state.value.mcps.filter { it.name in setOf("First", "Second") }
             assertEquals(2, tested.size)
             assertTrue(
@@ -1036,9 +1040,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                startLinearSignIn(fixture, waitFor = "callback")
                 fixture.mcps.remove(linear)
                 compose.waitUntil(15000) { held.started.get() }
                 compose.onNodeWithText("Tester").assertIsEnabled()
@@ -1064,13 +1066,10 @@ abstract class McpJourneyCases {
         journey("mcps", mcps = listOf(linear, notes), prepare = { holdCallback = true }) {
             fixture,
             _ ->
-            waitForTag("mcp-${linear.id}")
-            compose.onNodeWithText("Se connecter").performClick()
-            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            startLinearSignIn(fixture, waitFor = "callback")
             fixture.failList = true
             fixture.mcps.remove(linear)
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 model.mcpSignIn.value?.id == null &&
                     model.state.value.error == "Liste indisponible."
             }
@@ -1097,9 +1096,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                startLinearSignIn(fixture, waitFor = "callback")
                 fixture.mcps.remove(linear)
                 compose.waitUntil(15000) { discarded.started.get() }
 
@@ -1127,9 +1124,7 @@ abstract class McpJourneyCases {
     @Test
     fun aDeletedConnectionPageShowsTheSignInOutcome() =
         journey("mcps", mcps = listOf(linear), prepare = { holdCallback = true }) { fixture, _ ->
-            waitForTag("mcp-${linear.id}")
-            compose.onNodeWithText("Se connecter").performClick()
-            waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+            startLinearSignIn(fixture, waitFor = "callback")
             compose.onNodeWithTag("mcp-${linear.id}").performClick()
             waitForTag("mcp-page")
 
@@ -1152,9 +1147,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                startLinearSignIn(fixture, waitFor = "callback")
                 compose.onNodeWithTag("mcp-${notes.id}").performClick()
                 waitForTag("mcp-page")
 
@@ -1274,9 +1267,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${linear.id}")
-                compose.onNodeWithText("Se connecter").performClick()
-                waitForWrite(fixture, "POST /mcps/${linear.id}/callback")
+                startLinearSignIn(fixture, waitFor = "callback")
                 compose.onNodeWithTag("mcp-${notes.id}").performClick()
                 waitForTag("mcp-page")
 
@@ -1310,9 +1301,7 @@ abstract class McpJourneyCases {
             fixture,
             opened ->
             try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose.onNodeWithTag("mcp-paste").performTextInput("printf rotation-fixture")
                 compose.onNodeWithText("Ajouter et tester").performEnabledClick()
                 waitForWrite(fixture, "POST /mcps")
@@ -1349,9 +1338,7 @@ abstract class McpJourneyCases {
                     )
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             waitForText("Test après l’ajout", substring = true)
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
@@ -1375,25 +1362,13 @@ abstract class McpJourneyCases {
             prepare = {
                 failReplyAfterCreate = true
                 failListAfterCreate = true
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "bearer",
-                        error = "",
-                        name = "Typed token",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "bearer", name = "Typed token")
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             val secret = hasText("Jeton d’API") and hasSetTextAction()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(secret).fetchSemanticsNodes().isNotEmpty()
-            }
+            waitForNode(secret)
             compose.onNode(secret).performScrollTo().performTextInput("first-token")
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForLostCreateReply(fixture)
@@ -1420,20 +1395,10 @@ abstract class McpJourneyCases {
                 prepare = {
                     heldProbes[url] = releaseProbe
                     holdTest = releaseTest
-                    probes[url] =
-                        ProbeMcpOutput(
-                            auth = "bearer",
-                            error = "",
-                            name = "",
-                            privateNetwork = false,
-                            reachable = true,
-                            toolCount = null,
-                        )
+                    probes[url] = publicProbe(auth = "bearer", name = "")
                 },
             ) { fixture, _ ->
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput(
@@ -1479,9 +1444,7 @@ abstract class McpJourneyCases {
         journey("mcps", mcps = listOf(files), prepare = { secondInstallationAvailable = true }) {
             fixture,
             _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             openSecondInstallation()
             compose.onNodeWithTag("mcp-paste").performTextInput("http://127.0.0.1:41233/mcp")
             waitForText("Autoriser le réseau privé")
@@ -1506,9 +1469,7 @@ abstract class McpJourneyCases {
                 loseFirstRejectedCreate = true
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("PATH=fixture printf discarded-request")
             waitForText("Valeur de PATH")
@@ -1554,28 +1515,18 @@ abstract class McpJourneyCases {
                     heldCreates[firstUrl] = release
                 },
             ) { fixture, _ ->
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput(
                         """{"mcpServers":{"first":{"url":"$firstUrl"},"second":{"command":"printf","env":{"SECRET":"synthetic-fixture"}}}}"""
                     )
-                compose.waitUntil(15000) {
-                    compose
-                        .onAllNodes(hasText("Ajouter 2 MCP") and isEnabled())
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                waitForNode(hasText("Ajouter 2 MCP") and isEnabled())
                 compose.onNodeWithText("Ajouter 2 MCP").performEnabledClick()
                 waitForWrite(fixture, "POST /mcps")
                 openSecondInstallation()
                 release.countDown()
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    !model.state.value.busy
-                }
+                waitForBusyToClear()
                 assertEquals(1, fixture.bodies("POST /mcps").size)
                 assertFalse(
                     fixture.requests.any {
@@ -1588,6 +1539,27 @@ abstract class McpJourneyCases {
             release.countDown()
         }
     }
+
+    @Test
+    fun aSignedInAccessRefusalOffersOneSettingsActionOnEachScreen() =
+        journey(
+            "mcps",
+            mcps =
+                listOf(
+                    linear.copy(
+                        signedIn = true,
+                        state = "error",
+                        error = "The MCP server refused access.",
+                    )
+                ),
+        ) { _, _ ->
+            waitForTag("mcp-${linear.id}")
+            compose.onAllNodesWithText("Réglages OAuth").assertCountEquals(1)
+            compose.onNodeWithTag("mcp-${linear.id}").performClick()
+            waitForTag("mcp-page")
+            click("Réglages OAuth")
+            waitForText("Identifiant du client (facultatif)")
+        }
 
     @Test
     fun refusedOAuthClientOpensTheRegisteredClientSettings() =
@@ -1665,22 +1637,12 @@ abstract class McpJourneyCases {
             prepare = {
                 failReplyAfterCreate = true
                 frozenList = listOf(files)
-                val detected =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "OAuth détecté",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = 1,
-                    )
+                val detected = publicProbe(auth = "oauth", name = "OAuth détecté", toolCount = 1)
                 probes[first] = detected
                 probes[second] = detected
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(first)
             waitForText("Ajouter et se connecter")
@@ -1697,12 +1659,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Annuler").performEnabledClick()
             compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Réessayer la demande") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Réessayer la demande") and isEnabled())
             compose.onNodeWithText("Réessayer la demande").performClick()
             compose.waitUntil(15000) { fixture.bodies("POST /mcps").size == 2 }
             fixture.frozenList = null
@@ -1723,21 +1680,11 @@ abstract class McpJourneyCases {
             prepare = {
                 failReplyAfterCreate = true
                 heldProbes[url] = release
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Late name",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "oauth", name = "Late name")
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
                 waitForWrite(fixture, "POST /mcps/probe")
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
@@ -1789,9 +1736,7 @@ abstract class McpJourneyCases {
             )
         val verified = blocked.copy(auth = "oauth", error = "", reachable = true, toolCount = 0)
         journey("mcps", mcps = listOf(files), prepare = { probes[url] = blocked }) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput("""{"mcpServers":{"imported":{"url":"$url"}}}""")
@@ -1801,33 +1746,18 @@ abstract class McpJourneyCases {
             val network = compose.onNodeWithContentDescription(networkLabel)
             val anonymous = compose.onNodeWithContentDescription(anonymousLabel)
             val add = compose.onNodeWithText("Ajouter le MCP")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithContentDescription(networkLabel)
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasContentDescription(networkLabel))
             add.assertIsNotEnabled()
             fixture.probes[url] = verified
             network.performScrollTo().performEnabledClick()
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithContentDescription(anonymousLabel)
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasContentDescription(anonymousLabel))
             anonymous.performScrollTo().performEnabledClick()
             fixture.probes[url] = blocked
             network.performScrollTo().performEnabledClick()
             add.assertIsNotEnabled()
             fixture.probes[url] = verified
             network.performScrollTo().performEnabledClick()
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter le MCP") and isEnabled())
             add.performEnabledClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
@@ -1857,26 +1787,17 @@ abstract class McpJourneyCases {
                 probes[imported] = probes.getValue(url).copy(toolCount = 1)
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("""{"mcpServers":{"mixed":{"url":"$imported"}}}""")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodesWithContentDescription("Autoriser le réseau privé pour Mixed")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasContentDescription("Autoriser le réseau privé pour Mixed"))
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
             compose
                 .onNodeWithContentDescription("Utiliser Mixed sans se connecter")
                 .performScrollTo()
                 .performEnabledClick()
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             val anonymous = fixture.bodies("POST /mcps").single()
             assertEquals(JsonPrimitive("none"), anonymous["auth"])
             assertEquals(JsonPrimitive(false), anonymous["allowPrivateNetwork"])
@@ -1906,20 +1827,10 @@ abstract class McpJourneyCases {
             "mcps",
             mcps = listOf(files),
             prepare = {
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Catalogue public",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = 0,
-                    )
+                probes[url] = publicProbe(auth = "oauth", name = "Catalogue public", toolCount = 0)
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput("""{"mcpServers":{"imported":{"url":"$url"}}}""")
@@ -1957,9 +1868,7 @@ abstract class McpJourneyCases {
                     )
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             waitForText(
                 "L’enregistrement automatique OAuth nécessite l’accès au réseau privé.",
@@ -2018,20 +1927,11 @@ abstract class McpJourneyCases {
             "mcps",
             prepare = {
                 probes["https://mcp.linear.app/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Linear Workspace",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = 12,
-                    )
+                    publicProbe(auth = "oauth", name = "Linear Workspace", toolCount = 12)
             },
             mcps = listOf(files),
         ) { fixture, opened ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
 
             // A private address asks for trust before anything is added.
             compose.onNodeWithTag("mcp-paste").performTextInput("http://192.168.1.40:3333/mcp")
@@ -2076,9 +1976,7 @@ abstract class McpJourneyCases {
     @Test
     fun aCommandIsAddedWithItsEnvironmentTestedAndOpened() =
         journey("mcps", mcps = listOf(files)) { fixture, opened ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -2117,7 +2015,6 @@ abstract class McpJourneyCases {
             assertEquals("none", created["auth"]?.jsonPrimitive?.content)
             waitForTag("mcp-page")
             assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
-            waitForTag("mcp-page")
             waitForText("Github")
         }
 
@@ -2127,20 +2024,10 @@ abstract class McpJourneyCases {
             "mcps",
             mcps = listOf(linear),
             prepare = {
-                probes["https://mcp.sentry.dev/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Sentry",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes["https://mcp.sentry.dev/mcp"] = publicProbe(auth = "oauth", name = "Sentry")
             },
         ) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b001")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet(linear.id)
             val pasted =
                 """{"mcpServers":{""" +
                     """"bad-ftp":{"url":"ftp://example.com/mcp"},""" +
@@ -2172,9 +2059,7 @@ abstract class McpJourneyCases {
                 .performTextInput("ghp_secret")
             compose.onNodeWithText("Ajouter 3 MCP").performEnabledClick()
 
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             val created =
                 fixture.bodies("POST /mcps").associateBy { it["name"]!!.jsonPrimitive.content }
             assertEquals(setOf("Playwright", "Github", "Sentry"), created.keys)
@@ -2237,9 +2122,7 @@ abstract class McpJourneyCases {
             )
             assertFalse(payload.containsKey("env"))
             assertFalse(payload.containsKey("token"))
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-save-bar")
             // Saving resets the state: a connection that worked is tested again.
             waitForWrite(
                 fixture,
@@ -2275,8 +2158,7 @@ abstract class McpJourneyCases {
                 "600 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
             )
             compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 model.state.value.error ==
                     "Choisissez au plus 500 outils, ou « Tous les outils, y compris les nouveaux »."
             }
@@ -2307,8 +2189,7 @@ abstract class McpJourneyCases {
                 "Fichiers",
                 command["connection"]!!.jsonObject["name"]?.jsonPrimitive?.content,
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 model.state.value.error == "Ce MCP a changé entre-temps. Rechargez-le."
             }
             assertEquals("Fichiers partagés", fixture.mcps[index].name)
@@ -2357,27 +2238,12 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 failConnect = true
-                probes["https://mcp.linear.app/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Linear",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes["https://mcp.linear.app/mcp"] = publicProbe(auth = "oauth", name = "Linear")
             },
         ) { fixture, opened ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("https://mcp.linear.app/mcp")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et se connecter") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et se connecter") and isEnabled())
             compose.onNodeWithText("Ajouter et se connecter").performEnabledClick()
 
             waitForTag("mcp-page")
@@ -2397,9 +2263,7 @@ abstract class McpJourneyCases {
                 failListAfterCreate = true
             },
         ) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             val original =
                 """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
@@ -2417,9 +2281,7 @@ abstract class McpJourneyCases {
             waitForText("Déjà ajouté")
             compose.onNodeWithContentDescription("Ajouter Playwright").assertIsNotEnabled()
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             assertEquals(
                 listOf("Playwright", "Time", "Time"),
                 fixture.bodies("POST /mcps").map { it["name"]!!.jsonPrimitive.content },
@@ -2430,9 +2292,7 @@ abstract class McpJourneyCases {
     @Test
     fun pastedServersGetPrivateAccessOnlyWhenAllowedAndUnsupportedHeadersStayOut() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -2441,10 +2301,7 @@ abstract class McpJourneyCases {
                 )
             waitForText("En-têtes non pris en charge")
             compose.onNodeWithContentDescription("Ajouter Keyed").assertIsOff().assertIsNotEnabled()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                fixture.bodies("POST /mcps/probe").isNotEmpty()
-            }
+            waitWithRootFetch { fixture.bodies("POST /mcps/probe").isNotEmpty() }
             compose
                 .onNodeWithText(
                     "Autorisez le réseau privé pour les serveurs qui en ont besoin, ou retirez-les."
@@ -2463,10 +2320,7 @@ abstract class McpJourneyCases {
                 .onNodeWithContentDescription("Autoriser le réseau privé pour Nas")
                 .performScrollTo()
                 .performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                fixture.bodies("POST /mcps/probe").size == 2
-            }
+            waitWithRootFetch { fixture.bodies("POST /mcps/probe").size == 2 }
             assertTrue(
                 fixture
                     .bodies("POST /mcps/probe")
@@ -2475,16 +2329,9 @@ abstract class McpJourneyCases {
                     .boolean
             )
             // The new probe is awaited before adding.
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter le MCP") and isEnabled())
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals("Nas", created["name"]?.jsonPrimitive?.content)
             assertEquals(JsonPrimitive(true), created["allowPrivateNetwork"])
@@ -2498,21 +2345,11 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 heldProbes["https://slow.example.com/mcp"] = release
-                probes["https://slow.example.com/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Slow",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes["https://slow.example.com/mcp"] = publicProbe(auth = "oauth", name = "Slow")
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput(
@@ -2526,10 +2363,14 @@ abstract class McpJourneyCases {
             }
 
             waitForText("Connexion après")
+            compose
+                .onNodeWithText(
+                    "Après l’ajout, connectez-vous aux serveurs OAuth.",
+                    substring = true,
+                )
+                .assertExists()
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             // The detected sign-in was saved: it was known before adding.
             assertEquals(
                 "oauth",
@@ -2544,20 +2385,10 @@ abstract class McpJourneyCases {
             "mcps",
             mcps = listOf(files),
             prepare = {
-                probes["https://api.example.com/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "bearer",
-                        error = "",
-                        name = "API",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes["https://api.example.com/mcp"] = publicProbe(auth = "bearer", name = "API")
             },
         ) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -2574,9 +2405,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
             compose.onNodeWithText("Nom de api").performTextInput("API interne")
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             val created = fixture.bodies("POST /mcps").single()
             assertEquals("bearer", created["auth"]?.jsonPrimitive?.content)
             assertEquals("API interne", created["name"]?.jsonPrimitive?.content)
@@ -2585,19 +2414,7 @@ abstract class McpJourneyCases {
 
     @Test
     fun removingCredentialsWhileEditingKeepsTheEditsSavable() {
-        val tool =
-            Mcp(
-                signedIn = false,
-                id = "00000000-0000-4000-8000-00000000b006",
-                checkedAt = null,
-                name = "Mon outil",
-                transport = "stdio",
-                command = "node",
-                envKeys = listOf("TOKEN"),
-                enabled = true,
-                state = "connected",
-                enabledTools = null,
-            )
+        val tool = stdioTool
         journey("mcps/${tool.id}?section=&oauth=", mcps = listOf(tool)) { fixture, _ ->
             waitForTag("mcp-page")
             compose.onNodeWithText("Serveur").performClick()
@@ -2613,8 +2430,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Confirmer").performClick()
             waitForWrite(fixture, "POST /mcps/${tool.id}/disconnect")
             // The page refreshes after the disconnect: save once that is over.
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 !model.state.value.busy &&
                     compose
                         .onAllNodesWithText("Retirer les identifiants ?")
@@ -2635,9 +2451,7 @@ abstract class McpJourneyCases {
                 buildJsonObject { put("TOKEN", "replacement-fixture") },
                 payload["env"],
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-save-bar")
             assertNull(model.state.value.error)
         }
     }
@@ -2708,10 +2522,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Nom").performTextReplacement("Notes enregistrées")
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "PUT /mcps/${notes.id}")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             assertEquals("Notes enregistrées", model.state.value.mcps.single().name)
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithContentDescription("Retour").performClick()
@@ -2750,10 +2561,7 @@ abstract class McpJourneyCases {
                 JsonPrimitive(docs.revision + 1),
                 fixture.bodies("POST /mcps/${docs.id}/test-at-revision").single()["revision"],
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             assertNull(model.state.value.error)
             val tested = model.state.value.mcps.single()
             assertEquals("connected", tested.state)
@@ -2763,37 +2571,23 @@ abstract class McpJourneyCases {
     @Test
     fun addingAnAddressAlreadyInUseWarnsButStaysPossible() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("https://files.example.com/mcp")
             waitForText("Fichiers utilise déjà cette URL. L’ajouter crée une deuxième connexion.")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
         }
 
     @Test
     fun variablesOfAnEarlierCommandLineAreNeverSaved() =
         journey("mcps", mcps = listOf(files)) { fixture, opened ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("API_KEY=sk-123 npx some-mcp")
             waitForText("Valeur de API_KEY")
 
             // A URL replaces the command: its variables do not follow.
             compose.onNodeWithTag("mcp-paste").performTextClearance()
             compose.onNodeWithTag("mcp-paste").performTextInput("https://api.example.com/mcp")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForTag("mcp-page")
             val created = fixture.bodies("POST /mcps").single()
@@ -2804,9 +2598,7 @@ abstract class McpJourneyCases {
     @Test
     fun anotherCommandLineKeepsOnlyTheNamesOfHandAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("GITHUB_TOKEN=x npx github-mcp")
             waitForText("Valeur de GITHUB_TOKEN")
 
@@ -2863,10 +2655,7 @@ abstract class McpJourneyCases {
             waitForText("Nom")
             assertFalse(fixture.focusedContent)
             compose.onNodeWithText("Nom").performTextReplacement("Nom provisoire")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                fixture.focusedContent
-            }
+            waitWithRootFetch { fixture.focusedContent }
             compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Tester").assertIsNotEnabled()
             compose.onNodeWithTag("mcp-tile-agents").performClick()
@@ -2884,10 +2673,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Abandonner").performClick()
             compose.waitUntil(15000) { opened.size > before }
             assertEquals("agents", opened.last())
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !fixture.focusedContent
-            }
+            waitWithRootFetch { !fixture.focusedContent }
         }
 
     @Test
@@ -2903,28 +2689,18 @@ abstract class McpJourneyCases {
             agentCount.assert(hasText("0"))
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "PUT /mcps/$id")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy &&
-                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSaveToFinish()
 
             waitForText("Désactivé")
             compose.onNodeWithTag("mcp-tile-agents").assert(hasText("0"))
             compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
             compose.onNodeWithText("Enregistrer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                fixture.bodies("PUT /mcps/$id").size == 2
-            }
+            waitWithRootFetch { fixture.bodies("PUT /mcps/$id").size == 2 }
             assertEquals(
                 listOf(4L, 5L),
                 fixture.bodies("PUT /mcps/$id").map { it["revision"]!!.jsonPrimitive.long },
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             assertNull(model.state.value.error)
         }
 
@@ -2936,10 +2712,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithText("Nom").performTextReplacement("Linear mis à jour")
             compose.onNodeWithText("Enregistrer").performClick()
             waitForWrite(fixture, "PUT /mcps/${linear.id}")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
             compose.onNodeWithContentDescription("Retour").performClick()
             waitForText("Linear mis à jour")
             compose.onNodeWithText("Se connecter").performClick()
@@ -2966,9 +2739,7 @@ abstract class McpJourneyCases {
     @Test
     fun legacySseServersAreNeitherChosenNorProbed() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -3001,38 +2772,23 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput("""{"mcpServers":{"intranet":{"url":"$url"}}}""")
                 val toggle = "Autoriser le réseau privé pour Intranet"
-                compose.waitUntil(15000) {
-                    compose
-                        .onAllNodesWithContentDescription(toggle)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                waitForNode(hasContentDescription(toggle))
 
                 // Allowing it checks the server again; the switch stays during that check.
                 fixture.heldProbes[url] = release
                 compose.onNodeWithContentDescription(toggle).performScrollTo().performEnabledClick()
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    fixture.bodies("POST /mcps/probe").size == 2
-                }
+                waitWithRootFetch { fixture.bodies("POST /mcps/probe").size == 2 }
                 compose.onNodeWithText("Vérification…").assertExists()
                 compose.onNodeWithContentDescription(toggle).assertExists().assertIsOn()
             } finally {
                 release.countDown()
             }
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter le MCP") and isEnabled())
         }
     }
 
@@ -3046,10 +2802,7 @@ abstract class McpJourneyCases {
             compose.onNode(menuSignIn).assertIsEnabled().performClick()
             // The fixture's provider answers at once: the sign-in ends before the edit.
             waitForText("MCP connecté.")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy
-            }
+            waitForBusyToClear()
 
             // Edited client settings are not used before they are saved.
             compose.onNodeWithContentDescription("Disponible pour les agents").performClick()
@@ -3066,26 +2819,13 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 heldProbes[url] = release
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Slow",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "oauth", name = "Slow")
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    fixture.bodies("POST /mcps/probe").isNotEmpty()
-                }
+                waitWithRootFetch { fixture.bodies("POST /mcps/probe").isNotEmpty() }
                 waitForText("vérification de slow.example.com…", substring = true)
                 compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
 
@@ -3112,21 +2852,11 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 for (url in listOf(first, second)) {
-                    probes[url] =
-                        ProbeMcpOutput(
-                            auth = "bearer",
-                            error = "",
-                            name = "",
-                            privateNetwork = false,
-                            reachable = true,
-                            toolCount = null,
-                        )
+                    probes[url] = publicProbe(auth = "bearer", name = "")
                 }
             },
         ) { _, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             val add = compose.onNodeWithText("Ajouter et tester")
             paste.performTextInput(first)
@@ -3153,21 +2883,11 @@ abstract class McpJourneyCases {
             prepare = {
                 heldProbes[url] = probe
                 heldCreates[url] = create
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "oauth", name = "")
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose.onNodeWithTag("mcp-paste").performTextInput(url)
                 waitForWrite(fixture, "POST /mcps/probe")
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
@@ -3208,21 +2928,11 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 heldProbes[url] = release
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "Slow",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "oauth", name = "Slow")
             },
         ) { _, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput("""{"mcpServers":{"slow":{"url":"$url"}}}""")
@@ -3284,9 +2994,7 @@ abstract class McpJourneyCases {
                     )
             },
         ) { _, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(
                 """{"mcpServers":{"query":{"url":"https://query.example.test/mcp?hint=fixture"}}}"""
@@ -3320,20 +3028,10 @@ abstract class McpJourneyCases {
             "mcps",
             mcps = listOf(files),
             prepare = {
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "bearer",
-                        error = "",
-                        name = "",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "bearer", name = "")
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput("""{"mcpServers":{"batch-token":{"url":"$url"}}}""")
@@ -3368,21 +3066,11 @@ abstract class McpJourneyCases {
                 failReplyAfterCreate = true
                 failListAfterCreate = true
                 heldProbes[url] = release
-                probes[url] =
-                    ProbeMcpOutput(
-                        auth = "bearer",
-                        error = "",
-                        name = "",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                probes[url] = publicProbe(auth = "bearer", name = "")
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput("""{"mcpServers":{"retry":{"url":"$url"}}}""")
@@ -3394,9 +3082,7 @@ abstract class McpJourneyCases {
                 rotate()
                 waitForTag("mcp-add-sheet")
                 compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
-                compose.waitUntil(15000) {
-                    compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-                }
+                waitForTagAbsent("mcp-add-sheet")
                 val attempts = fixture.bodies("POST /mcps")
                 assertEquals(2, attempts.size)
                 assertEquals(JsonPrimitive("none"), attempts.last()["auth"])
@@ -3428,27 +3114,18 @@ abstract class McpJourneyCases {
                     )
             },
         ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
                     """{"mcpServers":{"catalogue":{"url":"$url","headers":{"Authorization":"Bearer fixture-value"}}}}"""
                 )
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter le MCP") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter le MCP") and isEnabled())
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
             waitForLostCreateReply(fixture)
             rotate()
             compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             val attempts = fixture.bodies("POST /mcps")
             assertEquals(2, attempts.size)
             assertEquals(JsonPrimitive(false), attempts.first()["allowPrivateNetwork"])
@@ -3469,9 +3146,7 @@ abstract class McpJourneyCases {
             },
         ) { fixture, _ ->
             try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput(
@@ -3484,9 +3159,7 @@ abstract class McpJourneyCases {
                 waitForText("Le serveur ne répond pas.")
                 compose.onNodeWithContentDescription("Ajouter Second").assertIsNotEnabled()
                 compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-                compose.waitUntil(15000) {
-                    compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-                }
+                waitForTagAbsent("mcp-add-sheet")
                 assertEquals(
                     listOf("First", "First"),
                     fixture.bodies("POST /mcps").map { it["name"]!!.jsonPrimitive.content },
@@ -3502,9 +3175,7 @@ abstract class McpJourneyCases {
         journey("mcps", mcps = listOf(files), prepare = { failCreate.add("Shared Second") }) {
             fixture,
             _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -3515,9 +3186,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithContentDescription("Ajouter Shared First").assertIsNotEnabled()
             compose.onNodeWithContentDescription("Ajouter Shared Second").assertIsOn()
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             assertEquals(
                 setOf("Fichiers", "Shared First", "Shared Second"),
                 fixture.mcps.map { it.name }.toSet(),
@@ -3527,9 +3196,7 @@ abstract class McpJourneyCases {
     @Test
     fun anAddDraftRequiresReentryOfSecretsLostWithTheProcess() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("printf secret-fixture")
             click("Ajouter une variable")
             compose
@@ -3572,9 +3239,7 @@ abstract class McpJourneyCases {
     @Test
     fun aUrlReplacedBeforeItsProbeIsNeverProbed() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.mainClock.autoAdvance = false
             try {
                 // Within the debounce, the URL becomes a command: the URL is not probed.
@@ -3592,19 +3257,7 @@ abstract class McpJourneyCases {
 
     @Test
     fun typedSecretsSurviveARotationButNotTheProcess() {
-        val tool =
-            Mcp(
-                signedIn = false,
-                id = "00000000-0000-4000-8000-00000000b006",
-                checkedAt = null,
-                name = "Mon outil",
-                transport = "stdio",
-                command = "node",
-                envKeys = listOf("TOKEN"),
-                enabled = true,
-                state = "connected",
-                enabledTools = null,
-            )
+        val tool = stdioTool
         journey("mcps/${tool.id}?section=Server&oauth=", mcps = listOf(tool)) { fixture, _ ->
             waitForText("Valeur (vide = conserver)")
             compose
@@ -3626,11 +3279,7 @@ abstract class McpJourneyCases {
                 },
                 fixture.bodies("PUT /mcps/${tool.id}").single()["connection"]!!.jsonObject["env"],
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy &&
-                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSaveToFinish()
 
             // After process death, a new variable comes back without its value: it must be typed
             // again instead of being saved empty.
@@ -3651,9 +3300,7 @@ abstract class McpJourneyCases {
     @Test
     fun theAddSheetKeepsItsChoicesAndSecretsAcrossARotation() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("https://api.example.com/mcp")
             waitForText("Jeton d’API")
             click("Jeton d’API")
@@ -3666,12 +3313,7 @@ abstract class McpJourneyCases {
             rotate()
             waitForTag("mcp-add-sheet")
             compose.onNodeWithText("Mon API").assertExists()
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
@@ -3683,9 +3325,7 @@ abstract class McpJourneyCases {
     @Test
     fun anImportKeepsItsSelectionAndNamesAfterTheProcessIsKilled() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -3705,9 +3345,7 @@ abstract class McpJourneyCases {
             restartProcess()
             waitForTag("mcp-add-sheet")
             compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             assertEquals(
                 listOf("PW"),
                 fixture.bodies("POST /mcps").map { it["name"]!!.jsonPrimitive.content },
@@ -3720,16 +3358,11 @@ abstract class McpJourneyCases {
         val release = java.util.concurrent.CountDownLatch(1)
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
             try {
-                waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-                compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-                waitForTag("mcp-paste")
+                openAddSheet()
                 compose
                     .onNodeWithTag("mcp-paste")
                     .performTextInput("""{"mcpServers":{"nas":{"url":"$url"}}}""")
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    fixture.bodies("POST /mcps/probe").size == 1
-                }
+                waitWithRootFetch { fixture.bodies("POST /mcps/probe").size == 1 }
                 waitForText("Réseau privé")
                 compose.onNodeWithText("Prêt").assertDoesNotExist()
                 // Well past the window of the paste.
@@ -3741,10 +3374,7 @@ abstract class McpJourneyCases {
                     .onNodeWithContentDescription("Autoriser le réseau privé pour Nas")
                     .performScrollTo()
                     .performEnabledClick()
-                compose.waitUntil(15000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    fixture.bodies("POST /mcps/probe").size == 2
-                }
+                waitWithRootFetch { fixture.bodies("POST /mcps/probe").size == 2 }
                 compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
                 waitForText(
@@ -3762,22 +3392,33 @@ abstract class McpJourneyCases {
         journey("mcps", mcps = listOf(files), prepare = { failListAfterCreate = true }) {
             fixture,
             opened ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("npx -y @playwright/mcp@latest")
             waitForText("Ajouter et tester")
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
 
             // The sheet closes on the created connection even though the list could not load.
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-add-sheet")
             assertEquals("mcps/00000000-0000-4000-8000-0000000c0001?section=&oauth=", opened.last())
             assertEquals(1, fixture.bodies("POST /mcps").size)
             waitForTag("mcp-page")
             waitForText("Playwright")
             fixture.failList = false
+        }
+
+    @Test
+    fun aCommandDraftHidesHttpSignInLinksAndRepairs() =
+        journey(
+            mcpRoute(docs.id, McpSection.Server),
+            mcps = listOf(docs.copy(error = "The MCP server refused access.")),
+        ) { _, _ ->
+            waitForText("Adresse du serveur")
+            click("Commande dans la VM de l’agent")
+            waitForText("Commande")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            waitForTag("mcp-section-Server")
+            compose.onNode(hasText("Connexion") and hasClickAction()).assertDoesNotExist()
+            compose.onNodeWithText("Remplacer le jeton").assertDoesNotExist()
         }
 
     @Test
@@ -3803,9 +3444,7 @@ abstract class McpJourneyCases {
     @Test
     fun onlyTheSameCommandKeepsTypedAndAddedVariables() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput("TOKEN=<t> npx -y pkg")
             waitForText("Valeur de TOKEN · stockée chiffrée")
             compose
@@ -3823,21 +3462,11 @@ abstract class McpJourneyCases {
             compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t> npx -y 'pkg")
             waitForText("Complétez le texte entre guillemets ou échappé dans la commande.")
             compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t>  npx -y 'pkg'")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
 
             // One more argument makes it another command: both values are asked again.
             compose.onNodeWithTag("mcp-paste").performTextReplacement("TOKEN=<t> npx -y pkg --flag")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and !isEnabled())
             compose
                 .onNodeWithText("Valeur de TOKEN · stockée chiffrée")
                 .performScrollTo()
@@ -3866,9 +3495,7 @@ abstract class McpJourneyCases {
     @Test
     fun replacingTheCommandDoesNotCarryThePreviousPlaceholderValue() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput("SERVICE_KEY=<TOKEN> node first.js")
             val tokenLabel = "Valeur de SERVICE_KEY · stockée chiffrée"
@@ -3879,33 +3506,18 @@ abstract class McpJourneyCases {
             paste.performTextReplacement(
                 "SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode fast"
             )
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and !isEnabled())
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("new-fixture")
             paste.performTextReplacement(
                 "SERVICE_KEY=<TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
             )
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and !isEnabled())
             compose.onNodeWithText(tokenLabel).performScrollTo().performTextInput("slow-fixture")
             compose.onNodeWithText("Ajouter et tester").assertIsEnabled()
             paste.performTextReplacement(
                 "SERVICE_KEY=<OTHER_TOKEN> PYTHONPATH=/opt/provider-a python -u second.py --mode slow"
             )
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and !isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and !isEnabled())
             compose
                 .onNodeWithText(tokenLabel)
                 .performScrollTo()
@@ -3949,9 +3561,7 @@ abstract class McpJourneyCases {
     @Test
     fun anEmptyAssignmentAndARequiredPlaceholderHaveDifferentValidation() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             val add = compose.onNodeWithText("Ajouter et tester")
             paste.performTextInput("SERVICE_KEY= node script.js")
@@ -3973,9 +3583,7 @@ abstract class McpJourneyCases {
     @Test
     fun changingAnImportedPrivateIndexRequiresItsPasswordAgain() =
         journey("mcps", mcps = listOf(files)) { _, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -4020,9 +3628,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithContentDescription("Retour").performClick()
             fixture.updatedAgents = agents.filterNot { it.id == writer }
             compose.onNodeWithTag("mcp-tile-agents").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("mcp-agent-$writer").fetchSemanticsNodes().isEmpty()
-            }
+            waitForTagAbsent("mcp-agent-$writer")
             compose.onNodeWithTag("mcp-agent-$researcher").assertExists()
         }
 
@@ -4041,17 +3647,8 @@ abstract class McpJourneyCases {
     @Test
     fun editingACommandPreservesMultilineAndBlankArgumentsAndSecrets() {
         val tool =
-            Mcp(
-                signedIn = false,
-                id = "00000000-0000-4000-8000-00000000b006",
-                checkedAt = null,
-                name = "Mon outil",
-                transport = "stdio",
-                command = "node",
+            stdioTool.copy(
                 args = listOf("-e", "const value = 1;\nconsole.log(value);", ""),
-                envKeys = listOf("TOKEN"),
-                enabled = true,
-                state = "connected",
                 enabledTools = listOf("read"),
             )
         journey(
@@ -4073,11 +3670,7 @@ abstract class McpJourneyCases {
             assertFalse(payload.containsKey("token"))
             assertFalse(payload.containsKey("clientSecret"))
             // A connected command is never run implicitly after saving.
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy &&
-                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSaveToFinish()
             assertFalse(
                 fixture.writes.any { it.first.startsWith("POST /mcps/${tool.id}/test-at-revision") }
             )
@@ -4104,8 +3697,7 @@ abstract class McpJourneyCases {
             waitForText("Supprimer ${files.name} ?")
             compose.onNodeWithText("Confirmer").performClick()
             waitForTag("connections")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 model.state.value.agents.firstOrNull { it.id == writer }?.revision ==
                     "after-removal"
             }
@@ -4191,11 +3783,7 @@ abstract class McpJourneyCases {
                     .single()["connection"]!!
                     .jsonObject["allowPrivateNetwork"],
             )
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                !model.state.value.busy &&
-                    compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
-            }
+            waitForSaveToFinish()
             assertFalse(
                 fixture.writes.any {
                     it.first.startsWith("POST /mcps/${oauthConnected.id}/test-at-revision")
@@ -4222,9 +3810,7 @@ abstract class McpJourneyCases {
                     )
             },
         ) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose.onNodeWithTag("mcp-paste").performTextInput(privateDnsUrl)
             waitForText("Autoriser le réseau privé")
             fixture.probes[privateDnsUrl] =
@@ -4237,8 +3823,7 @@ abstract class McpJourneyCases {
                     toolCount = 2,
                 )
             click("Autoriser le réseau privé")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 fixture.bodies("POST /mcps/probe").any {
                     it["allowPrivateNetwork"]?.jsonPrimitive?.boolean == true
                 }
@@ -4247,12 +3832,7 @@ abstract class McpJourneyCases {
             // A configuration change keeps the private-DNS grant instead of clearing allowPrivate.
             rotate()
             waitForTag("mcp-add-sheet")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
 
             // Pasting a command with an inline variable, editing it, and rotating keeps the edit.
             compose.onNodeWithTag("mcp-paste").performTextReplacement("API_KEY=initial npx pkg")
@@ -4263,12 +3843,7 @@ abstract class McpJourneyCases {
                 .performTextReplacement("edited-secret")
             rotate()
             waitForTag("mcp-add-sheet")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Ajouter et tester") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitForNode(hasText("Ajouter et tester") and isEnabled())
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
             waitForWrite(fixture, "POST /mcps")
             val created = fixture.bodies("POST /mcps").single()
@@ -4286,14 +3861,7 @@ abstract class McpJourneyCases {
             mcps = listOf(files),
             prepare = {
                 probes["https://token-oauth.example/mcp"] =
-                    ProbeMcpOutput(
-                        auth = "oauth",
-                        error = "",
-                        name = "TokenOAuth",
-                        privateNetwork = false,
-                        reachable = true,
-                        toolCount = null,
-                    )
+                    publicProbe(auth = "oauth", name = "TokenOAuth")
                 probes["https://offline.example/mcp"] =
                     ProbeMcpOutput(
                         auth = "none",
@@ -4305,9 +3873,7 @@ abstract class McpJourneyCases {
                     )
             },
         ) { _, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextInput(
@@ -4333,9 +3899,7 @@ abstract class McpJourneyCases {
     @Test
     fun marksUnresolvedConfigurationValuesBeforeProbingOrAdding() =
         journey("mcps", mcps = listOf(files)) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val placeholder = "${'$'}{input:mcpToken}"
             compose
                 .onNodeWithTag("mcp-paste")
@@ -4368,23 +3932,17 @@ abstract class McpJourneyCases {
                 fixture.bodies("POST /mcps/probe").filter {
                     it["url"]?.jsonPrimitive?.content == url
                 }
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
             val paste = compose.onNodeWithTag("mcp-paste")
             paste.performTextInput(config(first))
             waitForText("Autoriser le réseau privé")
             click("Autoriser le réseau privé")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 probes(first).any { it["allowPrivateNetwork"] == JsonPrimitive(true) }
             }
 
             paste.performScrollTo().performTextReplacement(config(second))
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                probes(second).isNotEmpty()
-            }
+            waitWithRootFetch { probes(second).isNotEmpty() }
             assertTrue(probes(second).all { it["allowPrivateNetwork"] == JsonPrimitive(false) })
             compose.onNodeWithText(second).assertExists()
             compose.onNodeWithText("Ajouter le MCP").assertIsNotEnabled()
@@ -4416,16 +3974,13 @@ abstract class McpJourneyCases {
                     )
             },
         ) { fixture, _ ->
-            waitForTag("mcp-00000000-0000-4000-8000-00000000b004")
-            compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
-            waitForTag("mcp-paste")
+            openAddSheet()
 
             // Changing the path on the same private origin requires another grant.
             compose.onNodeWithTag("mcp-paste").performTextInput("http://127.0.0.1:9001/mcp")
             waitForText("Autoriser le réseau privé")
             click("Autoriser le réseau privé")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 fixture.bodies("POST /mcps/probe").any {
                     it["url"]?.jsonPrimitive?.content == "http://127.0.0.1:9001/mcp" &&
                         it["allowPrivateNetwork"]?.jsonPrimitive?.boolean == true
@@ -4434,8 +3989,7 @@ abstract class McpJourneyCases {
             compose
                 .onNodeWithTag("mcp-paste")
                 .performTextReplacement("http://127.0.0.1:9001/another")
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            waitWithRootFetch {
                 fixture.bodies("POST /mcps/probe").any {
                     it["url"]?.jsonPrimitive?.content == "http://127.0.0.1:9001/another"
                 }
@@ -4491,17 +4045,13 @@ abstract class McpJourneyCases {
                     vault,
                     beaconOrigin = origin,
                 )
-            val store = androidx.lifecycle.ViewModelStore().apply { put("cimd", vm) }
             val authorizationUrl =
                 "${origin}authorize?client_id=https%3A%2F%2Fmetadata.example%2Fclient.json&redirect_uri=https%3A%2F%2Fcallback.example%2Freturn&response_type=code&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256"
-            var mounted by mutableStateOf(true)
-            compose.setContent {
-                if (mounted) {
+            FixtureUi(compose).use { ui ->
+                ui.setContent(vm) {
                     val state by vm.state.collectAsStateWithLifecycle()
                     CairnTheme { AuthorizeScreen(vm, state, sharedUrl = authorizationUrl) }
                 }
-            }
-            try {
                 compose.waitUntil(10_000) {
                     compose
                         .onAllNodesWithText("metadata.example")
@@ -4513,21 +4063,7 @@ abstract class McpJourneyCases {
                     .onNodeWithText("https://callback.example/return")
                     .performScrollTo()
                     .assertIsDisplayed()
-            } finally {
-                compose.runOnIdle { mounted = false }
-                compose.waitForIdle()
-                store.clear()
             }
         }
-    }
-}
-
-private class McpVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

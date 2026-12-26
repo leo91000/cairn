@@ -5,8 +5,6 @@ typealias AccountsView = build.cairn.contracts.CodingAgentAccounts
 
 typealias AccountWindow = build.cairn.contracts.AccountWindow
 
-typealias BankedResets = build.cairn.contracts.AccountResets
-
 typealias AccountUsage = build.cairn.contracts.AccountUsage
 
 typealias Account = build.cairn.contracts.CodingAgentAccount

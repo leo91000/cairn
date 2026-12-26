@@ -8,10 +8,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,10 +37,7 @@ class DirectHeaderObservedResponseTest {
 
     @Before
     fun setup() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            application,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(application)
         runBlocking { NotificationPreferences(application).setEnabled(false) }
     }
 
@@ -86,11 +82,7 @@ class DirectHeaderObservedResponseTest {
             val vm =
                 CairnViewModel(
                     application,
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             models.put("direct-header", vm)

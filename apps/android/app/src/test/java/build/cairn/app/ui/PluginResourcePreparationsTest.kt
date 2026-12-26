@@ -92,7 +92,7 @@ class PluginResourcePreparationsTest {
                 assertEquals(12, page.size)
                 assertTrue(page.all { it.second == "Team › #${it.first.id}" })
             }
-            assertEquals(8, selected.awaitAll().size)
+            assertEquals((0..7).map { id -> "Team › #$id" }, selected.awaitAll())
             assertTrue(peak.get() in 1..4)
             assertEquals(0, refused.get())
         }

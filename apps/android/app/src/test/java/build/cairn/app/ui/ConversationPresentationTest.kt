@@ -5,6 +5,31 @@ import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
+internal fun quotaSnapshot(provider: String) =
+    Snapshot(
+        agent =
+            Agent(
+                exclusiveNodes = emptyList(),
+                plugins = emptyList(),
+                id = "00000000-0000-4000-8000-000000000000",
+                name = "",
+                revision = "",
+                createdAt = 0,
+                access =
+                    AccessPolicy(
+                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                        projects = null,
+                        skills = null,
+                        mcps = null,
+                    ),
+                provider = provider,
+            ),
+        task =
+            build.cairn.contracts.ConversationTaskSnapshot(
+                id = "00000000-0000-4000-8000-000000000003"
+            ),
+    )
+
 class ConversationPresentationTest {
     @Test
     fun diskWaitFollowsAdmissionAcrossRetries() {
@@ -45,30 +70,7 @@ class ConversationPresentationTest {
             chatId = "chat",
             status = status,
             outcome = outcome,
-            snapshot =
-                Snapshot(
-                    agent =
-                        Agent(
-                            exclusiveNodes = emptyList(),
-                            plugins = emptyList(),
-                            id = "00000000-0000-4000-8000-000000000000",
-                            name = "",
-                            revision = "",
-                            createdAt = 0,
-                            access =
-                                AccessPolicy(
-                                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                    projects = null,
-                                    skills = null,
-                                    mcps = null,
-                                ),
-                            provider = "codex",
-                        ),
-                    task =
-                        build.cairn.contracts.ConversationTaskSnapshot(
-                            id = "00000000-0000-4000-8000-000000000003"
-                        ),
-                ),
+            snapshot = quotaSnapshot("codex"),
         )
 
     @Test
@@ -78,35 +80,8 @@ class ConversationPresentationTest {
         val failed = listOf(failureCard(1, old, quota = true))
         val recovered = listOf(failureCard(1, old, quota = true, current = false))
         val admission =
-            ConversationExecution(
-                chatId = "chat",
-                status = "queued",
-                accountWaitReason = "Waiting for a Codex account with available usage.",
-                snapshot =
-                    Snapshot(
-                        agent =
-                            Agent(
-                                exclusiveNodes = emptyList(),
-                                plugins = emptyList(),
-                                id = "00000000-0000-4000-8000-000000000000",
-                                name = "",
-                                revision = "",
-                                createdAt = 0,
-                                access =
-                                    AccessPolicy(
-                                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                        projects = null,
-                                        skills = null,
-                                        mcps = null,
-                                    ),
-                                provider = "codex",
-                            ),
-                        task =
-                            build.cairn.contracts.ConversationTaskSnapshot(
-                                id = "00000000-0000-4000-8000-000000000003"
-                            ),
-                    ),
-            )
+            execution("queued", null)
+                .copy(accountWaitReason = "Waiting for a Codex account with available usage.")
         val quota = chatQuota(admission, recovered)!!
         assertEquals("Codex", quota.provider)
         assertEquals("", quota.message)
@@ -415,31 +390,24 @@ class ConversationPresentationTest {
         )
     }
 
+    private fun scheduledChat(
+        condition: JsonObject? = null,
+        messages: List<ChatMessage> = emptyList(),
+    ) =
+        Chat(
+            id = "chat",
+            execution = ConversationExecution(chatId = "chat", status = "succeeded"),
+            messages = messages,
+            wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001, condition),
+        )
+
     @Test
     fun `condition wait distinguishes a result from its fallback deadline`() {
         val condition = buildJsonObject {
             put("type", "task_finished")
             put("chatId", "other-chat")
         }
-        val chat =
-            Chat(
-                id = "chat",
-                execution =
-                    ConversationExecution(
-                        chatId = "chat",
-                        status = "succeeded",
-                    ),
-                wakeup =
-                    wakeupFixture(
-                        "wake",
-                        "one",
-                        "Attendre la CI",
-                        420,
-                        1,
-                        420001,
-                        condition = condition,
-                    ),
-            )
+        val chat = scheduledChat(condition = condition)
         assertEquals(chat.wakeup, scheduledWakeup(chat))
         assertEquals(
             "Résultat attendu · 7 min max",
@@ -478,16 +446,7 @@ class ConversationPresentationTest {
 
     @Test
     fun `scheduled wait names the wakeup without inventing a user message`() {
-        val chat =
-            Chat(
-                id = "chat",
-                execution =
-                    ConversationExecution(
-                        chatId = "chat",
-                        status = "succeeded",
-                    ),
-                wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
-            )
+        val chat = scheduledChat()
         assertEquals(chat.wakeup, scheduledWakeup(chat))
         assertEquals("Reprise dans 7 min", conversationState(chat, "Agent", null, now = 1).status)
         assertEquals(
@@ -513,17 +472,7 @@ class ConversationPresentationTest {
 
     @Test
     fun `follow-ups stay queued behind a scheduled wait`() {
-        val chat =
-            Chat(
-                id = "chat",
-                execution =
-                    ConversationExecution(
-                        chatId = "chat",
-                        status = "succeeded",
-                    ),
-                messages = listOf(second),
-                wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
-            )
+        val chat = scheduledChat(messages = listOf(second))
         assertEquals(ChatDelivery(emptyList(), listOf(second)), chatDelivery(chat, emptyList()))
         assertEquals(
             second,
@@ -639,6 +588,23 @@ class ConversationPresentationTest {
                 chatDelivery(chat.copy(waitResume = resume.copy(wakeupId = "other")), emptyList())
             assertEquals(first, unrelated.sending.single().message)
         }
+    }
+
+    @Test
+    fun `reopening a draft recognizes whole returned messages spanning paragraphs`() {
+        val message = ChatMessage(id = "multi", text = "First\n\nSecond")
+        val restored = restoredComposer(listOf(message), "Draft").text
+
+        assertEquals("First\n\nSecond\n\nDraft", restored)
+        assertEquals(restored, restoredComposer(listOf(message), restored).text)
+        assertEquals(
+            "Earlier\n\n$restored",
+            restoredComposer(listOf(message), "Earlier\n\n$restored").text,
+        )
+        assertEquals(
+            "First\n\nSecond\n\nFirst\n\nSecond part",
+            restoredComposer(listOf(message), "First\n\nSecond part").text,
+        )
     }
 
     @Test

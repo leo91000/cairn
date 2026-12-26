@@ -250,10 +250,10 @@ fun PluginProjectPicker(
                 }
                 if (projects.isNotEmpty() && loading)
                     LinearProgressIndicator(Modifier.fillMaxWidth().padding(8.dp))
-                if (nextPage != null && projects.isNotEmpty() && !loading) {
+                if (nextPage != null && !loading && error == null) {
                     TextButton(
                         onClick = { scope.launch { load() } },
-                        enabled = enabled && error == null,
+                        enabled = enabled,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Charger plus de projets")

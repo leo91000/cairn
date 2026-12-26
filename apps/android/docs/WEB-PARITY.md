@@ -1,5 +1,31 @@
 # Android 0.6.0 / web parity
 
+## Audit corrections (2026-12-26)
+
+- **Conversations and activity.** Both clients preserve multiline drafts and avoid
+  adding a returned attachment twice. They distinguish files with the same name,
+  count lines starting with triple signs inside diff hunks, and retire usage warnings
+  when the limit resets, even during a quiet turn. Android also announces continued
+  goals, keeps pending delegations visible and lets readers expand wrapped prompts.
+- **Diagrams and previews.** Both parsers keep quoted labels and links following
+  style declarations, count implicit sequence endings against the item limit and
+  distinguish numeric pie metadata from slices. Both layouts fit wide number badges.
+  Android handles mirrored JPEGs, sharing failures and PNG export errors through
+  native controls. The web reports PDF and clipboard failures in the browser.
+- **Machines, plugins and rules.** Both clients preserve fractional GiB budgets
+  and clear invalid machine choices. Owners see full and selected plugin access
+  together, including on an instance with only selected grants. These displays
+  use existing per-agent reads and leave the grant editor's inputs intact.
+  Reordering equivalent contributions does not change the review. Rule overviews
+  account for computed helper calls through aliases. Android restores expanded
+  rule history and lets detail polling retry independently.
+- **Editors and navigation.** Both clients protect drafts during saves and
+  imports and surface connection failures. Android enforces selection limits,
+  resets hidden filters, offers a copyable destination when a browser cannot
+  launch, and prevents duplicate notification navigation on recreation.
+  Android pauses APK downloads during an update recheck. Keyboard shortcuts,
+  URL routing and browser menu navigation are web-specific.
+
 ## Cargo build cache (2026-12-24)
 
 Web Installation and Android Storage and cleanup expose the same administrator

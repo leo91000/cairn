@@ -70,10 +70,6 @@ typealias PluginTool = build.cairn.contracts.PluginTool
 
 typealias PluginManifest = build.cairn.contracts.PluginManifest
 
-typealias PluginFile = build.cairn.contracts.PluginFile
-
-typealias PluginVersion = build.cairn.contracts.PackageVersion
-
 typealias PluginEntry = build.cairn.contracts.PluginEntry
 
 val PluginManifest.delegates
@@ -116,12 +112,6 @@ typealias PluginStatus = build.cairn.contracts.PluginStatus
 typealias PluginUsage = build.cairn.contracts.PluginUsage
 
 typealias PluginConnection = build.cairn.contracts.PluginConnection
-
-fun PluginConnection.setting(key: String): String? =
-    (settings[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-
-fun PluginConnection.flag(key: String): Boolean =
-    (settings[key] as? JsonPrimitive)?.booleanOrNull == true
 
 /** A setting as people read it: lists joined, switches as Oui/Non. */
 fun PluginConnection.display(key: String): String =
@@ -176,7 +166,19 @@ data class PluginSummary(
 
 private fun plural(count: Int, noun: String) = "$count $noun${if (count > 1) "s" else ""}"
 
-fun PluginEntry.summary(connections: List<PluginConnection>): PluginSummary {
+/** Selected access supplements catalog grants only for display. */
+data class PluginAgentDisplay(
+    val selected: Map<String, Set<String>> = emptyMap(),
+    val status: String? = null,
+) {
+    fun agentIds(connection: PluginConnection) =
+        connection.agentIds.toSet() + selected[connection.id].orEmpty()
+}
+
+fun PluginEntry.summary(
+    connections: List<PluginConnection>,
+    display: PluginAgentDisplay = PluginAgentDisplay(),
+): PluginSummary {
     if (status == "needs_approval" || status == "invalid")
         return PluginSummary(
             if (status == "invalid") PluginBadge("Invalide", PluginTone.ATTENTION)
@@ -188,10 +190,11 @@ fun PluginEntry.summary(connections: List<PluginConnection>): PluginSummary {
     val mine = connections.filter { it.pluginId == id }
     val online = mine.count { it.state().tone == PluginTone.OK }
     val noun = (manifest?.noun(mine.size) ?: "instances").lowercase()
-    val agents = mine.flatMap { it.agentIds }.distinct().size
+    val agents = mine.flatMap(display::agentIds).distinct().size
     val granted =
         if (manifest?.agentAccess != null)
-            " · ${plural(agents, "agent")} autorisé${if (agents > 1) "s" else ""}"
+            display.status?.let { " · $it" }
+                ?: " · ${plural(agents, "agent")} autorisé${if (agents > 1) "s" else ""}"
         else ""
     return PluginSummary(
         when {

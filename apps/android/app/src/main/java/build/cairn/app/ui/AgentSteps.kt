@@ -290,6 +290,9 @@ internal fun pageRange(steps: List<AgentStep>, members: Map<Long, Int?>): StepRa
     return StepRange(maxOf(first, end - STEP_PAGE_SIZE), end)
 }
 
+private fun ActivityPresentation.isCompletedRead() =
+    kind == ActivityKind.READ && !failed && !isRunning() && state != SubagentState.STOPPED.label
+
 internal fun agentSteps(
     items: List<ActivityPresentation>,
     membership: Map<Long, Int?> = emptyMap(),
@@ -298,31 +301,26 @@ internal fun agentSteps(
     var index = 0
     while (index < items.size) {
         val p = items[index]
-        if (
-            p.kind == ActivityKind.READ &&
-                !p.failed &&
-                !p.isRunning() &&
-                p.state != SubagentState.STOPPED.label
-        ) {
+        if (p.isCompletedRead()) {
             var end = index
             while (
                 end - index + 1 < MAX_READS_PER_STEP &&
                     end + 1 < items.size &&
                     items[end + 1].let {
-                        it.kind == ActivityKind.READ &&
-                            !it.failed &&
-                            !it.isRunning() &&
-                            it.state != SubagentState.STOPPED.label &&
+                        it.isCompletedRead() &&
                             sameReadStep(membership[items[end].eventId], membership[it.eventId])
                     }
             ) end++
             val group = items.subList(index, end + 1)
-            val files = group.flatMap { it.paths }.map { it.substringAfterLast('/') }.distinct()
+            val paths = group.flatMap { it.paths }.distinct()
+            val names = paths.map { it.substringAfterLast('/') }
+            val labels = if (names.distinct().size == paths.size) names else paths
             steps +=
                 AgentStep(
                     group.toList(),
-                    if (group.size > 1) "Lire ${files.size} fichiers" else p.title,
-                    files.joinToString(" · "),
+                    if (group.size > 1 && paths.size > 1) "Lire ${paths.size} fichiers"
+                    else p.title,
+                    labels.joinToString(" · "),
                 )
             index = end + 1
             continue
@@ -537,7 +535,6 @@ internal fun AgentActions(
                         )
                         Spacer(Modifier.width(10.dp))
                     }
-                    // The summary crossfades in place when a step changes what it says.
                     Crossfade(
                         StepSummary(sentence, steps.size, failures),
                         Modifier.weight(1f),
@@ -595,7 +592,6 @@ internal fun AgentActions(
                     )
                 }
             }
-            // The timeline opens and closes its height in place.
             AnimatedVisibility(expanded, enter = revealIn(moving), exit = revealOut(moving)) {
                 val current = StepPage(page, start, end, steps.size, updates)
                 var retained by remember { mutableStateOf(current) }
@@ -784,7 +780,6 @@ internal fun StepRow(
         modifier =
             Modifier.fillMaxWidth()
                 .graphicsLayer {
-                    // A step joining the timeline rises a few dp as it fades in.
                     alpha = arrival
                     translationY = (1f - arrival) * 6.dp.toPx()
                 }

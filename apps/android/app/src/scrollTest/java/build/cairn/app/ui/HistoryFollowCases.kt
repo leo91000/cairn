@@ -94,31 +94,25 @@ abstract class HistoryFollowCases {
                 )
                 CairnTheme("dark") {
                     Surface(Modifier.fillMaxWidth().height(620.dp)) {
-                        CompositionLocalProvider(LocalMarkdownRendering provides rendering) {
-                            LazyColumn(
-                                Modifier.fillMaxSize().drawWithContent {
-                                    drawContent()
-                                    if (list.layoutInfo.totalItemsCount > 0) {
-                                        painted.add(
-                                            list.firstVisibleItemIndex to list.canScrollForward
-                                        )
-                                    }
-                                },
-                                state = list,
-                                contentPadding = PaddingValues(16.dp),
-                            ) {
-                                if (content) {
-                                    items(rows, key = { "message:$it" }) { number ->
-                                        Text(
-                                            "Message $number.\n\n" + "Du texte déjà lu. ".repeat(12)
-                                        )
-                                    }
-                                    item("latest") {
-                                        Text(
-                                            if (oversized) "Dernière activité. ".repeat(300)
-                                            else "Dernière activité"
-                                        )
-                                    }
+                        LazyColumn(
+                            Modifier.fillMaxSize().drawWithContent {
+                                drawContent()
+                                if (list.layoutInfo.totalItemsCount > 0) {
+                                    painted.add(list.firstVisibleItemIndex to list.canScrollForward)
+                                }
+                            },
+                            state = list,
+                            contentPadding = PaddingValues(16.dp),
+                        ) {
+                            if (content) {
+                                items(rows, key = { "message:$it" }) { number ->
+                                    Text("Message $number.\n\n" + "Du texte déjà lu. ".repeat(12))
+                                }
+                                item("latest") {
+                                    Text(
+                                        if (oversized) "Dernière activité. ".repeat(300)
+                                        else "Dernière activité"
+                                    )
                                 }
                             }
                         }
@@ -144,9 +138,7 @@ abstract class HistoryFollowCases {
             }
             compose.waitUntil(20000) {
                 compose.waitForIdle()
-                rendering.pending == 0 &&
-                    list.layoutInfo.totalItemsCount == rows + 1 &&
-                    !list.canScrollForward
+                list.layoutInfo.totalItemsCount == rows + 1 && !list.canScrollForward
             }
             compose.onRoot().captureToImage()
             compose.runOnIdle {
@@ -183,17 +175,7 @@ abstract class HistoryFollowCases {
                 }
             }
         }
-        fun views(view: android.view.View): List<MarkdownTextView> =
-            when (view) {
-                is MarkdownTextView -> listOf(view)
-                is android.view.ViewGroup ->
-                    (0 until view.childCount).flatMap { views(view.getChildAt(it)) }
-                else -> emptyList()
-            }
-        fun textView() =
-            android.view.inspector.WindowInspector.getGlobalWindowViews()
-                .flatMap { views(it) }
-                .firstOrNull { it.text.startsWith("Documentation") }
+        fun textView() = markdownTextViews().firstOrNull { it.text.startsWith("Documentation") }
         compose.waitUntil(20000) { textView()?.layout != null }
         val node = compose.onNodeWithTag("links")
         val origin = node.fetchSemanticsNode().positionOnScreen
@@ -319,11 +301,7 @@ abstract class HistoryFollowCases {
         val directory =
             File(ApplicationProvider.getApplicationContext<Context>().filesDir, "scroll-validation")
         directory.mkdirs()
-        capturePinnedImage().let { bitmap ->
-            File(directory, "pinned-stream.png").outputStream().use {
-                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-            }
-        }
+        capturePinnedImage().writePng(File(directory, "pinned-stream.png"))
     }
 
     @Test

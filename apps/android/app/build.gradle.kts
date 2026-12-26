@@ -181,25 +181,20 @@ tasks.withType<Test>().configureEach {
         systemProperty("robolectric.dependency.repo.url", it)
     }
 
-    val activityCorpus = rootProject.file("../../tests/fixtures/activity-events.json")
-    inputs.file(activityCorpus)
-    systemProperty("cairn.activityCorpus", activityCorpus.absolutePath)
-    val timelineCorpus = rootProject.file("../../tests/fixtures/timeline-corpus.json")
-    inputs.file(timelineCorpus)
-    systemProperty("cairn.timelineCorpus", timelineCorpus.absolutePath)
-    val pluginFormCorpus = rootProject.file("../../tests/fixtures/plugin-form-values.json")
-    inputs.file(pluginFormCorpus)
+    fun corpus(property: String, filename: String) {
+        val fixture = rootProject.file("../../tests/fixtures/$filename")
+        inputs.file(fixture)
+        systemProperty(property, fixture.absolutePath)
+    }
+
+    corpus("cairn.activityCorpus", "activity-events.json")
+    corpus("cairn.timelineCorpus", "timeline-corpus.json")
+    corpus("cairn.pluginFormCorpus", "plugin-form-values.json")
     inputs.file(rootProject.file("../../tests/fixtures/plugin-form-whitespace.json"))
-    systemProperty("cairn.pluginFormCorpus", pluginFormCorpus.absolutePath)
-    val pluginSetupCorpus = rootProject.file("../../tests/fixtures/plugin-setup.json")
-    inputs.file(pluginSetupCorpus)
-    systemProperty("cairn.pluginSetupCorpus", pluginSetupCorpus.absolutePath)
-    val diagramCorpus = rootProject.file("../../tests/fixtures/diagrams.json")
-    inputs.file(diagramCorpus)
-    systemProperty("cairn.diagramCorpus", diagramCorpus.absolutePath)
-    val mcpInputCorpus = rootProject.file("../../tests/fixtures/mcp-input.json")
-    inputs.file(mcpInputCorpus)
-    systemProperty("cairn.mcpInputCorpus", mcpInputCorpus.absolutePath)
+    corpus("cairn.pluginSetupCorpus", "plugin-setup.json")
+    corpus("cairn.diagramCorpus", "diagrams.json")
+    corpus("cairn.mcpInputCorpus", "mcp-input.json")
+
     // Robolectric's Android 16 shared-memory emulation uses JDK file descriptors.
     jvmArgs(
         "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
@@ -253,6 +248,12 @@ class AndroidTestFailureSummary : TestListener {
                 "CAIRN_ANDROID_TEST_FAILURE diagnosticUnavailable=true"
             }
 
+        // Kotlin lambdas can appear as method$lambda$... or as an invoke on Class$method$...
+        private fun StackTraceElement.inScenario(matches: (String) -> Boolean): Boolean =
+            lineNumber > 0 &&
+                (matches(methodName.substringBefore('$')) ||
+                    matches(className.substringAfter('$', "").substringBefore('$')))
+
         private fun summarizeKnown(errors: List<Throwable>): String {
             val pending = ArrayDeque<Throwable>()
             val scheduled = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
@@ -290,32 +291,32 @@ class AndroidTestFailureSummary : TestListener {
                 framesTruncated = framesTruncated || frames.size > 256
                 for (frame in frames.take(256)) {
                     if (
+                        frame.className ==
+                            "org.robolectric.internal.dependency.MavenArtifactFetcher"
+                    ) {
+                        sdkFetch = true
+                    }
+
+                    if (
                         frame.fileName == "BackgroundWaitCases.kt" &&
-                            (frame.lineNumber in 270..489 ||
-                                frame.lineNumber in 491..621 ||
-                                frame.lineNumber in 637..742) &&
+                            frame.inScenario { it.startsWith("saved") && "Resume" in it } &&
                             frame.lineNumber !in resumeSourceLines
                     ) {
                         if (resumeSourceLines.size < 3) resumeSourceLines.add(frame.lineNumber)
                         else resumeSourceLinesTruncated = true
                     }
-                    // The inset helper and first header journey, excluding fixture setup and
-                    // installation switching. Keep only line numbers, never assertion content.
                     if (
                         frame.fileName == "UnifiedHeaderCases.kt" &&
-                            frame.lineNumber in 227..323 &&
+                            frame.inScenario {
+                                it == "assertTopsUnderSystemInsets" ||
+                                    it == "filAndConversationShowOneHeaderAndTheConnectionSheet"
+                            } &&
                             frame.lineNumber !in headerSourceLines
                     ) {
                         if (headerSourceLines.size < 3) headerSourceLines.add(frame.lineNumber)
                         else headerSourceLinesTruncated = true
                     }
                 }
-                sdkFetch =
-                    sdkFetch ||
-                        frames.take(256).any {
-                            it.className ==
-                                "org.robolectric.internal.dependency.MavenArtifactFetcher"
-                        }
                 io = io || error is IOException
                 timeout = timeout || error is SocketTimeoutException
                 unknownHost = unknownHost || error is UnknownHostException
@@ -372,64 +373,41 @@ class AndroidTestFailureSummary : TestListener {
             ) {
                 "Unstructured messages must not become diagnostics"
             }
+            val firstResume =
+                "savedQuotaFailureOffersManualResumeInsteadOfPromisingAutomaticRecovery"
+            val readOnly = "losingAgentAccessClosesAnOpenQuestionWithoutAnsweringOrWithdrawingIt"
+            val prelaunch = "prelaunchQuotaFailureUsesOrdinaryResumeWithoutSavedSelection"
+
+            fun resumeFrame(
+                line: Int,
+                method: String = firstResume,
+                file: String = "BackgroundWaitCases.kt",
+            ) = StackTraceElement("fixture.PrivateTest", "$method\$privateMethod", file, line)
+
             val resumeFailure = AssertionError("private assertion text")
             resumeFailure.stackTrace =
                 arrayOf(
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        400,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        270,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        399,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        300,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "OtherFixture.kt",
-                        280,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        269,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        401,
-                    ),
+                    resumeFrame(400),
+                    resumeFrame(310),
+                    resumeFrame(399),
+                    resumeFrame(350),
+                    resumeFrame(330, file = "OtherFixture.kt"),
+                    resumeFrame(270, readOnly),
+                    resumeFrame(401),
                 )
             val resumeSummary = summarize(listOf(resumeFailure))
             check(
                 resumeSummary.contains(
-                    "resumeSourceLines=270,399,400 resumeSourceLinesTruncated=true"
+                    "resumeSourceLines=310,399,400 resumeSourceLinesTruncated=true"
                 )
             ) {
-                "Only three sorted in-range resume test lines may be retained"
+                "Only three sorted saved-resume test lines may be retained"
             }
             check(
                 listOf(
                         "fixture.PrivateTest",
                         "privateMethod",
+                        firstResume,
                         "OtherFixture.kt",
                         "private assertion text",
                     )
@@ -437,126 +415,97 @@ class AndroidTestFailureSummary : TestListener {
             ) {
                 "Resume test diagnostics must not include frame or assertion details"
             }
+            val addedResume = "savedCodexQuotaResumeKeepsExplicitEffortOverModelDefault"
             val addedResumeRange = AssertionError("private assertion text")
             addedResumeRange.stackTrace =
                 arrayOf(
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        491,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        621,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        490,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        622,
-                    ),
+                    resumeFrame(623, addedResume),
+                    resumeFrame(636, addedResume),
+                    resumeFrame(622, readOnly),
+                    resumeFrame(637, prelaunch),
                 )
             val addedResumeSummary = summarize(listOf(addedResumeRange))
             check(
                 addedResumeSummary.contains(
-                    "resumeSourceLines=491,621 resumeSourceLinesTruncated=false"
+                    "resumeSourceLines=623,636 resumeSourceLinesTruncated=false"
                 )
             ) {
-                "Added resume case lines must stay in range without admitting adjacent tests"
+                "Saved resume lines must be retained without admitting adjacent tests"
             }
             check(
-                listOf("fixture.PrivateTest", "privateMethod", "private assertion text").none {
-                    value ->
-                    addedResumeSummary.contains(value)
-                }
+                listOf(
+                        "fixture.PrivateTest",
+                        "privateMethod",
+                        addedResume,
+                        "private assertion text",
+                    )
+                    .none { value ->
+                        addedResumeSummary.contains(value)
+                    }
             ) {
                 "Added resume diagnostics must keep the line-only privacy contract"
             }
+            val latestResume = "savedCodexResumeKeepsUntouchedBlankModelWhenNothingChanges"
             val latestResumeRange = AssertionError("private assertion text")
             latestResumeRange.stackTrace =
                 arrayOf(
                     StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
+                        "fixture.PrivateTest\$$latestResume\$1",
+                        "invoke",
                         "BackgroundWaitCases.kt",
-                        742,
+                        756,
                     ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        636,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        743,
-                    ),
+                    resumeFrame(755, prelaunch),
+                    resumeFrame(757, "clickQuotaAction"),
                 )
             val latestResumeSummary = summarize(listOf(latestResumeRange))
             check(
                 latestResumeSummary.contains(
-                    "resumeSourceLines=742 resumeSourceLinesTruncated=false"
+                    "resumeSourceLines=756 resumeSourceLinesTruncated=false"
                 )
             ) {
-                "The latest saved-resume cases must be in range without admitting adjacent tests"
+                "Nested saved-resume lambdas must be recognized without admitting adjacent tests"
             }
             val outsideResumeRange = AssertionError("private assertion text")
             outsideResumeRange.stackTrace =
                 arrayOf(
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        269,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        490,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "BackgroundWaitCases.kt",
-                        743,
-                    ),
-                    StackTraceElement(
-                        "fixture.PrivateTest",
-                        "privateMethod",
-                        "OtherFixture.kt",
-                        300,
-                    ),
+                    resumeFrame(270, readOnly),
+                    resumeFrame(715, prelaunch),
+                    resumeFrame(818, "clickQuotaAction"),
+                    resumeFrame(310, file = "OtherFixture.kt"),
+                    resumeFrame(-1),
                 )
             check(
                 summarize(listOf(outsideResumeRange))
                     .contains("resumeSourceLines= resumeSourceLinesTruncated=false")
             ) {
-                "Other files and out-of-range test lines must be omitted"
+                "Other files, unrelated tests and unknown line numbers must be omitted"
             }
-            fun headerFrame(file: String, line: Int) =
-                StackTraceElement("fixture.PrivateHeaderTest", "privateHeaderMethod", file, line)
+            val header = "filAndConversationShowOneHeaderAndTheConnectionSheet"
+            val inset = "assertTopsUnderSystemInsets"
+            val landscape = "conversationSearchFitsAboveALandscapeKeyboard"
+            val switching = "switchingFromTheConnectionSheetSelectsTheOtherInstallation"
+
+            fun headerFrame(
+                line: Int,
+                method: String = header,
+                file: String = "UnifiedHeaderCases.kt",
+            ) = StackTraceElement("fixture.PrivateHeaderTest", method, file, line)
 
             val headerFailure = AssertionError("private header assertion text")
             headerFailure.stackTrace =
-                listOf(291, 232, 232, 254, 230, 289)
-                    .map { headerFrame("UnifiedHeaderCases.kt", it) }
-                    .toTypedArray()
+                arrayOf(
+                    headerFrame(699),
+                    headerFrame(245, inset),
+                    headerFrame(245, inset),
+                    headerFrame(663, "$header\$lambda\$1"),
+                    headerFrame(243, inset),
+                    headerFrame(697),
+                )
             val headerSummary = summarize(listOf(ExecutionException(headerFailure)))
             check(
                 headerSummary.contains(
-                    "headerSourceLines=232,254,291 headerSourceLinesTruncated=true"
+                    "headerSourceLines=245,663,699 headerSourceLinesTruncated=true"
                 )
             ) {
                 "Only three sorted distinct header scenario lines may be retained through causes"
@@ -564,7 +513,8 @@ class AndroidTestFailureSummary : TestListener {
             check(
                 listOf(
                         "fixture.PrivateHeaderTest",
-                        "privateHeaderMethod",
+                        header,
+                        inset,
                         "UnifiedHeaderCases.kt",
                         "private header assertion text",
                     )
@@ -575,19 +525,29 @@ class AndroidTestFailureSummary : TestListener {
             val headerBoundaries = AssertionError("private header assertion text")
             headerBoundaries.stackTrace =
                 arrayOf(
-                    headerFrame("UnifiedHeaderCases.kt", 226),
-                    headerFrame("UnifiedHeaderCases.kt", 227),
-                    headerFrame("UnifiedHeaderCases.kt", 323),
-                    headerFrame("UnifiedHeaderCases.kt", 227),
-                    headerFrame("UnifiedHeaderCases.kt", 324),
-                    headerFrame("OtherFixture.kt", 291),
+                    headerFrame(323, landscape),
+                    headerFrame(240, inset),
+                    headerFrame(728),
+                    headerFrame(240, inset),
+                    headerFrame(731, switching),
+                    headerFrame(699, file = "OtherFixture.kt"),
                 )
             check(
                 summarize(listOf(headerBoundaries))
-                    .contains("headerSourceLines=227,323 headerSourceLinesTruncated=false")
+                    .contains("headerSourceLines=240,728 headerSourceLinesTruncated=false")
             ) {
                 "Other files, adjacent header code and duplicate frames must not widen diagnostics"
             }
+            val deepFetch = IOException("private fixture")
+            deepFetch.stackTrace = Array(256) { headerFrame(323, landscape) } + fetch.stackTrace
+            val deepSummary = summarize(listOf(deepFetch))
+            check(
+                deepSummary.contains("sdkFetch=false ") &&
+                    deepSummary.contains("framesTruncated=true ")
+            ) {
+                "SDK detection must respect the same frame limit as source diagnostics"
+            }
+
             val statusBoundaries =
                 IOException(
                     listOf(99, 100, 599, 600).joinToString("\n") {

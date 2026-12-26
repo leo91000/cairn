@@ -2,8 +2,8 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
 import androidx.work.testing.*
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.*
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -17,10 +17,7 @@ import org.robolectric.annotation.GraphicsMode
 class BackgroundWaitTest : BackgroundWaitCases() {
     @Before
     fun setup() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After fun cleanup() = WorkManagerTestInitHelper.closeWorkDatabase()

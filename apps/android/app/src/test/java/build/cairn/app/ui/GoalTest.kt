@@ -114,6 +114,11 @@ class GoalTest {
     fun showsTheNextTurnAsWorkRatherThanAScheduledWait() {
         assertNull(liveWakeup(chat(wakeup = wakeup)))
         assertEquals(GOAL_CONTINUES, waitStatus(wakeup, 10))
+
+        val row = buildFeed(listOf(chat(wakeup = wakeup))).running.single()
+        assertEquals(GOAL_CONTINUES, row.statusLabel)
+        assertFalse(row.working)
+
         val event =
             ChatEvent(
                 id = 3,

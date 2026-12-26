@@ -1,5 +1,8 @@
 package build.cairn.app.ui
 
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -143,6 +146,18 @@ class ActivityViewsTest {
     }
 
     @Test
+    fun `diff counts triple signs inside hunks and skips file headers`() {
+        val diff =
+            item(
+                10,
+                """{"type":"command_execution","command":"git diff","status":"completed","exit_code":0,
+                "aggregated_output":"--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n---i\n--- old\n+++i\n+++ new\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-old\n+new"}""",
+            )
+        compose.setContent { ActivityFixture { Page { ActivityBody(presentActivity(diff)) } } }
+        compose.onNodeWithText("+3 ajouts · −3 suppressions").assertExists()
+    }
+
+    @Test
     fun `tools have native diff plan checks search and read presentations`() {
         val samples =
             listOf(
@@ -188,6 +203,20 @@ class ActivityViewsTest {
                     compose.onNodeWithText("2 / 2 vérifications réussies").assertExists()
                     compose.onNodeWithText("Tests Android").assertExists()
                 }
+                "activity-read" -> {
+                    // Markwon renders the file in native views outside Compose semantics.
+                    fun showsReadme(view: View): Boolean =
+                        when (view) {
+                            is MarkdownTextView ->
+                                view.text.contains("Une application native pour suivre vos agents.")
+                            is ViewGroup ->
+                                (0 until view.childCount).any { showsReadme(view.getChildAt(it)) }
+                            else -> false
+                        }
+                    compose.waitUntil(5000) {
+                        WindowInspector.getGlobalWindowViews().any(::showsReadme)
+                    }
+                }
                 "activity-search" ->
                     compose.onNodeWithText("ui/LiveUi.kt · ligne 250").assertExists()
             }
@@ -209,7 +238,7 @@ class ActivityViewsTest {
 }
 
 @Composable
-private fun ActivityFixture(content: @Composable () -> Unit) {
+internal fun ActivityFixture(content: @Composable () -> Unit) {
     CairnTheme("dark") {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { content() }
     }

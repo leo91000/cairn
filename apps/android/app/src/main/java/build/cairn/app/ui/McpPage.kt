@@ -37,6 +37,18 @@ import build.cairn.contracts.disconnectMcp
 import build.cairn.contracts.updateMcp
 import kotlinx.serialization.builtins.serializer
 
+/** A refresh failure does not invalidate a confirmed write. */
+internal suspend fun CairnViewModel.refreshAfterMcpWrite() {
+    try {
+        refresh()
+    } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+    }
+}
+
+private fun McpSection.availableFor(http: Boolean) =
+    http || (this != McpSection.SignIn && this != McpSection.Network)
+
 private val editSaver =
     Saver<MutableState<McpPageEdit>, String>(
         save = { savedMcpPageEdit(it.value) },
@@ -185,7 +197,8 @@ private fun McpPage(
         focusMode(dirty)
         onDispose { if (dirty) focusMode(false) }
     }
-    val current = McpSection.entries.find { it.name == section }
+    val http = draft.transport == "http"
+    val current = McpSection.entries.find { it.name == section && it.availableFor(http) }
     val health = connectionHealth(connection)
     val withDraft = connection.copy(enabled = draft.enabled, enabledTools = draft.enabledTools)
     val enabledCount = withDraft.enabledToolCount()
@@ -193,7 +206,6 @@ private fun McpPage(
     val busy = state.busy || oauth != null
     val canTest = !busy && !dirty
     val canSignIn = !busy && !dirty && !signInPending && !oauthSettingsRequired(connection)
-    val http = draft.transport == "http"
 
     fun open(target: McpSection?) {
         section = target?.name
@@ -260,11 +272,7 @@ private fun McpPage(
             rememberMcpView(target, saved)
             reset(saved)
             notify("MCP enregistré")
-            try {
-                refresh()
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-            }
+            refreshAfterMcpWrite()
             if (
                 isCurrentMcpTarget(target) &&
                     retest &&
@@ -472,11 +480,7 @@ private fun McpPage(
                     removing = null
                     notify("MCP supprimé")
                     deleted()
-                    try {
-                        refresh()
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                    }
+                    refreshAfterMcpWrite()
                 } else {
                     val removed = target.disconnectMcp(McpIdInput(connection.id))
                     if (!isCurrentMcpTarget(target)) return@perform
@@ -499,11 +503,7 @@ private fun McpPage(
                         }
                     }
                     notify("Identifiants retirés")
-                    try {
-                        refresh()
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                    }
+                    refreshAfterMcpWrite()
                 }
             }
         }
@@ -694,12 +694,14 @@ private fun Overview(
                 style = MaterialTheme.typography.bodyMedium,
                 color = content,
             )
+            val fix = connectionFix(connection)
             val showManualClientHint =
-                health != McpHealth.OFF &&
+                http &&
+                    health != McpHealth.OFF &&
                     connection.auth == "oauth" &&
                     connection.clientId.isBlank() &&
                     connection.state != "connected" &&
-                    !oauthSettingsRequired(connection)
+                    fix != McpFix.OAUTH_SETTINGS
             if (showManualClientHint) {
                 Text(
                     "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
@@ -707,7 +709,6 @@ private fun Overview(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            val fix = connectionFix(connection)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -720,7 +721,7 @@ private fun Overview(
                         (fix == null || fix == McpFix.SIGN_IN)
                 )
                     McpAction("Annuler la connexion", false, !busy, onClick = cancelSignIn)
-                if (fix != null && fix != McpFix.SIGN_IN)
+                if (fix != null && fix != McpFix.SIGN_IN && fix.section.availableFor(http))
                     McpAction(fix.label, true, icon = CairnIcons.Key) { open(fix.section) }
                 if (showManualClientHint)
                     McpAction("Réglages OAuth", false) { open(McpSection.SignIn) }
@@ -762,7 +763,7 @@ private fun Overview(
                 sensitive = true,
             )
         }
-        if (connection.transport == "http") {
+        if (http && connection.transport == "http") {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             SummaryRow(
                 "Connexion",
@@ -1106,51 +1107,34 @@ private fun SignInSection(
             if (slackEndpoint) "identifiant et scopes Slack requis"
             else "automatiques si pris en charge"
         Text("Client OAuth et scopes · $scopesHint", style = MaterialTheme.typography.titleSmall)
-        Field(
-            if (slackEndpoint) "Identifiant du client Slack (requis)"
-            else "Identifiant du client (facultatif)",
-            draft.clientId,
-            { change(draft.copy(clientId = it)) },
-            enabled = !busy,
-            keyboardOptions = InputKeyboards.Literal,
-        )
-        Text(
-            if (slackEndpoint) "Utilisez une app Slack qui autorise le MCP et PKCE."
-            else
-                "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        SecretField(
-            when {
-                draft.clientSecretNeedsValue -> "Secret client OAuth à renseigner"
-                connection.hasClientSecret && !endpointChanged ->
-                    "Nouveau secret (vide = conserver)"
-                else -> "Secret du client (facultatif)"
-            },
-            draft.clientSecret,
+        McpOAuthFields(
+            slackEndpoint = slackEndpoint,
+            clientId = draft.clientId,
+            changeClientId = { change(draft.copy(clientId = it)) },
+            scopes = draft.scopes,
+            changeScopes = { change(draft.copy(scopes = it)) },
+            callbackUrl = callbackUrl,
             enabled = !busy,
         ) {
-            change(draft.copy(clientSecret = it, clientSecretNeedsValue = false))
-        }
-        if (draft.clientSecretNeedsValue && connection.hasClientSecret && !endpointChanged)
-            TextButton(
+            SecretField(
+                when {
+                    draft.clientSecretNeedsValue -> "Secret client OAuth à renseigner"
+                    connection.hasClientSecret && !endpointChanged ->
+                        "Nouveau secret (vide = conserver)"
+                    else -> "Secret du client (facultatif)"
+                },
+                draft.clientSecret,
                 enabled = !busy,
-                onClick = { change(draft.copy(clientSecretNeedsValue = false)) },
             ) {
-                Text("Conserver le secret enregistré")
+                change(draft.copy(clientSecret = it, clientSecretNeedsValue = false))
             }
-        Field(
-            "Scopes approuvés, séparés par des espaces",
-            draft.scopes,
-            { change(draft.copy(scopes = it)) },
-            enabled = !busy,
-            keyboardOptions = InputKeyboards.Literal,
-        )
-        if (callbackUrl.isNotBlank()) {
-            Text("Adresse de retour", style = MaterialTheme.typography.labelLarge)
-            Code(callbackUrl)
-            CopyButton("Copier l’adresse de retour", callbackUrl)
+            if (draft.clientSecretNeedsValue && connection.hasClientSecret && !endpointChanged)
+                TextButton(
+                    enabled = !busy,
+                    onClick = { change(draft.copy(clientSecretNeedsValue = false)) },
+                ) {
+                    Text("Conserver le secret enregistré")
+                }
         }
     }
     Column(
@@ -1161,6 +1145,47 @@ private fun SignInSection(
     ) {
         Note("Les jetons et secrets enregistrés restent chiffrés sur cette installation.")
         McpAction("Retirer les identifiants", false, !busy, CairnIcons.Key, removeCredentials)
+    }
+}
+
+@Composable
+internal fun McpOAuthFields(
+    slackEndpoint: Boolean,
+    clientId: String,
+    changeClientId: (String) -> Unit,
+    scopes: String,
+    changeScopes: (String) -> Unit,
+    callbackUrl: String?,
+    enabled: Boolean,
+    secretField: @Composable () -> Unit,
+) {
+    Field(
+        if (slackEndpoint) "Identifiant du client Slack (requis)"
+        else "Identifiant du client (facultatif)",
+        clientId,
+        changeClientId,
+        enabled = enabled,
+        keyboardOptions = InputKeyboards.Literal,
+    )
+    Text(
+        if (slackEndpoint) "Utilisez une app Slack qui autorise le MCP et PKCE."
+        else
+            "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    secretField()
+    Field(
+        "Scopes approuvés, séparés par des espaces",
+        scopes,
+        changeScopes,
+        enabled = enabled,
+        keyboardOptions = InputKeyboards.Literal,
+    )
+    if (!callbackUrl.isNullOrBlank()) {
+        Text("Adresse de retour", style = MaterialTheme.typography.labelLarge)
+        Code(callbackUrl)
+        CopyButton("Copier l’adresse de retour", callbackUrl)
     }
 }
 

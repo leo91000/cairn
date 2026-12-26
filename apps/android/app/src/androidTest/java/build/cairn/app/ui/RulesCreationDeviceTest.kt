@@ -5,6 +5,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import build.cairn.app.data.*
@@ -112,19 +113,15 @@ class RulesCreationDeviceTest : RulesCreationCases() {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val ui = FixtureUi(compose)
+            val restoration = StateRestorationTester(compose)
             try {
-                ui.setContent(vm) {
+                ui.setContent(vm, restoration) {
                     LaunchedEffect(Unit) {
-                        vm.state.first { it.ready }
-                        vm.connect(origin)
+                        if (vm.state.first { it.ready }.installation == null) vm.connect(origin)
                     }
                     val state by vm.state.collectAsState()
                     if (state.installation != null)
@@ -177,15 +174,28 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithText("1 action · v1").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithText("1 action · v1").performScrollTo().performClick()
-                compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithText("Ouvrir la conversation")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+
+                fun expandTriggering() {
+                    compose.onNodeWithText("1 action · v1").performScrollTo().performClick()
+                    compose.waitUntil(10000) {
+                        compose
+                            .onAllNodesWithText("Ouvrir la conversation")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
                 }
+
+                expandTriggering()
                 compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
                 assertEquals(chatId, opened.get())
+
+                restoration.emulateSavedInstanceStateRestore()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("1 action · v1").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Ouvrir la conversation").assertDoesNotExist()
+                expandTriggering()
+
                 compose.onNodeWithText("Lancer maintenant").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     runs.get() == 2 &&

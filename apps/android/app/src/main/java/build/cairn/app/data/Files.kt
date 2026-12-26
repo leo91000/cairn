@@ -116,7 +116,6 @@ class Files(private val context: Context) {
                     }
                 synchronized(cacheLock) {
                     if (generation != expectedGeneration) {
-                        file.delete()
                         throw CancellationException("Le contexte de l’installation a changé.")
                     }
                 }

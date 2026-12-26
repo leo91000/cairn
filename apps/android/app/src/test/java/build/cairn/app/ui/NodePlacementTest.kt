@@ -4,8 +4,8 @@ import android.app.Application
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
 import androidx.work.testing.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import org.junit.*
 import org.junit.runner.RunWith
@@ -36,10 +36,7 @@ class NodePlacementTest : NodePlacementCases() {
 
     @Before
     fun setup() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After

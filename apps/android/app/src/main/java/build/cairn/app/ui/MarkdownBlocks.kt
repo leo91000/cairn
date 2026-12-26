@@ -54,7 +54,6 @@ import org.commonmark.node.Paragraph
 import org.commonmark.node.Text
 import org.commonmark.renderer.html.HtmlRenderer
 
-/** A rendered group is immutable and shared with the UI until its parsed content changes. */
 private val lineBreak = Regex("""(?i)<br\s*/?>""")
 
 /** Nested fences, streamed diagrams and indented code can share a block with prose. */

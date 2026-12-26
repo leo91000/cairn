@@ -69,45 +69,14 @@ abstract class ConnectionLostCases {
                             reloadStarted.countDown()
                             releaseReload.await(20, TimeUnit.SECONDS)
                         }
-                        val response =
-                            when {
-                                path == "/api/account/session" -> beaconAccountFixture("fixture")
-                                path == "/api/installations" -> beaconInstallationsFixture()
-                                path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                            }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(response)
+                        return workspaceResponse(request, path)
                     }
                 }
             val origin = server.url("/").toString()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val models = ViewModelStore().apply { put("fixture", vm) }
@@ -205,24 +174,7 @@ abstract class ConnectionLostCases {
                                 path == "/api/installations" -> installations
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -275,34 +227,7 @@ abstract class ConnectionLostCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/overview")) overviews.incrementAndGet()
                         if (path.endsWith("/agents")) reloads.incrementAndGet()
-                        val body =
-                            when {
-                                path == "/api/account/session" -> beaconAccountFixture()
-                                path == "/api/installations" -> beaconInstallationsFixture()
-                                path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                            }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        return workspaceResponse(request, path)
                     }
                 }
             val vm = connect(server)
@@ -343,41 +268,14 @@ abstract class ConnectionLostCases {
                         if (path.endsWith("/answer")) answers.incrementAndGet()
                         if (down.get() && path.startsWith("/api/installations/fixture/"))
                             return unavailable()
-                        val body =
-                            when {
-                                path == "/api/account/session" -> beaconAccountFixture()
-                                path == "/api/installations" -> beaconInstallationsFixture()
-                                path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                            }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        return workspaceResponse(request, path)
                     }
                 }
             val question =
                 questionFixture(
                     "question",
                     "00000000-0000-4000-8000-000000000088",
-                    fields = listOf(fieldFixture("answer", "Votre choix")),
+                    fields = listOf(QuestionField(id = "answer", title = "Votre choix")),
                 )
             val vm =
                 connect(server) { model, state ->
@@ -434,24 +332,7 @@ abstract class ConnectionLostCases {
                                         .replace("\"online\":true", "\"online\":false")
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -495,34 +376,7 @@ abstract class ConnectionLostCases {
                         if (request.method == "POST" && path.endsWith("/tasks"))
                             saves.incrementAndGet()
                         if (down.get()) return unavailable()
-                        val body =
-                            when {
-                                path == "/api/account/session" -> beaconAccountFixture()
-                                path == "/api/installations" -> beaconInstallationsFixture()
-                                path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                            }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        return workspaceResponse(request, path)
                     }
                 }
             val vm =
@@ -568,6 +422,18 @@ abstract class ConnectionLostCases {
         }
     }
 
+    private fun workspaceResponse(request: RecordedRequest, path: String): MockResponse {
+        val response =
+            when {
+                path == "/api/account/session" -> beaconAccountFixture()
+                path == "/api/installations" -> beaconInstallationsFixture()
+                path.endsWith("/overview") -> installationOverviewFixture()
+                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
+                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
+            }
+        return MockResponse().setHeader("Content-Type", "application/json").setBody(response)
+    }
+
     private fun unavailable() =
         MockResponse().setResponseCode(503).setBody("""{"error":"Installation busy."}""")
 
@@ -578,12 +444,7 @@ abstract class ConnectionLostCases {
         },
     ): CairnViewModel {
         val origin = server.url("/").toString()
-        val vault =
-            object : SessionVault {
-                override fun read(origin: String): String? = null
-
-                override fun write(origin: String, cookie: String?) {}
-            }
+        val vault = NoOpSessionVault()
         val vm =
             CairnViewModel(ApplicationProvider.getApplicationContext(), vault, beaconOrigin = "")
         compose.setContent {

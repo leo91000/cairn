@@ -2,6 +2,7 @@ package build.cairn.app.ui
 
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
+import build.cairn.contracts.RuleCatalogHook
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
@@ -9,6 +10,21 @@ import kotlinx.serialization.json.*
 // The prefix cannot start a valid legacy JavaScript program.
 private const val prefix = "@cairn-handler\n"
 private val pretty = Json { prettyPrint = true }
+
+internal fun HookRuleCatalog.initialRuleSelection(
+    agent: String,
+    instance: String,
+): Pair<String, RuleCatalogHook?> {
+    val selected = agents.firstOrNull { it.agentId == agent }?.agentId
+    val requested = hooks.firstOrNull {
+        instance.isNotBlank() &&
+            wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instance &&
+            (selected == null || selected in it.agentIds)
+    }
+    val candidates = requested?.agentIds ?: agents.map { it.agentId }
+    val id = if (agent.isBlank()) candidates.singleOrNull().orEmpty() else selected.orEmpty()
+    return id to requested
+}
 
 @Serializable
 internal data class RuleHandlerDraft(
@@ -59,15 +75,7 @@ internal data class RuleHandlerDraft(
         }
 
         fun create(catalog: HookRuleCatalog, agent: String, instance: String): RuleHandlerDraft {
-            val selected = catalog.agents.firstOrNull { it.agentId == agent }?.agentId
-            val hook =
-                catalog.hooks.firstOrNull {
-                    instance.isNotBlank() &&
-                        wireJson.encodeToJsonElement(it.trigger).text("instanceId") == instance &&
-                        (selected == null || selected in it.agentIds)
-                }
-            val agents = hook?.agentIds ?: catalog.agents.map { it.agentId }
-            val id = if (agent.isBlank()) agents.singleOrNull().orEmpty() else selected.orEmpty()
+            val (id, hook) = catalog.initialRuleSelection(agent, instance)
             val trigger =
                 hook?.let { wireJson.encodeToJsonElement(it.trigger).toString() }
                     ?: if (instance.isNotBlank())

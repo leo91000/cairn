@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.initializeSynchronousWorkManager
 import org.junit.After
 import org.junit.Before
 import org.junit.runner.RunWith
@@ -12,12 +13,7 @@ import org.robolectric.annotation.Config
 class CacheRefreshTest : CacheRefreshCases() {
     @Before
     fun setup() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext())
     }
 
     @After

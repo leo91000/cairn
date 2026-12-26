@@ -14,7 +14,6 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.ChatWakeup
-import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -146,7 +145,7 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("PR #377 checks").assertIsDisplayed()
         compose.onNodeWithText("Attente de sa fin").assertIsDisplayed()
         compose.onAllNodesWithText("Contrôle dans", substring = true).assertCountEquals(1)
-        shot("wait-group-light")
+        compose.screenshot("wait-group-light")
 
         // A delegated task it waits for opens from its row.
         compose.onAllNodesWithTag("wait-member")[0].performClick()
@@ -161,16 +160,12 @@ class WaitGroupViewsTest {
 
         theme = "dark"
         compose.waitForIdle()
-        shot("wait-group-dark")
+        compose.screenshot("wait-group-dark")
     }
 
     @Test
     fun `a delegated task row opens its conversation and displays its failure`() {
         val chatId = "a11ce123-2222-4333-8444-555555555555"
-        val delegated = buildJsonObject {
-            put("type", "task_finished")
-            put("chatId", chatId)
-        }
         val failed = buildJsonObject {
             put("state", "completed")
             put("type", "task_finished")
@@ -179,7 +174,7 @@ class WaitGroupViewsTest {
         }
         val waiting =
             wakeup(
-                group("all", delegated, task(nextTask)),
+                group("all", task(chatId), task(nextTask)),
                 buildJsonObject { put("observation", failed) },
                 JsonObject(emptyMap()),
             )
@@ -255,16 +250,21 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("11–20 sur 23").assertExists()
     }
 
-    @Test
-    fun failureRemainsExplicitWhenDeadlinePasses() {
-        val due = pending.copy(wakeAt = now - 1000)
+    private fun mountWaitCard(wakeup: () -> ChatWakeup) {
         compose.setContent {
             CairnTheme {
-                CompositionLocalProvider(LocalLiveWait provides LiveWait(due, false)) {
-                    WaitCard(ActivityWait(due))
+                val waiting = wakeup()
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, paused = false)) {
+                    WaitCard(ActivityWait(waiting))
                 }
             }
         }
+    }
+
+    @Test
+    fun failureRemainsExplicitWhenDeadlinePasses() {
+        val due = pending.copy(wakeAt = now - 1000)
+        mountWaitCard { due }
         compose.onNodeWithText("La tâche a échoué · Reprise imminente").assertIsDisplayed()
     }
 
@@ -334,13 +334,7 @@ class WaitGroupViewsTest {
                 buildJsonObject { put("observation", attention) },
                 JsonObject(emptyMap()),
             )
-        compose.setContent {
-            CairnTheme {
-                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
-                    WaitCard(ActivityWait(waiting))
-                }
-            }
-        }
+        mountWaitCard { waiting }
         compose.onNodeWithText("Attend votre réponse", substring = true).assertIsDisplayed()
         compose.onNodeWithText("1/2").assertIsDisplayed()
     }
@@ -376,13 +370,7 @@ class WaitGroupViewsTest {
         val first = wakeup(group("all", task(failedTask), checks), taskProgress, retry)
         val second = wakeup(group("all", checks, task(failedTask)), retry, taskProgress)
         var waiting by mutableStateOf(first)
-        compose.setContent {
-            CairnTheme {
-                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
-                    WaitCard(ActivityWait(waiting))
-                }
-            }
-        }
+        mountWaitCard { waiting }
         val label = "Tâche bloquée · Contrôle échoué · nouvel essai"
         compose.onNodeWithText(label, substring = true).assertIsDisplayed()
         compose.runOnIdle { waiting = second }
@@ -413,13 +401,7 @@ class WaitGroupViewsTest {
                     }
                 },
             )
-        compose.setContent {
-            CairnTheme {
-                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
-                    WaitCard(ActivityWait(waiting))
-                }
-            }
-        }
+        mountWaitCard { waiting }
         compose.onNodeWithText("Résultat indisponible", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Actions #222").assertDoesNotExist()
         compose.onNodeWithTag("wait-summary").performClick()
@@ -454,12 +436,6 @@ class WaitGroupViewsTest {
             .captureToImage()
             .asAndroidBitmap()
 
-    /** Applies a change, then shows its first frames: enough for an instant change to show. */
-    private fun frames() {
-        compose.waitForIdle()
-        repeat(3) { compose.mainClock.advanceTimeByFrame() }
-    }
-
     @Test
     fun `the group's ring sweeps to its new share as a result arrives`() {
         var wake by mutableStateOf(pending)
@@ -468,7 +444,7 @@ class WaitGroupViewsTest {
         compose.mainClock.autoAdvance = false
 
         wake = progressed
-        frames()
+        compose.advanceFirstFrames()
         compose.onNodeWithText("2/3").assertIsDisplayed()
         val moving = ring()
         compose.mainClock.advanceTimeBy(2_000)
@@ -480,7 +456,7 @@ class WaitGroupViewsTest {
     fun `a ring shown at rest stays still`() {
         compose.mainClock.autoAdvance = false
         compose.setContent { Waiting(progressed) }
-        frames()
+        compose.advanceFirstFrames()
         val shown = ring()
         compose.mainClock.advanceTimeBy(2_000)
         assertTrue(shown.sameAs(ring()))
@@ -497,25 +473,13 @@ class WaitGroupViewsTest {
             compose.mainClock.autoAdvance = false
 
             wake = progressed
-            frames()
+            compose.advanceFirstFrames()
             val first = ring()
             compose.mainClock.advanceTimeBy(2_000)
 
             assertTrue(first.sameAs(ring()))
         } finally {
             Settings.Global.putFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-        }
-    }
-
-    private fun shot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        File(dir, "$name.png").outputStream().use {
-            compose
-                .onRoot()
-                .captureToImage()
-                .asAndroidBitmap()
-                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
         }
     }
 }

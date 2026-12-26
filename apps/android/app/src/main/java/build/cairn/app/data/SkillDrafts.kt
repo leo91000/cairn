@@ -41,8 +41,7 @@ data class SkillDraft(
     val limits: SkillLimits
         get() = base?.limits ?: SkillLimits()
 
-    private val baseFiles: Map<String, SkillFile>
-        get() = base?.files.orEmpty().associateBy { it.path }
+    private val baseFiles = base?.files.orEmpty().associateBy { it.path }
 
     fun file(path: String): DraftFile? = files.find { it.path == path }
 
@@ -112,17 +111,13 @@ data class SkillDraft(
         val shebang = body is SkillBody.Text && body.value.startsWith("#!")
         return copy(
             files =
-                files + DraftFile(path, null, body.size, executable ?: shebang, text, body = body),
-            folders = folders - path,
+                files + DraftFile(path, null, body.size, executable ?: shebang, text, body = body)
         )
     }
 
     fun addFolder(path: String): SkillDraft {
         val clean = path.trim('/')
-        skillPathProblem(clean)?.let { throw IllegalArgumentException(it) }
-        require(files.none { it.path == clean || clean.startsWith("${it.path}/") }) {
-            "Un fichier occupe ce chemin ou un dossier parent."
-        }
+        requireFolderDestination(clean)
         return copy(folders = folders + clean)
     }
 
@@ -139,7 +134,7 @@ data class SkillDraft(
         val source = from.trim('/')
         val target = to.trim('/')
         if (source == target) return this
-        skillPathProblem(target)?.let { throw IllegalArgumentException(it) }
+        requireFolderDestination(target)
         require(!target.startsWith("$source/")) {
             "Un dossier ne peut pas être déplacé dans lui-même."
         }
@@ -194,6 +189,13 @@ data class SkillDraft(
     fun setExecutable(path: String, executable: Boolean): SkillDraft {
         val file = requireNotNull(file(path)) { "Fichier introuvable." }
         return replace(path, file.copy(executable = executable))
+    }
+
+    private fun requireFolderDestination(path: String) {
+        skillPathProblem(path)?.let { throw IllegalArgumentException(it) }
+        require(files.none { it.path == path || path.startsWith("${it.path}/") }) {
+            "Un fichier occupe ce chemin ou un dossier parent."
+        }
     }
 
     /** A file cannot share its path with a file ancestor, a folder or a descendant. */
@@ -316,7 +318,7 @@ fun parents(path: String): List<String> {
     return (1 until segments.size).map { segments.take(it).joinToString("/") }
 }
 
-val skillNamePattern = Regex("[a-z0-9][a-z0-9-]*")
+val skillNamePattern = Regex("[a-z0-9][a-z0-9-]{0,63}")
 
 /** Mirrors the server rules for a relative path inside a skill; null when valid. */
 fun skillPathProblem(path: String): String? {

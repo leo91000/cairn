@@ -247,7 +247,7 @@ internal class QuestionReply(
 ) {
     /** Nothing has opened the app in this process, which may end with this work. */
     private suspend fun measure(api: CairnApi, session: Session, hasComment: Boolean) {
-        if (!Analytics.client.isConfigured) {
+        if (!Analytics.isConfigured) {
             Analytics.configure(api.origin, session.posthog, api.http)
             session.account?.let { Analytics.identify(it.id, it.email) }
         }
@@ -259,7 +259,7 @@ internal class QuestionReply(
                 "source" to "notification",
             ),
         )
-        withContext(Dispatchers.IO) { Analytics.client.flushNow() }
+        withContext(Dispatchers.IO) { Analytics.flushNow() }
     }
 
     /** Returns whether the answer needs no other attempt, sent or not. */

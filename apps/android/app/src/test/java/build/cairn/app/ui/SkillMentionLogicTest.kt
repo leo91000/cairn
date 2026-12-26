@@ -23,53 +23,7 @@ class SkillMentionLogicTest {
                 Skill(name = "broken", valid = false),
                 Skill(name = "review", description = "Projet", scope = project),
             )
-        assertEquals(
-            listOf("$project/deploy", "$project/review"),
-            chatSkills(
-                    skills,
-                    Agent(
-                        exclusiveNodes = emptyList(),
-                        plugins = emptyList(),
-                        id = "00000000-0000-4000-8000-000000000000",
-                        name = "",
-                        revision = "",
-                        createdAt = 0,
-                        access =
-                            AccessPolicy(
-                                mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                projects = null,
-                                skills = null,
-                                mcps = null,
-                            ),
-                    ),
-                    project,
-                )
-                .map { "${it.scope}/${it.name}" },
-        )
-        assertEquals(
-            listOf("deploy", "review", "secret"),
-            chatSkills(
-                    skills,
-                    Agent(
-                        exclusiveNodes = emptyList(),
-                        plugins = emptyList(),
-                        id = "00000000-0000-4000-8000-000000000000",
-                        name = "",
-                        revision = "",
-                        createdAt = 0,
-                        access =
-                            AccessPolicy(
-                                mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                projects = null,
-                                skills = null,
-                                mcps = null,
-                            ),
-                    ),
-                    null,
-                )
-                .map { it.name },
-        )
-        val limited =
+        val unrestricted =
             Agent(
                 exclusiveNodes = emptyList(),
                 plugins = emptyList(),
@@ -80,10 +34,26 @@ class SkillMentionLogicTest {
                 access =
                     AccessPolicy(
                         mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                        projects = null,
+                        skills = null,
                         mcps = null,
+                    ),
+            )
+        assertEquals(
+            listOf("$project/deploy", "$project/review"),
+            chatSkills(skills, unrestricted, project).map { "${it.scope}/${it.name}" },
+        )
+        assertEquals(
+            listOf("deploy", "review", "secret"),
+            chatSkills(skills, unrestricted, null).map { it.name },
+        )
+        val limited =
+            unrestricted.copy(
+                access =
+                    unrestricted.access.copy(
                         projects = listOf(project),
                         skills = listOf("global/review", "$other/secret"),
-                    ),
+                    )
             )
         assertEquals(
             listOf("global/review"),
@@ -101,6 +71,15 @@ class SkillMentionLogicTest {
         assertNull(mentionAt("echo \$HOME", 7))
         assertNull(mentionAt("\\\$re", 4))
         assertNull(mentionAt("Use \$rev now", 12))
+    }
+
+    @Test
+    fun `a newline ends suggestions but preserves a mention before it`() {
+        val text = "\$rev\n"
+        assertNull(mentionAt(text, 5))
+        assertNull(mentionAt("\$rev\r\n", 6))
+        val mention = requireNotNull(mentionAt(text, 4))
+        assertEquals("\$review\n", insertSkill(TextFieldValue(text), mention, "review").text)
     }
 
     @Test

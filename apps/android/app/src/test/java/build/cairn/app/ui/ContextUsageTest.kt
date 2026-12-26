@@ -80,30 +80,29 @@ class ContextUsageTest {
         assertEquals(false, current.compaction?.available)
     }
 
+    private fun event(
+        id: Long,
+        type: String,
+        item: JsonObject? = null,
+        extra: Map<String, JsonElement> = emptyMap(),
+    ) =
+        ChatEvent(
+            id = id,
+            createdAt = id * 1000,
+            type = type,
+            text = "",
+            payload = JsonObject((item?.let { mapOf("item" to it) } ?: emptyMap()) + extra),
+            chatId = "chat",
+        )
+
+    private val startedCompaction = buildJsonObject {
+        put("id", "c")
+        put("type", "context_compaction")
+        put("status", "in_progress")
+    }
+
     @Test
     fun `a compaction is one timeline divider and usage reports are not activity`() {
-        fun event(
-            id: Long,
-            type: String,
-            item: JsonObject? = null,
-            extra: Map<String, JsonElement> = emptyMap(),
-        ) =
-            ChatEvent(
-                id = id,
-                createdAt = id * 1000,
-                type = type,
-                text = "",
-                payload =
-                    kotlinx.serialization.json.JsonObject(
-                        (item?.let { mapOf("item" to it) } ?: emptyMap()) + extra
-                    ),
-                chatId = "chat",
-            )
-        val started = buildJsonObject {
-            put("id", "c")
-            put("type", "context_compaction")
-            put("status", "in_progress")
-        }
         val completed = buildJsonObject {
             put("id", "c")
             put("type", "context_compaction")
@@ -127,7 +126,7 @@ class ContextUsageTest {
                         "context.usage",
                         extra = mapOf("usage" to buildJsonObject { put("contextTokens", 150_000) }),
                     ),
-                    event(3, "item.started", started),
+                    event(3, "item.started", startedCompaction),
                     event(4, "item.completed", completed),
                 ),
                 chat = true,
@@ -142,30 +141,12 @@ class ContextUsageTest {
         val failed =
             contextCompaction(buildJsonObject { put("status", "failed") }, "item.completed", null)
         assertEquals("Échec de la compaction du contexte", compactionText(failed).first)
-        assertEquals("running", contextCompaction(started, "item.started", null).state)
+        assertEquals("running", contextCompaction(startedCompaction, "item.started", null).state)
     }
 
     @Test
     fun `a compaction its coding agent failed or stopped without closing it ends`() {
-        val started =
-            ChatEvent(
-                id = 1,
-                createdAt = 1000,
-                type = "item.started",
-                text = "",
-                payload =
-                    kotlinx.serialization.json.JsonObject(
-                        mapOf(
-                            "item" to
-                                buildJsonObject {
-                                    put("id", "c")
-                                    put("type", "context_compaction")
-                                    put("status", "in_progress")
-                                }
-                        )
-                    ),
-                chatId = "chat",
-            )
+        val started = event(1, "item.started", startedCompaction)
         fun end(type: String, text: String = "", chatId: String = "chat") =
             ChatEvent(
                 id = 2,

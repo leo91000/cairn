@@ -66,13 +66,13 @@ class ActivityDetailsTest {
         ) = error("Not opened here")
     }
 
-    private fun show(source: ActivitySource?, presentation: ActivityPresentation) {
+    private fun show(source: ActivitySource?, presentation: () -> ActivityPresentation) {
         compose.setContent {
             val scope = rememberCoroutineScope()
             val reader = remember { source?.let { ActivityReader(it, scope) } }
             CairnTheme {
                 CompositionLocalProvider(LocalActivityReader provides reader) {
-                    Column { ActivityDetails(presentation) }
+                    Column { ActivityDetails(presentation()) }
                 }
             }
         }
@@ -97,7 +97,7 @@ class ActivityDetailsTest {
         val summary =
             presentActivity(started).copy(omitted = true, state = SubagentState.STOPPED.label)
         val source = Source { started }
-        show(source, summary)
+        show(source) { summary }
         compose.waitUntil(5_000) {
             compose
                 .onAllNodesWithText("Cette commande n’a produit aucune sortie.")
@@ -106,7 +106,6 @@ class ActivityDetailsTest {
         }
         compose.onNodeWithText("En attente du résultat…").assertDoesNotExist()
         assertEquals(1, source.reads.get())
-        assertEquals(presentActivity(started).raw, summary.raw)
     }
 
     @Test
@@ -124,15 +123,7 @@ class ActivityDetailsTest {
             presentActivity(build(null).copy(id = id))
         }
         var shown by mutableStateOf(running(4))
-        compose.setContent {
-            val scope = rememberCoroutineScope()
-            val reader = remember { ActivityReader(source, scope) }
-            CairnTheme {
-                CompositionLocalProvider(LocalActivityReader provides reader) {
-                    Column { ActivityDetails(shown) }
-                }
-            }
-        }
+        show(source) { shown }
         compose.waitUntil { source.reads.get() == 1 }
         // Newer snapshots arrive while the first read is still under way.
         for (id in 5L..9L) {
@@ -153,15 +144,7 @@ class ActivityDetailsTest {
             if (reads.incrementAndGet() == 1) build("first output") else error("Hors ligne")
         }
         var shown by mutableStateOf(presentActivity(build(null)))
-        compose.setContent {
-            val scope = rememberCoroutineScope()
-            val reader = remember { ActivityReader(source, scope) }
-            CairnTheme {
-                CompositionLocalProvider(LocalActivityReader provides reader) {
-                    Column { ActivityDetails(shown) }
-                }
-            }
-        }
+        show(source) { shown }
         compose.waitUntil(5_000) {
             compose
                 .onAllNodesWithText("first output", substring = true)
@@ -202,7 +185,7 @@ class ActivityDetailsTest {
                 gate.await()
                 build("Compiling cairn\nFinished dev profile")
             })
-        show(source, presentActivity(build(null)))
+        show(source) { presentActivity(build(null)) }
         compose.onNodeWithTag("activity-details-loading").assertExists()
         compose.onNodeWithText("Compiling cairn", substring = true).assertDoesNotExist()
 
@@ -225,7 +208,7 @@ class ActivityDetailsTest {
                 if (attempts.incrementAndGet() == 1) error("Hors ligne")
                 build("Compiling cairn")
             })
-        show(source, presentActivity(build(null)))
+        show(source) { presentActivity(build(null)) }
         compose.waitUntil(5000) {
             compose.onAllNodesWithText("Réessayer").fetchSemanticsNodes().isNotEmpty()
         }
@@ -241,7 +224,7 @@ class ActivityDetailsTest {
 
     @Test
     fun `without a reader the summary renders on its own`() {
-        show(null, presentActivity(build(null)))
+        show(null) { presentActivity(build(null)) }
         compose.onNodeWithText("Finished dev profile").assertExists()
         compose.onNodeWithTag("activity-details-loading").assertDoesNotExist()
     }

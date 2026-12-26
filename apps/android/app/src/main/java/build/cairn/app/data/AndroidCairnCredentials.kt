@@ -28,9 +28,7 @@ class AndroidCairnCredentials(
         require(
             credential is CustomCredential &&
                 credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-        ) {
-            "Google n’a pas renvoyé une identité valide."
-        }
+        )
         GoogleIdTokenCredential.createFrom(credential.data).idToken
     }
 
@@ -40,14 +38,12 @@ class AndroidCairnCredentials(
                 context,
                 GetCredentialRequest(listOf(GetPublicKeyCredentialOption(options))),
             )
-        (result.credential as? PublicKeyCredential)?.authenticationResponseJson
-            ?: error("Aucune passkey valide n’a été reçue.")
+        checkNotNull((result.credential as? PublicKeyCredential)?.authenticationResponseJson)
     }
 
     override suspend fun createPasskey(options: String): String = credential {
         val result = manager.createCredential(context, CreatePublicKeyCredentialRequest(options))
-        (result as? CreatePublicKeyCredentialResponse)?.registrationResponseJson
-            ?: error("La passkey n’a pas pu être créée.")
+        checkNotNull((result as? CreatePublicKeyCredentialResponse)?.registrationResponseJson)
     }
 
     override fun openGitHub(url: String) {

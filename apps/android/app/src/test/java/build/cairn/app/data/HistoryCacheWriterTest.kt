@@ -52,15 +52,7 @@ class HistoryCacheWriterTest {
     @Test
     fun positionsFromATrimmedQueuedSnapshotSurvivePersistence() = runBlocking {
         val cache = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
-        val events =
-            (1L..4L).map {
-                ChatEvent(
-                    id = it,
-                    createdAt = it,
-                    type = "output",
-                    text = "x".repeat(1200 * 1024),
-                )
-            }
+        val events = oversizedHistoryEvents()
         val request = cache.prepareSave("chat", record(4).copy(events = events), cache.generation)!!
         val restored = cache.read("chat")!!
         assertEquals(listOf(3L, 4L), restored.events.map { it.id })
@@ -253,7 +245,6 @@ class HistoryCacheWriterTest {
             old.close()
             old.flush()
             assertNull(cache.read("chat"))
-            // Only the marker that every run log is named apart remains.
             assertTrue(directory.root.listFiles().orEmpty().all { it.name.startsWith(".") })
         } finally {
             old.close()

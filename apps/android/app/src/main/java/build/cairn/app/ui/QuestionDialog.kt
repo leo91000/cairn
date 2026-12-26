@@ -17,14 +17,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -33,12 +31,12 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.AnswerChatQuestionInput
+import build.cairn.contracts.Answers
 import build.cairn.contracts.ChatQuestionInput
 import build.cairn.contracts.QuestionAnswerInput
 import build.cairn.contracts.answerChatQuestion
 import build.cairn.contracts.cancelChatQuestion
 import java.util.UUID
-import kotlinx.serialization.json.*
 
 @Composable
 internal fun QuestionDialog(
@@ -55,7 +53,8 @@ internal fun QuestionDialog(
     var answers by remember(question.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var selected by remember(question.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var submission by remember(question.id) { mutableStateOf("") }
-    var submissionKey by remember(question.id) { mutableStateOf("") }
+    var submissionKey by
+        remember(question.id) { mutableStateOf<Map<String, QuestionAnswer>?>(null) }
     Dialog(
         onDismissRequest = { if (!state.busy) close() },
         properties =
@@ -231,24 +230,22 @@ internal fun QuestionDialog(
                         onClick = {
                             vm.perform {
                                 val values =
-                                    wireJson.encodeToJsonElement(
-                                        question.fields.associate { field ->
-                                            field.id to
-                                                QuestionAnswer(
-                                                    selected =
-                                                        field.options
-                                                            .filter {
-                                                                selected[field.id]
-                                                                    .orEmpty()
-                                                                    .contains(it.id)
-                                                            }
-                                                            .map { it.id },
-                                                    comment = answers[field.id].orEmpty().trim(),
-                                                )
-                                        }
-                                    )
-                                if (submissionKey != values.toString()) {
-                                    submissionKey = values.toString()
+                                    question.fields.associate { field ->
+                                        field.id to
+                                            QuestionAnswer(
+                                                selected =
+                                                    field.options
+                                                        .filter {
+                                                            selected[field.id]
+                                                                .orEmpty()
+                                                                .contains(it.id)
+                                                        }
+                                                        .map { it.id },
+                                                comment = answers[field.id].orEmpty().trim(),
+                                            )
+                                    }
+                                if (submissionKey != values) {
+                                    submissionKey = values
                                     submission = UUID.randomUUID().toString()
                                 }
                                 api.answerChatQuestion(
@@ -258,7 +255,7 @@ internal fun QuestionDialog(
                                         answer =
                                             QuestionAnswerInput(
                                                 id = submission,
-                                                answers = wireJson.decodeFromJsonElement(values),
+                                                answers = Answers(values),
                                             ),
                                     )
                                 )
@@ -289,8 +286,6 @@ internal fun QuestionDialog(
         }
     }
 }
-
-/** Who and where, chosen directly on screen instead of through drop-down menus. */
 
 /**
  * The pending questions of a conversation, above the composer. The banner opens when a question

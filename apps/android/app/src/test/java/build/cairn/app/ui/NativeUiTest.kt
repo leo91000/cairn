@@ -1,12 +1,8 @@
 package build.cairn.app.ui
 
-import android.app.Application
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.io.File
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,35 +16,12 @@ import org.robolectric.annotation.GraphicsMode
 class NativeUiTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun model() =
-        CairnViewModel(
-            ApplicationProvider.getApplicationContext<Application>(),
-            beaconOrigin = "",
-        )
-
     private val workspace =
         Workspace(
             installation =
                 Installation("fixture", "Installation de test", InstallationRole.Owner, true),
             ready = true,
-            agents =
-                listOf(
-                    Agent(
-                        exclusiveNodes = emptyList(),
-                        plugins = emptyList(),
-                        revision = "",
-                        createdAt = 0,
-                        access =
-                            AccessPolicy(
-                                mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                projects = null,
-                                skills = null,
-                                mcps = null,
-                            ),
-                        id = "d3153f9f-724b-59c3-9614-ab78f231c4d3",
-                        name = "Reviewer",
-                    )
-                ),
+            agents = listOf(testAgent("d3153f9f-724b-59c3-9614-ab78f231c4d3", "Reviewer")),
             projects = listOf(Project(id = "46d045dd-9bce-51e3-8a99-65aa9384efc9", name = "Cairn")),
         )
 
@@ -134,18 +107,5 @@ class NativeUiTest {
         compose.onNodeWithText("Conversation : chat-tech-1").assertExists()
         compose.onNodeWithText("Session : session-xyz-99").assertExists()
         compose.onNodeWithText("Nettoyer le worktree").assertDoesNotExist()
-    }
-
-    private fun screenshot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        (if (name == "task-editor") compose.onNode(isDialog()) else compose.onRoot())
-            .captureToImage()
-            .asAndroidBitmap()
-            .let { bitmap ->
-                File(dir, "$name.png").outputStream().use {
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
     }
 }

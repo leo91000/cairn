@@ -271,6 +271,7 @@ internal fun PluginFields(
                             field.title,
                             values[field.key].orEmpty(),
                             choices.map { it.value to it.label },
+                            enabled = enabled,
                         ) {
                             update(it)
                         }
@@ -811,8 +812,7 @@ internal fun ToneChip(badge: PluginBadge) {
 /** The plugin's brand on its colour, or a puzzle piece for packages without one. */
 @Composable
 internal fun PluginMark(id: String, size: Dp, brand: PluginBrand? = null) {
-    // The mark the package declares, or a puzzle piece.
-    val declared =
+    val known =
         remember(brand) {
             brand?.let { mark ->
                 val color = runCatching {
@@ -822,11 +822,10 @@ internal fun PluginMark(id: String, size: Dp, brand: PluginBrand? = null) {
                 val path =
                     mark.path
                         .takeIf { it.isNotBlank() }
-                        ?.let { runCatching { filledMark(id, it) }.getOrNull() }
+                        ?.let { runCatching { brandMark(id, it) }.getOrNull() }
                 color?.let { (path ?: PuzzleMark) to it }
             }
         }
-    val known = declared
     Box(
         Modifier.size(size)
             .clip(RoundedCornerShape(size * 0.29f))
@@ -841,11 +840,6 @@ internal fun PluginMark(id: String, size: Dp, brand: PluginBrand? = null) {
         )
     }
 }
-
-private fun filledMark(name: String, path: String) =
-    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
-        .addPath(addPathNodes(path), fill = SolidColor(Color.Black))
-        .build()
 
 private val PuzzleMark by lazy {
     ImageVector.Builder("Puzzle", 24.dp, 24.dp, 24f, 24f)

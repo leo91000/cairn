@@ -14,7 +14,7 @@ class DirectRetryTest {
         retry.failed()
         assertEquals(30000L, retry.remaining())
         now = 45000L
-        retry.connected()
+        retry.reset()
         retry.failed()
         assertEquals(15000L, retry.remaining())
     }
@@ -42,7 +42,7 @@ class DirectRetryTest {
             now += expected
         }
         retry.failed()
-        retry.networkChanged()
+        retry.reset()
         assertEquals(0L, retry.remaining())
         retry.failed()
         assertEquals(15000L, retry.remaining())

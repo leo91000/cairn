@@ -63,6 +63,7 @@ internal val LocalOpenSubagent = compositionLocalOf<((String) -> Unit)?> { null 
 private fun count(state: SubagentState, value: Int): String =
     "$value " +
         when (state) {
+            SubagentState.LOADING -> "en chargement"
             SubagentState.RUNNING -> "en cours"
             SubagentState.DONE -> if (value == 1) "terminé" else "terminés"
             SubagentState.FAILED -> if (value == 1) "échec" else "échecs"
@@ -77,6 +78,7 @@ private fun SubagentState.color(): Color =
         SubagentState.RUNNING -> MaterialTheme.colorScheme.primary
         SubagentState.DONE -> signal.success
         SubagentState.FAILED -> signal.attention
+        SubagentState.LOADING,
         SubagentState.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -84,35 +86,26 @@ private fun SubagentState.color(): Color =
 @Composable
 internal fun SubagentAvatar(agent: Subagent, size: Dp = 28.dp, modifier: Modifier = Modifier) {
     // A delegated task shows the coding agent it runs on.
-    val delegation = agent.delegation
-    if (delegation != null && delegation.provider.isNotBlank()) {
-        Box(
-            modifier
-                .size(size)
-                .clip(RoundedCornerShape(size * 0.3f))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .clearAndSetSemantics {},
-            contentAlignment = Alignment.Center,
-        ) {
-            ProviderMark(delegation.provider, size * 0.6f)
-        }
-        return
-    }
+    val provider = agent.delegation?.provider?.takeIf { it.isNotBlank() }
+    val background =
+        if (provider == null) identityColor(agent.id) else MaterialTheme.colorScheme.surfaceVariant
     Box(
         modifier
             .size(size)
             .clip(RoundedCornerShape(size * 0.3f))
-            .background(identityColor(agent.id))
+            .background(background)
             .clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            subagentInitials(agent.name),
-            fontSize = (size.value * 0.375f).sp,
-            fontWeight = FontWeight.Bold,
-            color = Color.White,
-            maxLines = 1,
-        )
+        if (provider != null) ProviderMark(provider, size * 0.6f)
+        else
+            Text(
+                subagentInitials(agent.name),
+                fontSize = (size.value * 0.375f).sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+            )
     }
 }
 
@@ -218,7 +211,7 @@ internal fun SubagentTeam(agents: List<Subagent>, active: Boolean, identity: Str
     val running = states.count { it == SubagentState.RUNNING }
     val failed = states.count { it == SubagentState.FAILED }
     var toggled by rememberSaveable(identity) { mutableStateOf<Boolean?>(null) }
-    val expanded = toggled ?: (running > 0 || failed > 0)
+    val expanded = toggled ?: (running > 0 || failed > 0 || SubagentState.LOADING in states)
     val now = rememberNow(running > 0)
     Surface(
         Modifier.fillMaxWidth().testTag("subagent-team"),
@@ -575,6 +568,7 @@ internal fun SubagentSheet(
         }
     }
     val now = rememberNow(state)
+    val scope = rememberCoroutineScope()
     var promptOpen by remember(selected) { mutableStateOf(false) }
     var opened by remember(selected) { mutableStateOf<Int?>(null) }
     ModalBottomSheet(
@@ -675,8 +669,25 @@ internal fun SubagentSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 // The summary shortens a long prompt and report: read them whole as it opens.
-                val prompt = wholeField(agent.chatId, agent.promptEvent, "prompt") ?: agent.prompt
-                val result = wholeField(agent.chatId, agent.resultEvent, "result") ?: agent.result
+                if (reader != null && agent.chatId.isNotBlank()) {
+                    for (eventId in setOf(agent.promptEvent, agent.resultEvent)) {
+                        if (eventId <= 0) continue
+                        key(eventId) {
+                            LaunchedEffect(reader, agent.chatId, eventId) {
+                                reader.loadDetails(agent.chatId, eventId)
+                            }
+                            val detail = reader.details(agent.chatId, eventId)
+                            if (detail is Opened.Failed)
+                                ReadFailure("Détails indisponibles · ${detail.message}") {
+                                    scope.launch { reader.loadDetails(agent.chatId, eventId) }
+                                }
+                        }
+                    }
+                }
+                val prompt =
+                    reader?.wholeField(agent.chatId, agent.promptEvent, "prompt") ?: agent.prompt
+                val result =
+                    reader?.wholeField(agent.chatId, agent.resultEvent, "result") ?: agent.result
                 if (prompt.isNotBlank())
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -685,14 +696,16 @@ internal fun SubagentSheet(
                         Column(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
+                            var clamped by remember(prompt) { mutableStateOf(false) }
                             Text(
                                 "Consigne · $prompt",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = if (promptOpen) Int.MAX_VALUE else 3,
                                 overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { if (!promptOpen) clamped = it.hasVisualOverflow },
                             )
-                            if (prompt.length > 160 || prompt.lines().size > 3)
+                            if (clamped || promptOpen)
                                 TextButton(onClick = { promptOpen = !promptOpen }) {
                                     Text(if (promptOpen) "Réduire" else "Tout afficher")
                                 }
@@ -706,19 +719,7 @@ internal fun SubagentSheet(
                     remember(runs, teamKeys) {
                         teamKeys.stabilize(runs.filter { it.agents.isNotEmpty() }.map { it.agents })
                     }
-                if (!stepsRead && read?.error != null)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "Étapes indisponibles · ${read.error}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        val scope = rememberCoroutineScope()
-                        TextButton(onClick = { scope.launch { reader?.loadSteps(agent) } }) {
-                            Text("Réessayer")
-                        }
-                    }
-                else if (!stepsRead)
+                if (!stepsRead && read?.error == null)
                     Row(
                         Modifier.testTag("subagent-steps-loading"),
                         verticalAlignment = Alignment.CenterVertically,
@@ -731,14 +732,14 @@ internal fun SubagentSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                else if (agent.steps.isEmpty())
+                else if (stepsRead && agent.steps.isEmpty())
                     Text(
                         if (state == SubagentState.RUNNING) "Aucune étape pour l’instant."
                         else "Ce sous-agent n’a signalé aucune étape.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                else
+                else if (stepsRead)
                     Column(Modifier.testTag("subagent-steps")) {
                         var position = 0
                         var teamPosition = 0
@@ -764,18 +765,9 @@ internal fun SubagentSheet(
                             }
                         }
                     }
-                // A failed read of newer steps says so under the steps already read.
-                if (stepsRead && read?.error != null)
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "Étapes indisponibles · ${read.error}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        val scope = rememberCoroutineScope()
-                        TextButton(onClick = { scope.launch { reader?.loadSteps(agent) } }) {
-                            Text("Réessayer")
-                        }
+                if (read?.error != null)
+                    ReadFailure("Étapes indisponibles · ${read.error}") {
+                        scope.launch { reader?.loadSteps(agent) }
                     }
                 val report = result.ifBlank { agent.message }
                 if (report.isNotBlank())
@@ -830,12 +822,20 @@ private fun stepRuns(steps: List<SubagentStep>): List<StepRun> {
     }
 }
 
-/** A field of a subagent's event read whole, once read; null until then or without a reader. */
-@Composable
-private fun wholeField(chatId: String, eventId: Long, field: String): String? {
-    val reader = LocalActivityReader.current ?: return null
+private fun ActivityReader.wholeField(chatId: String, eventId: Long, field: String): String? {
     if (eventId <= 0 || chatId.isBlank()) return null
-    LaunchedEffect(chatId, eventId) { reader.loadDetails(chatId, eventId) }
-    val read = (reader.details(chatId, eventId) as? Opened.Read)?.value ?: return null
-    return read.activityData()?.get("item").asObject().string(field).takeIf { it.isNotBlank() }
+    val read = (details(chatId, eventId) as? Opened.Read)?.value ?: return null
+    return read.item().string(field).takeIf { it.isNotBlank() }
+}
+
+@Composable
+private fun ReadFailure(message: String, retry: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        TextButton(onClick = retry) { Text("Réessayer") }
+    }
 }

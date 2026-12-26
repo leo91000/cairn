@@ -84,11 +84,15 @@ fun RulesScreen(
         rememberSaveable(vm.api.cacheScope, initialRule) {
             mutableStateOf(initialRule.isNotBlank())
         }
+    var detail by remember(vm.api.cacheScope) { mutableStateOf<JsonObject?>(null) }
+    var detailError by remember(vm.api.cacheScope, selected) { mutableStateOf("") }
+
     fun select(id: String) {
         if (id != selected) linked = false
+        if (detail.text("id") != id) detail = null
         selected = id
     }
-    var detail by remember(vm.api.cacheScope) { mutableStateOf<JsonObject?>(null) }
+
     var mine by rememberSaveable { mutableStateOf(false) }
     var tab by rememberSaveable { mutableStateOf(RuleTab.Week) }
     var refresh by remember { mutableIntStateOf(0) }
@@ -109,7 +113,7 @@ fun RulesScreen(
             mutableStateOf<List<JsonObject>>(emptyList())
         }
     var loading by remember(vm.api.cacheScope, listPath) { mutableStateOf(true) }
-    var error by remember(vm.api.cacheScope, listPath) { mutableStateOf("") }
+    var listError by remember(vm.api.cacheScope, listPath) { mutableStateOf("") }
     var creatorNames by
         remember(vm.api.cacheScope) { mutableStateOf<Map<String, String>>(emptyMap()) }
     LaunchedEffect(vm.api.cacheScope, state.isOwner) {
@@ -129,32 +133,33 @@ fun RulesScreen(
             val output: JsonObject = vm.api.get(listPath)
             if (refresh != requestedRefresh) return@Poll
             rules = output.list("rules").map { it.jsonObject }
-            val requested = selected
-            if (requested.isNotBlank()) {
-                val loaded: JsonObject = vm.api.get("/hook-rules/${segment(requested)}")
-                if (selected == requested && refresh == requestedRefresh) detail = loaded
-            }
-            if (refresh == requestedRefresh) error = ""
+            listError = ""
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (refresh == requestedRefresh) error = e.message.orEmpty()
+            if (refresh == requestedRefresh)
+                listError = e.message.orEmpty().ifBlank { "Impossible de charger les règles." }
         } finally {
             if (refresh == requestedRefresh) loading = false
         }
     }
-    LaunchedEffect(selected, refresh, vm.api.cacheScope) {
-        if (detail.text("id") != selected) {
-            detail = null
-            error = ""
-        }
-        if (selected.isNotBlank())
+
+    if (selected.isNotBlank()) {
+        val requested = selected
+        val requestedRefresh = refresh
+        Poll("rule:${vm.api.cacheScope}:$requested:$requestedRefresh", 10000) {
             try {
-                detail = vm.api.get("/hook-rules/${segment(selected)}")
+                val loaded: JsonObject = vm.api.get("/hook-rules/${segment(requested)}")
+                if (selected != requested || refresh != requestedRefresh) return@Poll
+                detail = loaded
+                detailError = ""
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = e.message.orEmpty()
+                if (selected == requested && refresh == requestedRefresh)
+                    detailError = e.message.orEmpty().ifBlank { "Impossible de charger la règle." }
             }
+        }
     }
+
     fun applyChange(saved: JsonObject?, open: Boolean) {
         refresh++
         rules =
@@ -291,7 +296,21 @@ fun RulesScreen(
     }
     val pages = rememberSaveableStateHolder()
     val lists = RuleTab.entries.associateWith { rememberLazyListState() }
-    val detailPanel: @Composable (JsonObject, (() -> Unit)?) -> Unit = { rule, back ->
+    @Composable
+    fun DetailPanel(back: (() -> Unit)?) {
+        val rule = detail?.takeIf { it.text("id") == selected }
+        if (rule == null) {
+            Column(Modifier.fillMaxSize()) {
+                val name = rules.find { it.text("id") == selected }.text("name")
+                SignalPageHeader(name.ifBlank { "Règle" }, back = back)
+                RuleBody {
+                    if (detailError.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text(detailError, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            return
+        }
+
         // Each rule has its own scroll position, drafts of the panel and busy state.
         key(rule.text("id")) {
             RuleDetailPanel(
@@ -303,12 +322,12 @@ fun RulesScreen(
                 edit,
                 openConversation,
                 creatorName(rule.text("creatorAccountId")),
+                detailError,
                 back,
             )
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().testTag("rules-screen")) {
-        val shown = detail?.takeIf { selected.isNotBlank() && it.text("id") == selected }
         val scheduled = scheduling && scheduleCatalog?.agents?.isNotEmpty() == true
         val wide = maxWidth >= 840.dp
         // A rule and its creation take the whole page of a phone: no dock below them.
@@ -329,16 +348,7 @@ fun RulesScreen(
         if (!wide && selected.isNotBlank()) {
             val back = { if (linked) leave() else select("") }
             BackHandler(!linked) { select("") }
-            if (shown != null) detailPanel(shown, back)
-            else
-                Column(Modifier.fillMaxSize()) {
-                    val name = rules.find { it.text("id") == selected }.text("name")
-                    SignalPageHeader(name.ifBlank { "Règle" }, back = back)
-                    RuleBody {
-                        if (error.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else Text(error, color = MaterialTheme.colorScheme.error)
-                    }
-                }
+            DetailPanel(back)
             return@BoxWithConstraints
         }
         Row(Modifier.fillMaxSize()) {
@@ -407,9 +417,9 @@ fun RulesScreen(
                                         Text("Recharger le catalogue")
                                     }
                                 }
-                                if (error.isNotEmpty())
+                                if (listError.isNotEmpty())
                                     Text(
-                                        error,
+                                        listError,
                                         Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                                         color = MaterialTheme.colorScheme.error,
                                     )
@@ -424,7 +434,7 @@ fun RulesScreen(
                             visible.isEmpty() &&
                                 (tab != RuleTab.Week || datedChats.isEmpty()) &&
                                 !loading &&
-                                error.isEmpty()
+                                listError.isEmpty()
                         )
                             item(key = "none") { NoRule(rules.isEmpty(), create) }
                     }
@@ -433,7 +443,7 @@ fun RulesScreen(
             if (wide) {
                 VerticalDivider()
                 Box(Modifier.weight(1f).fillMaxHeight()) {
-                    if (shown != null) detailPanel(shown, null)
+                    if (selected.isNotBlank()) DetailPanel(null)
                     else
                         Text(
                             "Sélectionnez une règle pour voir son fonctionnement.",

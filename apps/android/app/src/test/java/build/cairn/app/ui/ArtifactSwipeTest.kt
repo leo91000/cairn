@@ -12,10 +12,9 @@ import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -28,6 +27,20 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+
+// Initialize JNI on the test thread so the native decoder can resolve java.nio on IO threads.
+internal fun warmUpNativePngDecoder() {
+    val warm = File.createTempFile("warm", ".png")
+    try {
+        warm.outputStream().use {
+            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                .compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        BitmapFactory.decodeFile(warm.path)?.recycle()
+    } finally {
+        warm.delete()
+    }
+}
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
@@ -55,21 +68,8 @@ class ArtifactSwipeTest {
 
     @Before
     fun setup() {
-        // The gallery decodes files on an IO thread. Robolectric's native decoder must first run on
-        // the
-        // test thread: initialized from a worker, it cannot resolve java.nio classes and aborts the
-        // JVM.
-        val warm = File.createTempFile("warm", ".png")
-        warm.outputStream().use {
-            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-                .compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        BitmapFactory.decodeFile(warm.path)?.recycle()
-        warm.delete()
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        warmUpNativePngDecoder()
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After fun cleanup() = WorkManagerTestInitHelper.closeWorkDatabase()
@@ -401,50 +401,14 @@ class ArtifactSwipeTest {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Cairn",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Cairn"))
                                         )
                                     )
                                 "/api/installations/fixture/api/overview" -> "{}"
                                 "/api/installations/fixture/api/codex/models",
                                 "/api/installations/fixture/api/claude/models" ->
                                     """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         )
                 }

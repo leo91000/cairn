@@ -63,6 +63,9 @@ abstract class RetryNoticeCases {
             val current = remember { execution(System.currentTimeMillis() + 4000) }
             Notices(current)
         }
+        val countdown = (1..4).map { hasText("${it}s") }.reduce { left, right -> left or right }
+        compose.onAllNodes(countdown).assertCountEquals(1)
+        compose.onNodeWithText("Bientôt").assertDoesNotExist()
         compose.onAllNodesWithTag("recovery-notice").assertCountEquals(1)
         compose.onAllNodesWithText("Reprise 1/5").assertCountEquals(1)
         capture("countdown")

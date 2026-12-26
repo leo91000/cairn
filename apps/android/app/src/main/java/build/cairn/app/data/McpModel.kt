@@ -38,8 +38,7 @@ const val OTHER_TOOLS_GROUP = "Autres"
 private fun toolWords(name: String) =
     name.split(Regex("[_\\-.\\s/]+")).filter { it.isNotEmpty() }.map { it.lowercase() }
 
-private fun groupLabel(key: String) =
-    if (key.isEmpty()) OTHER_TOOLS_GROUP else key.substring(0, 1).uppercase() + key.substring(1)
+private fun groupLabel(key: String) = key.substring(0, 1).uppercase() + key.substring(1)
 
 /**
  * Groups a catalogue by the word after the prefix every tool shares (`acme_blog_get` and
@@ -194,8 +193,7 @@ fun connectionFix(connection: Mcp): McpFix? {
     return when {
         connection.auth == "oauth" -> McpFix.SIGN_IN
         connection.auth == "bearer" -> McpFix.REPLACE_TOKEN
-        health == McpHealth.CREDENTIALS -> McpFix.CHOOSE_SIGN_IN
-        else -> null
+        else -> McpFix.CHOOSE_SIGN_IN
     }
 }
 
@@ -470,14 +468,14 @@ fun McpPageDraft.clearCredentialsForChangedEndpoint(previous: McpPageDraft): Mcp
         )
 }
 
-private val SCOPE_WHITESPACE =
+internal val RUST_WHITESPACE =
     Regex(
         "[\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]+"
     )
 
 /** Scopes as the manager stores them, separated by Unicode whitespace. */
 fun scopeWords(scopes: String) =
-    scopes.split(SCOPE_WHITESPACE).filter { it.isNotEmpty() }.joinToString(" ")
+    scopes.split(RUST_WHITESPACE).filter { it.isNotEmpty() }.joinToString(" ")
 
 /** What an endpoint change removes: per connection type, then for the sign-in the draft uses. */
 fun McpPageDraft.endpointNotice(saved: Mcp): String =

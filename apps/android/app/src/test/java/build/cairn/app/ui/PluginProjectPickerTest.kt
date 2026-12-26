@@ -5,11 +5,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import build.cairn.app.data.*
-import java.io.File
 import java.time.Instant
 import okhttp3.mockwebserver.*
 import org.junit.*
@@ -88,24 +86,8 @@ class PluginProjectPickerTest {
             connections =
                 listOf(
                     account,
-                    PluginConnection(
-                        id = "acct-2",
-                        pluginId = "forge",
-                        name = "Paused",
-                        enabled = false,
-                        settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                        status = PluginStatus(),
-                        usage = PluginUsage(),
-                    ),
-                    PluginConnection(
-                        id = "p1",
-                        pluginId = "pending",
-                        name = "Pending",
-                        settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                        status = PluginStatus(),
-                        usage = PluginUsage(),
-                        enabled = true,
-                    ),
+                    account.copy(id = "acct-2", name = "Paused", enabled = false),
+                    account.copy(id = "p1", pluginId = "pending", name = "Pending"),
                 ),
             capabilities = emptyList(),
         )
@@ -158,10 +140,11 @@ class PluginProjectPickerTest {
             server.enqueue(
                 MockResponse().setResponseCode(502).setBody("""{"error":"Forge indisponible"}""")
             )
+            server.enqueue(MockResponse().setBody("""{"items":[],"nextPage":2}"""))
             server.enqueue(
                 MockResponse()
                     .setBody(
-                        """{"items":[{"id":"team/existing","name":"team/existing","imported":true},{"id":"team/site","name":"team/site","badges":["Vue"]}],"nextPage":2}"""
+                        """{"items":[{"id":"team/existing","name":"team/existing","imported":true},{"id":"team/site","name":"team/site","badges":["Vue"]}],"nextPage":3}"""
                     )
             )
             server.enqueue(
@@ -171,12 +154,7 @@ class PluginProjectPickerTest {
                     )
             )
             server.start()
-            val vault =
-                object : SessionVault {
-                    override fun read(origin: String): String? = null
-
-                    override fun write(origin: String, cookie: String?) {}
-                }
+            val vault = NoOpSessionVault()
             val api = CairnApi(server.url("/"), vault)
             val source = catalog.projectSources().single()
             var selection: PluginProject? = null
@@ -198,25 +176,33 @@ class PluginProjectPickerTest {
             }
             compose.onNodeWithText("Forge indisponible").assertExists()
             compose.onNodeWithText("Réessayer").performClick()
+            // The plugin can filter out every item on a page and still return a continuation.
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Charger plus de projets")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithText("Charger plus de projets").performClick()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("team/existing").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("team/existing").assertIsNotEnabled()
             compose.onNodeWithText("Déjà ajouté").assertExists()
-            // The short first page leaves the list end visible, so the next page loads on its own.
+            // The short second page leaves the list end visible, so the next page loads on its own.
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("team/selected").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Private").assertExists()
             compose.onNodeWithText("⎇ develop").assertExists()
-            screenshot("plugin-project-picker-list")
+            compose.screenshot("plugin-project-picker-list", settle = true)
             compose.onNodeWithText("Rechercher un projet").performTextInput("rust")
             compose.onNodeWithText("team/existing").assertDoesNotExist()
             compose.onNodeWithText("team/site").assertDoesNotExist()
             compose.onNodeWithText("team/selected").performClick()
             compose.runOnIdle { assertEquals("develop", selection?.defaultBranch) }
             compose.onNodeWithText("Changer").assertExists()
-            screenshot("plugin-project-picker-selected")
+            compose.screenshot("plugin-project-picker-selected", settle = true)
             compose.onNodeWithText("Rechercher un projet").assertDoesNotExist()
             compose.onNodeWithText("Changer").performClick()
             compose.onNodeWithText("team/selected").assertExists()
@@ -228,21 +214,10 @@ class PluginProjectPickerTest {
                     "/api/plugins/forge/projects?source=repositories&instance=acct-1&page=1&query=",
                     "/api/plugins/forge/projects?source=repositories&instance=acct-1&page=1&query=",
                     "/api/plugins/forge/projects?source=repositories&instance=acct-1&page=2&query=",
+                    "/api/plugins/forge/projects?source=repositories&instance=acct-1&page=3&query=",
                 ),
                 paths,
             )
-        }
-    }
-
-    private fun screenshot(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        File(dir, "$name.png").outputStream().use {
-            compose
-                .onRoot()
-                .captureToImage()
-                .asAndroidBitmap()
-                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
         }
     }
 

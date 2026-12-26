@@ -6,13 +6,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.ChatEvent
-import java.io.File
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -310,10 +308,10 @@ class WorkingIndicatorTest {
         compose
             .onAllNodesWithText("12 min", substring = true, useUnmergedTree = true)
             .assertCountEquals(2)
-        capture("waiting-light")
+        compose.screenshot("waiting-light")
         compose.runOnIdle { dark = true }
         compose.mainClock.advanceTimeBy(700)
-        capture("waiting-dark")
+        compose.screenshot("waiting-dark")
     }
 
     @Test
@@ -350,10 +348,10 @@ class WorkingIndicatorTest {
         )
         node.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion))
         compose.onAllNodesWithTag("agent-working").assertCountEquals(2)
-        capture("working-light")
+        compose.screenshot("working-light")
         compose.runOnIdle { dark = true }
         compose.mainClock.advanceTimeBy(700)
-        capture("working-dark")
+        compose.screenshot("working-dark")
     }
 
     @Test
@@ -373,10 +371,10 @@ class WorkingIndicatorTest {
         }
         compose.mainClock.advanceTimeBy(500)
         compose.onNodeWithTag("chat-working-avatar").assertWidthIsEqualTo(40.dp)
-        capture("working-list-light")
+        compose.screenshot("working-list-light")
         compose.runOnIdle { dark = true }
         compose.mainClock.advanceTimeBy(900)
-        capture("working-list-dark")
+        compose.screenshot("working-list-dark")
     }
 
     @Test
@@ -392,22 +390,8 @@ class WorkingIndicatorTest {
         // One orbit takes 1.8 s; eight frames show the head going round the rounded frame.
         repeat(8) { frame ->
             compose.mainClock.advanceTimeBy(225)
-            capture("comet-$frame")
+            compose.screenshot("comet-$frame")
         }
         compose.onNodeWithTag("chat-working-avatar").assertWidthIsEqualTo(96.dp)
-    }
-
-    private fun capture(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        File(dir).mkdirs()
-        compose
-            .onRoot()
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
     }
 }

@@ -9,9 +9,6 @@ import android.media.ExifInterface
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
-import androidx.activity.result.ActivityResultRegistry
-import androidx.activity.result.ActivityResultRegistryOwner
-import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -22,15 +19,10 @@ import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpRect
-import androidx.core.app.ActivityOptionsCompat
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -62,24 +54,13 @@ class AttachmentViewsTest {
 
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            application,
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(application)
     }
 
     @After
     fun closeWork() {
         WorkManagerTestInitHelper.closeWorkDatabase()
     }
-
-    private fun viewModel() =
-        ViewModelProvider(
-            compose.activity,
-            viewModelFactory {
-                initializer { CairnViewModel(application, MemoryVault(), beaconOrigin = "") }
-            },
-        )[CairnViewModel::class.java]
 
     private fun photo(name: String): File =
         File(application.cacheDir, name).apply {
@@ -120,24 +101,7 @@ class AttachmentViewsTest {
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -145,7 +109,7 @@ class AttachmentViewsTest {
                     }
                 }
             server.start()
-            val vm = viewModel()
+            val vm = compose.activity.attachmentViewModel()
             var item by mutableStateOf(image("capture", "chat"))
             compose.setContent {
                 LaunchedEffect(Unit) {
@@ -179,7 +143,7 @@ class AttachmentViewsTest {
 
     @Test
     fun documentNamesKeepTheirExtensionsAtLargerFontSizes() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val names =
             listOf(
                 "requirements-documentation.markdown",
@@ -241,7 +205,7 @@ class AttachmentViewsTest {
 
     @Test
     fun galleryShowsAndDismissesActionFailuresInsideItsWindow() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val document = file("notes.txt")
         val local = File(application.cacheDir, "notes.txt").apply { writeText("Notes") }
         compose.setContent {
@@ -302,6 +266,35 @@ class AttachmentViewsTest {
     }
 
     @Test
+    fun mirroredCameraOrientationsReflectAnOffCenterMarker() {
+        val photo = File(application.cacheDir, "mirrored-camera.jpg")
+        val bitmap = Bitmap.createBitmap(400, 300, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.BLACK)
+        val marker = android.graphics.Paint().apply { color = android.graphics.Color.WHITE }
+        android.graphics.Canvas(bitmap).drawRect(260f, 20f, 300f, 60f, marker)
+        photo.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        bitmap.recycle()
+
+        val expectedCenters =
+            mapOf(
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL to (120 to 40),
+                ExifInterface.ORIENTATION_FLIP_VERTICAL to (280 to 260),
+                ExifInterface.ORIENTATION_TRANSPOSE to (40 to 280),
+                ExifInterface.ORIENTATION_TRANSVERSE to (260 to 120),
+            )
+        for ((orientation, center) in expectedCenters) {
+            ExifInterface(photo.path).apply {
+                setAttribute(ExifInterface.TAG_ORIENTATION, orientation.toString())
+                saveAttributes()
+            }
+            val decoded = checkNotNull(decodeSampled(photo, 2048))
+            val pixel = decoded.getPixel(center.first, center.second)
+            assertTrue("EXIF orientation $orientation", android.graphics.Color.red(pixel) > 200)
+            decoded.recycle()
+        }
+    }
+
+    @Test
     fun summariesAndThumbnailsStayWithinTheirInstallationSession() {
         MockWebServer().use { first ->
             MockWebServer().use { second ->
@@ -326,26 +319,7 @@ class AttachmentViewsTest {
                                         path.endsWith("/overview") -> installationOverviewFixture()
                                         path.endsWith("/models") ->
                                             """{"connected":true,"models":[]}"""
-                                        else ->
-                                            if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/projects") == true
-                                            )
-                                                """{"projects":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/agents") == true
-                                            )
-                                                """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/mcps") == true
-                                            )
-                                                """{"mcps":[]}"""
-                                            else "[]"
+                                        else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                                     }
                                 return MockResponse()
                                     .setHeader("Content-Type", "application/json")
@@ -354,7 +328,7 @@ class AttachmentViewsTest {
                         }
                     server.start()
                 }
-                val vm = viewModel()
+                val vm = compose.activity.attachmentViewModel()
                 compose.setContent {
                     LaunchedEffect(Unit) {
                         vm.state.first { it.ready }
@@ -409,33 +383,18 @@ class AttachmentViewsTest {
 
     @Test
     fun savingRestoresThePendingFileAfterRecreation() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val original =
             File(application.cacheDir, "rotation-source.txt").apply {
                 writeText("Document à conserver")
             }
         val destination = File(application.cacheDir, "saved-after-rotation.txt").apply { delete() }
         val item = file(original.name, size = original.length())
-        val registry =
-            object : ActivityResultRegistry() {
-                var requested: Int? = null
-
-                override fun <I, O> onLaunch(
-                    requestCode: Int,
-                    contract: ActivityResultContract<I, O>,
-                    input: I,
-                    options: ActivityOptionsCompat?,
-                ) {
-                    requested = requestCode
-                }
-            }
-        val owner =
-            object : ActivityResultRegistryOwner {
-                override val activityResultRegistry = registry
-            }
+        var requested: Int? = null
+        val registry = AttachmentResultRegistry { requested = it }
         val restoration = StateRestorationTester(compose)
         restoration.setContent {
-            CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
                 CairnTheme {
                     AttachmentGallery(
                         vm,
@@ -448,7 +407,7 @@ class AttachmentViewsTest {
             }
         }
         compose.onNodeWithContentDescription("Enregistrer").performClick()
-        val request = checkNotNull(registry.requested)
+        val request = checkNotNull(requested)
         restoration.emulateSavedInstanceStateRestore()
         compose.runOnIdle {
             registry.dispatchResult(
@@ -465,7 +424,7 @@ class AttachmentViewsTest {
 
     @Test
     fun composerTrayShowsEachFileStateAndRemovesTheChosenOne() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val capture = photo("capture.png")
         val removed = mutableListOf<String>()
         val dismissed = mutableListOf<String>()
@@ -518,7 +477,7 @@ class AttachmentViewsTest {
 
     @Test
     fun shortTextUnderAnAttachmentKeepsItsPositionAndColorOnDelivery() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val files = listOf(file("notes.txt"))
         var delivered by mutableStateOf(false)
         compose.mainClock.autoAdvance = false
@@ -558,7 +517,7 @@ class AttachmentViewsTest {
 
     @Test
     fun sentFilesFormAMosaicCardsAndActionsToAttachThemAgain() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val reused = mutableListOf<ChatAttachment>()
         val archive = file("backup.zip", chat = "chat")
         compose.setContent {
@@ -592,7 +551,7 @@ class AttachmentViewsTest {
 
     @Test
     fun reuseIsOnlyOfferedForFilesOfTheOpenConversation() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         compose.setContent {
             CairnTheme {
                 CompositionLocalProvider(
@@ -609,7 +568,7 @@ class AttachmentViewsTest {
 
     @Test
     fun viewerPagesThroughTheDraftWithAFilmstrip() {
-        val vm = viewModel()
+        val vm = compose.activity.attachmentViewModel()
         val source = "const answer = 42;"
         val notes = File(application.cacheDir, "notes.ts").apply { writeText(source) }
         assertEquals("code" to "text/plain", viewerType(file("notes.ts")))

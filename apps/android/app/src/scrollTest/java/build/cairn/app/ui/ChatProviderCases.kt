@@ -18,26 +18,45 @@ import org.junit.Assert.*
 abstract class ChatProviderCases {
     @get:Rule val compose = createComposeRule()
 
+    @Composable
+    private fun ProviderChat(
+        vm: CairnViewModel,
+        server: MockWebServer,
+        openConnections: () -> Unit = {},
+        create: () -> Unit = {},
+    ) {
+        val state by vm.state.collectAsStateWithLifecycle()
+        LaunchedEffect(Unit) {
+            vm.state.first { it.ready }
+            if (!vm.state.value.session.authenticated) vm.connect(server.url("/").toString())
+        }
+        CairnTheme {
+            if (state.session.authenticated)
+                ChatScreen(
+                    vm,
+                    state,
+                    "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                    openChat = {},
+                    openConnections = openConnections,
+                    create = create,
+                )
+        }
+    }
+
+    private fun clickSend(timeoutMillis: Long) {
+        compose.waitUntil(timeoutMillis) {
+            compose
+                .onAllNodes(hasTestTag("conversation-send") and isEnabled())
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        compose.onNodeWithTag("conversation-send").performClick()
+    }
+
     @Test
     fun queuedConversationShowsReconnectActionInsteadOfWorking() {
         MockWebServer().use { server ->
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                    provider = "claude",
-                )
+            val agent = mainAgentFixture("Agent principal").copy(provider = "claude")
             val execution =
                 ConversationExecution(
                     chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -86,14 +105,7 @@ abstract class ChatProviderCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         val body =
                             when (path) {
@@ -107,24 +119,7 @@ abstract class ChatProviderCases {
                                     """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
@@ -134,26 +129,11 @@ abstract class ChatProviderCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    ProviderVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    if (!vm.state.value.session.authenticated)
-                        vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.session.authenticated)
-                        ChatScreen(
-                            vm,
-                            state,
-                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                            openChat = {},
-                            openConnections = { openedConnections = true },
-                        )
-                }
+                ProviderChat(vm, server, openConnections = { openedConnections = true })
             }
             compose.waitUntil(20000) {
                 compose
@@ -178,39 +158,9 @@ abstract class ChatProviderCases {
         MockWebServer().use { server ->
             val sent = CopyOnWriteArrayList<JsonObject>()
             val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                    model = "fixture-deep",
-                    reasoning = "ultra",
-                )
-            val execution =
-                ConversationExecution(
-                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                    status = "succeeded",
-                    snapshot =
-                        Snapshot(
-                            agent = agent,
-                            task =
-                                build.cairn.contracts.ConversationTaskSnapshot(
-                                    agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                    id = "00000000-0000-4000-8000-000000000003",
-                                    name = "Fixture",
-                                    prompt = "Fixture",
-                                ),
-                        ),
-                )
+                mainAgentFixture("Agent principal")
+                    .copy(model = "fixture-deep", reasoning = "ultra")
+            val execution = succeededExecutionFixture(agent)
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -232,14 +182,7 @@ abstract class ChatProviderCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         val body =
                             when (path) {
@@ -266,24 +209,7 @@ abstract class ChatProviderCases {
                                     """{"connected":true,"models":[{"model":"opus[1m]","displayName":"Opus 1M","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
@@ -292,27 +218,11 @@ abstract class ChatProviderCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    ProviderVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             val restoration = StateRestorationTester(compose)
-            restoration.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    if (!vm.state.value.session.authenticated)
-                        vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.session.authenticated)
-                        ChatScreen(
-                            vm,
-                            state,
-                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                            openChat = {},
-                        )
-                }
-            }
+            restoration.setContent { ProviderChat(vm, server) }
             compose.waitUntil(20000) {
                 compose
                     .onAllNodesWithText("Deep thinker", substring = true)
@@ -354,13 +264,7 @@ abstract class ChatProviderCases {
             compose
                 .onNodeWithTag("model-picker")
                 .assert(hasContentDescription("Claude Code · Opus 1M", substring = true))
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasTestTag("conversation-send") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithTag("conversation-send").performClick()
+            clickSend(15000)
             compose.waitUntil(10000) { sent.size == 1 }
             assertEquals("claude", sent[0]["provider"]?.jsonPrimitive?.content)
             assertEquals(
@@ -385,13 +289,7 @@ abstract class ChatProviderCases {
                 compose.onAllNodesWithTag("model-settings-sheet").fetchSemanticsNodes().isEmpty()
             }
             compose.onNode(hasSetTextAction()).performTextInput("Reviens à Codex")
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasTestTag("conversation-send") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithTag("conversation-send").performClick()
+            clickSend(15000)
             compose.waitUntil(10000) { sent.size == 2 }
             assertEquals("codex", sent[1]["provider"]?.jsonPrimitive?.content)
             assertNotEquals(sent[0]["id"], sent[1]["id"])
@@ -424,13 +322,7 @@ abstract class ChatProviderCases {
             compose.onNodeWithText("Modèles de vos connexions").assertExists()
             compose.onNodeWithText("Terminé").performClick()
             compose.onNode(hasSetTextAction()).performTextInput("Continue avec le même modèle")
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasTestTag("conversation-send") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithTag("conversation-send").performClick()
+            clickSend(10000)
             compose.waitUntil(10000) { sent.isNotEmpty() }
             assertEquals("opencode", sent[0]["provider"]?.jsonPrimitive?.content)
             // Resolve the displayed defaults at launch, after any configuration save.
@@ -478,23 +370,8 @@ abstract class ChatProviderCases {
             val sent = CopyOnWriteArrayList<JsonObject>()
             val retries = CopyOnWriteArrayList<JsonObject>()
             val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                    model = "fixture-deep",
-                    reasoning = "ultra",
-                )
+                mainAgentFixture("Agent principal")
+                    .copy(model = "fixture-deep", reasoning = "ultra")
             val execution =
                 ConversationExecution(
                     chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -538,14 +415,7 @@ abstract class ChatProviderCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         val body =
                             when (path) {
@@ -577,24 +447,7 @@ abstract class ChatProviderCases {
                                 }
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
@@ -603,28 +456,13 @@ abstract class ChatProviderCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    ProviderVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             val restoration = StateRestorationTester(compose)
             val created = mutableStateOf(false)
             restoration.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    if (!vm.state.value.session.authenticated)
-                        vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.session.authenticated)
-                        ChatScreen(
-                            vm,
-                            state,
-                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                            openChat = {},
-                            create = { created.value = true },
-                        )
-                }
+                ProviderChat(vm, server, create = { created.value = true })
             }
             compose.waitUntil(20000) {
                 compose
@@ -637,15 +475,5 @@ abstract class ChatProviderCases {
             }
             exercise(sent, retries, restoration, created)
         }
-    }
-}
-
-private class ProviderVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

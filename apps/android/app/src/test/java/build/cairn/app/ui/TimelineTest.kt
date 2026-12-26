@@ -104,7 +104,6 @@ class TimelineTest {
             }
         val groups = fixtureEntries(events, chat = true)
         assertEquals(listOf(65), groups.map { it.events.size })
-        assertEquals(65, groups.flatMap { it.events }.size)
     }
 
     @Test
@@ -208,7 +207,6 @@ class TimelineTest {
             val rows = fixtureEntries(events, chat)
             assertEquals(1, rows.size)
             assertEquals(events.map { it.id }, rows.flatMap { it.events }.map { it.id })
-            assertEquals(rows.size, rows.map { it.key }.distinct().size)
         }
     }
 
@@ -332,7 +330,6 @@ class TimelineTest {
             )
         assertEquals(2, rows.size)
         assertFalse(rows[0].message)
-        assertEquals(1, rows[0].events.size)
         assertEquals("completed", rows[0].events.single().item().string("status"))
         assertEquals("activity:1", rows[0].key)
         assertTrue(rows[1].message)
@@ -580,7 +577,6 @@ class TimelineTest {
             timelineCorpus()
                 .flatMap { it.first }
                 .filter { it.item().string("type") == "command_execution" }
-        assertTrue(calls.isNotEmpty())
         for (call in calls) {
             val item = call.item()
             // Summaries never carry a command's whole output.

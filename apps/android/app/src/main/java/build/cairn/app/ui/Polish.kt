@@ -8,55 +8,34 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
-import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import build.cairn.app.ui.SignalIcons.line
 
 // Small shared outline family, with native 48 dp targets and accessible labels.
 internal object CairnIcons {
-    private fun line(name: String, draw: PathBuilder.() -> Unit) =
-        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
-            .apply {
-                path(
-                    fill = null,
-                    stroke = SolidColor(Color.Black),
-                    strokeLineWidth = 1.8f,
-                    strokeLineCap = StrokeCap.Round,
-                    strokeLineJoin = StrokeJoin.Round,
-                    pathBuilder = draw,
-                )
-            }
-            .build()
+    private fun PathBuilder.chatBubble() {
+        moveTo(5f, 4f)
+        lineTo(19f, 4f)
+        quadTo(21f, 4f, 21f, 6f)
+        lineTo(21f, 16f)
+        quadTo(21f, 18f, 19f, 18f)
+        lineTo(8f, 18f)
+        lineTo(3f, 21f)
+        lineTo(3f, 6f)
+        quadTo(3f, 4f, 5f, 4f)
+    }
 
     val Chat =
         line("Chat") {
-            moveTo(5f, 4f)
-            lineTo(19f, 4f)
-            quadTo(21f, 4f, 21f, 6f)
-            lineTo(21f, 16f)
-            quadTo(21f, 18f, 19f, 18f)
-            lineTo(8f, 18f)
-            lineTo(3f, 21f)
-            lineTo(3f, 6f)
-            quadTo(3f, 4f, 5f, 4f)
+            chatBubble()
         }
     /** A speech bubble with quotation marks: a question about part of a reply. */
     val SideQuestion =
         line("SideQuestion") {
-            moveTo(5f, 4f)
-            lineTo(19f, 4f)
-            quadTo(21f, 4f, 21f, 6f)
-            lineTo(21f, 16f)
-            quadTo(21f, 18f, 19f, 18f)
-            lineTo(8f, 18f)
-            lineTo(3f, 21f)
-            lineTo(3f, 6f)
-            quadTo(3f, 4f, 5f, 4f)
+            chatBubble()
             moveTo(9.5f, 8f)
             lineTo(9.5f, 10.5f)
             quadTo(9.5f, 12.5f, 7.5f, 13f)
@@ -96,16 +75,21 @@ internal object CairnIcons {
             moveTo(3f, 19f)
             lineTo(5f, 19f)
         }
+
+    private fun PathBuilder.pageOutline() {
+        moveTo(14f, 3f)
+        lineTo(5f, 3f)
+        lineTo(5f, 21f)
+        lineTo(19f, 21f)
+        lineTo(19f, 8f)
+        lineTo(14f, 3f)
+        lineTo(14f, 8f)
+        lineTo(19f, 8f)
+    }
+
     val File =
         line("File") {
-            moveTo(14f, 3f)
-            lineTo(5f, 3f)
-            lineTo(5f, 21f)
-            lineTo(19f, 21f)
-            lineTo(19f, 8f)
-            lineTo(14f, 3f)
-            lineTo(14f, 8f)
-            lineTo(19f, 8f)
+            pageOutline()
             moveTo(9f, 13f)
             lineTo(15f, 13f)
             moveTo(9f, 17f)
@@ -651,15 +635,20 @@ internal object CairnIcons {
             quadTo(11f, 13f, 3f, 12f)
             quadTo(11f, 11f, 12f, 3f)
         }
+
+    private fun PathBuilder.folderOutline() {
+        moveTo(3f, 6f)
+        lineTo(10f, 6f)
+        lineTo(12f, 8.5f)
+        lineTo(21f, 8.5f)
+        lineTo(21f, 19f)
+        lineTo(3f, 19f)
+        close()
+    }
+
     val Folder =
         line("Project") {
-            moveTo(3f, 6f)
-            lineTo(10f, 6f)
-            lineTo(12f, 8.5f)
-            lineTo(21f, 8.5f)
-            lineTo(21f, 19f)
-            lineTo(3f, 19f)
-            close()
+            folderOutline()
         }
     val Plug =
         line("Plug") {
@@ -714,17 +703,6 @@ internal object CairnIcons {
             moveTo(12f, 17f)
             lineTo(12f, 17.2f)
         }
-    val Attach =
-        line("Attach") {
-            moveTo(20f, 11.5f)
-            lineTo(12f, 19.5f)
-            arcTo(4.6f, 4.6f, 0f, false, true, 5.5f, 13f)
-            lineTo(13.5f, 5f)
-            arcTo(3f, 3f, 0f, false, true, 17.8f, 9.2f)
-            lineTo(10f, 17f)
-            arcTo(1.5f, 1.5f, 0f, false, true, 7.9f, 14.9f)
-            lineTo(15f, 7.8f)
-        }
     val Camera =
         line("Camera") {
             moveTo(3.5f, 8f)
@@ -770,14 +748,7 @@ internal object CairnIcons {
         }
     val Binary =
         line("Binary") {
-            moveTo(14f, 3f)
-            lineTo(5f, 3f)
-            lineTo(5f, 21f)
-            lineTo(19f, 21f)
-            lineTo(19f, 8f)
-            lineTo(14f, 3f)
-            lineTo(14f, 8f)
-            lineTo(19f, 8f)
+            pageOutline()
             moveTo(9f, 12f)
             lineTo(9f, 17f)
             moveTo(13f, 12f)
@@ -846,14 +817,7 @@ internal object CairnIcons {
         }
     val FilePlus =
         line("New file") {
-            moveTo(14f, 3f)
-            lineTo(5f, 3f)
-            lineTo(5f, 21f)
-            lineTo(19f, 21f)
-            lineTo(19f, 8f)
-            lineTo(14f, 3f)
-            lineTo(14f, 8f)
-            lineTo(19f, 8f)
+            pageOutline()
             moveTo(12f, 11.5f)
             lineTo(12f, 17.5f)
             moveTo(9f, 14.5f)
@@ -861,13 +825,7 @@ internal object CairnIcons {
         }
     val FolderPlus =
         line("New folder") {
-            moveTo(3f, 6f)
-            lineTo(10f, 6f)
-            lineTo(12f, 8.5f)
-            lineTo(21f, 8.5f)
-            lineTo(21f, 19f)
-            lineTo(3f, 19f)
-            close()
+            folderOutline()
             moveTo(12f, 11f)
             lineTo(12f, 16.5f)
             moveTo(9.25f, 13.75f)

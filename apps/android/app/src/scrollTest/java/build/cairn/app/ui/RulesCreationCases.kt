@@ -6,7 +6,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
@@ -117,10 +116,6 @@ abstract class RulesCreationCases {
         compose.onNodeWithContentDescription("Semaine suivante").assertDoesNotExist()
     }
 
-    // The editor keeps its save button enabled so assistive technologies can activate it
-    // and hear what is missing: a rule is ready once it no longer reads as incomplete.
-    private val ruleReady = !hasStateDescription("Règle incomplète")
-
     @Test
     fun openingAOneShotKeepsTheExactSavedInstant() {
         val changes = AtomicBoolean(false)
@@ -134,6 +129,27 @@ abstract class RulesCreationCases {
         }
         compose.onNodeWithText("Une fois").assertIsSelected()
         compose.runOnIdle { assertFalse(changes.get()) }
+    }
+
+    @Test
+    fun switchingToOnceShowsTheExactMinuteSubmitted() {
+        val edited = AtomicReference<HookRuleTrigger.C>()
+        compose.setContent {
+            CairnTheme {
+                Column {
+                    ClockScheduleFields(
+                        HookRuleTrigger.C(cron = "30 7 * * *", timezone = "UTC"),
+                        changed = edited::set,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Une fois").performClick()
+        compose.onNodeWithText("09:00").assertExists()
+        compose.runOnIdle {
+            val instant = java.time.Instant.ofEpochMilli(edited.get().at!!)
+            assertEquals("09:00", instant.atZone(java.time.ZoneOffset.UTC).toLocalTime().toString())
+        }
     }
 
     @Test
@@ -244,11 +260,7 @@ abstract class RulesCreationCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
             val ui = FixtureUi(compose)
@@ -450,51 +462,44 @@ abstract class RulesCreationCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    object : SessionVault {
-                        override fun read(origin: String): String? = null
-
-                        override fun write(origin: String, cookie: String?) {}
-                    },
+                    NoOpSessionVault(),
                     beaconOrigin = "",
                 )
-            val models = ViewModelStore().apply { put("fixture", vm) }
-            var mounted by mutableStateOf(true)
-            val restoration = StateRestorationTester(compose)
-            restoration.setContent {
-                if (!mounted) return@setContent
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(origin)
+            FixtureUi(compose).use { ui ->
+                val restoration = StateRestorationTester(compose)
+                ui.setContent(vm, restoration) {
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(origin)
+                    }
+                    val state by vm.state.collectAsState()
+                    CairnTheme {
+                        if (state.installation != null && !closed.get())
+                            RuleEditorScreen(
+                                vm,
+                                state,
+                                if (replace) id else "",
+                                saved = { closed.set(true) },
+                                back = {},
+                            )
+                    }
                 }
-                val state by vm.state.collectAsState()
-                CairnTheme {
-                    if (state.installation != null && !closed.get())
-                        RuleEditorScreen(
-                            vm,
-                            state,
-                            if (replace) id else "",
-                            saved = { closed.set(true) },
-                            back = {},
-                        )
+                fun waitFor(test: () -> Boolean) =
+                    compose.waitUntil(20000) {
+                        compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                        test()
+                    }
+                val editor = compose.onNodeWithTag("rule-code")
+                val save = compose.onNodeWithTag("rule-save")
+                fun submit() {
+                    waitFor {
+                        compose
+                            .onAllNodes(hasTestTag("rule-save") and isEnabled())
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    save.performClick()
                 }
-            }
-            fun waitFor(test: () -> Boolean) =
-                compose.waitUntil(20000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    test()
-                }
-            val editor = compose.onNodeWithTag("rule-code")
-            val save = compose.onNodeWithTag("rule-save")
-            fun submit() {
-                waitFor {
-                    compose
-                        .onAllNodes(hasTestTag("rule-save") and isEnabled())
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
-                save.performClick()
-            }
-            try {
                 waitFor {
                     compose.onAllNodesWithTag("rule-code").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -598,16 +603,12 @@ abstract class RulesCreationCases {
                     if (replace) original else latest,
                     stored.get().obj("definition").text("code"),
                 )
-            } finally {
-                compose.runOnUiThread { mounted = false }
-                compose.waitForIdle()
-                compose.runOnUiThread { models.clear() }
             }
         }
     }
 }
 
-internal fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
+internal fun rootSchemaCatalog(): HookRuleCatalog {
     val schema =
         wireJson.parseToJsonElement(
             """{"type":"object","${'$'}ref":"#/${'$'}defs/Input","${'$'}defs":{"Input":{"type":"object","required":["text"],"properties":{"text":{"type":"string","title":"Message","minLength":1}}}}}"""
@@ -636,20 +637,7 @@ internal fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
                 RuleCatalogTool(
                     agentIds = listOf(MAIN_AGENT_ID),
                     description = "",
-                    inputSchema =
-                        if (composed)
-                            JsonObject(
-                                schema.jsonObject.filterKeys { it != "\$ref" } +
-                                    ("allOf" to
-                                        JsonArray(
-                                            listOf(
-                                                ruleObject(
-                                                    "\$ref" to schema.jsonObject.getValue("\$ref")
-                                                )
-                                            )
-                                        ))
-                            )
-                        else schema,
+                    inputSchema = schema,
                     instanceId = "00000000-0000-4000-8000-000000000015",
                     instanceName = "Root schema",
                     pluginId = "root",

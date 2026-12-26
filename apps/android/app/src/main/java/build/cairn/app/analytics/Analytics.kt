@@ -68,7 +68,6 @@ fun normalizeAndroidScreen(route: String?): String {
             clean == "settings" ||
             clean.startsWith("settings/") ||
             clean == "atelier" -> "settings"
-        clean == "search" -> "other"
         clean == "authorize" -> "authorize"
         clean == "sign_in" -> "sign_in"
         else -> "other"
@@ -359,7 +358,6 @@ class PostHogClient(
                     }
                 }
         }
-        if (batch.isEmpty()) return
 
         val payload = buildJsonObject {
             put("api_key", targetKey)
@@ -438,41 +436,4 @@ private fun defaultDeviceProperties(): Map<String, Any> =
         "\$device_model" to (Build.MODEL ?: ""),
     )
 
-object Analytics {
-    val client = PostHogClient()
-
-    val enabled: Boolean
-        get() = client.enabled
-
-    fun configure(origin: HttpUrl, options: PostHogOptions?, httpClient: OkHttpClient) {
-        client.configure(origin, options, httpClient)
-    }
-
-    fun setEnabled(enabled: Boolean, recordChange: Boolean = true) {
-        client.setEnabled(enabled, recordChange)
-    }
-
-    fun setContext(installationRole: String? = null, transportRoute: String? = null) {
-        client.setContext(installationRole, transportRoute)
-    }
-
-    fun identify(accountId: String, email: String) {
-        client.identify(accountId, email)
-    }
-
-    fun reset() {
-        client.reset()
-    }
-
-    fun track(event: String, properties: Map<String, Any?> = emptyMap()) {
-        client.track(event, properties)
-    }
-
-    fun trackScreen(route: String?, properties: Map<String, Any?> = emptyMap()) {
-        client.trackScreen(route, properties)
-    }
-
-    fun flushAsync() {
-        client.flushAsync()
-    }
-}
+val Analytics = PostHogClient()

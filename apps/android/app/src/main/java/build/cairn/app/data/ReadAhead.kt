@@ -65,22 +65,12 @@ internal class ReadAhead(private val cache: HistoryCache, private val scope: Cor
             if (press) pressed = ahead
             ahead.invokeOnCompletion {
                 synchronized(reads) {
-                    if (reads[key] === ahead) {
-                        reads.remove(key)
-                        started -= key
-                    }
+                    reads.remove(key)
+                    started -= key
                     if (pressed === ahead) pressed = null
                 }
             }
             ahead
-        }
-
-    fun cancel() =
-        synchronized(reads) {
-            reads.values.forEach { it.cancel() }
-            reads.clear()
-            started.clear()
-            pressed = null
         }
 }
 

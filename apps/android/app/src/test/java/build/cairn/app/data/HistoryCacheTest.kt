@@ -13,6 +13,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+internal fun oversizedHistoryEvents() =
+    (1L..4L).map {
+        ChatEvent(id = it, createdAt = it, type = "output", text = "x".repeat(1200 * 1024))
+    }
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class HistoryCacheTest {
@@ -185,15 +190,7 @@ class HistoryCacheTest {
     @Test
     fun `the byte budget evicts only the oldest prefix and clears its reading position`() =
         runBlocking {
-            val events =
-                (1L..4L).map {
-                    ChatEvent(
-                        id = it,
-                        createdAt = it,
-                        type = "output",
-                        text = "x".repeat(1200 * 1024),
-                    )
-                }
+            val events = oversizedHistoryEvents()
             val first = cache()
             first.save(
                 "bytes",
@@ -261,10 +258,7 @@ class HistoryCacheTest {
 
     @Test
     fun `an older active background wait survives suffix trimming`() = runBlocking {
-        val events =
-            (1L..4L).map {
-                ChatEvent(id = it, createdAt = it, type = "output", text = "x".repeat(1200 * 1024))
-            }
+        val events = oversizedHistoryEvents()
         val wait =
             TimelineCard(
                 id = "wait:1",

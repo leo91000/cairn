@@ -6,13 +6,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
-import java.io.File
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
@@ -38,22 +37,7 @@ class FilUnreadJourneyTest {
     @get:Rule val compose = createComposeRule()
 
     private val now = System.currentTimeMillis()
-    private val main =
-        Agent(
-            exclusiveNodes = emptyList(),
-            plugins = emptyList(),
-            revision = "",
-            createdAt = 0,
-            access =
-                AccessPolicy(
-                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                    projects = null,
-                    skills = null,
-                    mcps = null,
-                ),
-            id = MAIN_AGENT_ID,
-            name = "Rédacteur",
-        )
+    private val main = mainAgentFixture("Rédacteur")
     private val chats =
         listOf(
             Chat(
@@ -98,42 +82,40 @@ class FilUnreadJourneyTest {
             ),
         )
 
-    private fun stream(state: LiveState): MockResponse {
-        val frame =
-            "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), state, true, false))}\n\n"
-        return MockResponse()
-            .setHeader("Content-Type", "text/event-stream")
-            .setBody(frame + ": keepalive\n\n".repeat(100000))
-            .throttleBody(frame.toByteArray().size.toLong(), 1, TimeUnit.SECONDS)
+    private fun json(body: String) =
+        MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+
+    private fun filFixture(path: String): MockResponse? =
+        when {
+            path == "/api/installations/fixture/api/agents" ->
+                json(wireJson.encodeToString(build.cairn.contracts.ListAgentsOutput(listOf(main))))
+            path == "/api/installations/fixture/api/overview" ||
+                path.endsWith("/models") ||
+                path == "/api/installations/fixture/api/accounts" -> json("{}")
+            else -> null
+        }
+
+    private fun mountLightFil(server: MockWebServer): CairnViewModel {
+        val origin = server.url("/").toString()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+        compose.setContent {
+            LaunchedEffect(Unit) {
+                vm.state.first { it.ready }
+                vm.connect(origin)
+            }
+            CairnTheme("light") { CairnApp(vm = vm) }
+        }
+        return vm
     }
 
     @org.junit.Before
     fun prepare() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
     fun finish() = androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
-
-    private fun capture(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        compose.waitForIdle()
-        File(dir).mkdirs()
-        compose
-            .onRoot()
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
-    }
 
     private fun hold(title: String) {
         compose.onNodeWithText(title).performTouchInput { longClick() }
@@ -150,49 +132,19 @@ class FilUnreadJourneyTest {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
-                        val json = { body: String ->
-                            MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+                        filFixture(path)?.let {
+                            return it
                         }
                         return when {
                             path == "/api/installations" -> json(beaconInstallationsFixture())
                             path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
-                            path == "/api/installations/fixture/api/agents" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
-                                    )
-                                )
                             path == "/api/installations/fixture/api/chats/stream" ->
-                                stream(LiveState(chats = chats))
+                                stateBatchResponse(LiveState(chats = chats))
                             path == "/api/installations/fixture/api/reads" -> {
                                 reads += request.body.readUtf8()
                                 json("{\"read\":1,\"readAt\":1}")
                             }
-                            path == "/api/installations/fixture/api/overview" ||
-                                path.endsWith("/models") ||
-                                path == "/api/installations/fixture/api/accounts" -> json("{}")
-                            else ->
-                                json(
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
-                                )
+                            else -> json(emptyCollectionBody(request.requestUrl?.encodedPath))
                         }
                     }
                 }
@@ -217,9 +169,9 @@ class FilUnreadJourneyTest {
                 }
                 compose.onNodeWithText("Le changelog est prêt", substring = true).assertExists()
                 compose.onNodeWithTag("fil-section-unread").assertTextContains("2")
-                capture("fil-unread-dark")
+                compose.screenshot("fil-unread-dark", settle = true)
                 theme = "light"
-                capture("fil-unread-light")
+                compose.screenshot("fil-unread-light", settle = true)
                 theme = "dark"
                 hold("Rédiger le changelog 0.53")
                 compose.onNodeWithText("Marquer comme lue").performClick()
@@ -268,7 +220,7 @@ class FilUnreadJourneyTest {
                     reads[2],
                 )
                 compose.onNodeWithTag("read-all-needs_you").assertDoesNotExist()
-                capture("fil-read-dark")
+                compose.screenshot("fil-read-dark", settle = true)
             } finally {
                 vm.api.closeStreams()
             }
@@ -300,24 +252,7 @@ class FilUnreadJourneyTest {
                                 }
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -413,11 +348,12 @@ class FilUnreadJourneyTest {
                                     status = "succeeded",
                                     finishedAt = chats.first().finishedAt,
                                 )
-                            return stream(
+                            return stateBatchResponse(
                                 LiveState(chat = chats.first().copy(execution = execution))
                             )
                         }
-                        if (path.endsWith("/chats/stream")) return stream(LiveState(chats = chats))
+                        if (path.endsWith("/chats/stream"))
+                            return stateBatchResponse(LiveState(chats = chats))
                         val response =
                             when {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
@@ -428,24 +364,7 @@ class FilUnreadJourneyTest {
                                 }
                                 path.endsWith("/overview") -> installationOverviewFixture()
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -530,25 +449,17 @@ class FilUnreadJourneyTest {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
-                        val json = { body: String ->
-                            MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+                        filFixture(path)?.let {
+                            return it
                         }
                         return when {
                             path == "/api/installations" -> json(beaconInstallationsFixture())
                             path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
-                            path == "/api/installations/fixture/api/agents" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
-                                    )
-                                )
                             path == "/api/installations/fixture/api/chats/stream" ->
-                                stream(LiveState(chats = streamChats))
+                                stateBatchResponse(LiveState(chats = streamChats))
                             path.startsWith("/api/installations/fixture/api/chats/") &&
                                 path.endsWith("/stream") ->
-                                stream(
+                                stateBatchResponse(
                                     LiveState(
                                         chat =
                                             streamChats.first {
@@ -558,9 +469,6 @@ class FilUnreadJourneyTest {
                                 )
                             path == "/api/installations/fixture/api/reads" ->
                                 json("{\"read\":1,\"readAt\":1}")
-                            path == "/api/installations/fixture/api/overview" ||
-                                path.endsWith("/models") ||
-                                path == "/api/installations/fixture/api/accounts" -> json("{}")
                             else ->
                                 json(
                                     when {
@@ -579,16 +487,7 @@ class FilUnreadJourneyTest {
                         }
                     }
                 }
-            val origin = server.url("/").toString()
-            val app = ApplicationProvider.getApplicationContext<Application>()
-            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
-            compose.setContent {
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(origin)
-                }
-                CairnTheme("light") { CairnApp(vm = vm) }
-            }
+            val vm = mountLightFil(server)
             try {
                 compose.waitUntil(20000) {
                     compose
@@ -641,10 +540,8 @@ class FilUnreadJourneyTest {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
-                        val json = { body: String ->
-                            MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(body)
+                        filFixture(path)?.let {
+                            return it
                         }
                         return when {
                             path == "/api/installations" ->
@@ -657,20 +554,11 @@ class FilUnreadJourneyTest {
                                     beaconAccountFixture("fixture")
                                         .replace("\"role\":\"owner\"", "\"role\":\"member\"")
                                 )
-                            path == "/api/installations/fixture/api/agents" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
-                                    )
-                                )
                             path == "/api/installations/fixture/api/chats/stream" ->
-                                stream(LiveState(chats = listOf(blockedChat)))
+                                stateBatchResponse(LiveState(chats = listOf(blockedChat)))
                             path ==
                                 "/api/installations/fixture/api/chats/${blockedChat.id}/stream" ->
-                                stream(LiveState(chat = blockedChat))
-                            path == "/api/installations/fixture/api/overview" ||
-                                path.endsWith("/models") ||
-                                path == "/api/installations/fixture/api/accounts" -> json("{}")
+                                stateBatchResponse(LiveState(chat = blockedChat))
                             else ->
                                 json(
                                     when {
@@ -689,16 +577,7 @@ class FilUnreadJourneyTest {
                         }
                     }
                 }
-            val origin = server.url("/").toString()
-            val app = ApplicationProvider.getApplicationContext<Application>()
-            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
-            compose.setContent {
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(origin)
-                }
-                CairnTheme("light") { CairnApp(vm = vm) }
-            }
+            val vm = mountLightFil(server)
             try {
                 compose.waitUntil(20000) {
                     compose

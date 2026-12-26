@@ -10,7 +10,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -25,8 +24,9 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.analytics.PostHogOptions
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.app.system.SharedContent
-import java.io.File
+import build.cairn.contracts.ChatMessageInput
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -74,22 +74,7 @@ class SignalJourneyTest {
 
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
     private val now = System.currentTimeMillis()
-    private val main =
-        Agent(
-            exclusiveNodes = emptyList(),
-            plugins = emptyList(),
-            revision = "",
-            createdAt = 0,
-            access =
-                AccessPolicy(
-                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                    projects = null,
-                    skills = null,
-                    mcps = null,
-                ),
-            id = MAIN_AGENT_ID,
-            name = "Agent principal",
-        )
+    private val main = mainAgentFixture("Agent principal")
     private val designer =
         Agent(
             exclusiveNodes = emptyList(),
@@ -155,6 +140,7 @@ class SignalJourneyTest {
 
     /** Rules beside [listedRules]: one per section of the page. */
     @Volatile private var otherRules = ""
+    @Volatile private var rulesUnavailable = false
     /** The agents a rule may start. */
     @Volatile private var schedulable = listOf(main, designer)
 
@@ -200,12 +186,7 @@ class SignalJourneyTest {
     fun prepare() {
         val app = ApplicationProvider.getApplicationContext<Application>()
 
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            app,
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(app)
     }
 
     @org.junit.After
@@ -262,7 +243,9 @@ class SignalJourneyTest {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
-                        calls += Triple(request.method!!, request.path!!, request.body.readUtf8())
+                        val requestBody = request.body.readUtf8()
+                        calls += Triple(request.method!!, request.path!!, requestBody)
+
                         return when {
                             path == "/api/installations" ->
                                 json(asReader(beaconInstallationsFixture()))
@@ -364,7 +347,9 @@ class SignalJourneyTest {
                                 )
                             path == "/api/installations/fixture/api/onepassword" -> json("[]")
                             path == "/api/installations/fixture/api/hook-rules" ->
-                                json("""{"rules":[${listedRules()}$otherRules]}""")
+                                if (rulesUnavailable)
+                                    json("""{"error":"Indisponible"}""").setResponseCode(500)
+                                else json("""{"rules":[${listedRules()}$otherRules]}""")
                             path == "/api/installations/fixture/api/hook-rules/catalog" &&
                                 otherRules.isNotEmpty() ->
                                 json(
@@ -392,7 +377,7 @@ class SignalJourneyTest {
                                 else
                                     json("""{"error":"UUID parsing failed"}""").setResponseCode(400)
                             path == "/api/installations/fixture/api/hook-rules/validate" -> {
-                                val body = wireJson.parseToJsonElement(calls.last().third)
+                                val body = wireJson.parseToJsonElement(requestBody)
                                 val proposed = body.obj("definition")
                                 val code = (proposed ?: body).text("code")
                                 val definition =
@@ -411,9 +396,7 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/hook-rules/deps" -> {
                                 val rule = wireJson.parseToJsonElement(openRule()).jsonObject
                                 val saved =
-                                    calls
-                                        .last()
-                                        .third
+                                    requestBody
                                         .takeIf { request.method == "PUT" }
                                         ?.let {
                                             wireJson.parseToJsonElement(it).obj("definition")
@@ -431,7 +414,7 @@ class SignalJourneyTest {
                             path == "/api/installations/fixture/api/hook-rules/schedule/preview" ->
                                 json("""{"timezone":"UTC","occurrences":[1796000000000]}""")
                             path == "/api/installations/fixture/api/hook-rules/night/enabled" -> {
-                                ruleRuns = calls.last().third.contains("true")
+                                ruleRuns = requestBody.contains("true")
                                 json(listedRules())
                             }
                             path == "/api/installations/fixture/api/plugins" ->
@@ -560,6 +543,8 @@ class SignalJourneyTest {
                 .isNotEmpty()
         }
 
+    private fun railTab(name: String) = compose.onNode(hasText(name) and isSelectable())
+
     private fun waitCall(method: String, path: String) =
         compose.waitUntil(15000) {
             // Reading the tree lets Robolectric run the main looper, where request coroutines
@@ -569,21 +554,13 @@ class SignalJourneyTest {
             calls.any { it.first == method && it.second.startsWith(path) }
         }
 
-    private fun capture(name: String) {
-        val dir = System.getProperty("cairn.screenshots.dir") ?: return
-        compose.waitForIdle()
-        File(dir).mkdirs()
-        // A drawer or a sheet is a window above the page.
-        val dialog = compose.onAllNodes(isDialog())
-        (if (dialog.fetchSemanticsNodes().isEmpty()) compose.onRoot() else dialog.onLast())
-            .captureToImage()
-            .asAndroidBitmap()
-            .compress(
-                android.graphics.Bitmap.CompressFormat.PNG,
-                100,
-                File(dir, "$name.png").outputStream(),
-            )
-    }
+    private fun capture(name: String) =
+        compose.screenshot(name) {
+            compose.waitForIdle()
+            // A drawer or a sheet is a window above the page.
+            val dialog = compose.onAllNodes(isDialog())
+            if (dialog.fetchSemanticsNodes().isEmpty()) compose.onRoot() else dialog.onLast()
+        }
 
     @Test
     fun `finished rows retain their completion status for accessibility`() =
@@ -685,9 +662,7 @@ class SignalJourneyTest {
         // A running conversation shows the live working indicator.
         waitText("Refonte de l’application")
         compose.onNodeWithText("Refonte de l’application").performClick()
-        compose.waitUntil(15000) {
-            compose.onAllNodesWithTag("agent-working").fetchSemanticsNodes().isNotEmpty()
-        }
+        waitTag("agent-working")
         compose
             .onNodeWithTag("agent-working")
             .assert(hasContentDescription("Agent principal réfléchit"))
@@ -705,11 +680,6 @@ class SignalJourneyTest {
         compose.onNodeWithText("Répondre").performClick()
         waitDescription("Titre de la conversation : Choisir la pagination")
     }
-
-    private fun waitPage(tag: String) =
-        compose.waitUntil(15000) {
-            compose.onAllNodes(hasTestTag(tag) and isSelected()).fetchSemanticsNodes().isNotEmpty()
-        }
 
     @Test
     fun `a conversation waiting for a background task says so instead of working`() =
@@ -752,9 +722,7 @@ class SignalJourneyTest {
         ) {
             waitText("Refonte de l’application")
             compose.onNodeWithText("Refonte de l’application").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodesWithTag("agent-waiting").fetchSemanticsNodes().isNotEmpty()
-            }
+            waitTag("agent-waiting")
             compose
                 .onNodeWithTag("agent-waiting")
                 .assert(
@@ -796,6 +764,23 @@ class SignalJourneyTest {
         compose.onNodeWithText("Relecture de la PR").assertDoesNotExist()
     }
 
+    private fun selectSiteInFil() {
+        compose.onNodeWithTag("fil-project").performClick()
+        waitTag("fil-projects")
+        compose
+            .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
+            .performClick()
+    }
+
+    private fun assertSiteInComposer() {
+        compose
+            .onNode(
+                hasContentDescription("Projet : Site vitrine") and
+                    hasAnyAncestor(hasTestTag("composer-target"))
+            )
+            .assertExists()
+    }
+
     @Test
     fun `a project narrows the fil and becomes the new conversation's project`() =
         journey(
@@ -807,11 +792,7 @@ class SignalJourneyTest {
                 }
         ) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             compose.waitUntil(15000) {
                 compose
                     .onAllNodesWithText("Refonte de l’application")
@@ -823,12 +804,7 @@ class SignalJourneyTest {
 
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitTag("composer-target")
-            compose
-                .onNode(
-                    hasContentDescription("Projet : Site vitrine") and
-                        hasAnyAncestor(hasTestTag("composer-target"))
-                )
-                .assertExists()
+            assertSiteInComposer()
         }
 
     @Test
@@ -840,21 +816,12 @@ class SignalJourneyTest {
             )
         journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitTag("composer-target")
             compose.onNodeWithContentDescription("Agent : Designer").assertExists()
-            compose
-                .onNode(
-                    hasContentDescription("Projet : Site vitrine") and
-                        hasAnyAncestor(hasTestTag("composer-target"))
-                )
-                .assertExists()
+            assertSiteInComposer()
         }
     }
 
@@ -863,11 +830,7 @@ class SignalJourneyTest {
         listedAgents = emptyList()
         journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitTag("composer-target")
@@ -881,12 +844,7 @@ class SignalJourneyTest {
                 )
             compose.runOnIdle { vm.perform { refresh() } }
             waitDescription("Agent : Designer")
-            compose
-                .onNode(
-                    hasContentDescription("Projet : Site vitrine") and
-                        hasAnyAncestor(hasTestTag("composer-target"))
-                )
-                .assertExists()
+            assertSiteInComposer()
         }
     }
 
@@ -903,11 +861,7 @@ class SignalJourneyTest {
             restoration = restoration,
         ) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             listedProjects = null
             val vm = endProcess()
@@ -939,11 +893,7 @@ class SignalJourneyTest {
             restoration = restoration,
         ) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             listedProjects = null
             val vm = endProcess()
@@ -969,12 +919,7 @@ class SignalJourneyTest {
             compose.onNodeWithTag("new-conversation-draft").performClick()
             waitField("Refaire la page d’accueil")
             waitDescription("Agent : Designer")
-            compose
-                .onNode(
-                    hasContentDescription("Projet : Site vitrine") and
-                        hasAnyAncestor(hasTestTag("composer-target"))
-                )
-                .assertExists()
+            assertSiteInComposer()
         }
     }
 
@@ -983,11 +928,7 @@ class SignalJourneyTest {
         listedProjects = listOf(site)
         journey(feedChats = chats.map { it.copy(projectId = site.id) }) { vm ->
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             listedProjects = emptyList()
             compose.runOnIdle { vm.perform { refresh() } }
@@ -1057,12 +998,7 @@ class SignalJourneyTest {
         waitTag("new-conversation-draft")
         compose.onNode(hasSetTextAction()).performTextInput("Autre idée")
         compose.onNodeWithTag("new-conversation-draft").performClick()
-        compose.waitUntil(15000) {
-            compose
-                .onAllNodes(hasSetTextAction() and hasText("Reprendre la page d’accueil"))
-                .fetchSemanticsNodes()
-                .isNotEmpty()
-        }
+        waitField("Reprendre la page d’accueil")
         compose.onNodeWithContentDescription("Agent : Designer").assertExists()
         // The message left behind is kept the same way.
         compose.onNodeWithTag("new-conversation-draft").assertTextContains("Autre idée")
@@ -1193,6 +1129,7 @@ class SignalJourneyTest {
         waitTag("space")
         openAgentsFromSettings()
         waitSelected("Agents")
+        waitTag("agent-row")
         // The tab comes back where it was left.
         compose.onNodeWithContentDescription("Espace").performClick()
         waitTag("settings-home")
@@ -1382,9 +1319,8 @@ class SignalJourneyTest {
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `changing tabs never drops an unsaved agent`() = journey {
-        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitTag("agent-row")
         compose.onNodeWithText("Designer").performClick()
         waitTag("agent-overview")
@@ -1395,15 +1331,15 @@ class SignalJourneyTest {
             .onNode(hasSetTextAction() and hasText("Designer"))
             .performTextReplacement("Atelier graphique")
 
-        tab("Fil")
+        railTab("Fil").performClick()
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitField("Atelier graphique")
 
         // Leaving its section, then the agent itself, asks first.
-        tab("Agents")
+        railTab("Agents").performClick()
         waitTag("agent-overview")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitText("Quitter sans enregistrer ?")
     }
 
@@ -1449,14 +1385,18 @@ class SignalJourneyTest {
             compose.onNodeWithText("Choisir la pagination").assertDoesNotExist()
         }
 
-    @Test
-    fun `a focused row of espace stays clear of the floating bars`() {
+    private fun useKeyboard() {
         inputMode =
             object : InputModeManager {
                 override val inputMode = InputMode.Keyboard
 
                 override fun requestInputMode(inputMode: InputMode) = false
             }
+    }
+
+    @Test
+    fun `a focused row of espace stays clear of the floating bars`() {
+        useKeyboard()
         journey(claudeConnected = false) {
             waitDescription("Espace")
             compose.onNodeWithContentDescription("Espace").performClick()
@@ -1519,7 +1459,6 @@ class SignalJourneyTest {
         compose.onNodeWithContentDescription("Espace").performClick()
         waitTag("space")
         compose.openSettingsFromSpace()
-        waitTag("settings-home")
         val name = compose.onNodeWithText("Apparence").fetchSemanticsNode().boundsInRoot
         val choices = compose.onNodeWithTag("appearance").fetchSemanticsNode().boundsInRoot
         assertTrue(choices.top >= name.bottom)
@@ -1544,28 +1483,11 @@ class SignalJourneyTest {
     /** The settings search is the one link from Espace to another tab. */
     private fun openAgentsFromSettings() {
         compose.openSettingsFromSpace()
-        waitTag("settings-home")
         compose.onNodeWithContentDescription("Rechercher dans les réglages").performClick()
         waitTag("settings-search-input")
         compose.onNodeWithTag("settings-search-input").performTextInput("assistant modele")
         waitText("Liste et édition des agents")
         compose.onNodeWithText("Liste et édition des agents").performClick()
-    }
-
-    @Test
-    fun `settings stay reachable after finding the agents by search`() = journey {
-        waitText("Choisir la pagination")
-        compose.onNodeWithContentDescription("Espace").performClick()
-        waitTag("space")
-        openAgentsFromSettings()
-        waitSelected("Agents")
-        waitTag("agent-row")
-        // The tab comes back where it was left.
-        compose.onNodeWithContentDescription("Espace").performClick()
-        waitTag("settings-home")
-        compose.onNodeWithContentDescription("Retour").performClick()
-        waitTag("space")
-        waitSelected("Espace")
     }
 
     @Test
@@ -1615,11 +1537,7 @@ class SignalJourneyTest {
             )
         journey(usableAgents = listOf(main.id, designer.id)) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             compose.onNodeWithContentDescription("Rechercher").performClick()
             compose.onNodeWithTag("search-field").performTextInput("Veille")
@@ -1636,7 +1554,6 @@ class SignalJourneyTest {
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `a link to the agents drops neither editor`() = journey {
-        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         fun rename(agent: String, name: String) {
             compose.onNodeWithText(agent).performClick()
             waitTag("agent-overview")
@@ -1646,22 +1563,22 @@ class SignalJourneyTest {
             compose.onNode(hasSetTextAction() and hasText(agent)).performTextReplacement(name)
         }
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitTag("agent-row")
         rename("Designer", "Atelier graphique")
-        tab("Espace")
+        railTab("Espace").performClick()
         waitTag("space")
         openAgentsFromSettings()
         waitTag("agent-row")
         rename("Agent principal", "Chef")
-        tab("Fil")
+        railTab("Fil").performClick()
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitField("Chef")
 
-        tab("Agents")
+        railTab("Agents").performClick()
         waitTag("agent-overview")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitText("Quitter sans enregistrer ?")
         compose.onNodeWithText("Quitter").performClick()
         waitTag("agent-row")
@@ -1672,14 +1589,13 @@ class SignalJourneyTest {
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `an older page of a new conversation follows its newer text`() = journey {
-        fun tab(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitDescription("Discuter avec Agent principal")
         compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
         waitTag("composer-target")
         compose.onNode(hasSetTextAction()).performTextInput("Version 1")
-        tab("Fil")
+        railTab("Fil").performClick()
         waitText("Choisir la pagination")
 
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
@@ -1687,7 +1603,7 @@ class SignalJourneyTest {
         compose.onNode(hasSetTextAction()).performTextReplacement("Version 2")
         compose.onNodeWithContentDescription("Fermer").performClick()
         waitText("Choisir la pagination")
-        tab("Agents")
+        railTab("Agents").performClick()
         waitField("Version 2")
         // It writes the draft again.
         compose.onNode(hasSetTextAction()).performTextReplacement("Version 3")
@@ -1722,11 +1638,23 @@ class SignalJourneyTest {
         }
     }
 
+    private fun posts(end: String) =
+        calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
+
+    private fun messageIds() =
+        posts("/messages").map { wireJson.decodeFromString<ChatMessageInput>(it).id }
+
+    private fun waitForTwoMessageIds(): List<String> {
+        compose.waitUntil(15000) {
+            compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+            posts("/messages").size == 2
+        }
+        return messageIds()
+    }
+
     @Test
     fun `sending a kept message again stays in the conversation already created`() =
         journey(refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
-            fun posts(end: String) =
-                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
             waitText("Choisir la pagination")
             compose.runOnIdle { vm.chatDrafts[newDraftKey()] = siteDraft("Page d’accueil") }
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
@@ -1746,15 +1674,8 @@ class SignalJourneyTest {
             compose.onNodeWithTag("new-conversation-draft").performClick()
             waitField("À renvoyer")
             compose.onNodeWithContentDescription("Envoyer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                posts("/messages").size == 2
-            }
+            val ids = waitForTwoMessageIds()
             assertEquals(1, posts("/api/chats").size)
-            val ids =
-                posts("/messages").map {
-                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
-                }
             assertEquals(ids[0], ids[1])
         }
 
@@ -1764,9 +1685,8 @@ class SignalJourneyTest {
         val accept = java.util.concurrent.CountDownLatch(1)
         journey(accept = accept) { vm ->
             fun chats() = calls.count { it.first == "POST" && it.second.endsWith("/api/chats") }
-            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
             waitText("Choisir la pagination")
-            rail("Agents")
+            railTab("Agents").performClick()
             waitDescription("Discuter avec Agent principal")
             compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitTag("composer-target")
@@ -1776,7 +1696,7 @@ class SignalJourneyTest {
 
             // The message is accepted while the page is still fading out.
             compose.mainClock.autoAdvance = false
-            rail("Fil")
+            railTab("Fil").performClick()
             compose.mainClock.advanceTimeByFrame()
             accept.countDown()
             val limit = System.currentTimeMillis() + 15000
@@ -1788,7 +1708,7 @@ class SignalJourneyTest {
             compose.mainClock.autoAdvance = true
             waitText("Choisir la pagination")
 
-            rail("Agents")
+            railTab("Agents").performClick()
             waitTag("composer-target")
             compose.onNode(hasSetTextAction()).performTextInput("Second")
             compose.onNodeWithContentDescription("Envoyer").performClick()
@@ -1802,18 +1722,12 @@ class SignalJourneyTest {
     /** Sends a first message the server refuses with a 409, then sends it again. */
     private fun sendAgain(
         reread: (String) -> Chat,
-        check: (chats: Int, ids: List<String?>) -> Unit,
+        check: (chats: Int, ids: List<String>) -> Unit,
     ) {
-        fun posts(end: String) =
-            calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
-        fun ids() =
-            posts("/messages").map {
-                wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
-            }
         journey(
             refused = java.util.concurrent.atomic.AtomicInteger(1),
             refusal = 409,
-            reread = { reread(ids().first().orEmpty()) },
+            reread = { reread(messageIds().first()) },
         ) { vm ->
             waitText("Choisir la pagination")
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
@@ -1823,27 +1737,23 @@ class SignalJourneyTest {
             waitCall("GET", "/api/installations/fixture/api/chats/$CREATED")
             compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
             compose.onNodeWithContentDescription("Envoyer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                posts("/messages").size == 2
-            }
-            check(posts("/api/chats").size, ids())
+            val ids = waitForTwoMessageIds()
+            check(posts("/api/chats").size, ids)
         }
     }
 
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `a notification that shows the fil leaves the tabs as they are`() = journey {
-        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable())
         waitText("Choisir la pagination")
-        rail("Agents").performClick()
+        railTab("Agents").performClick()
         waitTag("agent-row")
         compose.runOnIdle { notification = INSTALLATION_NOTIFICATION_TARGET }
         waitText("Choisir la pagination")
         compose.onNodeWithText("Choisir la pagination").performClick()
         waitTag("chat-page:${chats.first().id}")
-        rail("Fil").assertIsSelected()
-        rail("Agents").performClick()
+        railTab("Fil").assertIsSelected()
+        railTab("Agents").performClick()
         waitTag("agent-row")
     }
 
@@ -1870,12 +1780,7 @@ class SignalJourneyTest {
             assertEquals(1, vm.chatDrafts.values.single { it.kept }.attachments.size)
 
             compose.runOnIdle { shared = SharedContent("Autre chose") }
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasSetTextAction() and hasText("Autre chose"))
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
+            waitField("Autre chose")
             // The first one is still there to pick up.
             waitText("Que vois-tu ?")
             assertTrue(calls.none { it.first == "POST" && it.second.endsWith("/messages") })
@@ -1980,13 +1885,9 @@ class SignalJourneyTest {
                 .filterToOne(hasText("Récentes"))
                 .performClick()
             waitText("Relecture de la PR")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             compose.waitForIdle()
-            Analytics.client.flushNow()
+            Analytics.flushNow()
 
             val sent =
                 calls
@@ -2005,7 +1906,7 @@ class SignalJourneyTest {
                 assertFalse(it, it in payload)
             }
         } finally {
-            Analytics.client.close()
+            Analytics.close()
         }
     }
 
@@ -2130,34 +2031,24 @@ class SignalJourneyTest {
     fun `a page closed while its conversation is created sends again in it`() {
         val accept = java.util.concurrent.CountDownLatch(1)
         journey(create = accept, refused = java.util.concurrent.atomic.AtomicInteger(1)) { vm ->
-            fun posts(end: String) =
-                calls.filter { it.first == "POST" && it.second.endsWith(end) }.map { it.third }
-            fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
             waitText("Choisir la pagination")
-            rail("Agents")
+            railTab("Agents").performClick()
             waitDescription("Discuter avec Agent principal")
             compose.onNodeWithContentDescription("Discuter avec Agent principal").performClick()
             waitTag("composer-target")
             compose.onNode(hasSetTextAction()).performTextInput("À renvoyer")
             compose.onNodeWithContentDescription("Envoyer").performClick()
             waitCall("POST", "/api/installations/fixture/api/chats")
-            rail("Fil")
+            railTab("Fil").performClick()
             waitText("Choisir la pagination")
             accept.countDown()
             compose.waitUntil(15000) { compose.runOnIdle { !vm.state.value.busy } }
 
-            rail("Agents")
+            railTab("Agents").performClick()
             waitField("À renvoyer")
             compose.onNodeWithContentDescription("Envoyer").performClick()
-            compose.waitUntil(15000) {
-                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                posts("/messages").size == 2
-            }
+            val ids = waitForTwoMessageIds()
             assertEquals(1, posts("/api/chats").size)
-            val ids =
-                posts("/messages").map {
-                    wireJson.parseToJsonElement(it).jsonObject["id"]?.jsonPrimitive?.content
-                }
             assertEquals(ids[0], ids[1])
         }
     }
@@ -2165,7 +2056,6 @@ class SignalJourneyTest {
     @Test
     @Config(qualifiers = "w900dp-h700dp-mdpi")
     fun `rules opened from a conversation stay in their tab`() = journey {
-        fun rail(name: String) = compose.onNode(hasText(name) and isSelectable()).performClick()
         waitText("Refonte de l’application")
         compose.onNodeWithText("Refonte de l’application").performClick()
         waitDescription("Conversations")
@@ -2175,9 +2065,9 @@ class SignalJourneyTest {
         waitText("Sauvegarde de nuit")
         compose.onNodeWithText("Toutes 1").performClick()
         waitText("Actives")
-        rail("Fil")
+        railTab("Fil").performClick()
         waitText("Choisir la pagination")
-        rail("Règles")
+        railTab("Règles").performClick()
         waitText("Actives")
         compose.runOnUiThread { pressBack() }
         waitText("Choisir la pagination")
@@ -2514,6 +2404,29 @@ class SignalJourneyTest {
     }
 
     @Test
+    fun `unavailable rules leave other results searchable without reporting zero rules`() {
+        rulesUnavailable = true
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Rechercher").performClick()
+            compose.onNodeWithTag("search-field").performTextInput("pagination")
+            val unavailable = "La recherche dans les règles est indisponible."
+            waitText(unavailable)
+            waitText("Choisir la pagination")
+            compose
+                .onNodeWithText("Règles")
+                .performScrollTo()
+                .assertTextEquals("Règles")
+                .performClick()
+            compose.onNodeWithText(unavailable).assertExists()
+            compose.onNodeWithText("Aucun résultat", substring = true).assertDoesNotExist()
+            compose.onNodeWithText("Conversations").performScrollTo().performClick()
+            compose.onNodeWithText(unavailable).assertDoesNotExist()
+            compose.onNodeWithText("Choisir la pagination").assertExists()
+        }
+    }
+
+    @Test
     fun `the search finds a rule and comes back from it`() {
         otherRules = ruleSections()
         journey {
@@ -2667,12 +2580,7 @@ class SignalJourneyTest {
     @Test
     fun `a focused row stays between the header and the dock`() {
         // Rows only take the focus of a keyboard.
-        inputMode =
-            object : InputModeManager {
-                override val inputMode = InputMode.Keyboard
-
-                override fun requestInputMode(inputMode: InputMode) = false
-            }
+        useKeyboard()
         journey(feedChats = manyQuestions) {
             fun bounds(tag: String) = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
             fun question(index: Int) =
@@ -2738,15 +2646,8 @@ class SignalJourneyTest {
     fun `the dock field folds while the fil scrolls down and comes back`() =
         journey(
             feedChats =
-                List(30) {
-                    Chat(
-                        id = "question-$it",
-                        title = "Question $it",
-                        agentId = designer.id,
-                        pendingQuestions = 1,
-                        projectId = site.id.takeIf { _ -> it == 0 },
-                        updatedAt = now - it * 60_000,
-                    )
+                manyQuestions.mapIndexed { index, chat ->
+                    if (index == 0) chat.copy(projectId = site.id) else chat
                 }
         ) {
             fun field() =
@@ -2763,11 +2664,7 @@ class SignalJourneyTest {
             // A list too short to scroll never leaves without its field.
             compose.onNodeWithTag("fil").performTouchInput { swipeUp() }
             compose.waitUntil(15000) { !field() }
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             compose.waitUntil(15000) { field() }
             compose.onNodeWithText("Question 0").assertExists()
         }
@@ -2903,11 +2800,7 @@ class SignalJourneyTest {
     fun `changing the agent keeps a project it may use`() =
         journey(feedChats = chats.map { it.copy(projectId = site.id) }) {
             waitText("Refonte de l’application")
-            compose.onNodeWithTag("fil-project").performClick()
-            waitTag("fil-projects")
-            compose
-                .onNode(hasText("Site vitrine") and hasAnyAncestor(hasTestTag("fil-projects")))
-                .performClick()
+            selectSiteInFil()
             waitDescription("Fil · Site vitrine")
             compose.onNodeWithContentDescription("Agents").performClick()
             waitDescription("Discuter avec Agent principal")
@@ -2916,12 +2809,7 @@ class SignalJourneyTest {
             compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
             compose.onNodeWithText("Designer").performClick()
             compose.onNodeWithContentDescription("Agent : Designer").assertExists()
-            compose
-                .onNode(
-                    hasContentDescription("Projet : Site vitrine") and
-                        hasAnyAncestor(hasTestTag("composer-target"))
-                )
-                .assertExists()
+            assertSiteInComposer()
         }
 
     private fun waitField(text: String) =
@@ -2959,12 +2847,7 @@ class SignalJourneyTest {
         // The project ends the choice; the composer keeps showing it.
         compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
         compose.onNodeWithContentDescription("Agent : Designer").assertExists()
-        compose
-            .onNode(
-                hasContentDescription("Projet : Site vitrine") and
-                    hasAnyAncestor(hasTestTag("composer-target"))
-            )
-            .assertExists()
+        assertSiteInComposer()
         compose.onNode(hasSetTextAction()).performTextInput("Préparer la nouvelle page d’accueil")
         capture("new-conversation-light")
         compose.onNodeWithContentDescription("Envoyer").performClick()
@@ -3018,7 +2901,6 @@ class SignalJourneyTest {
             compose.onNodeWithText("Avec quoi vos agents travaillent").assertExists()
             capture("space-light")
             compose.openSettingsFromSpace()
-            waitTag("settings-home")
             compose.onNodeWithText("Installation").performScrollTo().assertExists()
             compose.onNodeWithText("Cet appareil").performScrollTo().assertExists()
             capture("settings-light")

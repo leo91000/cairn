@@ -238,7 +238,7 @@ private fun NewSkillSheet(
         when {
             name.isEmpty() -> null
             !skillNamePattern.matches(name) ->
-                "Lettres minuscules, chiffres et tirets ; commence par une lettre ou un chiffre."
+                "64 caractères maximum (minuscules, chiffres et tirets). Commencez par une lettre ou un chiffre."
             taken -> "Un skill porte déjà ce nom dans cette portée."
             else -> null
         }
@@ -263,19 +263,20 @@ private fun NewSkillSheet(
             supportingText = { Text(problem ?: "Ce nom sera aussi celui déclaré dans SKILL.md.") },
         )
         Eyebrow("Portée")
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            (listOf("global" to "Global") + state.projects.map { it.id to it.name }).forEach {
-                (key, label) ->
-                SignalChip(
-                    label,
-                    scope == key,
-                    leading = if (key == "global") null else identityColor(key),
-                ) {
-                    scope = key
-                }
+        SkillScopeChips(state.projects, scope) { scope = it }
+    }
+}
+
+@Composable
+internal fun SkillScopeChips(projects: List<Project>, scope: String, select: (String) -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SignalChip("Global", scope == "global") { select("global") }
+        projects.forEach { project ->
+            SignalChip(project.name, scope == project.id, leading = identityColor(project.id)) {
+                select(project.id)
             }
         }
     }

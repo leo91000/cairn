@@ -115,6 +115,6 @@ class KeystoreSessionVault(context: Context) : SessionVault {
  * process: every request it sends says whether the person refused measurement.
  */
 internal suspend fun applyAnalyticsChoice(context: Context) {
-    if (!Analytics.client.isConfigured)
+    if (!Analytics.isConfigured)
         Analytics.setEnabled(Preferences(context).analyticsEnabled.first(), recordChange = false)
 }

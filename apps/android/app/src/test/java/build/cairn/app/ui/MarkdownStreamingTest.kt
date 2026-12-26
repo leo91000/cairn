@@ -1,8 +1,5 @@
 package build.cairn.app.ui
 
-import android.view.View
-import android.view.ViewGroup
-import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -11,11 +8,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
-import java.io.File
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -30,24 +25,14 @@ import org.robolectric.annotation.GraphicsMode
 class MarkdownStreamingTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun views(): List<MarkdownTextView> {
-        fun collect(view: View): List<MarkdownTextView> =
-            when (view) {
-                is MarkdownTextView -> listOf(view)
-                is ViewGroup -> (0 until view.childCount).flatMap { collect(view.getChildAt(it)) }
-                else -> emptyList()
-            }
-        return WindowInspector.getGlobalWindowViews().flatMap(::collect)
-    }
-
     @Test
     fun `a selection in the growing paragraph stays on the same words`() {
         var source by mutableStateOf("Une réponse")
         compose.setContent {
             CairnTheme("dark") { Markdown(source, streaming = true) }
         }
-        compose.waitUntil(20000) { views().size == 1 }
-        val view = views().single()
+        compose.waitUntil(20000) { markdownTextViews().size == 1 }
+        val view = markdownTextViews().single()
         compose.runOnIdle {
             android.text.Selection.setSelection(view.text as android.text.Spannable, 4, 11)
             source += " en **direct**."
@@ -108,14 +93,14 @@ class MarkdownStreamingTest {
                 }
             }
         }
-        compose.waitUntil(20000) { views().isNotEmpty() }
+        compose.waitUntil(20000) { markdownTextViews().isNotEmpty() }
         compose.runOnIdle {
             source =
                 (1..100).joinToString("\n\n") { "Paragraphe **$it** : une longue réponse." } +
                     "\n\nFIN"
         }
         compose.waitUntil(20000) {
-            views().lastOrNull()?.text?.contains("FIN") == true &&
+            markdownTextViews().lastOrNull()?.text?.contains("FIN") == true &&
                 savedList?.canScrollForward == false
         }
         compose.runOnIdle { follow = false }
@@ -123,7 +108,9 @@ class MarkdownStreamingTest {
         compose.waitForIdle()
         val offset = savedList!!.firstVisibleItemScrollOffset
         compose.runOnIdle { source += "\n\n" + "Encore du texte.\n\n".repeat(50) + "TERMINÉ" }
-        compose.waitUntil(20000) { views().lastOrNull()?.text?.contains("TERMINÉ") == true }
+        compose.waitUntil(20000) {
+            markdownTextViews().lastOrNull()?.text?.contains("TERMINÉ") == true
+        }
         compose.waitForIdle()
         assertEquals(offset, savedList!!.firstVisibleItemScrollOffset)
         assertTrue(savedList!!.canScrollForward)
@@ -146,28 +133,25 @@ class MarkdownStreamingTest {
                 }
             }
         }
-        compose.waitUntil(20000) { views().lastOrNull()?.text?.contains("Début") == true }
-        val first = views().first()
+        compose.waitUntil(20000) {
+            markdownTextViews().lastOrNull()?.text?.contains("Début") == true
+        }
+        val first = markdownTextViews().first()
         val oldText = first.text
         repeat(20) { n -> compose.runOnIdle { source = prefix + "\n\nDébut, fragment $n" } }
-        compose.waitUntil(20000) { views().lastOrNull()?.text?.contains("fragment 19") == true }
-        assertSame(first, views().first())
-        assertSame(oldText, views().first().text)
-        System.getProperty("cairn.screenshots.dir")?.let { dir ->
-            File(dir).mkdirs()
-            compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
-                File(dir, "streaming-markdown.png").outputStream().use {
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
+        compose.waitUntil(20000) {
+            markdownTextViews().lastOrNull()?.text?.contains("fragment 19") == true
         }
+        assertSame(first, markdownTextViews().first())
+        assertSame(oldText, markdownTextViews().first().text)
+        compose.screenshot("streaming-markdown", settle = true)
         compose.runOnIdle { source = "Une réponse corrigée et **complète**." }
         compose.waitUntil(20000) {
-            views().size == 1 &&
-                views().single().text.toString() == "Une réponse corrigée et complète."
+            markdownTextViews().size == 1 &&
+                markdownTextViews().single().text.toString() == "Une réponse corrigée et complète."
         }
-        assertSame(first, views().single())
+        assertSame(first, markdownTextViews().single())
         compose.runOnIdle { source = "" }
-        compose.waitUntil(20000) { views().isEmpty() }
+        compose.waitUntil(20000) { markdownTextViews().isEmpty() }
     }
 }

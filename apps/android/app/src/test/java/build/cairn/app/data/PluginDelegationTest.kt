@@ -25,6 +25,15 @@ class PluginDelegationTest {
             sandbox = "read-only",
         )
 
+    private val connection =
+        PluginConnection(
+            agentIds = listOf("08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3"),
+            settings = kotlinx.serialization.json.JsonObject(emptyMap()),
+            status = PluginStatus(),
+            usage = PluginUsage(),
+            enabled = true,
+        )
+
     @Test
     fun `broad agents get a warning for listed people`() {
         assertEquals(
@@ -59,18 +68,7 @@ class PluginDelegationTest {
                 "utiliser ses plugins, comme GitHub ou 1Password",
             ),
             agent(limited.copy(sandbox = "yolo", mcps = null))
-                .delegationRisks(
-                    listOf(
-                        PluginConnection(
-                            agentIds = listOf("08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3"),
-                            settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                            status = PluginStatus(),
-                            usage = PluginUsage(),
-                            enabled = true,
-                        )
-                    ),
-                    everyone = true,
-                ),
+                .delegationRisks(listOf(connection), everyone = true),
         )
     }
 
@@ -78,21 +76,7 @@ class PluginDelegationTest {
     fun `warns about grants to the edited instance and unsaved instance`() {
         val helper = agent(limited.copy(projects = listOf("project")))
         val warning = listOf("utiliser ses plugins, comme GitHub ou 1Password")
-        assertEquals(
-            warning,
-            helper.delegationRisks(
-                listOf(
-                    PluginConnection(
-                        agentIds = listOf("08c10fb1-ed4e-5f3d-9592-dbfcefd1cdd3"),
-                        settings = kotlinx.serialization.json.JsonObject(emptyMap()),
-                        status = PluginStatus(),
-                        usage = PluginUsage(),
-                        enabled = true,
-                    )
-                ),
-                true,
-            ),
-        )
+        assertEquals(warning, helper.delegationRisks(listOf(connection), everyone = true))
         assertEquals(
             warning,
             helper.delegationRisks(

@@ -2,9 +2,6 @@ package build.cairn.app.ui
 
 import android.app.Application
 import android.content.ClipboardManager
-import android.view.View
-import android.view.ViewGroup
-import android.view.inspector.WindowInspector
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -52,16 +49,6 @@ class DiagramMarkdownTest {
 
     private fun fence(source: String) = "```mermaid\n$source\n```"
 
-    private fun views(): List<MarkdownTextView> {
-        fun collect(view: View): List<MarkdownTextView> =
-            when (view) {
-                is MarkdownTextView -> listOf(view)
-                is ViewGroup -> (0 until view.childCount).flatMap { collect(view.getChildAt(it)) }
-                else -> emptyList()
-            }
-        return WindowInspector.getGlobalWindowViews().flatMap(::collect)
-    }
-
     private fun diagrams() = compose.onAllNodesWithTag("diagram").fetchSemanticsNodes().size
 
     private fun show(content: () -> String, theme: () -> String = { "light" }) {
@@ -87,7 +74,7 @@ class DiagramMarkdownTest {
         compose.onNodeWithText("Logigramme").assertIsDisplayed()
         assertEquals(
             listOf("Avant le schéma.", "Après le schéma."),
-            views().map { it.text.toString() },
+            markdownTextViews().map { it.text.toString() },
         )
 
         compose.onNodeWithContentDescription("Afficher le code").performClick()
@@ -107,7 +94,9 @@ class DiagramMarkdownTest {
 
         // Streaming more text re-renders the message; the reader's source view stays open.
         compose.runOnIdle { content += "\n\nEncore une phrase." }
-        compose.waitUntil(20000) { views().lastOrNull()?.text?.contains("Encore") == true }
+        compose.waitUntil(20000) {
+            markdownTextViews().lastOrNull()?.text?.contains("Encore") == true
+        }
         compose.onNodeWithTag("diagram-source").assertExists()
         compose.onNodeWithContentDescription("Afficher le code").performClick()
         compose.onNodeWithTag("diagram-source").assertDoesNotExist()
@@ -117,16 +106,16 @@ class DiagramMarkdownTest {
     fun `streaming fences stay code until their closing fence arrives`() {
         var content by mutableStateOf("Voici le flux :\n\n```mermaid\nflowchart LR\n  A --> B")
         show({ content })
-        compose.waitUntil(20000) { views().any { it.text.contains("A --> B") } }
+        compose.waitUntil(20000) { markdownTextViews().any { it.text.contains("A --> B") } }
         assertEquals(0, diagrams())
 
         compose.runOnIdle { content += "\n  B --> C" }
-        compose.waitUntil(20000) { views().any { it.text.contains("B --> C") } }
+        compose.waitUntil(20000) { markdownTextViews().any { it.text.contains("B --> C") } }
         assertEquals(0, diagrams())
 
         compose.runOnIdle { content += "\n```" }
         compose.waitUntil(20000) { diagrams() == 1 }
-        assertTrue(views().none { it.text.contains("A --> B") })
+        assertTrue(markdownTextViews().none { it.text.contains("A --> B") })
     }
 
     @Test
@@ -164,7 +153,7 @@ class DiagramMarkdownTest {
         val gantt = "gantt\n  title A plan\n  section One\n  Task :a1, 2024-01-01, 3d"
         var content by mutableStateOf(fence(gantt))
         show({ content })
-        compose.waitUntil(20000) { views().any { it.text.contains("Task :a1") } }
+        compose.waitUntil(20000) { markdownTextViews().any { it.text.contains("Task :a1") } }
         assertEquals(0, diagrams())
 
         compose.runOnIdle { content = fence("flowchart TD\n  A[Start --> B") }

@@ -21,10 +21,6 @@ typealias NodeCapabilities = build.cairn.contracts.NodeCapabilities
 
 typealias ExecutionNode = build.cairn.contracts.ExecutionNode
 
-typealias NodeDiskAccounting = build.cairn.contracts.NodeDiskAccounting
-
-typealias NodeUsage = build.cairn.contracts.NodeUsage
-
 typealias StaleDisks = build.cairn.contracts.StaleDisks
 
 typealias NodeEnrollment = build.cairn.contracts.NodeEnrollment
@@ -129,7 +125,6 @@ internal suspend fun CairnApi.startDiskCleanup(
     return decodeDiskCleanup(response, onLegacy)
 }
 
-/** Reply to a revocation. */
 typealias NodeRuntimeSettings = build.cairn.contracts.NodeRuntimeSettings
 
 fun formatMiB(value: Long): String {
@@ -466,22 +461,14 @@ data class FleetSummary(
  */
 fun fleetSummary(
     nodes: List<ExecutionNode>,
-    now: Long = System.currentTimeMillis(),
     clock: Long? = null,
     runner: RunnerObservation? = null,
-    unready: Map<String, UnreadyObservation>? = null,
 ): FleetSummary {
     val active = nodes.filter { !it.revoked }
-    val healths = active.associateWith { nodeHealth(it, now, clock, runner, unready) }
-    val live = active.filter {
-        (it.local || it.status == "online") &&
-            healths.getValue(it).state != NodeHealthState.OFFLINE &&
-            !runnerStale(it, clock, runner)
+    val connected = active.count {
+        (it.local || it.status == "online") && !runnerStale(it, clock, runner)
     }
-    return FleetSummary(
-        machines = active.size,
-        connected = live.size,
-    )
+    return FleetSummary(machines = active.size, connected = connected)
 }
 
 /** A native privilege change keeps the runtime unready until the supervisor confirms it. */

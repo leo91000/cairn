@@ -15,10 +15,9 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.TextRange
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
-import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -48,15 +47,45 @@ class AuthorizeScreenTest {
 
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After
     fun closeWork() {
         WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+
+    private val credentials =
+        object : CairnCredentials {
+            override suspend fun google(clientId: String, nonce: String) = error("unused")
+
+            override suspend fun authenticatePasskey(options: String) =
+                """{"id":"key","type":"public-key"}"""
+
+            override suspend fun createPasskey(options: String) = error("unused")
+
+            override fun openGitHub(url: String) = Unit
+        }
+
+    private fun authenticatedModel(origin: String): CairnViewModel {
+        val vault =
+            MemoryVault().apply {
+                write(origin, "cairn_session=auth-cookie; Path=/; HttpOnly")
+            }
+        return CairnViewModel(
+            ApplicationProvider.getApplicationContext<Application>(),
+            vault,
+            beaconOrigin = origin,
+        )
+    }
+
+    private fun tearDown(models: ViewModelStore, unmount: () -> Unit) {
+        try {
+            compose.runOnIdle(unmount)
+            compose.waitForIdle()
+        } finally {
+            models.clear()
+        }
     }
 
     @Test
@@ -101,12 +130,7 @@ class AuthorizeScreenTest {
                 compose.onNodeWithText("Réessayer dans", substring = true).assertIsNotEnabled()
                 compose.onNodeWithText("Se connecter").assertDoesNotExist()
             } finally {
-                try {
-                    compose.runOnIdle { mounted = false }
-                    compose.waitForIdle()
-                } finally {
-                    models.clear()
-                }
+                tearDown(models) { mounted = false }
             }
         }
     }
@@ -171,27 +195,7 @@ class AuthorizeScreenTest {
                 }
             server.start()
             val origin = server.url("/").toString()
-            val vault =
-                MemoryVault().apply {
-                    write(origin, "cairn_session=auth-cookie; Path=/; HttpOnly")
-                }
-            val credentials =
-                object : CairnCredentials {
-                    override suspend fun google(clientId: String, nonce: String) = error("unused")
-
-                    override suspend fun authenticatePasskey(options: String) =
-                        """{"id":"key","type":"public-key"}"""
-
-                    override suspend fun createPasskey(options: String) = error("unused")
-
-                    override fun openGitHub(url: String) = Unit
-                }
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    vault,
-                    beaconOrigin = origin,
-                )
+            val vm = authenticatedModel(origin)
             val sharedUrl =
                 "${origin.trimEnd('/')}/authorize?client_id=client-1&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb&response_type=code&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&scope=read+manage+run"
             val models = ViewModelStore().apply { put("authorize", vm) }
@@ -215,12 +219,7 @@ class AuthorizeScreenTest {
                         }
                 }
 
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Claude » accéder à")
                 assertTrue(consumed)
 
                 compose.onNodeWithText("Changer de lien").performScrollTo().performClick()
@@ -229,45 +228,22 @@ class AuthorizeScreenTest {
                     .performScrollTo()
                     .performTextReplacement(sharedUrl.replace("client-1", "client-2"))
                 compose.onNodeWithText("Examiner la demande").performScrollTo().performClick()
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText(
-                            "Laisser « Autre assistant » accéder à",
-                            substring = true,
-                        )
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Autre assistant » accéder à")
                 compose.runOnIdle { incomingUrl = sharedUrl }
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Claude » accéder à")
                 compose
                     .onNodeWithText("Laisser « Autre assistant » accéder à", substring = true)
                     .assertDoesNotExist()
 
                 compose.runOnIdle { incomingUrl = "https://elsewhere.example.test/authorize" }
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Le lien doit appartenir au serveur", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Le lien doit appartenir au serveur")
                 compose
                     .onNodeWithText("Laisser « Claude » accéder à", substring = true)
                     .assertDoesNotExist()
                 compose.onNodeWithText("Autoriser").assertDoesNotExist()
 
                 compose.runOnIdle { incomingUrl = sharedUrl }
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Claude » accéder à")
                 compose.onNodeWithText("owner@example.test").assertIsDisplayed()
                 compose
                     .onNodeWithText("Nom déclaré par l’assistant, non vérifié par Cairn.")
@@ -280,7 +256,6 @@ class AuthorizeScreenTest {
                 compose.onAllNodes(hasContentDescription("Accès élevé")).assertCountEquals(2)
                 compose.onNodeWithText("https://claude.ai/cb").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Destination · HTTPS").assertIsDisplayed()
-                // Switch installation to Bureau
                 compose.onNodeWithText("Changer").performScrollTo().performClick()
                 compose.onNodeWithText("Bureau").performClick()
                 compose
@@ -357,12 +332,7 @@ class AuthorizeScreenTest {
                     payload.getValue("parameters").jsonObject["scope"]?.jsonPrimitive?.content,
                 )
             } finally {
-                try {
-                    compose.runOnIdle { mounted = false }
-                    compose.waitForIdle()
-                } finally {
-                    models.clear()
-                }
+                tearDown(models) { mounted = false }
             }
         }
     }
@@ -414,16 +384,7 @@ class AuthorizeScreenTest {
                 }
             server.start()
             val origin = server.url("/").toString()
-            val vault =
-                MemoryVault().apply {
-                    write(origin, "cairn_session=auth-cookie; Path=/; HttpOnly")
-                }
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    vault,
-                    beaconOrigin = origin,
-                )
+            val vm = authenticatedModel(origin)
             val firstUrl =
                 "${origin.trimEnd('/')}/authorize?client_id=client-1&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb&response_type=code&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&scope=read"
             val models = ViewModelStore().apply { put("authorize-busy", vm) }
@@ -440,12 +401,7 @@ class AuthorizeScreenTest {
                             )
                         }
                 }
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Claude » accéder à")
                 compose.onNodeWithText("Autoriser").performScrollTo().performClick()
                 compose.waitUntil(10_000) { consents.isNotEmpty() && vm.state.value.busy }
 
@@ -471,15 +427,7 @@ class AuthorizeScreenTest {
                     .onNodeWithText("Examiner la nouvelle demande")
                     .performScrollTo()
                     .performClick()
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText(
-                            "Laisser « Autre assistant » accéder à",
-                            substring = true,
-                        )
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Autre assistant » accéder à")
                 assertEquals("", incomingUrl)
                 assertEquals(1, consents.size)
                 assertTrue(consents.first().contains("client-1"))
@@ -494,21 +442,11 @@ class AuthorizeScreenTest {
                 compose.runOnIdle { mounted = true }
                 compose.waitForIdle()
                 compose.runOnIdle { incomingUrl = firstUrl }
-                compose.waitUntil(10_000) {
-                    compose
-                        .onAllNodesWithText("Laisser « Claude » accéder à", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
+                shown("Laisser « Claude » accéder à")
                 assertEquals("", incomingUrl)
             } finally {
                 release.countDown()
-                try {
-                    compose.runOnIdle { mounted = false }
-                    compose.waitForIdle()
-                } finally {
-                    models.clear()
-                }
+                tearDown(models) { mounted = false }
             }
         }
     }
@@ -574,27 +512,7 @@ class AuthorizeScreenTest {
             server.dispatcher = beacon
             server.start()
             val origin = server.url("/").toString()
-            val vault =
-                MemoryVault().apply {
-                    write(origin, "cairn_session=auth-cookie; Path=/; HttpOnly")
-                }
-            val credentials =
-                object : CairnCredentials {
-                    override suspend fun google(clientId: String, nonce: String) = error("unused")
-
-                    override suspend fun authenticatePasskey(options: String) =
-                        """{"id":"key","type":"public-key"}"""
-
-                    override suspend fun createPasskey(options: String) = error("unused")
-
-                    override fun openGitHub(url: String) = Unit
-                }
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    vault,
-                    beaconOrigin = origin,
-                )
+            val vm = authenticatedModel(origin)
             val models = ViewModelStore().apply { put("authorize-proof", vm) }
             var mounted by mutableStateOf(true)
             var incomingUrl by
@@ -624,17 +542,12 @@ class AuthorizeScreenTest {
                             }
                         }
                 }
-                shown("Laisser « $longName »")
+                shown("Laisser « $longName »", waitForIdle = true)
                 block(beacon, vm, restoration)
             } finally {
                 beacon.proof.countDown()
                 beacon.answer.countDown()
-                try {
-                    compose.runOnIdle { mounted = false }
-                    compose.waitForIdle()
-                } finally {
-                    models.clear()
-                }
+                tearDown(models) { mounted = false }
             }
         }
 
@@ -650,15 +563,16 @@ class AuthorizeScreenTest {
         assertEquals("\u2068مساعد\u2069", named("مساعد"))
     }
 
-    private fun until(condition: () -> Boolean) =
+    private fun until(waitForIdle: Boolean = true, condition: () -> Boolean) =
         compose.waitUntil(10_000) {
-            compose.waitForIdle()
+            if (waitForIdle) compose.waitForIdle()
             condition()
         }
 
-    private fun shown(text: String) = until {
-        compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
-    }
+    private fun shown(text: String, waitForIdle: Boolean = false) =
+        until(waitForIdle) {
+            compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
 
     @Test
     @Config(qualifiers = "w360dp-h640dp-mdpi", fontScale = 1.3f)
@@ -712,7 +626,7 @@ class AuthorizeScreenTest {
             beacon.answer.countDown()
             beacon.throttled = true
             compose.onNodeWithText("Refuser").performScrollTo().performClick()
-            shown("Trop de demandes")
+            shown("Trop de demandes", waitForIdle = true)
             // The page behind this one reports it too.
             compose
                 .onNode(hasText("Trop de demandes") and hasAnyAncestor(isDialog()))
@@ -722,7 +636,7 @@ class AuthorizeScreenTest {
             compose.onNodeWithText("Refuser").performScrollTo().performClick()
             until { beacon.consents.size == 1 }
             assertTrue(beacon.consents.single().contains(""""approved":false"""))
-            shown("Accès refusé")
+            shown("Accès refusé", waitForIdle = true)
         }
 
     @Test
@@ -735,7 +649,7 @@ class AuthorizeScreenTest {
             until { beacon.consents.size == 1 }
             restoration.emulateSavedInstanceStateRestore()
             beacon.answer.countDown()
-            shown("Accès autorisé")
+            shown("Accès autorisé", waitForIdle = true)
             until { !vm.state.value.busy }
             compose.onNodeWithText("Retourner à l’assistant").assertExists()
             assertEquals(1, beacon.previews.get())
@@ -754,7 +668,7 @@ class AuthorizeScreenTest {
             // What was taken back stays so when the screen rotates and reads the request again.
             restoration.emulateSavedInstanceStateRestore()
             until { beacon.previews.get() == 2 && !vm.state.value.busy }
-            shown("Laisser « $longName »")
+            shown("Laisser « $longName »", waitForIdle = true)
             right("Lancer et arrêter des tâches").performScrollTo().assertIsOff()
             right("Gérer l’installation").performScrollTo().assertIsOff()
             right("Lire").performScrollTo().assertIsOff().performClick()
@@ -764,7 +678,7 @@ class AuthorizeScreenTest {
             beacon.proof.countDown()
             beacon.answer.countDown()
             compose.onNodeWithText("Confirmer avec une passkey").performScrollTo().performClick()
-            shown("Accès autorisé")
+            shown("Accès autorisé", waitForIdle = true)
             val consent = wireJson.parseToJsonElement(beacon.consents.single()).jsonObject
             assertEquals(
                 "read",

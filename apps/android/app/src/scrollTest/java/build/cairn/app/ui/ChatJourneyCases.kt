@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusManager
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
@@ -15,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
@@ -28,12 +28,7 @@ abstract class ChatJourneyCases {
 
     @org.junit.Before
     fun initializeWork() {
-        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            androidx.work.Configuration.Builder()
-                .setExecutor(androidx.work.testing.SynchronousExecutor())
-                .build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @org.junit.After
@@ -51,6 +46,7 @@ abstract class ChatJourneyCases {
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
             // The next answers about the link that are lost, though the server acted.
             val lostShareAnswers = java.util.concurrent.atomic.AtomicInteger()
+            val mediaRequests = CopyOnWriteArrayList<String>()
             fun shareConversation() {
                 lostShareAnswers.set(1)
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
@@ -115,14 +111,14 @@ abstract class ChatJourneyCases {
                     blocking = true,
                     fields =
                         listOf(
-                            fieldFixture(
-                                "scope",
-                                "Quelle portée pour la revue ?",
+                            QuestionField(
+                                id = "scope",
+                                title = "Quelle portée pour la revue ?",
                                 options =
                                     listOf(
-                                        optionFixture(
-                                            "Application entière",
-                                            "Inclure le client Android et le serveur",
+                                        QuestionOption(
+                                            label = "Application entière",
+                                            description = "Inclure le client Android et le serveur",
                                             id = "application",
                                         )
                                     ),
@@ -247,6 +243,7 @@ abstract class ChatJourneyCases {
                         java.util.concurrent.TimeUnit.SECONDS,
                     )
             }
+            val commandOutput = "On branch main\nWorkspace clean"
             val summarizedCommand =
                 ChatEvent(
                     id = 12,
@@ -264,7 +261,7 @@ abstract class ChatJourneyCases {
                                         put("command", "git status --short")
                                         put("status", "completed")
                                         put("output_tail", "Workspace clean")
-                                        put("output_bytes", 15)
+                                        put("output_bytes", commandOutput.toByteArray().size)
                                         put("started_at", 1789315190100)
                                         put("detail_omitted", true)
                                     }
@@ -276,6 +273,7 @@ abstract class ChatJourneyCases {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path.orEmpty().substringBefore('?')
                         val method = request.method.orEmpty()
+                        if (inlineMedia) mediaRequests += path
                         if (method in listOf("POST", "PUT", "DELETE")) {
                             if (
                                 request.getHeader("Cookie") != "cairn_session=fixture" ||
@@ -327,26 +325,7 @@ abstract class ChatJourneyCases {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Cairn",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Cairn"))
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
@@ -448,7 +427,7 @@ abstract class ChatJourneyCases {
                                                                     put("status", "completed")
                                                                     put(
                                                                         "aggregated_output",
-                                                                        "Workspace clean",
+                                                                        commandOutput,
                                                                     )
                                                                 }
                                                         )
@@ -506,21 +485,12 @@ abstract class ChatJourneyCases {
                 }
             server.start()
             val vault =
-                object : SessionVault {
-                        private val cookies = mutableMapOf<String, String>()
-
-                        override fun read(origin: String) = cookies[origin]
-
-                        override fun write(origin: String, cookie: String?) {
-                            if (cookie == null) cookies.remove(origin) else cookies[origin] = cookie
-                        }
-                    }
-                    .apply {
-                        write(
-                            server.url("/").toString(),
-                            "cairn_session=fixture; Path=/; Max-Age=3600",
-                        )
-                    }
+                MemoryVault().apply {
+                    write(
+                        server.url("/").toString(),
+                        "cairn_session=fixture; Path=/; Max-Age=3600",
+                    )
+                }
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
@@ -624,7 +594,8 @@ abstract class ChatJourneyCases {
                 image.assertIsDisplayed().performClick()
                 waitText("projet.png")
                 compose.onNodeWithTag("artifact-page:image").assertIsSelected()
-                assertFalse(calls.any { it.second.contains("foreign") })
+                assertTrue(mediaRequests.any { it.endsWith("/artifacts/image") })
+                assertFalse(mediaRequests.any { it.contains("foreign") })
                 compose.onNodeWithContentDescription("Fermer le fichier").performClick()
                 vm.api.closeStreams()
                 return@use
@@ -770,7 +741,7 @@ abstract class ChatJourneyCases {
             compose.onNodeWithTag("agent-step-sheet").assertExists()
             // Its output is read when the step opens.
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Workspace clean").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText(commandOutput).fetchSemanticsNodes().isNotEmpty()
             }
             screenshot("chat-tools-dark")
             compose.onNodeWithContentDescription("Fermer").performClick()
@@ -789,15 +760,7 @@ abstract class ChatJourneyCases {
             compose.onNodeWithContentDescription("Envoyer maintenant").assertIsDisplayed()
             compose.onNodeWithContentDescription("Panneau de la conversation").assertIsDisplayed()
             System.getProperty("cairn.screenshots.dir")?.let { dir ->
-                compose
-                    .onNodeWithTag("app-viewport")
-                    .captureToImage()
-                    .asAndroidBitmap()
-                    .compress(
-                        android.graphics.Bitmap.CompressFormat.PNG,
-                        100,
-                        File(dir, "chat-compact-dark.png").outputStream(),
-                    )
+                compose.onNodeWithTag("app-viewport").capturePng(File(dir, "chat-compact-dark.png"))
             }
             compose.runOnIdle { compact = false }
             compose.onNodeWithContentDescription("Envoyer maintenant").performClick()
@@ -867,13 +830,8 @@ abstract class ChatJourneyCases {
                 compose.onAllNodesWithText("Reconnexion…").fetchSemanticsNodes().isEmpty()
             }
         File(dir).mkdirs()
-        (if (dialog) compose.onNode(isDialog()) else compose.onRoot())
-            .captureToImage()
-            .asAndroidBitmap()
-            .let { bitmap ->
-                File(dir, "$name.png").outputStream().use {
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
+        (if (dialog) compose.onNode(isDialog()) else compose.onRoot()).capturePng(
+            File(dir, "$name.png")
+        )
     }
 }

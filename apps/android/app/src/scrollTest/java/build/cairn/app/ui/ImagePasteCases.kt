@@ -35,38 +35,8 @@ abstract class ImagePasteCases {
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
             val sent = CopyOnWriteArrayList<JsonObject>()
-            val agent =
-                Agent(
-                    exclusiveNodes = emptyList(),
-                    plugins = emptyList(),
-                    revision = "",
-                    createdAt = 0,
-                    access =
-                        AccessPolicy(
-                            mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                            projects = null,
-                            skills = null,
-                            mcps = null,
-                        ),
-                    id = MAIN_AGENT_ID,
-                    name = "Agent principal",
-                )
-            val execution =
-                ConversationExecution(
-                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                    status = "succeeded",
-                    snapshot =
-                        Snapshot(
-                            agent = agent,
-                            task =
-                                build.cairn.contracts.ConversationTaskSnapshot(
-                                    agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                    id = "00000000-0000-4000-8000-000000000003",
-                                    name = "Fixture",
-                                    prompt = "Fixture",
-                                ),
-                        ),
-                )
+            val agent = mainAgentFixture("Agent principal")
+            val execution = succeededExecutionFixture(agent)
             val resolutions = CopyOnWriteArrayList<JsonObject>()
             val messageId = "55555555-5555-4555-8555-555555555555"
             val imageOnly =
@@ -104,14 +74,7 @@ abstract class ImagePasteCases {
                         ) {
                             val frame =
                                 "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(frame + ": keepalive\n\n".repeat(10000))
-                                .throttleBody(
-                                    frame.toByteArray().size.toLong(),
-                                    1,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
+                            return throttledFrameResponse(frame)
                         }
                         if (
                             request.method == "PUT" &&
@@ -164,30 +127,13 @@ abstract class ImagePasteCases {
                                     """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body)
                     }
                 }
             server.start()
-            val vm = CairnViewModel(app, PasteVault(), beaconOrigin = "")
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
             // Match MainActivity and the workspace Scaffold. Otherwise the test activity can
             // pan the notice off screen when the keyboard opens over the draft.
             compose.runOnUiThread {
@@ -303,15 +249,5 @@ abstract class ImagePasteCases {
             }
             compose.onNodeWithContentDescription("Retirer capture.png").assertDoesNotExist()
         }
-    }
-}
-
-private class PasteVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

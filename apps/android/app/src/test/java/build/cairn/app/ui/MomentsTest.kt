@@ -15,7 +15,6 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import org.junit.After
 import org.junit.Assert.*
-import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -66,10 +65,6 @@ class MomentsTest {
     }
 
     private fun height(tag: String): Dp = compose.onNodeWithTag(tag).getBoundsInRoot().height
-
-    private fun width(tag: String): Dp = compose.onNodeWithTag(tag).getBoundsInRoot().width
-
-    private fun top(tag: String): Dp = compose.onNodeWithTag(tag).getBoundsInRoot().top
 
     @Test
     fun aQuestionBannerOpensLiveAndClosesOnceAnswered() {
@@ -223,51 +218,29 @@ class MomentsTest {
         compose.mainClock.advanceTimeByFrame()
     }
 
+    private fun unmergedWidth(tag: String): Dp =
+        compose.onNodeWithTag(tag, useUnmergedTree = true).getBoundsInRoot().width
+
     @Test
     fun anOutcomeAppearingLiveMarksItsWarningOnce() {
         outcome(arriving = true)
-        val marking =
-            compose.onNodeWithTag("outcome-mark", useUnmergedTree = true).getBoundsInRoot().width
+        val marking = unmergedWidth("outcome-mark")
         assertTrue("the warning starts smaller: $marking", marking < 14.dp)
         compose.mainClock.advanceTimeBy(1500)
-        assertEquals(
-            16f,
-            compose
-                .onNodeWithTag("outcome-mark", useUnmergedTree = true)
-                .getBoundsInRoot()
-                .width
-                .value,
-            0.5f,
-        )
+        assertEquals(16f, unmergedWidth("outcome-mark").value, 0.5f)
     }
 
     @Test
     fun anOutcomeShownWhenTheConversationOpensIsAlreadyMarked() {
         outcome(arriving = false)
-        assertEquals(
-            16f,
-            compose
-                .onNodeWithTag("outcome-mark", useUnmergedTree = true)
-                .getBoundsInRoot()
-                .width
-                .value,
-            0.01f,
-        )
+        assertEquals(16f, unmergedWidth("outcome-mark").value, 0.01f)
     }
 
     @Test
     fun animationsOffShowTheWarningAtOnce() {
         animatorScale(0f)
         outcome(arriving = true)
-        assertEquals(
-            16f,
-            compose
-                .onNodeWithTag("outcome-mark", useUnmergedTree = true)
-                .getBoundsInRoot()
-                .width
-                .value,
-            0.01f,
-        )
+        assertEquals(16f, unmergedWidth("outcome-mark").value, 0.01f)
     }
 
     @Test
@@ -278,21 +251,12 @@ class MomentsTest {
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(MOMENT_MS / 4L)
         // Part-turned, the chevron's bounds span its diagonal.
-        val turning =
-            compose.onNodeWithTag("outcome-chevron", useUnmergedTree = true).getBoundsInRoot()
-        assertTrue("the chevron turns: $turning", turning.width > 17.dp)
+        val turning = unmergedWidth("outcome-chevron")
+        assertTrue("the chevron turns: $turning", turning > 17.dp)
         val opening = compose.onRoot().getBoundsInRoot().height
         compose.mainClock.advanceTimeBy(MOMENT_MS.toLong() + 100)
         assertTrue(opening < compose.onRoot().getBoundsInRoot().height)
-        assertEquals(
-            16f,
-            compose
-                .onNodeWithTag("outcome-chevron", useUnmergedTree = true)
-                .getBoundsInRoot()
-                .width
-                .value,
-            0.5f,
-        )
+        assertEquals(16f, unmergedWidth("outcome-chevron").value, 0.5f)
         compose.onNodeWithText("Rapporté par Cairn", substring = true).assertExists()
 
         compose.onNodeWithText("Masquer").performClick()

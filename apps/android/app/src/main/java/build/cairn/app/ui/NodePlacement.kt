@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ConfigurePlacementInput
@@ -35,7 +36,6 @@ fun NodePlacement(
     val exclusive = execution.suspendedByExclusive.takeIf { execution.active }
     var expanded by remember(chatId) { mutableStateOf(false) }
     var moving by remember(chatId) { mutableStateOf(false) }
-    var confirmMove by remember(chatId) { mutableStateOf(false) }
     var loaded by remember(chatId) { mutableStateOf(false) }
     var savedMode by remember(chatId) { mutableStateOf("automatic") }
     var savedNode by remember(chatId) { mutableStateOf("") }
@@ -101,11 +101,17 @@ fun NodePlacement(
         return
     }
 
+    val workspace by vm.state.collectAsStateWithLifecycle()
+    val actionBusy = busy || workspace.busy
+    val others = placement.nodes.filter { it.id != execution.nodeId }
+    val target = others.find { it.id == destination }?.id
+    var confirmMove by remember(chatId, target) { mutableStateOf(false) }
+
     fun request(block: suspend CairnViewModel.() -> Unit, done: String) {
-        busy = true
-        error = null
-        saved = null
         vm.perform {
+            busy = true
+            error = null
+            saved = null
             try {
                 block()
                 saved = done
@@ -116,7 +122,28 @@ fun NodePlacement(
             }
         }
     }
-    val pending = execution.storage?.waitingFor != null
+
+    fun move(discardWorkingFiles: Boolean) {
+        val nodeId = target ?: return
+        request(
+            {
+                api.moveConversationToNode(
+                    MoveToNodeInput(
+                        chatId = chatId,
+                        nodeId = nodeId,
+                        discardWorkingFiles = discardWorkingFiles,
+                    )
+                )
+                Analytics.track("conversation_node_changed")
+                confirmMove = false
+                moving = false
+            },
+            if (discardWorkingFiles) "Changement de machine demandé."
+            else "Destination enregistrée.",
+        )
+    }
+
+    val warning = execution.storage?.waitingFor != null || exclusive != null
     val sync =
         when {
             execution.storage?.waitingFor != null -> storageState(execution.storage.waitingFor)
@@ -125,12 +152,7 @@ fun NodePlacement(
             execution.capacityWaitUntil != null -> "En attente de capacité"
             else -> "Disque local"
         }
-    val tone =
-        when {
-            pending -> signal.warning
-            exclusive != null -> signal.warning
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
-        }
+    val tone = if (warning) signal.warning else MaterialTheme.colorScheme.onSurfaceVariant
     SignalRow(
         "Machine : $current",
         sync,
@@ -144,11 +166,10 @@ fun NodePlacement(
         DetailSheet("Machine d’exécution", { expanded = false }) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(current, style = MaterialTheme.typography.titleMedium)
-                if (execution.executionBackend == "native")
+                if (execution.executionBackend == "native") {
                     Text(
                         "Dernière exécution : ${nativeModeLabel(execution.nativeMode?.mode ?: "protected")} · GPU partagé"
                     )
-                if (execution.executionBackend == "native") {
                     val notice =
                         when {
                             privilegeError ->
@@ -162,13 +183,12 @@ fun NodePlacement(
                             else -> null
                         }
                     if (notice != null) Text(notice)
-                }
-                if (execution.executionBackend == "native" && execution.storage?.mode == "native")
-                    Text(
-                        "Sauvegarde entre les tours",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                if (execution.executionBackend != "native" && execution.storage?.mode == "vm-image")
+                    if (execution.storage?.mode == "native")
+                        Text(
+                            "Sauvegarde entre les tours",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                } else if (execution.storage?.mode == "vm-image")
                     Text(
                         "Image disque locale de la VM",
                         style = MaterialTheme.typography.bodySmall,
@@ -234,7 +254,7 @@ fun NodePlacement(
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (placement.nodes.any { it.id != execution.nodeId })
+                if (others.isNotEmpty())
                     OutlinedButton(onClick = { moving = true }, modifier = Modifier.weight(1f)) {
                         Text("Déplacer…")
                     }
@@ -242,7 +262,7 @@ fun NodePlacement(
                     modifier = Modifier.weight(1f),
                     enabled =
                         loaded &&
-                            !busy &&
+                            !actionBusy &&
                             (mode != savedMode || (mode != "automatic" && selected != savedNode)) &&
                             (mode == "automatic" || selected.isNotEmpty()),
                     onClick = {
@@ -272,7 +292,6 @@ fun NodePlacement(
             saved?.let { Text(it) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
-    val others = placement.nodes.filter { it.id != execution.nodeId }
     if (moving)
         DetailSheet("Déplacer vers une autre machine", { moving = false }) {
             Choice(
@@ -286,20 +305,10 @@ fun NodePlacement(
                 if (!busy) destination = it
             }
             TextButton(
-                enabled = !busy && destination.isNotEmpty(),
+                enabled = !actionBusy && target != null,
                 onClick = {
                     if (!execution.environmentExpired) confirmMove = true
-                    else
-                        request(
-                            {
-                                api.moveConversationToNode(
-                                    MoveToNodeInput(chatId = chatId, nodeId = destination)
-                                )
-                                Analytics.track("conversation_node_changed")
-                                moving = false
-                            },
-                            "Destination enregistrée.",
-                        )
+                    else move(discardWorkingFiles = false)
                 },
             ) {
                 Text("Déplacer maintenant")
@@ -316,25 +325,11 @@ fun NodePlacement(
             title = "Changer de machine ?",
             description =
                 "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
-            busy = busy,
+            busy = actionBusy,
             error = error,
             dismiss = { confirmMove = false },
         ) {
-            request(
-                {
-                    api.moveConversationToNode(
-                        MoveToNodeInput(
-                            chatId = chatId,
-                            nodeId = destination,
-                            discardWorkingFiles = true,
-                        )
-                    )
-                    Analytics.track("conversation_node_changed")
-                    confirmMove = false
-                    moving = false
-                },
-                "Changement de machine demandé.",
-            )
+            move(discardWorkingFiles = true)
         }
 }
 

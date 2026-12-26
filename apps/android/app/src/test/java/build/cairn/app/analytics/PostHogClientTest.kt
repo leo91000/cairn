@@ -3,6 +3,7 @@ package build.cairn.app.analytics
 import build.cairn.contracts.ChatExecution
 import build.cairn.contracts.ConversationExecution
 import build.cairn.contracts.TurnTiming
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
@@ -18,14 +19,38 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PostHogClientTest {
+    private fun withClient(
+        replies: Int = 2,
+        responseBody: String = """{"status":1}""",
+        deviceProperties: () -> Map<String, Any> = { emptyMap() },
+        nowIso: () -> String = { java.time.Instant.now().toString() },
+        test: (PostHogClient, MockWebServer, OkHttpClient) -> Unit,
+    ) {
+        MockWebServer().use { server ->
+            repeat(replies) {
+                server.enqueue(MockResponse().setResponseCode(200).setBody(responseBody))
+            }
+            server.start()
+            val http = OkHttpClient()
+            val client = PostHogClient(deviceProperties = deviceProperties, nowIso = nowIso)
+            try {
+                test(client, server, http)
+            } finally {
+                client.close()
+                http.dispatcher.executorService.shutdown()
+                http.connectionPool.evictAll()
+            }
+        }
+    }
+
+    private fun MockWebServer.awaitRequest() =
+        checkNotNull(takeRequest(5, TimeUnit.SECONDS)) {
+            "Timed out waiting for an analytics batch"
+        }
+
     @Test
     fun correlatesLocalTurnsOnceWithoutSendingMessageOrChatData() {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(200))
-        server.start()
-        val http = OkHttpClient()
-        val client = PostHogClient(deviceProperties = { emptyMap() })
-        try {
+        withClient(replies = 1, responseBody = "") { client, server, http ->
             client.configure(server.url("/"), PostHogOptions(apiKey = "fixture"), http)
             val run =
                 ConversationExecution(
@@ -72,7 +97,7 @@ class PostHogClientTest {
             )
             client.flushNow()
 
-            val payload = server.takeRequest().body.readUtf8()
+            val payload = server.awaitRequest().body.readUtf8()
             assertFalse(payload.contains("private"))
             val batch = Json.parseToJsonElement(payload).jsonObject["batch"]!!.jsonArray
             fun property(index: Int, key: String) =
@@ -109,11 +134,6 @@ class PostHogClientTest {
             client.observeTurn(done.copy(chatExecution = ChatExecution(messageId = "pending")))
             client.flushNow()
             assertEquals(1, server.requestCount)
-        } finally {
-            client.close()
-            http.dispatcher.executorService.shutdown()
-            http.connectionPool.evictAll()
-            server.shutdown()
         }
     }
 
@@ -147,23 +167,16 @@ class PostHogClientTest {
 
     @Test
     fun batchesEventsThroughFirstPartyProxyWithOriginHeaderAndRespectsOptOut() {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.start()
-        val http = OkHttpClient()
-        val client =
-            PostHogClient(
-                deviceProperties = {
-                    mapOf(
-                        "\$app_version" to "0.52.3",
-                        "\$os" to "Android",
-                        "\$os_version" to "16",
-                    )
-                },
-                nowIso = { "2026-12-19T18:30:00Z" },
-            )
-        try {
+        withClient(
+            deviceProperties = {
+                mapOf(
+                    "\$app_version" to "0.52.3",
+                    "\$os" to "Android",
+                    "\$os_version" to "16",
+                )
+            },
+            nowIso = { "2026-12-19T18:30:00Z" },
+        ) { client, server, http ->
             val origin = server.url("/")
 
             assertFalse(client.isConfigured)
@@ -189,7 +202,7 @@ class PostHogClientTest {
             client.trackScreen("chat/secret-uuid")
             client.flushNow()
 
-            val request = server.takeRequest()
+            val request = server.awaitRequest()
             assertEquals("/api/account/analytics/posthog/batch/", request.path)
             assertEquals(origin.toString().removeSuffix("/"), request.getHeader("Origin"))
 
@@ -244,33 +257,18 @@ class PostHogClientTest {
             client.setEnabled(true, recordChange = false)
             client.track("theme_changed", mapOf("theme" to "dark"))
             client.flushNow()
-            val afterReset = server.takeRequest()
+            val afterReset = server.awaitRequest()
             val resetBatch =
                 Json.parseToJsonElement(afterReset.body.readUtf8()).jsonObject["batch"]!!.jsonArray
             assertEquals(1, resetBatch.size)
             assertFalse(resetBatch[0].jsonObject["distinct_id"]!!.jsonPrimitive.content == "acc-42")
             assertNull(resetBatch[0].jsonObject["properties"]!!.jsonObject["email"])
-        } finally {
-            client.close()
-            http.dispatcher.executorService.shutdown()
-            http.connectionPool.evictAll()
-            server.shutdown()
         }
     }
 
     @Test
     fun preservesIdentityAcrossOptOutAndClearsBufferedEventsOnOptOut() {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.start()
-        val http = OkHttpClient()
-        val client =
-            PostHogClient(
-                deviceProperties = { emptyMap() },
-                nowIso = { "2026-12-19T19:00:00Z" },
-            )
-        try {
+        withClient(nowIso = { "2026-12-19T19:00:00Z" }) { client, server, http ->
             // Start opted out, identify before configure, then configure and re-enable.
             client.setEnabled(false, recordChange = false)
             client.identify("acc-99", "reopt@example.test")
@@ -284,7 +282,7 @@ class PostHogClientTest {
 
             client.setEnabled(true, recordChange = true)
             client.flushNow()
-            val reoptRequest = server.takeRequest()
+            val reoptRequest = server.awaitRequest()
             val reoptBatch =
                 Json.parseToJsonElement(reoptRequest.body.readUtf8())
                     .jsonObject["batch"]!!
@@ -302,7 +300,7 @@ class PostHogClientTest {
             client.track("theme_changed", mapOf("theme" to "dark"))
             client.track("theme_changed", mapOf("theme" to "light"))
             client.setEnabled(false, recordChange = true)
-            val optOutRequest = server.takeRequest()
+            val optOutRequest = server.awaitRequest()
             val optOutBatch =
                 Json.parseToJsonElement(optOutRequest.body.readUtf8())
                     .jsonObject["batch"]!!
@@ -320,27 +318,12 @@ class PostHogClientTest {
                     .jsonPrimitive
                     .boolean
             )
-        } finally {
-            client.close()
-            http.dispatcher.executorService.shutdown()
-            http.connectionPool.evictAll()
-            server.shutdown()
         }
     }
 
     @Test
     fun rotatesAnonymousIdWhenIdentifyingDifferentAccountWithoutPriorReset() {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":1}"""))
-        server.start()
-        val http = OkHttpClient()
-        val client =
-            PostHogClient(
-                deviceProperties = { emptyMap() },
-                nowIso = { "2026-12-19T19:05:00Z" },
-            )
-        try {
+        withClient(nowIso = { "2026-12-19T19:05:00Z" }) { client, server, http ->
             client.configure(
                 server.url("/"),
                 PostHogOptions(apiKey = "phc_switch", host = "/api/account/analytics/posthog"),
@@ -349,7 +332,7 @@ class PostHogClientTest {
             client.identify("acc-1", "one@example.test")
             client.flushNow()
             val firstIdentify =
-                Json.parseToJsonElement(server.takeRequest().body.readUtf8())
+                Json.parseToJsonElement(server.awaitRequest().body.readUtf8())
                     .jsonObject["batch"]!!
                     .jsonArray[0]
                     .jsonObject
@@ -362,7 +345,7 @@ class PostHogClientTest {
             client.identify("acc-2", "two@example.test")
             client.flushNow()
             val secondIdentify =
-                Json.parseToJsonElement(server.takeRequest().body.readUtf8())
+                Json.parseToJsonElement(server.awaitRequest().body.readUtf8())
                     .jsonObject["batch"]!!
                     .jsonArray[0]
                     .jsonObject
@@ -374,11 +357,6 @@ class PostHogClientTest {
 
             assertEquals("acc-2", secondIdentify["distinct_id"]!!.jsonPrimitive.content)
             assertFalse(firstAnon == secondAnon)
-        } finally {
-            client.close()
-            http.dispatcher.executorService.shutdown()
-            http.connectionPool.evictAll()
-            server.shutdown()
         }
     }
 }

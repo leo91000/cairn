@@ -439,6 +439,8 @@ private fun WorkspaceApp(
 
     fun openSettings() = nav.navigate("settings") { launchSingleTop = true }
 
+    fun openAccount() = nav.navigate("settings/account") { launchSingleTop = true }
+
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "fil"
     val performanceScreen = PerfScreen.fromRoute(route)
@@ -487,6 +489,15 @@ private fun WorkspaceApp(
     /** Only a tab is restored: what was opened from the Fil would be kept for nothing. */
     fun leavesTab() = nav.openTab(nav.currentDestination?.route.orEmpty()) != "fil"
 
+    fun restoreTab(target: String) {
+        val leaving = leavesTab()
+        nav.navigate(target) {
+            popUpTo("fil") { saveState = leaving }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
     fun navigate(target: String) {
         dockScroll.show()
         // The Fil is always below: opening it again would restore the page just left.
@@ -504,12 +515,7 @@ private fun WorkspaceApp(
             return
         }
 
-        val leaving = leavesTab()
-        nav.navigate(target) {
-            popUpTo("fil") { saveState = leaving }
-            launchSingleTop = true
-            restoreState = true
-        }
+        restoreTab(target)
     }
 
     /** A page still fading out must not close the one below it as well. */
@@ -530,12 +536,7 @@ private fun WorkspaceApp(
         val root = tabRoot(target)
         if (nav.currentDestination?.route == root) return
         dockScroll.show()
-        val leaving = leavesTab()
-        nav.navigate(target) {
-            popUpTo("fil") { saveState = leaving }
-            launchSingleTop = true
-            restoreState = true
-        }
+        restoreTab(target)
         if (nav.currentDestination?.route != root) nav.navigate(target)
     }
 
@@ -651,12 +652,11 @@ private fun WorkspaceApp(
     }
 
     val recentAgents =
-        remember(conversations.state?.chats, state.agents, state.usableAgents) {
+        remember(conversations.state?.chats, state.agents, state.projects, state.usableAgents) {
             shortcutAgents(conversations.state?.chats.orEmpty(), state)
         }
     val shortcutPortraits = remember(vm.api) { PortraitLoader(vm.api) }
     LaunchedEffect(vm.api, recentAgents) {
-        if (recentAgents.isEmpty()) return@LaunchedEffect
         val portraits = buildMap {
             for (agent in recentAgents) try {
                 shortcutPortraits.load(agent)?.let { put(agent.id, it.asAndroidBitmap()) }
@@ -681,7 +681,7 @@ private fun WorkspaceApp(
         LocalFocusMode provides { focusedContent = it },
         LocalSnackbar provides snackbar,
         LocalAgentPortraits provides rememberAgentPortraits(vm, state),
-        LocalFilSnapshot provides FilSnapshot(conversations),
+        LocalFilSnapshot provides conversations,
         LocalFilAttention provides attention,
         LocalPageBackdrop provides backdrop.picture,
         LocalComposerLauncher provides launcher,
@@ -814,9 +814,7 @@ private fun WorkspaceApp(
                                     openChat = { nav.navigate("chat/$it") },
                                     openConnections = ::openConnections,
                                     search = { nav.navigate("search") },
-                                    openAccount = {
-                                        nav.navigate("settings/account") { launchSingleTop = true }
-                                    },
+                                    openAccount = ::openAccount,
                                     openSettings = ::openSettings,
                                     project = filProject,
                                     chooseProject = { filProject = it },
@@ -956,11 +954,7 @@ private fun WorkspaceApp(
                                         scheduledChats = conversations.state?.chats.orEmpty(),
                                         openConversation = { nav.navigate("chat/${segment(it)}") },
                                         search = { nav.navigate("search") },
-                                        openAccount = {
-                                            nav.navigate("settings/account") {
-                                                launchSingleTop = true
-                                            }
-                                        },
+                                        openAccount = ::openAccount,
                                         openSettings = ::openSettings,
                                         leave = { close(entry) },
                                         savedRule = savedRule,
@@ -1012,9 +1006,7 @@ private fun WorkspaceApp(
                                     vm,
                                     state,
                                     search = { nav.navigate("search") },
-                                    openAccount = {
-                                        nav.navigate("settings/account") { launchSingleTop = true }
-                                    },
+                                    openAccount = ::openAccount,
                                     openSettings = ::openSettings,
                                     navigate = ::follow,
                                 )
@@ -1026,9 +1018,7 @@ private fun WorkspaceApp(
                                     openAgent = { nav.navigate("agents/${segment(it)}") },
                                     chat = { startNew(it) },
                                     search = { nav.navigate("search") },
-                                    openAccount = {
-                                        nav.navigate("settings/account") { launchSingleTop = true }
-                                    },
+                                    openAccount = ::openAccount,
                                     openSettings = ::openSettings,
                                     project = filProject,
                                     chooseProject = { filProject = it },

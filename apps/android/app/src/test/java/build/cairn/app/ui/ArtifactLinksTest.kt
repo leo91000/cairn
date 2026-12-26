@@ -9,9 +9,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
-import androidx.work.Configuration
 import androidx.work.testing.*
 import build.cairn.app.data.*
+import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
@@ -29,10 +29,7 @@ class ArtifactLinksTest {
 
     @Before
     fun initializeWork() {
-        WorkManagerTestInitHelper.initializeTestWorkManager(
-            ApplicationProvider.getApplicationContext<Application>(),
-            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
-        )
+        initializeSynchronousWorkManager(ApplicationProvider.getApplicationContext<Application>())
     }
 
     @After fun closeWork() = WorkManagerTestInitHelper.closeWorkDatabase()
@@ -53,6 +50,7 @@ class ArtifactLinksTest {
         MockWebServer().use { server ->
             val paths = CopyOnWriteArrayList<String>()
             val public = AtomicBoolean(false)
+            val failMetadata = AtomicBoolean(true)
             val deleted = AtomicBoolean(false)
             val file =
                 Deliverable(
@@ -75,6 +73,10 @@ class ArtifactLinksTest {
                                     .setResponseCode(401)
                                     .setBody("{\"error\":\"Missing session\"}")
                         }
+                        if (path.endsWith("?metadata=1") && failMetadata.getAndSet(false))
+                            return MockResponse()
+                                .setResponseCode(400)
+                                .setBody("""{"error":"Metadata unavailable"}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/older/artifacts/file/visibility"
@@ -120,49 +122,13 @@ class ArtifactLinksTest {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Cairn",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Cairn"))
                                         )
                                     )
                                 "/api/installations/fixture/api/overview" -> "{}"
                                 "/api/installations/fixture/api/codex/models" ->
                                     """{"connected":true,"models":[]}"""
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(body).apply {
                             if (path.endsWith("?download=1"))
@@ -220,6 +186,12 @@ class ArtifactLinksTest {
             }
             compose.onNodeWithContentDescription("Enregistrer").assertIsEnabled()
             compose.onNodeWithContentDescription("Lien public").performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Réessayer").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Fichier privé").assertDoesNotExist()
+            compose.onNodeWithText("Lien public activé").assertDoesNotExist()
+            compose.onNodeWithText("Réessayer").performClick()
             compose.waitUntil(10000) {
                 compose
                     .onAllNodes(hasText("Activer le lien public") and isEnabled())

@@ -132,9 +132,13 @@ private class NodeRef(val id: String) {
     val classes = mutableListOf<String>()
 }
 
-private val SHAPE_PROPERTY = Regex("(?<![A-Za-z0-9_])shape$SPACE*:$SPACE*([A-Za-z0-9_-]+)")
-private val LABEL_PROPERTY =
-    Regex("(?<![A-Za-z0-9_])label$SPACE*:$SPACE*(\"(?:[^\"\\\\]|\\\\$ANY)*\"|'[^']*'|[^,}]+)")
+// Consume quoted values in full, including commas and property names inside labels.
+private const val QUOTED_VALUE = """"(?:[^"\\]|\\$ANY)*+"|'[^']*'"""
+private val NODE_PROPERTY =
+    Regex(
+        "$QUOTED_VALUE|(?<![A-Za-z0-9_])(?:shape$SPACE*:$SPACE*([A-Za-z0-9_-]+)" +
+            "|label$SPACE*:$SPACE*($QUOTED_VALUE|[^,}]+))"
+    )
 
 private fun readNode(scanner: Scanner): NodeRef? {
     scanner.skipSpace()
@@ -147,8 +151,13 @@ private fun readNode(scanner: Scanner): NodeRef? {
         if (end < 0) throw DiagramError("Missing “}” after node properties.")
         val body = scanner.text.substring(scanner.index + 2, end)
         scanner.index = end + 1
-        val shape = SHAPE_PROPERTY.find(body)?.groupValues?.get(1)?.lowercase()
-        val label = LABEL_PROPERTY.find(body)?.groupValues?.get(1)
+        var shape: String? = null
+        var label: String? = null
+        for (property in NODE_PROPERTY.findAll(body)) {
+            if (shape == null) shape = property.groups[1]?.value?.lowercase()
+            if (label == null) label = property.groups[2]?.value
+        }
+
         node.shape = shape?.let { NAMED_SHAPES[it] } ?: NodeShape.RECT
         node.label = if (label == null) id else cleanLabel(label)
     } else {
@@ -277,7 +286,6 @@ private fun labelledLink(text: String, at: Int): LabelledLink? {
 }
 
 private fun readLink(scanner: Scanner): LinkRef? {
-    scanner.skipSpace()
     val text = scanner.text
     var at = scanner.index
     var startHead: Char? = null
@@ -315,7 +323,7 @@ private fun shapeLink(startHead: Char?, body: String, label: String): LinkRef {
     val last = body.last()
     val end = HEADS[last] ?: EdgeHead.NONE
     val core = if (end == EdgeHead.NONE) body else body.dropLast(1)
-    var line = EdgeLine.SOLID
+    val line: EdgeLine
     val length: Int
     if (core.startsWith('~')) {
         line = EdgeLine.INVISIBLE
@@ -323,10 +331,8 @@ private fun shapeLink(startHead: Char?, body: String, label: String): LinkRef {
     } else if (core.contains('.')) {
         line = EdgeLine.DOTTED
         length = maxOf(1, core.count { it == '.' })
-    } else if (core.startsWith('=')) {
-        line = EdgeLine.THICK
-        length = maxOf(1, core.length - (if (end == EdgeHead.NONE) 2 else 1))
     } else {
+        line = if (core.startsWith('=')) EdgeLine.THICK else EdgeLine.SOLID
         length = maxOf(1, core.length - (if (end == EdgeHead.NONE) 2 else 1))
     }
 
@@ -341,7 +347,7 @@ private fun shapeLink(startHead: Char?, body: String, label: String): LinkRef {
 
 private val STYLE_STATEMENT = Regex("^$SPACE*(?:classDef|style|linkStyle)$WORD_END")
 
-private val STYLE_PROPERTY = Regex("^[A-Za-z][A-Za-z-]*$SPACE*:")
+private val STYLE_PROPERTY = Regex("^[A-Za-z][A-Za-z-]*$SPACE*:(?!:)")
 
 private fun splitStatements(lines: List<String>): List<String> {
     val result = mutableListOf<String>()
@@ -379,6 +385,14 @@ private fun splitStatements(lines: List<String>): List<String> {
 
 private val FLOWCHART_DIRECTION = Regex("^[^$SPACE_CHARS]+$SPACE+([A-Za-z0-9_]+)")
 
+private fun GraphBuilder.openCluster(id: String, label: String, stack: MutableList<String>) {
+    val cluster = GraphCluster(id, label)
+    cluster.parent = stack.lastOrNull()
+    clusters[id] = cluster
+    nodes.remove(id)
+    stack.add(id)
+}
+
 internal fun parseFlowchart(source: String): GraphDiagram {
     val statements = statements(source)
     val line = statements.header
@@ -414,11 +428,7 @@ internal fun parseFlowchart(source: String): GraphDiagram {
                 id = if (spec.any(::isJsSpace)) "subgraph-${++subgraphCount}" else spec
             }
 
-            val cluster = GraphCluster(id, label)
-            stack.lastOrNull()?.let { cluster.parent = it }
-            builder.clusters[id] = cluster
-            builder.nodes.remove(id)
-            stack.add(id)
+            builder.openCluster(id, label, stack)
             continue
         }
 
@@ -456,9 +466,7 @@ private fun parseChain(line: String, builder: GraphBuilder, parent: String?) {
     var previous = readGroup(scanner, builder, parent)
     if (previous.isEmpty()) throw DiagramError("Unexpected “$line”.")
 
-    while (true) {
-        scanner.skipSpace()
-        if (scanner.done) return
+    while (!scanner.done) {
         val link =
             readLink(scanner)
                 ?: throw DiagramError("Unexpected “${scanner.text.substring(scanner.index)}”.")
@@ -488,14 +496,12 @@ private fun readGroup(scanner: Scanner, builder: GraphBuilder, parent: String?):
     val ids = mutableListOf<String>()
     while (true) {
         val ref = readNode(scanner) ?: return ids
-        if (builder.clusters.containsKey(ref.id)) {
-            ids.add(ref.id)
-        } else {
+        if (!builder.clusters.containsKey(ref.id)) {
             builder.node(ref.id, parent, ref.shape ?: NodeShape.RECT, ref.label)
             for (name in ref.classes) builder.addClass(ref.id, name)
-            ids.add(ref.id)
         }
 
+        ids.add(ref.id)
         scanner.skipSpace()
         if (!scanner.startsWith("&")) return ids
         scanner.index++
@@ -631,11 +637,7 @@ internal fun parseState(source: String): GraphDiagram {
             val (id, marker) = head(spec)
             if (id.isEmpty()) throw DiagramError("Unexpected “$line”.")
             if (composite) {
-                val cluster = GraphCluster(id, label ?: id)
-                if (stack.isNotEmpty()) cluster.parent = stack.last()
-                builder.clusters[id] = cluster
-                builder.nodes.remove(id)
-                stack.add(id)
+                builder.openCluster(id, label ?: id, stack)
             } else {
                 val special =
                     when (marker) {

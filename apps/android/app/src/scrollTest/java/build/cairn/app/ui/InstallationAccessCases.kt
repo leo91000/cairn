@@ -3,11 +3,8 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -27,24 +24,7 @@ abstract class InstallationAccessCases {
     fun ownerCanEnableAndRevokeInstallationAccessOnTheAgentPage() {
         MockWebServer().use { server ->
             val saved = CopyOnWriteArrayList<Agent>()
-            val agent =
-                AtomicReference(
-                    Agent(
-                        exclusiveNodes = emptyList(),
-                        plugins = emptyList(),
-                        revision = "",
-                        createdAt = 0,
-                        access =
-                            AccessPolicy(
-                                mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                                projects = null,
-                                skills = null,
-                                mcps = null,
-                            ),
-                        id = MAIN_AGENT_ID,
-                        name = "Agent principal",
-                    )
-                )
+            val agent = AtomicReference(mainAgentFixture("Agent principal"))
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -78,24 +58,7 @@ abstract class InstallationAccessCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse()
                             .setHeader("Content-Type", "application/json")
@@ -103,46 +66,34 @@ abstract class InstallationAccessCases {
                     }
                 }
             server.start()
-            val vault =
-                object : SessionVault {
-                    override fun read(origin: String): String? = null
-
-                    override fun write(origin: String, cookie: String?) {}
-                }
+            val vault = NoOpSessionVault()
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
                     vault,
                     beaconOrigin = "",
                 )
-            val models = ViewModelStore().apply { put("fixture", vm) }
-            var mounted by mutableStateOf(true)
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
+            FixtureUi(compose).use { ui ->
+                ui.setContent(vm) {
+                    val state by vm.state.collectAsStateWithLifecycle()
+                    LaunchedEffect(Unit) {
+                        vm.state.first { it.ready }
+                        vm.connect(server.url("/").toString())
+                    }
+                    CairnTheme {
+                        if (state.agents.isNotEmpty())
+                            AgentScreen(
+                                vm,
+                                state,
+                                MAIN_AGENT_ID,
+                                back = {},
+                                chat = {},
+                                navigate = {},
+                                created = {},
+                            )
+                    }
                 }
-                CairnTheme {
-                    if (mounted && state.agents.isNotEmpty())
-                        AgentScreen(
-                            vm,
-                            state,
-                            MAIN_AGENT_ID,
-                            back = {},
-                            chat = {},
-                            navigate = {},
-                            created = {},
-                        )
-                }
-            }
-            try {
                 grantAndRevoke(saved)
-            } finally {
-                // Unmount and clear the view model before the server closes.
-                compose.runOnIdle { mounted = false }
-                compose.waitForIdle()
-                compose.runOnIdle { models.clear() }
             }
         }
     }

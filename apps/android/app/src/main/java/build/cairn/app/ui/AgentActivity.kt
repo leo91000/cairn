@@ -7,8 +7,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
@@ -264,17 +262,7 @@ private fun UsedRuleRow(rule: JsonObject, rules: UsedRules) {
             else MaterialTheme.colorScheme.onSurfaceVariant,
         trailing =
             if (canToggleRule(rule)) {
-                {
-                    Switch(
-                        checked = blocks.isEmpty(),
-                        onCheckedChange = { rules.toggle(rule) },
-                        enabled = !rules.toggling,
-                        modifier =
-                            Modifier.semantics {
-                                contentDescription = "Activer ${rule.text("name")}"
-                            },
-                    )
-                }
+                { RuleSwitch(rule, rules.toggling) { rules.toggle(rule) } }
             } else null,
     ) {
         rules.open(rule.text("id"))

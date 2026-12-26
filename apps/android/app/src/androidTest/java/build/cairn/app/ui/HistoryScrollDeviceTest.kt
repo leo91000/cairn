@@ -181,20 +181,6 @@ class HistoryScrollDeviceTest {
                     createdAt = base + 10,
                     type = "item.completed",
                     text = "",
-                    payload =
-                        kotlinx.serialization.json.JsonObject(
-                            mapOf(
-                                "item" to
-                                    buildJsonObject {
-                                        put("id", "answer-$turn")
-                                        put("type", "agent_message")
-                                        put(
-                                            "text",
-                                            "Réponse $turn. L’étape $turn est vérifiée : les commandes passent et rien d’autre n’a changé.",
-                                        )
-                                    }
-                            )
-                        ),
                     chatId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
                 )
         }
@@ -274,19 +260,8 @@ class HistoryScrollDeviceTest {
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(": keepalive\n\n".repeat(10000))
                                 .throttleBody(13, 1, TimeUnit.SECONDS)
-                        val body =
-                            when (path) {
-                                "/api/installations" -> beaconInstallationsFixture()
-                                "/api/account/session" -> beaconAccountFixture("fixture")
-                                "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                                "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
-                                "/api/installations/fixture/api/skills" -> "[]"
-                                "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
-                                else -> "{}"
-                            }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+
+                        return historyFallbackResponse(path)
                     }
                 }
             val application = ApplicationProvider.getApplicationContext<Application>()
@@ -322,14 +297,14 @@ class HistoryScrollDeviceTest {
                 val list = compose.onNodeWithTag("conversation-history")
                 // On screen: the stream above ends every few seconds, and its « Reconnexion… »
                 // status must not move the conversation either.
-                fun questions(): List<Pair<String, Float>> =
+                fun questions(): Map<String, Float> =
                     compose
                         .onAllNodes(hasText("Question ", substring = true))
                         .fetchSemanticsNodes()
                         .filter { it.boundsInRoot.height > 0 }
-                        .map {
+                        .associate {
                             it.config[androidx.compose.ui.semantics.SemanticsProperties.Text]
-                                .first()
+                                .first { label -> "Question " in label.text }
                                 .text
                                 .substringBefore(" :") to it.boundsInRoot.top
                         }
@@ -353,15 +328,21 @@ class HistoryScrollDeviceTest {
                     }
                     compose.waitForIdle()
                     val settled = questions()
+                    assertTrue("Expected a visible question after scrolling", settled.isNotEmpty())
                     // Pages requested during the gesture land now, while the reader is idle.
                     Thread.sleep(1200)
                     compose.waitForIdle()
-                    val after = questions().toMap()
-                    for ((question, top) in settled) after[question]?.let {
+                    val after = questions()
+                    assertEquals(
+                        "Visible questions changed while older history was loading",
+                        settled.keys,
+                        after.keys,
+                    )
+                    for ((question, top) in settled) {
                         assertEquals(
                             "$question moved while older history was loading",
                             top,
-                            it,
+                            after.getValue(question),
                             0.5f,
                         )
                     }

@@ -148,26 +148,7 @@ abstract class QueueStripCases {
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(
-                                            listOf(
-                                                Agent(
-                                                    exclusiveNodes = emptyList(),
-                                                    plugins = emptyList(),
-                                                    revision = "",
-                                                    createdAt = 0,
-                                                    access =
-                                                        AccessPolicy(
-                                                            mcpTools =
-                                                                build.cairn.contracts.McpTools(
-                                                                    emptyMap()
-                                                                ),
-                                                            projects = null,
-                                                            skills = null,
-                                                            mcps = null,
-                                                        ),
-                                                    id = MAIN_AGENT_ID,
-                                                    name = "Agent principal",
-                                                )
-                                            )
+                                            listOf(mainAgentFixture("Agent principal"))
                                         )
                                     )
                                 "/api/installations/fixture/api/overview" ->
@@ -195,7 +176,7 @@ abstract class QueueStripCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    QueueVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             compose.setContent {
@@ -362,15 +343,5 @@ abstract class QueueStripCases {
             }
             vm.api.closeStreams()
         }
-    }
-}
-
-private class QueueVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

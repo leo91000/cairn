@@ -1,6 +1,5 @@
 package build.cairn.app.ui
 
-import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -26,12 +25,6 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
-import androidx.test.core.app.ApplicationProvider
-import build.cairn.app.data.CairnViewModel
-import build.cairn.app.data.MemoryVault
 import java.io.File
 import java.io.RandomAccessFile
 import org.junit.Assert.*
@@ -204,6 +197,24 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun evictedEmbeddedImagesShowAnUnavailablePreview() {
+        val file = File.createTempFile("evicted", ".img")
+        assertTrue(file.delete())
+        compose.setContent {
+            Column {
+                FileContent(file, "picture.svg", "image/svg+xml", "image", true, {})
+                FileContent(file, "animation.gif", "image/gif", "image", true, {})
+            }
+        }
+        compose.waitUntil(10000) {
+            compose
+                .onAllNodesWithText("Aperçu indisponible. Rouvrez le fichier.")
+                .fetchSemanticsNodes()
+                .size == 2
+        }
+    }
+
+    @Test
     fun embeddedImageGeometryMatchesThePreview() {
         val bytes = javaClass.getResourceAsStream("/animated.gif")!!.use { it.readBytes() }
         val gif = embeddedImage(bytes, "image/gif")
@@ -288,13 +299,12 @@ class ArtifactPreviewsTest {
             }
         // The page arrives with its policy as a header, before any of its own markup runs.
         val page = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
-        assertEquals(INTERACTIVE_PAGE_POLICY, page.responseHeaders["Content-Security-Policy"])
-        assertTrue(INTERACTIVE_PAGE_POLICY.startsWith("sandbox allow-scripts allow-forms;"))
-        assertTrue(INTERACTIVE_PAGE_POLICY.contains("form-action 'none'"))
-        assertEquals(
-            "<script>document.title = 'ran'</script>",
-            page.data.bufferedReader().readText(),
-        )
+        page.data.bufferedReader().use { reader ->
+            assertEquals(INTERACTIVE_PAGE_POLICY, page.responseHeaders["Content-Security-Policy"])
+            assertTrue(INTERACTIVE_PAGE_POLICY.startsWith("sandbox allow-scripts allow-forms;"))
+            assertTrue(INTERACTIVE_PAGE_POLICY.contains("form-action 'none'"))
+            assertEquals("<script>document.title = 'ran'</script>", reader.readText())
+        }
         assertEquals(
             null,
             client.shouldInterceptRequest(web, request("https://cdn.example/app.js")),
@@ -305,12 +315,11 @@ class ArtifactPreviewsTest {
         )
         assertTrue(client.shouldOverrideUrlLoading(web, request("https://attacker.example", true)))
         assertFalse(client.shouldOverrideUrlLoading(web, request(INTERACTIVE_PAGE_URL, true)))
-        assertTrue(
-            client
-                .shouldInterceptRequest(web, request("${INTERACTIVE_PAGE_URL}#notes", true))!!
-                .responseHeaders
-                .containsKey("Content-Security-Policy")
-        )
+        val fragment =
+            client.shouldInterceptRequest(web, request("${INTERACTIVE_PAGE_URL}#notes", true))!!
+        fragment.data.use {
+            assertTrue(fragment.responseHeaders.containsKey("Content-Security-Policy"))
+        }
         assertTrue(file.delete())
         val reload = client.shouldInterceptRequest(web, request(INTERACTIVE_PAGE_URL, true))!!
         assertEquals(INTERACTIVE_PAGE_POLICY, reload.responseHeaders["Content-Security-Policy"])
@@ -343,14 +352,7 @@ class ArtifactPreviewsTest {
     fun htmlOpenedOutsideTheDeliverableViewerStaysInert() {
         val file = File(compose.activity.cacheDir, "loose.html")
         file.writeText("<script>document.title = 'ran'</script>")
-        val application = ApplicationProvider.getApplicationContext<Application>()
-        val vm =
-            ViewModelProvider(
-                compose.activity,
-                viewModelFactory {
-                    initializer { CairnViewModel(application, MemoryVault(), beaconOrigin = "") }
-                },
-            )[CairnViewModel::class.java]
+        val vm = compose.activity.attachmentViewModel()
         try {
             compose.setContent {
                 CairnTheme { FilePreview(vm, "", "loose.html", "text/html", "code", file.path) {} }
@@ -414,14 +416,7 @@ class ArtifactPreviewsTest {
         val file = File.createTempFile("large-preview", ".gif")
         file.writeBytes(bytes)
         RandomAccessFile(file, "rw").use { it.setLength(20L * 1024 * 1024 + 1) }
-        val application = ApplicationProvider.getApplicationContext<Application>()
-        val vm =
-            ViewModelProvider(
-                compose.activity,
-                viewModelFactory {
-                    initializer { CairnViewModel(application, MemoryVault(), beaconOrigin = "") }
-                },
-            )[CairnViewModel::class.java]
+        val vm = compose.activity.attachmentViewModel()
         try {
             compose.setContent {
                 CairnTheme {

@@ -316,19 +316,7 @@ internal class SceneDrawing(val scene: Scene, private val fonts: DiagramFonts) {
         scene.items.mapNotNull { item ->
             val link = (item as? PathItem)?.link ?: return@mapNotNull null
             val bounds = RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
-            fun include(x: Double, y: Double) = bounds.union(x.toFloat(), y.toFloat())
-            for (command in item.d) {
-                when (command) {
-                    is PathCommand.Move -> include(command.x, command.y)
-                    is PathCommand.Line -> include(command.x, command.y)
-                    is PathCommand.Cubic -> {
-                        include(command.x1, command.y1)
-                        include(command.x2, command.y2)
-                        include(command.x, command.y)
-                    }
-                    PathCommand.Close -> Unit
-                }
-            }
+            item.forEachPoint { x, y -> bounds.union(x.toFloat(), y.toFloat()) }
             bounds to link
         }
 
@@ -770,7 +758,6 @@ private fun DiagramViewer(
                         detectTransformGestures { centroid, pan, zoom, _ ->
                             zoomAt(scale * zoom, centroid)
                             offset += pan
-                            fitted = false
                         }
                     }
                     .pointerInput(scene) {
@@ -887,7 +874,9 @@ private suspend fun shareDiagramImage(
                 val directory = File(context.cacheDir, "cairn-files").apply { mkdirs() }
                 File.createTempFile("${kind.fileName()}-", ".png", directory).also { file ->
                     file.outputStream().use {
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) {
+                            "Échec de l’encodage PNG."
+                        }
                     }
                 }
             } finally {

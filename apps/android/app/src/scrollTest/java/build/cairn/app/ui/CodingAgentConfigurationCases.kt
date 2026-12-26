@@ -218,5 +218,16 @@ abstract class CodingAgentConfigurationCases {
         field.assertIsEnabled().performTextReplacement("1000000")
         compose.waitForIdle()
         compose.onNodeWithText("Enregistrer", substring = false).assertIsEnabled()
+
+        field.performTextReplacement("0")
+        val search = compose.onNodeWithText("Rechercher un réglage")
+        search.performTextReplacement("compaction")
+        field.assertDoesNotExist()
+        search.performTextClearance()
+        field.assertTextContains("0")
+        compose.onNodeWithText("Enregistrer", substring = false).assertIsNotEnabled()
+        field.assertIsEnabled().performTextReplacement("1200000")
+        compose.waitForIdle()
+        compose.onNodeWithText("Enregistrer", substring = false).assertIsEnabled()
     }
 }

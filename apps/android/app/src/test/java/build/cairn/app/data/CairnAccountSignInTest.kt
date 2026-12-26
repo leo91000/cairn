@@ -11,47 +11,49 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CairnAccountSignInTest {
+    private class GitHubCredentials(val launcher: String) : CairnCredentials {
+        val launches = mutableListOf<String>()
+
+        override suspend fun google(clientId: String, nonce: String): String = error("unused")
+
+        override suspend fun authenticatePasskey(options: String): String = error("unused")
+
+        override suspend fun createPasskey(options: String): String = error("unused")
+
+        override fun openGitHub(url: String) {
+            launches += url
+        }
+    }
+
+    private fun MockWebServer.enqueueGitHubStart(): GitHubCredentials {
+        val launcher =
+            url("/api/account/oauth/github/native/browser?challenge=one-use&opener=launcher")
+                .toString()
+        enqueue(
+            MockResponse()
+                .setBody("""{"challenge":"one-use","secret":"native-secret","url":"$launcher"}""")
+        )
+        return GitHubCredentials(launcher)
+    }
+
+    private fun authenticatedResponse() =
+        MockResponse()
+            .setBody(
+                """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"}}"""
+            )
+            .addHeader("Set-Cookie", "cairn_session=cairn; Path=/; HttpOnly")
+
     @Test
     fun `GitHub opens the beacon browser handover and exchanges its one use proof`() = runBlocking {
         MockWebServer().use { server ->
             server.start()
-            val launcher =
-                server
-                    .url(
-                        "/api/account/oauth/github/native/browser?challenge=one-use&opener=launcher"
-                    )
-                    .toString()
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"challenge":"one-use","secret":"native-secret","url":"$launcher"}"""
-                    )
-            )
+            val credentials = server.enqueueGitHubStart()
             server.enqueue(MockResponse().setResponseCode(202).setBody("""{"pending":true}"""))
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"}}"""
-                    )
-                    .addHeader("Set-Cookie", "cairn_session=cairn; Path=/; HttpOnly")
-            )
+            server.enqueue(authenticatedResponse())
             val vault = MemoryVault()
             val api = CairnApi(server.url("/"), vault, installationId = "selected")
-            val credentials =
-                object : CairnCredentials {
-                    override suspend fun google(clientId: String, nonce: String): String =
-                        error("unused")
-
-                    override suspend fun authenticatePasskey(options: String): String =
-                        error("unused")
-
-                    override suspend fun createPasskey(options: String): String = error("unused")
-
-                    override fun openGitHub(url: String) {
-                        assertEquals(launcher, url)
-                    }
-                }
             assertTrue(CairnAccountSignIn(api, credentials).github().authenticated)
+            assertEquals(listOf(credentials.launcher), credentials.launches)
             assertEquals("/api/account/oauth/github/start", server.takeRequest().path)
             repeat(2) {
                 val finish = server.takeRequest()
@@ -73,40 +75,11 @@ class CairnAccountSignInTest {
     fun `GitHub keeps polling when Android cuts the network behind the browser`() = runBlocking {
         MockWebServer().use { server ->
             server.start()
-            val launcher =
-                server
-                    .url(
-                        "/api/account/oauth/github/native/browser?challenge=one-use&opener=launcher"
-                    )
-                    .toString()
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"challenge":"one-use","secret":"native-secret","url":"$launcher"}"""
-                    )
-            )
+            val credentials = server.enqueueGitHubStart()
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
             server.enqueue(MockResponse().setResponseCode(202).setBody("""{"pending":true}"""))
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"}}"""
-                    )
-                    .addHeader("Set-Cookie", "cairn_session=cairn; Path=/; HttpOnly")
-            )
+            server.enqueue(authenticatedResponse())
             val api = CairnApi(server.url("/"), MemoryVault(), installationId = "selected")
-            val credentials =
-                object : CairnCredentials {
-                    override suspend fun google(clientId: String, nonce: String): String =
-                        error("unused")
-
-                    override suspend fun authenticatePasskey(options: String): String =
-                        error("unused")
-
-                    override suspend fun createPasskey(options: String): String = error("unused")
-
-                    override fun openGitHub(url: String) {}
-                }
 
             assertTrue(CairnAccountSignIn(api, credentials).github().authenticated)
             assertEquals(4, server.requestCount)
@@ -117,36 +90,13 @@ class CairnAccountSignInTest {
     fun `GitHub stops polling when Beacon rejects the handover`() = runBlocking {
         MockWebServer().use { server ->
             server.start()
-            val launcher =
-                server
-                    .url(
-                        "/api/account/oauth/github/native/browser?challenge=one-use&opener=launcher"
-                    )
-                    .toString()
-            server.enqueue(
-                MockResponse()
-                    .setBody(
-                        """{"challenge":"one-use","secret":"native-secret","url":"$launcher"}"""
-                    )
-            )
+            val credentials = server.enqueueGitHubStart()
             server.enqueue(
                 MockResponse()
                     .setResponseCode(401)
                     .setBody("""{"error":"Unable to verify this sign-in. Please try again."}""")
             )
             val api = CairnApi(server.url("/"), MemoryVault(), installationId = "selected")
-            val credentials =
-                object : CairnCredentials {
-                    override suspend fun google(clientId: String, nonce: String): String =
-                        error("unused")
-
-                    override suspend fun authenticatePasskey(options: String): String =
-                        error("unused")
-
-                    override suspend fun createPasskey(options: String): String = error("unused")
-
-                    override fun openGitHub(url: String) {}
-                }
 
             val error =
                 assertThrows(ApiException::class.java) {
@@ -172,13 +122,7 @@ class CairnAccountSignInTest {
                         .setBody(authentication)
                         .addHeader("Set-Cookie", "cairn_passkey=browser; Path=/; HttpOnly")
                 )
-                server.enqueue(
-                    MockResponse()
-                        .setBody(
-                            """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"}}"""
-                        )
-                        .addHeader("Set-Cookie", "cairn_session=cairn; Path=/; HttpOnly")
-                )
+                server.enqueue(authenticatedResponse())
                 server.enqueue(MockResponse().setBody(authentication))
                 server.enqueue(MockResponse().setResponseCode(204))
                 server.start()
@@ -239,13 +183,7 @@ class CairnAccountSignInTest {
                         .setBody("""{"challenge":"one-use","nonce":"nonce","clientId":"client"}""")
                         .addHeader("Set-Cookie", "cairn_oauth=browser; Path=/; HttpOnly")
                 )
-                server.enqueue(
-                    MockResponse()
-                        .setBody(
-                            """{"authenticated":true,"csrf":"csrf","account":{"id":"account","email":"alice@example.test"}}"""
-                        )
-                        .addHeader("Set-Cookie", "cairn_session=cairn; Path=/; HttpOnly")
-                )
+                server.enqueue(authenticatedResponse())
                 server.start()
                 val vault = MemoryVault()
                 val api = CairnApi(server.url("/"), vault, installationId = "selected")

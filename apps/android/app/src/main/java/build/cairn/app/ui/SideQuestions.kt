@@ -33,6 +33,7 @@ import build.cairn.app.data.Chat
 import build.cairn.app.data.ChatSideQuestion
 import build.cairn.app.data.TimelineCard
 import build.cairn.app.data.Workspace
+import build.cairn.app.data.codingAgents
 import build.cairn.contracts.AskChatSideQuestionInput
 import build.cairn.contracts.ChatSideQuestionInput
 import build.cairn.contracts.SideQuestionInput
@@ -214,13 +215,7 @@ internal class SideQuestionState {
 }
 
 private fun engine(provider: String?) =
-    when (provider) {
-        "claude" -> "Claude Code"
-        "codex" -> "Codex"
-        "opencode" -> "OpenCode"
-        "antigravity" -> "Antigravity"
-        else -> "L’agent"
-    }
+    codingAgents.find { it.provider == provider }?.label ?: "L’agent"
 
 internal fun hasSideQuestionAction(chat: Chat?): Boolean =
     chat != null && (chat.canAskSideQuestion || chat.sideQuestions.isNotEmpty())

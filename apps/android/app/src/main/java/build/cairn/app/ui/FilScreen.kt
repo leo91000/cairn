@@ -127,7 +127,6 @@ internal data class Feed(
     val empty
         get() = forYou.isEmpty() && running.isEmpty() && waiting.isEmpty() && recent.isEmpty()
 
-    /** Finished work waiting to be read, below what needs an answer or a decision. */
     val all
         get() = (forYou + running + waiting + recent).sortedByDescending { it.stamp }
 
@@ -240,8 +239,12 @@ internal fun buildFeed(
                             FeedKind.FAILED_CHAT -> "Échec"
                             FeedKind.SNOOZED -> "Reportée"
                             FeedKind.RUNNING_CHAT ->
-                                if (chat.exclusiveSuspended) "Suspendue"
-                                else if (chat.status == "queued") "En attente" else "En cours"
+                                when {
+                                    chat.exclusiveSuspended -> "Suspendue"
+                                    chat.status == "queued" -> "En attente"
+                                    chat.status == "succeeded" -> GOAL_CONTINUES
+                                    else -> "En cours"
+                                }
                             FeedKind.WAITING_CHAT -> "Reprise prévue"
                             else -> if (chat.paused) "En pause" else statusLabel(chat.status)
                         },
@@ -362,7 +365,7 @@ internal fun buildFeed(
     return Feed(
         forYou + toRead.sortedByDescending { it.stamp },
         running.sortedBy { it.startedAt ?: Long.MAX_VALUE },
-        recent.sortedByDescending { it.stamp },
+        recent,
         // A wait whose result arrived resumes first, before any deadline.
         waiting.sortedWith(compareBy({ !it.resolved }, { it.wakeAt ?: Long.MAX_VALUE })),
     )
@@ -411,14 +414,12 @@ internal fun threadFeed(
 /** Conversation swipe order, following the Fil's sections and requester nesting. */
 internal fun Feed.keys() = sections.flatMap { threadFeed(it.items) }.map { (item, _) -> item.key }
 
-/** The shell and its pages share one conversation stream . */
-internal data class FilSnapshot(val conversations: LiveSnapshot)
-
-internal val LocalFilSnapshot = compositionLocalOf<FilSnapshot?> { null }
+/** The shell and its pages share one conversation stream. */
+internal val LocalFilSnapshot = compositionLocalOf<LiveSnapshot?> { null }
 
 @Composable
 internal fun rememberFilConversations(vm: CairnViewModel, state: Workspace): LiveSnapshot =
-    LocalFilSnapshot.current?.conversations ?: rememberLive(vm, state, "/chats/stream")
+    LocalFilSnapshot.current ?: rememberLive(vm, state, "/chats/stream")
 
 @Composable
 fun FilScreen(
@@ -746,7 +747,7 @@ internal fun FilAvatar(item: FeedItem, size: androidx.compose.ui.unit.Dp) {
     }
 }
 
-/** The row's status glyph, coloured like its label: quiet once the work finished as expected. */
+/** The row's status glyph, coloured like its label. */
 @Composable
 private fun StatusMark(item: FeedItem) {
     val (icon, tint) =
@@ -759,9 +760,6 @@ private fun StatusMark(item: FeedItem) {
                 CairnIcons.CircleProgress to MaterialTheme.colorScheme.primary
             item.kind == FeedKind.WAITING_CHAT || item.kind == FeedKind.SNOOZED ->
                 CairnIcons.Clock to MaterialTheme.colorScheme.primary
-            item.finished ->
-                CairnIcons.CircleCheck to
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
             item.kind == FeedKind.CHAT && item.statusLabel == "En pause" ->
                 CairnIcons.CirclePause to MaterialTheme.colorScheme.onSurfaceVariant
             else -> CairnIcons.Circle to MaterialTheme.colorScheme.onSurfaceVariant
@@ -796,7 +794,7 @@ private fun FeedKind.action(canReconnect: Boolean): String? =
     }
 
 /** The line under a title: the reason first when the row has one, then where the work happens. */
-private fun FeedItem.detail(): Pair<String?, String?> {
+private fun FeedItem.detail(): Pair<String?, String> {
     val place = project?.ifBlank { null } ?: agent
     return when (kind) {
         FeedKind.QUESTION,
@@ -1027,7 +1025,7 @@ private fun FeedDetail(item: FeedItem, nested: Boolean, now: Long) {
                     withStyle(SpanStyle(color = accent, fontWeight = FontWeight.Medium)) {
                         append(reason)
                     }
-                if (place != null) append(if (reason != null) " · $place" else place)
+                append(if (reason != null) " · $place" else place)
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

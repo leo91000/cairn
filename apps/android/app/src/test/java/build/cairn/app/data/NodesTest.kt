@@ -32,6 +32,13 @@ class NodesTest {
             minimumAvailableMemoryMiB = 4096,
         )
 
+    private val pendingAdministrator =
+        build.cairn.contracts.NativeModeProposal(
+            mode = "administrator",
+            previewId = "preview",
+            status = "pending",
+        )
+
     @Test
     fun theLastContactFollowsTheServerClock() {
         val seen = 1_700_000_000_000L
@@ -335,17 +342,7 @@ class NodesTest {
 
         assertEquals(
             "Un agent demande Natif administrateur",
-            nodeHealth(
-                    enabled.copy(
-                        nativeModeProposal =
-                            build.cairn.contracts.NativeModeProposal(
-                                mode = "administrator",
-                                previewId = "preview",
-                                status = "pending",
-                            )
-                    )
-                )
-                .detail,
+            nodeHealth(enabled.copy(nativeModeProposal = pendingAdministrator)).detail,
         )
         assertEquals(
             NodeHealthState.UPDATING,
@@ -363,10 +360,7 @@ class NodesTest {
             ),
             nodeHealth(ready.copy(maintenance = "draining", maintenanceError = "disque plein")),
         )
-        assertEquals(
-            NodeHealthState.READY,
-            nodeHealth(native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))).state,
-        )
+        assertEquals(NodeHealthState.READY, nodeHealth(enabled).state)
     }
 
     @Test
@@ -379,12 +373,7 @@ class NodesTest {
                 capabilities = node.capabilities.copy(backend = NATIVE_BACKEND),
                 nativeEnabled = true,
                 nativeAccounts = listOf("trusted"),
-                nativeModeProposal =
-                    build.cairn.contracts.NativeModeProposal(
-                        mode = "administrator",
-                        previewId = "preview",
-                        status = "pending",
-                    ),
+                nativeModeProposal = pendingAdministrator,
             )
         val health = { it: ExecutionNode -> nodeHealth(it, 0) }
         assertEquals(NodeHealthState.ATTENTION, health(asked).state)
@@ -490,11 +479,11 @@ class NodesTest {
             )
         assertEquals(
             FleetSummary(machines = 4, connected = 2),
-            fleetSummary(listOf(runner, online, setup, offline), 0, 120_000),
+            fleetSummary(listOf(runner, online, setup, offline), clock = 120_000),
         )
         assertEquals(
             FleetSummary(machines = 2, connected = 2),
-            fleetSummary(listOf(runner.copy(lastSeen = 120_000), online), 0, 120_000),
+            fleetSummary(listOf(runner.copy(lastSeen = 120_000), online), clock = 120_000),
         )
     }
 

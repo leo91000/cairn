@@ -21,7 +21,6 @@ private data class BackendMigrationState(
     val fromBackend: String = "firecracker",
     val toBackend: String = "firecracker",
     val nodes: List<MigrationNode> = emptyList(),
-    val conversion: Boolean = false,
     val pending: Boolean = false,
     val environmentExpired: Boolean = false,
     val reason: String? = null,
@@ -35,6 +34,8 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
     var busy by remember(chatId) { mutableStateOf(false) }
     var completed by remember(chatId) { mutableStateOf(false) }
     var error by remember(chatId) { mutableStateOf<String?>(null) }
+    var reload by remember(chatId) { mutableIntStateOf(0) }
+
     suspend fun load() {
         try {
             val value: BackendMigrationState =
@@ -55,18 +56,31 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Non-owner views do not expose these controls.
-            if (state != null) error = e.message
+            error = e.message ?: "Impossible de charger les options de migration."
         }
     }
-    LaunchedEffect(chatId) { load() }
+    LaunchedEffect(chatId, reload) { load() }
     LaunchedEffect(chatId, state?.pending) {
         while (state?.pending == true) {
             delay(1500)
             load()
         }
     }
-    val value = state ?: return
+    val value = state
+    if (value == null) {
+        error?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+            OutlinedButton(
+                onClick = {
+                    error = null
+                    reload++
+                }
+            ) {
+                Text("Recharger les options de migration")
+            }
+        }
+        return
+    }
     if (!value.required && !value.optional && !value.pending && !completed) return
     val target = if (value.toBackend == "native") "l’exécution native" else "une VM Firecracker"
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -130,8 +144,13 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
             error = error,
             dismiss = { confirm = false },
         ) {
-            busy = true
+            if (vm.state.value.busy) {
+                error = "Une autre action est en cours. Réessayez dans un instant."
+                return@Confirm
+            }
             vm.perform {
+                busy = true
+                error = null
                 try {
                     api.request(
                         "POST",

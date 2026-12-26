@@ -17,7 +17,6 @@ internal enum class FlowKind {
 
 /** One card of « Ce qui se passe »: a step told to someone who will not read the code. */
 internal data class FlowStep(
-    val key: String,
     val kind: FlowKind,
     val label: String,
     val title: String,
@@ -145,14 +144,13 @@ internal class FlowNames(val agent: (String) -> String, val catalog: HookRuleCat
 internal fun toolTitle(call: JsonElement?) =
     sentence(call.text("tool").replace(Regex("[_-]+"), " ").trim())
 
-private fun actionStep(key: String, action: JsonElement?, names: FlowNames): FlowStep {
+private fun actionStep(action: JsonElement?, names: FlowNames): FlowStep {
     fun said(title: String, detail: String? = null) =
-        FlowStep(key, FlowKind.Conversation, "Dans la conversation", title, detail)
+        FlowStep(FlowKind.Conversation, "Dans la conversation", title, detail)
     return when (action.text("type")) {
         "startAgent" -> {
             val agent = action.text("agentId")
             FlowStep(
-                key,
                 FlowKind.Agent,
                 "Avec ${names.agent(agent)}",
                 buildString {
@@ -166,13 +164,12 @@ private fun actionStep(key: String, action: JsonElement?, names: FlowNames): Flo
                 agent,
             )
         }
-        "callTool" -> FlowStep(key, FlowKind.Tool, names.tool(action), toolTitle(action))
+        "callTool" -> FlowStep(FlowKind.Tool, names.tool(action), toolTitle(action))
         "steerConversation" -> said("Envoyer un message", words(action.obj("message")))
         "cancelConversation" -> said("Arrêter son travail")
         "answerQuestion" -> said("Répondre à sa question", words(action.obj("answer")))
         "storeValue" ->
             FlowStep(
-                key,
                 FlowKind.Value,
                 "Retenir",
                 action.text("name"),
@@ -181,9 +178,9 @@ private fun actionStep(key: String, action: JsonElement?, names: FlowNames): Flo
         "wait" -> {
             val seconds = action.obj("seconds")
             val fixed = seconds?.get("value").number().takeIf { seconds.text("type") == "literal" }
-            FlowStep(key, FlowKind.Wait, "Attendre", fixed?.let(::waitWords) ?: words(seconds))
+            FlowStep(FlowKind.Wait, "Attendre", fixed?.let(::waitWords) ?: words(seconds))
         }
-        else -> FlowStep(key, FlowKind.Code, "Action", action.text("type"))
+        else -> FlowStep(FlowKind.Code, "Action", action.text("type"))
     }
 }
 
@@ -199,13 +196,11 @@ private fun treeSteps(
             nodes[index - 1].text("type") == "action" -> null
             else -> "Ensuite"
         }
-    val id = node.text("id")
     when (node.text("type")) {
         "if" -> {
             val otherwise = node.list("otherwise")
             listOf(
                 FlowStep(
-                    id,
                     FlowKind.Condition,
                     "Seulement si",
                     conditionTitle(node.obj("condition")),
@@ -220,7 +215,6 @@ private fun treeSteps(
         "forEach" ->
             listOf(
                 FlowStep(
-                    id,
                     FlowKind.Each,
                     "Pour chaque",
                     "${node.text("itemName")} de ${words(node.obj("items"))}",
@@ -229,7 +223,7 @@ private fun treeSteps(
                 )
             ) + treeSteps(node.list("body"), names, depth + 1)
         else -> {
-            val step = actionStep(id, node.obj("action"), names).copy(depth = depth, branch = start)
+            val step = actionStep(node.obj("action"), names).copy(depth = depth, branch = start)
             val label = node.text("label")
             listOf(
                 if (label.isBlank()) step
@@ -243,20 +237,11 @@ private fun treeSteps(
     }
 }
 
-private val helpers =
-    listOf(
-        "startAgent",
-        "callTool",
-        "steerConversation",
-        "answerQuestion",
-        "cancelConversation",
-        "storeValue",
-        "wait",
-    )
 private val blockComment = Regex("""^\s*/\*[\s\S]*?\*/""", RegexOption.MULTILINE)
 private val lineComment = Regex("""^\s*//.*$""", RegexOption.MULTILINE)
 private val directCall = Regex("""\bcairn\s*(?:\?\.|\.)\s*(\w+)""")
-private val computedCall = Regex("""\bcairn\s*(?:\?\.\s*)?\[""")
+private val alias = Regex("""(?<![\w$])([\w$]+)\s*=\s*cairn\b""")
+private val computedCall = Regex("""(?<![\w$])([\w$]+)\s*(?:\?\.\s*)?\[""")
 
 /**
  * The helpers this JavaScript may call. In doubt it names too many: a missing one would hide what
@@ -267,9 +252,12 @@ private fun namedCalls(code: String): Set<String> {
     val source = code.replace(blockComment, "").replace(lineComment, "")
     val direct = directCall.findAll(source).map { it.groupValues[1] }.toList()
     if (direct.size == Regex("""\bcairn\b""").findAll(source).count()) return direct.toSet()
-    // The helpers also travel under another name: any word that names one counts.
-    if (computedCall.containsMatchIn(source)) return helpers.toSet()
-    return helpers.filter { Regex("""\b$it\b""").containsMatchIn(source) }.toSet()
+
+    // A computed property can select any method, even through an alias.
+    val receivers = alias.findAll(source).map { it.groupValues[1] }.toSet() + "cairn"
+    if (computedCall.findAll(source).any { it.groupValues[1] in receivers })
+        return handlerMethods.toSet()
+    return handlerMethods.filterTo(mutableSetOf()) { Regex("""\b$it\b""").containsMatchIn(source) }
 }
 
 /** What JavaScript may do, read from the calls it names. Its own conditions stay in the code. */
@@ -293,7 +281,6 @@ private fun handlerSteps(definition: JsonObject, names: FlowNames): List<FlowSte
     return buildList {
         add(
             FlowStep(
-                "code",
                 FlowKind.Code,
                 "Puis",
                 "Son JavaScript décide",
@@ -303,7 +290,6 @@ private fun handlerSteps(definition: JsonObject, names: FlowNames): List<FlowSte
         if ("startAgent" in named)
             add(
                 FlowStep(
-                    "agent",
                     FlowKind.Agent,
                     "${names.agent(agent)} peut",
                     "Démarrer une conversation",
@@ -311,10 +297,9 @@ private fun handlerSteps(definition: JsonObject, names: FlowNames): List<FlowSte
                 )
             )
         if ("callTool" in named)
-            handler.list("tools").forEachIndexed { index, tool ->
+            handler.list("tools").forEach { tool ->
                 add(
                     FlowStep(
-                        "tool-$index",
                         FlowKind.Tool,
                         "${names.tool(tool)} peut",
                         toolTitle(tool),

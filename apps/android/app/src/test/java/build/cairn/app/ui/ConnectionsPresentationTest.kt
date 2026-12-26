@@ -15,7 +15,6 @@ class ConnectionsPresentationTest {
         state: String = "ready",
         status: String = "ready",
         enabled: Boolean = true,
-        priority: Long? = null,
     ) =
         Account(
             id = id,
@@ -25,7 +24,6 @@ class ConnectionsPresentationTest {
             status = status,
             enabled = enabled,
             stale = false,
-            priority = priority,
         )
 
     @Test

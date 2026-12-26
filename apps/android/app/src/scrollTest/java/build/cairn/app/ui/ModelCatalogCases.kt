@@ -57,24 +57,7 @@ abstract class ModelCatalogCases {
                                 }
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                else ->
-                                    if (
-                                        request.requestUrl
-                                            ?.encodedPath
-                                            ?.endsWith("/api/projects") == true
-                                    )
-                                        """{"projects":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/agents") ==
-                                            true
-                                    )
-                                        """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
-                                            true
-                                    )
-                                        """{"mcps":[]}"""
-                                    else "[]"
+                                else -> emptyCollectionBody(request.requestUrl?.encodedPath)
                             }
                         return MockResponse().setBody(response)
                     }
@@ -83,7 +66,7 @@ abstract class ModelCatalogCases {
             val vm =
                 CairnViewModel(
                     ApplicationProvider.getApplicationContext<Application>(),
-                    CatalogVault(),
+                    MemoryVault(),
                     beaconOrigin = "",
                 )
             var selection = original to "high"
@@ -157,15 +140,5 @@ abstract class ModelCatalogCases {
             compose.waitUntil(10000) { requests.get() > beforeReopening }
             compose.onNodeWithText("Terminé").performClick()
         }
-    }
-}
-
-private class CatalogVault : SessionVault {
-    private val values = mutableMapOf<String, String>()
-
-    override fun read(origin: String) = values[origin]
-
-    override fun write(origin: String, cookie: String?) {
-        if (cookie == null) values.remove(origin) else values[origin] = cookie
     }
 }

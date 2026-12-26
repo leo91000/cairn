@@ -292,9 +292,10 @@ private constructor(
         val empty = text.isBlank() && attachments.isEmpty()
         val restored = restoredComposer(returned, text, goal)
         field.setTextAndPlaceCursorAtEnd(restored.text)
-        val kept = attachments.map { it.attachment.id }.toSet()
+        val kept = attachments.mapTo(mutableSetOf()) { it.attachment.id }
         attachments =
-            attachments + restored.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
+            attachments +
+                restored.attachments.filter { kept.add(it.id) }.map { DraftAttachment(it) }
         if (empty) {
             provider = restored.provider.ifBlank { agentProvider.orEmpty() }
             forgetCatalog()
@@ -421,7 +422,7 @@ private constructor(
                             ),
                     )
                 )
-                Analytics.client.turnSent(chatId, messageId)
+                Analytics.turnSent(chatId, messageId)
                 acceptedMessage = messageId
                 Analytics.track(
                     "conversation_message_sent",

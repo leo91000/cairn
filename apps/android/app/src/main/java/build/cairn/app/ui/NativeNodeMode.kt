@@ -6,7 +6,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.NativeModeChangeOutput
-import build.cairn.contracts.NativeModePreview
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -20,9 +19,14 @@ internal fun adminWarning(node: ExecutionNode) =
     if (node.windows) WINDOWS_ADMIN_WARNING else NATIVE_ADMIN_WARNING
 
 @Composable
-internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: suspend () -> Unit) {
-    var review by remember(node.id) { mutableStateOf<NativeModePreview?>(null) }
-    var busy by remember(node.id) { mutableStateOf(false) }
+internal fun NativeNodeMode(
+    vm: CairnViewModel,
+    node: ExecutionNode,
+    busy: Boolean,
+    changed: suspend () -> Unit,
+) {
+    var review by remember(node.id) { mutableStateOf<NativeModeChangeOutput.A?>(null) }
+    var confirming by remember(node.id) { mutableStateOf(false) }
     var error by remember(node.id) { mutableStateOf<String?>(null) }
     val transitioning = node.nativeModeStatus == "pending" || node.nativeModeStatus == "failed"
     val confirmed = !transitioning && node.nativeModeObserved?.status == "applied"
@@ -35,9 +39,8 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
                 else if (node.nativeModeRequest?.mode == "administrator") "protected"
                 else "administrator"
     fun preview(mode: String = target) {
-        busy = true
-        error = null
         vm.perform {
+            error = null
             try {
                 val result: NativeModeChangeOutput =
                     api.send(
@@ -45,13 +48,9 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
                         "/nodes/${node.id}/native-mode",
                         buildJsonObject { put("mode", mode) },
                     )
-                val prepared = result as? NativeModeChangeOutput.A ?: error("Aucun aperçu reçu")
-                review =
-                    NativeModePreview(previewId = prepared.previewId, preview = prepared.preview)
+                review = result as? NativeModeChangeOutput.A ?: error("Aucun aperçu reçu")
             } catch (e: Exception) {
                 error = e.message
-            } finally {
-                busy = false
             }
         }
     }
@@ -111,7 +110,7 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
     review?.let { impact ->
         DetailSheet(
             "${node.name} : ${nativeModeLabel(impact.preview.mode)} ?",
-            { if (!busy) review = null },
+            { if (!confirming) review = null },
         ) {
             Text(adminWarning(node))
             Text(
@@ -135,9 +134,9 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = {
-                    busy = true
-                    error = null
                     vm.perform {
+                        confirming = true
+                        error = null
                         try {
                             api.request(
                                 "POST",
@@ -153,7 +152,7 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
                         } catch (e: Exception) {
                             error = e.message
                         } finally {
-                            busy = false
+                            confirming = false
                         }
                     }
                 },

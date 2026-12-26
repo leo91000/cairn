@@ -325,7 +325,6 @@ class DirectChannel(
         val frame =
             synchronized(assemblies) {
                 val envelope = ByteBuffer.wrap(packet)
-                require(packet.size in HEADER..MAX_PACKET)
                 if (envelope.get() != 1.toByte()) throw ProtocolMismatch()
                 require(
                     assemblies.values.none {
@@ -501,9 +500,14 @@ class DirectChannel(
                     .code(response["status"]!!.jsonPrimitive.int)
                     .message("Direct")
             val headers = okhttp3.Headers.Builder()
+            var rawContentType: String? = null
             response["headers"]!!.jsonArray.forEach {
                 val pair = it.jsonArray
-                headers.add(pair[0].jsonPrimitive.content, pair[1].jsonPrimitive.content)
+                val name = pair[0].jsonPrimitive.content
+                val value = pair[1].jsonPrimitive.content
+                headers.add(name, value)
+                if (rawContentType == null && name.equals("content-type", ignoreCase = true))
+                    rawContentType = value
             }
             val responseHeaders = headers.build()
             builder.headers(responseHeaders)
@@ -583,20 +587,7 @@ class DirectChannel(
                 return builder
                     .body(
                         object : ResponseBody() {
-                            override fun contentType() =
-                                response["headers"]!!
-                                    .jsonArray
-                                    .firstOrNull {
-                                        it.jsonArray[0]
-                                            .jsonPrimitive
-                                            .content
-                                            .equals("content-type", true)
-                                    }
-                                    ?.jsonArray
-                                    ?.get(1)
-                                    ?.jsonPrimitive
-                                    ?.content
-                                    ?.toMediaType()
+                            override fun contentType() = rawContentType?.toMediaType()
 
                             override fun contentLength() = -1L
 
