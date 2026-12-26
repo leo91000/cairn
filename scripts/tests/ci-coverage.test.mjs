@@ -447,6 +447,16 @@ describe('parallel CI coverage', () => {
     expect(canPublish(undefined, 'skipped')).toBe(true)
     expect(canPublish(undefined, 'skipped', 'success', true)).toBe(false)
 
+    // Verify resolve wires android-direct change detection with full tree history and actions:read.
+    const resolveJob = quality.jobs.resolve
+    expect(resolveJob.permissions).toMatchObject({ contents: 'read', actions: 'read' })
+    const resolveCheckout = resolveJob.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(resolveCheckout.with).toMatchObject({ 'fetch-depth': 0, 'filter': 'blob:none' })
+    const directDetectStep = resolveJob.steps.find(step => step.id === 'android-direct')
+    expect(directDetectStep.run).toBe('node scripts/android/android-changes.mjs --mode android-direct')
+    expect(directDetectStep.env.GH_TOKEN).toBe(`\${{ github.token }}`)
+    expect(resolveJob.outputs.android_direct_run).toBe(`\${{ steps.android-direct.outputs.should_run }}`)
+
     // Skipping android-direct is allowed only when resolve explicitly emitted android_direct_run == 'false'.
     const canPublishDirect = (androidDirectRun, buildResult, directResult) => runInNewContext(expression, {
       selection: 'none',

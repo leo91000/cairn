@@ -230,13 +230,25 @@ describe('android release change detection', () => {
     })
   })
 
-  it('tracks direct-transport, relay, beacon, protocol, and vendor paths for android-direct', () => {
+  it('tracks direct-transport, relay, beacon, protocol, fixture, and runtime paths for android-direct', () => {
     for (const filePath of [
       'apps/android/app/src/main/java/build/cairn/app/MainActivity.kt',
       'crates/direct-peer/src/peer.rs',
+      'crates/installation-core/src/error.rs',
       'crates/protocol/src/direct.rs',
       'crates/node-transport/src/lib.rs',
       'crates/beacon/src/relay.rs',
+      'crates/installation/Cargo.toml',
+      'crates/installation/src/main.rs',
+      'crates/installation/src/lib.rs',
+      'crates/installation/src/http.rs',
+      'crates/installation/src/api.rs',
+      'crates/installation/src/live.rs',
+      'crates/installation/src/live/stream.rs',
+      'crates/installation/src/chats.rs',
+      'crates/installation/src/chats/mod.rs',
+      'crates/installation/src/config.rs',
+      'crates/installation/src/service.rs',
       'crates/installation/src/direct.rs',
       'crates/installation/src/relay.rs',
       'crates/installation/src/relay/application.rs',
@@ -245,8 +257,15 @@ describe('android release change detection', () => {
       'vendor/rtc-dtls/src/lib.rs',
       'Cargo.toml',
       'Cargo.lock',
+      'package.json',
+      'pnpm-lock.yaml',
+      'pnpm-workspace.yaml',
       'tests/network-bench.py',
       'tests/stun_docker_test.py',
+      'tests/e2e/android-direct-fixture.ts',
+      'tests/e2e/beacon-relay-fixture.ts',
+      'tests/e2e/native-fixture.ts',
+      'scripts/dev/test-environment.mjs',
       'scripts/ci/prepare-network-tools.mjs',
       '.github/workflows/ci.yaml',
       '.github/actions/download-browser-artifacts/action.yaml',
@@ -269,6 +288,7 @@ describe('android release change detection', () => {
     const runs = [
       { event: 'push', conclusion: 'success', head_branch: 'v0.100.0' },
       { event: 'push', conclusion: 'failure', head_branch: 'v0.99.0' },
+      { event: 'push', conclusion: 'success', head_branch: 'v0.99.0-rc.1' },
       { event: 'workflow_dispatch', conclusion: 'success', head_branch: 'v0.98.0' },
       { event: 'push', conclusion: 'success', head_branch: 'v0.97.2' },
       { event: 'push', conclusion: 'success', head_branch: 'v0.97.10' },
@@ -303,14 +323,29 @@ describe('android release change detection', () => {
     })
     expect(triggered.shouldRun).toBe(true)
     expect(triggered.changedFiles).toEqual(['crates/direct-peer/src/peer.rs'])
+    expect(formatSummary(triggered, 'v0.100.0', 'android-direct')).toContain('Running Android direct-bench validation for `v0.100.0`')
 
-    // Fails safe on manual dispatch, missing previous CI run, API error, or diff error.
+    // Fails safe on manual dispatch, non-stable refs, missing previous CI run, API error, or diff error.
     expect(evaluateAndroidDirectChanges({
       eventName: 'workflow_dispatch',
       ref: 'refs/tags/v0.100.0',
       refName: 'v0.100.0',
       listWorkflowRuns: () => { throw new Error('should not query') },
       diffFiles: () => { throw new Error('should not diff') },
+    }).shouldRun).toBe(true)
+    expect(evaluateAndroidDirectChanges({
+      eventName: 'push',
+      ref: 'refs/tags/v0.100.0-rc.1',
+      refName: 'v0.100.0-rc.1',
+      listWorkflowRuns: () => runs,
+      diffFiles: () => [],
+    }).shouldRun).toBe(true)
+    expect(evaluateAndroidDirectChanges({
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      refName: 'main',
+      listWorkflowRuns: () => runs,
+      diffFiles: () => [],
     }).shouldRun).toBe(true)
     expect(evaluateAndroidDirectChanges({
       eventName: 'push',

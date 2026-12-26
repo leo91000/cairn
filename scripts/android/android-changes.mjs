@@ -24,10 +24,13 @@ const relevantFiles = new Set([
 
 const directRelevantPrefixes = [
   'crates/direct-peer/',
+  'crates/installation-core/',
   'crates/protocol/',
   'crates/node-transport/',
   'crates/beacon/',
   'crates/installation/src/relay/',
+  'crates/installation/src/live/',
+  'crates/installation/src/chats/',
   'crates/installation/examples/network_',
   'crates/installation/examples/browser_fixture',
   'vendor/',
@@ -39,9 +42,25 @@ const directRelevantPrefixes = [
 const directRelevantFiles = new Set([
   'Cargo.toml',
   'Cargo.lock',
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'crates/installation/Cargo.toml',
+  'crates/installation/src/lib.rs',
+  'crates/installation/src/main.rs',
+  'crates/installation/src/api.rs',
+  'crates/installation/src/chats.rs',
+  'crates/installation/src/config.rs',
   'crates/installation/src/direct.rs',
+  'crates/installation/src/http.rs',
+  'crates/installation/src/live.rs',
   'crates/installation/src/relay.rs',
+  'crates/installation/src/service.rs',
+  'tests/e2e/android-direct-fixture.ts',
+  'tests/e2e/beacon-relay-fixture.ts',
+  'tests/e2e/native-fixture.ts',
   'tests/stun_docker_test.py',
+  'scripts/dev/test-environment.mjs',
   'scripts/ci/prepare-network-tools.mjs',
   'scripts/ci/ci-network-package-closure.mjs',
   '.github/workflows/ci.yaml',
@@ -212,12 +231,12 @@ export function evaluateAndroidDirectChanges({
   listWorkflowRuns,
   diffFiles,
 }) {
-  if (eventName === 'workflow_dispatch') {
+  if (eventName !== 'push') {
     return {
       shouldRun: true,
       previousTag: '',
       changedFiles: [],
-      reason: 'manual dispatch always runs Android direct-relay validation',
+      reason: `${eventName || 'non-push'} dispatch always runs Android direct-relay validation`,
     }
   }
 
@@ -328,6 +347,8 @@ function defaultListReleases(repository) {
   return JSON.parse(raw).flat()
 }
 
+// Intentionally queries only the newest page (100 runs); if no strictly older
+// successful stable tag appears on that page, evaluation fails safe to running.
 function defaultListWorkflowRuns(repository) {
   const raw = execFileSync('gh', ['api', `repos/${repository}/actions/workflows/ci.yaml/runs?event=push&status=success&per_page=100`], {
     encoding: 'utf8',
