@@ -27,7 +27,7 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     If deferred=false, inspect the observation and continue this turn. If deferred=true, end \
     this turn; Cairn owns the wakeup. Running managed jobs keep their environment alive within \
     its original duration budget, and so do running containers while a wait is pending. \
-    Otherwise Cairn closes the environment shortly after the turn ends (about two minutes, or \
+    Otherwise Cairn closes the environment shortly after the turn ends (after the idle window, 120 seconds by default, or \
     at once when it cannot wait for the next message) and stops its containers and processes; \
     workspace files, the managed home and Docker images, named volumes and stopped containers \
     remain, while containers started with --rm and their anonymous volumes are deleted. \

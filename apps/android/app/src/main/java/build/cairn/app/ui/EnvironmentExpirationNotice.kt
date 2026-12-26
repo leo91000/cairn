@@ -8,11 +8,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import build.cairn.contracts.ChatEnvironmentKeep
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun EnvironmentExpirationRow(expiration: EnvironmentExpiration) {
@@ -46,6 +49,16 @@ internal fun EnvironmentKeepNotice(
     onEnd: (() -> Unit)?,
     enabled: Boolean = true,
 ) {
+    // A keep that runs out during a turn is only recorded when the turn ends: hide it on time.
+    val lapsed by
+        produceState(keep.until <= System.currentTimeMillis(), keep.until) {
+            val remaining = keep.until - System.currentTimeMillis()
+            if (remaining > 0) {
+                delay(remaining)
+                value = true
+            }
+        }
+    if (lapsed) return
     Row(
         Modifier.fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 8.dp)

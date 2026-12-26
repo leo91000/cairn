@@ -226,6 +226,15 @@ function toggleSidebar() {
 
 const detail = shallowRef<ChatDetail | null>(null)
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
+// A keep that runs out during a turn is only recorded when the turn ends: hide it on time.
+const keepLapsed = ref(false)
+watch(() => detail.value?.environmentKeep?.until, (until, _previous, onCleanup) => {
+  keepLapsed.value = until !== undefined && until <= Date.now()
+  if (until === undefined || keepLapsed.value)
+    return
+  const timer = setTimeout(() => (keepLapsed.value = true), until - Date.now())
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true })
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
 const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
@@ -2564,7 +2573,7 @@ function key(event: KeyboardEvent) {
               Cleanup will retry: {{ detail.environmentError }}
             </UiNotice>
             <UiNotice
-              v-if="detail?.environmentKeep"
+              v-if="detail?.environmentKeep && !keepLapsed"
               role="status"
               class="mb-3"
               :icon="Server"

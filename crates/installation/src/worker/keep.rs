@@ -212,7 +212,7 @@ pub(crate) fn parse(args: &Value) -> Result<Request> {
         ))
     };
     let object = args.as_object().ok_or_else(invalid)?;
-    if object.len() != 2 {
+    if object.len() > 2 {
         return Err(Error::bad("Provide only durationSeconds and reason."));
     }
     let seconds = object
@@ -438,13 +438,13 @@ pub(crate) fn tool() -> Value {
         "name": "keep_environment",
         "description": format!("Keep this conversation's live environment for durationSeconds (0 to {MAX_SECONDS}; 0 ends the keep), \
             with a short reason shown to the person, such as \"Postgres and the app containers for the next step\". \
-            Without a keep, Cairn stops running containers and processes shortly after the turn ends (about two minutes, or at once \
+            Without a keep, Cairn stops running containers and processes shortly after the turn ends (after the idle window, 120 seconds by default, or at once \
             when the environment cannot wait for the next message), unless a managed job (start_job) runs, or containers run while a wait_for is pending. \
             While kept, the environment and its running containers stay up even with nothing else running, \
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
             a longer request is shortened to it. An agent time limit, or a failed or stopped turn, still closes the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
-            durationSeconds 0 ends it. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
+            durationSeconds 0 ends it, except in plan and read-only turns, where this tool is unavailable and the keep runs on. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
             but running containers and processes stop; Cairn does not restart them: start them again in a later turn. \
             Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
