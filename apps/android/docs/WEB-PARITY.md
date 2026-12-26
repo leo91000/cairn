@@ -5,10 +5,11 @@
 Both apps show `runtime.disk_notice` status events as an inline conversation
 divider (matching the environment-expiration and goal-continuation dividers),
 displaying the expansion or disk-pressure state together with used and allowed
-GiB. Both read the structured `reason` field on new notices and fall back to
-inferring the state from legacy persisted notice text, deduplicating identical
-consecutive notices at the same `capturedAt`. Android presents French copy with
-`CairnIcons.Server`; web presents English copy with `HardDrive`.
+capacity. Both read the structured `reason` field on new notices and fall back
+to inferring the state from legacy persisted notice text, deduplicating
+identical consecutive notices at the same `capturedAt`. Android presents French
+copy (`Gio`, `Locale.FRANCE`) with `CairnIcons.Server`; web presents English
+copy (`GiB`) with `HardDrive`.
 
 ## Cargo build cache (2026-12-24)
 

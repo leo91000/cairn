@@ -1831,6 +1831,12 @@ pub(crate) async fn publish_disk_recovery(root: &Path, attempt: &str, bytes: &[u
 pub(crate) async fn clear_stale_native_notices(root: &Path, active_attempt: &str) -> Result<()> {
     let keep_capacity = crate::chat_inbox::capacity_notice_name(active_attempt)?;
     let keep_recovery = crate::chat_inbox::recovery_name(active_attempt)?;
+    match tokio::fs::symlink_metadata(root).await {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(Error::bad("Native inbox directory was redirected.")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io_at("stat native inbox", root)(error)),
+    }
     let mut entries = match tokio::fs::read_dir(root).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2048,8 +2054,16 @@ mod native_inbox_tests {
         tokio::fs::write(inbox.join("disk-notice.json"), b"legacy")
             .await
             .unwrap();
+        let old_recovery = crate::chat_inbox::recovery_name(&attempt).unwrap();
+        publish_disk_recovery(&inbox, &attempt, b"old recovery")
+            .await
+            .unwrap();
         let next_attempt = crate::config::id();
+        let next_recovery = crate::chat_inbox::recovery_name(&next_attempt).unwrap();
         publish_native_notice(&inbox, &next_attempt, b"next notice")
+            .await
+            .unwrap();
+        publish_disk_recovery(&inbox, &next_attempt, b"next recovery")
             .await
             .unwrap();
         clear_stale_native_notices(&inbox, &next_attempt)
@@ -2057,6 +2071,7 @@ mod native_inbox_tests {
             .unwrap();
         assert!(!inbox.join("disk-notice.json").exists());
         assert!(!inbox.join(&notice_name).exists());
+        assert!(!inbox.join(&old_recovery).exists());
         assert!(inbox.join("messages.json").exists());
         assert_eq!(
             tokio::fs::read(
@@ -2065,6 +2080,10 @@ mod native_inbox_tests {
             .await
             .unwrap(),
             b"next notice"
+        );
+        assert_eq!(
+            tokio::fs::read(inbox.join(&next_recovery)).await.unwrap(),
+            b"next recovery"
         );
     }
 

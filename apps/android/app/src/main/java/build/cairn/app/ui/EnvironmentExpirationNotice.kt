@@ -12,34 +12,34 @@ import kotlin.math.roundToLong
 
 private const val GIB_BYTES = 1024.0 * 1024.0 * 1024.0
 
-private fun formatAllowanceGiB(bytes: Long): String {
-    val gib = bytes / GIB_BYTES
-    val rounded = gib.roundToLong()
-    return if (abs(gib - rounded) < 0.05) "$rounded GiB"
-    else String.format(Locale.US, "%.1f GiB", gib)
+private fun formatAllowanceGio(bytes: Long): String {
+    val gio = bytes / GIB_BYTES
+    val rounded = gio.roundToLong()
+    return if (abs(gio - rounded) < 0.05) "$rounded Gio"
+    else String.format(Locale.FRANCE, "%.1f Gio", gio)
 }
 
-private fun formatUsedGiB(bytes: Long): String =
-    String.format(Locale.US, "%.1f GiB", bytes / GIB_BYTES)
+private fun formatUsedGio(bytes: Long): String =
+    String.format(Locale.FRANCE, "%.1f Gio", bytes / GIB_BYTES)
 
 private fun diskUsageSummary(used: Long?, allowance: Long?): String =
     when {
         used != null && allowance != null ->
-            "${formatUsedGiB(used)} / ${formatAllowanceGiB(allowance)} utilisés"
-        used != null -> "${formatUsedGiB(used)} utilisés"
+            "${formatUsedGio(used)} / ${formatAllowanceGio(allowance)} utilisés"
+        used != null -> "${formatUsedGio(used)} utilisés"
         else -> ""
     }
 
 @Composable
 internal fun DiskNoticeRow(notice: DiskNotice) {
-    val allowance = notice.allowanceBytes?.let(::formatAllowanceGiB)
+    val allowance = notice.allowanceBytes?.let(::formatAllowanceGio)
     val usage = diskUsageSummary(notice.usedBytes, notice.allowanceBytes)
     val (title, detail, failed) =
         when (notice.reason) {
             "granted" ->
                 Triple(
                     if (allowance != null) "Disque étendu à $allowance" else "Disque étendu",
-                    notice.usedBytes?.let { "${formatUsedGiB(it)} utilisés" }.orEmpty(),
+                    notice.usedBytes?.let { "${formatUsedGio(it)} utilisés" }.orEmpty(),
                     false,
                 )
             "task-limit" -> Triple("Limite d’extension disque atteinte", usage, true)

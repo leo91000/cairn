@@ -2136,6 +2136,7 @@ mod tests {
             .unwrap();
         let notice = notice.unwrap();
         assert_eq!(notice["operationalNotice"], true);
+        assert_eq!(notice["reason"], "checking");
         assert!(notice["text"].as_str().unwrap().contains("Moving files"));
         assert!(capacity.attempts["attempt"].requested);
         assert!(
@@ -2146,7 +2147,12 @@ mod tests {
                 .is_none()
         );
         capacity.apply(&json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
-        capacity.observe("attempt", 29 * gib, 0, 32 * gib).unwrap();
+        let granted = capacity
+            .observe("attempt", 29 * gib, 0, 32 * gib)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(granted["reason"], "granted");
         assert!(
             !capacity.attempts["attempt"].requested,
             "An unapplied grant must not compound every heartbeat"
