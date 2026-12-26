@@ -444,6 +444,10 @@ async function run(options) {
   await adb(['install', '-r', '-t', '-g', options.testApk], { timeout: 300000 })
   console.log(`Installed both APKs in ${((Date.now() - installStarted) / 1000).toFixed(1)}s`)
 
+  // On a slow emulator the launcher can stop responding. Its system dialog would
+  // cover the app and take its focus for the rest of the shard.
+  await adb(['shell', 'settings', 'put', 'global', 'hide_error_dialogs', '1'])
+
   await waitForDeviceReady({ adb, output: path.join(options.output, 'readiness.json') })
 
   const all = await listTests(options)
