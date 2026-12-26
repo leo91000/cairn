@@ -172,6 +172,39 @@ pub(crate) fn joins_turn(message: &serde_json::Value, plan: &serde_json::Value) 
             .is_none_or(|turn| turn.is_string() && *turn == plan["execution"]["messageId"])
 }
 
+/// What an inbox message asks of the running turn.
+pub(crate) enum MessageKind<'a> {
+    SideQuestion(&'a serde_json::Value),
+    /// Withdraws the side question with this ID.
+    SideWithdrawal(&'a str),
+    /// Withdraws a question the agent asked; the turn has nothing to receive.
+    QuestionWithdrawal,
+    Input,
+}
+
+impl<'a> MessageKind<'a> {
+    pub(crate) fn of(message: &'a serde_json::Value) -> Self {
+        if message["sideQuestionCancelled"] == true {
+            Self::SideWithdrawal(crate::validation::text(message, "sideQuestionId"))
+        } else if message["sideQuestion"].is_object() {
+            Self::SideQuestion(&message["sideQuestion"])
+        } else if message["questionCancelled"] == true {
+            Self::QuestionWithdrawal
+        } else {
+            Self::Input
+        }
+    }
+}
+
+/// The messages an adapter polls during its turn. An inbox that is absent or is not a
+/// list of messages holds none.
+pub(crate) async fn poll(directory: &Path) -> Result<Vec<serde_json::Value>> {
+    Ok(read(directory, ADAPTER_LIMIT)
+        .await?
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default())
+}
+
 /// The controller owns a separate notice lane. Replacing user steering cannot
 /// lose a disk warning, and a warning never creates a user message or authority.
 pub(crate) async fn read(directory: &Path, limit: usize) -> Result<Option<Vec<u8>>> {

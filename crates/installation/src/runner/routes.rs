@@ -221,11 +221,7 @@ async fn disk_action(
     {
         return json_response(json!({ "deleted": true, "retirementId": retirement.id() }));
     }
-    if retirement.is_some() {
-        broker.pool.retire_conversation(run).await?;
-    } else {
-        broker.pool.evict_conversation(run).await?;
-    }
+    broker.pool.evict_conversation(run).await?;
     let active = broker.active.lock().await;
     if active.values().any(|a| a.plan.run_id() == run) {
         return Err(Error::conflict("The workspace still has an active agent."));
@@ -234,11 +230,7 @@ async fn disk_action(
         crate::storage::environment::lock(&broker.state, run, "The workspace is still in use.")
             .await?;
     let directory = &lease.directory;
-    match tokio::fs::remove_file(directory.join("data.ext4")).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
+    super::broker::remove_if_present(&directory.join("data.ext4")).await?;
     erase_attempt_content(broker, run, retirement.is_none()).await?;
     // Preserve the lock inode: an overlapping boot must contend on it.
     let mut leftovers = tokio::fs::read_dir(&directory).await?;

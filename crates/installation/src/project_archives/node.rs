@@ -426,14 +426,7 @@ async fn fetch_archive(
     });
     await_preparation(
         stop,
-        crate::nodes::workspace::fetch(
-            &session.client,
-            &session.master,
-            &session.token,
-            &session.attempt,
-            "archive",
-            &selection,
-        ),
+        crate::nodes::workspace::fetch(session, "archive", &selection),
     )
     .await
 }

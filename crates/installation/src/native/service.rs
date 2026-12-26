@@ -1958,19 +1958,86 @@ impl Controller {
         stop: &CancellationToken,
         wait: Duration,
     ) -> Result<(bool, directory::Mounted)> {
-        self.mount_after_release_observed(
-            id,
-            plan,
-            stop,
-            wait,
-            &bootstrap::Trace::default(),
-            None,
-            None,
-            None,
-        )
-        .await
+        let (from_base, mounted, _) = self
+            .mount_after_release_observed(
+                id,
+                plan,
+                stop,
+                wait,
+                &bootstrap::Trace::default(),
+                None,
+                None,
+                None,
+            )
+            .await?;
+        Ok((from_base, mounted))
     }
 
+    /// A first start that no base can serve waits for one if another start
+    /// prepares the same projects, instead of repeating its work. The result tells
+    /// later starts about this one, and keeps that base in the cache.
+    async fn share_base(
+        &self,
+        plan: &Value,
+        trace: &bootstrap::Trace,
+    ) -> Result<Option<super::bases_warmer::Wanted>> {
+        let run = text(plan, "runId");
+        let Some(archives) = plan["nativeProjectArchives"].as_array() else {
+            return Ok(None);
+        };
+        if plan["nativeProjectBase"].is_string()
+            || directory::exists(&self.state, run).await?
+            || workspace::workload(&self.state, run)?.try_exists()?
+        {
+            return Ok(None);
+        }
+        let archives: Vec<crate::project_archives::Archive> = archives
+            .iter()
+            .cloned()
+            .map(serde_json::from_value)
+            .collect::<std::result::Result<_, _>>()?;
+        let disk_mib = plan["resources"]["diskMiB"]
+            .as_u64()
+            .ok_or_else(|| Error::bad("Missing native disk size."))?;
+        let bases = self.bases();
+        if !bases.reflink_enabled().await? || bases.lookup(&archives, disk_mib).await?.is_some() {
+            return Ok(None);
+        }
+        // Without idmapped mounts, a protected conversation gets its own IDs on
+        // every file. A clone does that through the journal, with a filesystem
+        // sync per batch, a private expansion while it is still disposable.
+        if !super::mode::administrator(plan)
+            && !super::identity::idmapped_mounts_supported(&workspace::data_root(&self.state)).await
+        {
+            return Ok(None);
+        }
+        let wanted = self.base_warmer.want(&archives);
+        // A base takes longer to build and clone than one private expansion. Its
+        // build may run by now, but this start's own staging has just asked for it.
+        if wanted.alone {
+            return Ok(Some(wanted));
+        }
+        trace.phase(Phase::FilesystemInitialize);
+        // The manager gives up on a preparation that makes no progress.
+        let progress = |steps| trace.add(bootstrap::Counter::SeedAllocations, steps);
+        let shared = self
+            .base_warmer
+            .share(
+                &bases,
+                archives,
+                disk_mib,
+                &self.budget,
+                &self.stop,
+                &progress,
+            )
+            .await;
+        // The queue for storage that follows needs as much time as without a wait.
+        progress(1);
+        shared.map(|()| Some(wanted))
+    }
+
+    /// Returns whether the files came from a base. If not, the caller keeps the last
+    /// part until it has expanded the archives.
     #[allow(clippy::too_many_arguments)]
     async fn mount_after_release_observed(
         &self,
@@ -1982,9 +2049,40 @@ impl Controller {
         workspace_owner: Option<Arc<crate::file_lock::Guard>>,
         reservation: Option<&disk::Preparation>,
         mut spare_guard: Option<disk::StorageGuard>,
-    ) -> Result<(bool, directory::Mounted)> {
-        let (deadline, time_limited) = disk_admission_deadline(plan, wait);
+    ) -> Result<(
+        bool,
+        directory::Mounted,
+        Option<super::bases_warmer::Wanted>,
+    )> {
         let require_spare = spare_guard.is_some();
+        let mut wanted = None;
+        if !require_spare {
+            let time_limit = async {
+                match plan["expires"].as_i64() {
+                    Some(until) => {
+                        let remaining = until.saturating_sub(crate::config::now()).max(0);
+                        tokio::time::sleep(Duration::from_millis(remaining as u64)).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            // As for a private expansion, only the attempt bounds its duration.
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => {}
+                () = time_limit => {}
+                shared = self.share_base(plan, trace) => match shared {
+                    Ok(base) => wanted = base,
+                    Err(error) => {
+                        // Expanding the archives privately needs no base.
+                        tracing::warn!(attempt = id, status = error.status, message = %error.message, "Native start continues without a shared base");
+                    }
+                }
+            }
+        }
+        // A shared wait has used the one milestone of the phase that clones.
+        let mut milestone_used = trace.reached(Phase::FilesystemInitialize);
+        let (deadline, time_limited) = disk_admission_deadline(plan, wait);
         let mut reported = false;
         loop {
             if stop.is_cancelled() || !self.leased(id).await {
@@ -2032,10 +2130,16 @@ impl Controller {
                     self.check_preparation_space(plan, false).await?;
                 }
                 trace.phase(Phase::FilesystemInitialize);
+                if std::mem::take(&mut milestone_used) {
+                    trace.add(bootstrap::Counter::SeedAllocations, 1);
+                }
                 let from_base = self
                     .bases()
                     .initialize_reserved(plan, stop, reservation, Some(owner), require_spare)
                     .await?;
+                if from_base {
+                    drop(wanted.take());
+                }
                 trace.phase(Phase::Mount);
                 let state = self.state.clone();
                 let owned_plan = plan.clone();
@@ -2052,7 +2156,9 @@ impl Controller {
                     })
                 })?;
                 let mut receive = receive;
-                let mounted = match tokio::time::timeout_at(deadline, &mut receive).await {
+                // A first start may have spent the wait for its disk on a clone.
+                let (mount_deadline, _) = disk_admission_deadline(plan, wait);
+                let mounted = match tokio::time::timeout_at(mount_deadline, &mut receive).await {
                     Ok(result) => result.map_err(Error::internal)??,
                     Err(_) => {
                         stop.cancel();
@@ -2063,7 +2169,7 @@ impl Controller {
             }
             .await;
             match result {
-                Ok((from_base, mounted)) => return Ok((from_base, mounted)),
+                Ok((from_base, mounted)) => return Ok((from_base, mounted, wanted)),
                 Err(error) if error.is_conflict() && error.message == directory::DISK_BUSY => {
                     trace.phase(Phase::WorkspaceOwnership);
                     if !reported {
@@ -2175,6 +2281,7 @@ impl Controller {
             .await;
     }
 
+    /// `expanding` tells later starts about this one until its files are written.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_files(
         &self,
@@ -2188,7 +2295,9 @@ impl Controller {
         stop: CancellationToken,
         reservation: disk::Preparation,
         ready_usage: Option<(u64, std::time::Instant)>,
+        expanding: Option<super::bases_warmer::Wanted>,
     ) -> Result<Vec<super::home::Binding>> {
+        let _expanding = expanding;
         let controller = self.clone();
         trace.phase(Phase::FileAdmission);
         let ingress = mounted.ingress.clone().lock_owned().await;
@@ -2267,11 +2376,7 @@ impl Controller {
             .await?;
             let view = directory::view(&controller.state, text(&plan, "runId"))?;
             let administrator = mode::administrator(&plan);
-            let docker_data = if administrator {
-                view.docker_data().with_file_name("docker-administrator")
-            } else {
-                view.docker_data()
-            };
+            let docker_data = view.docker_data(administrator);
             check.lock().map_err(Error::internal)?.admit(5120)?;
             tokio::fs::create_dir_all(&docker_data).await?;
             std::os::unix::fs::lchown(
@@ -2328,7 +2433,7 @@ impl Controller {
             .as_str()
             .ok_or_else(|| Error::bad("Missing pinned native runtime."))?;
         super::systemd::tools(runtime)?;
-        let (from_base, mounted) = self
+        let (from_base, mounted, expanding) = self
             .mount_after_release_observed(
                 id,
                 plan,
@@ -2364,7 +2469,7 @@ impl Controller {
         let pool = workspace::data_root(&self.state);
         let mapping_supported = !administrator
             && super::quota::reflink(&std::fs::File::open(&pool)?)?
-            && super::identity::idmapped_mounts_supported(&pool, &identity).await;
+            && super::identity::idmapped_mounts_supported(&pool).await;
         let previous = if mapping_supported {
             super::identity::stored_owner(&data).await?
         } else {
@@ -2396,6 +2501,7 @@ impl Controller {
                 stop.clone(),
                 preparation,
                 ready_usage,
+                expanding,
             )
             .await
         {
@@ -2427,11 +2533,6 @@ impl Controller {
         };
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
-        let docker_data = if administrator {
-            view.docker_data().with_file_name("docker-administrator")
-        } else {
-            view.docker_data()
-        };
         // Keep the existing prepared-base admission marker. The authoritative
         // ownership mapping is stored inside the local filesystem.
         atomic_write(
@@ -2518,14 +2619,10 @@ impl Controller {
         if administrator {
             plan["nativeDockerGid"] = self.identity.gid.into();
         }
-        plan["guestDataRoot"] = guest_data(&plan, &self.data)
-            .to_string_lossy()
-            .into_owned()
-            .into();
         if !administrator {
             plan["nativeIdentity"] = serde_json::to_value(&identity)?;
         }
-        plan["nativeHomeBindings"] = serde_json::to_value(bindings)?;
+        plan["nativeHomeBindings"] = serde_json::to_value(&bindings)?;
         if plan["chat"]["provider"] == "claude" {
             plan["chat"]["claudeCredentialsDirectory"] = super::home::CLAUDE_AUTH_DIRECTORY.into();
         }
@@ -2649,11 +2746,7 @@ impl Controller {
             .as_ref()
             .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
-        let docker_data = if idmapped {
-            launch_view.docker_data()
-        } else {
-            docker_data
-        };
+        let docker_data = launch_view.docker_data(administrator);
         let launch = systemd::Launch {
             id,
             plan: &plan,
@@ -2705,8 +2798,6 @@ impl Controller {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| Error::conflict("Environment stopped before admission."))?;
-            let bindings: Vec<super::home::Binding> =
-                serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
             (listener, control, uid)
         };
@@ -3162,7 +3253,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     exclusive_monitor.await.map_err(Error::internal)?;
     telemetry_monitor.abort();
     let _ = telemetry_monitor.await;
-    controller.base_warmer.wait_idle().await;
+    controller.base_warmer.finish().await;
     match result {
         Some(result) => result.map_err(Error::internal)??,
         None => {
@@ -3180,6 +3271,9 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod start_measurements;
 
 #[cfg(test)]
 mod mcp_field_tests;

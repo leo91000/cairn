@@ -261,6 +261,18 @@ fn sampled_disk_bytes(state: &Path) -> io::Result<(u64, u64)> {
     Ok((bytes, committed))
 }
 
+/// The disk capacity configured for this node; unlimited before the first budget.
+pub(crate) fn configured_disk_bytes(state: &Path) -> Result<u64> {
+    match std::fs::read(state.join(FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Budget>(&bytes)?
+            .limits
+            .disk_mi_b
+            .saturating_mul(1_048_576)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(u64::MAX),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn disk_bytes(state: &Path) -> io::Result<u64> {
     Ok(sampled_disk_bytes(state)?.0)
 }

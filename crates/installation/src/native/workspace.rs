@@ -242,7 +242,8 @@ async fn sync_directories(root: &Path) -> Result<()> {
 /// Run on the owning ingress or base-warming worker. Keep the walk on that
 /// thread so no ownership changes can outlive its locks or cancellation.
 pub fn own_tree(root: &Path, uid: u32, gid: u32) -> Result<()> {
-    own_tree_with_stop(root, uid, gid, &tokio_util::sync::CancellationToken::new())
+    let stop = tokio_util::sync::CancellationToken::new();
+    own_tree_with_stop(root, uid, gid, &stop, &crate::parallel::Foreground)
 }
 
 pub(crate) fn own_tree_with_stop(
@@ -250,12 +251,14 @@ pub(crate) fn own_tree_with_stop(
     uid: u32,
     gid: u32,
     stop: &tokio_util::sync::CancellationToken,
+    pace: &dyn crate::parallel::Pace,
 ) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         if stop.is_cancelled() {
             return Err(Error::unavailable("Native base ownership stopped."));
         }
+        pace.advance();
         let metadata = std::fs::symlink_metadata(&path)?;
         std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
@@ -614,7 +617,16 @@ mod tests {
         let owner = fs::metadata(&target).unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
         stop.cancel();
-        assert!(own_tree_with_stop(&target, owner.uid(), owner.gid(), &stop).is_err());
+        assert!(
+            own_tree_with_stop(
+                &target,
+                owner.uid(),
+                owner.gid(),
+                &stop,
+                &crate::parallel::Foreground
+            )
+            .is_err()
+        );
         assert_eq!(mode(&imported), 0o550);
 
         own_tree(&target, owner.uid(), owner.gid()).unwrap();

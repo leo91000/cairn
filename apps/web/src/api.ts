@@ -748,6 +748,15 @@ const resources = {
 }
 const lists = Object.values(resources)
 
+/** Takes a deleted project or agent off its list; a list asked for before the deletion does not bring it back. */
+export function forgetDeleted(kind: 'projects' | 'agents', id: string) {
+  resources[kind].fence()
+  if (kind === 'projects')
+    state.projects = state.projects.filter(project => project.id !== id)
+  else
+    state.agents = state.agents.filter(agent => agent.id !== id)
+}
+
 function resourceStatus(kind: keyof typeof resources) {
   return computed<ListStatus>(() => {
     const status = resources[kind].status.value

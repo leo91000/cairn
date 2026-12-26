@@ -18,8 +18,8 @@ use crate::{
     store::Db,
 };
 use cairn_contracts::{
-    PluginContributionKind as Kind, RuleAction, RuleNode, RuleValue, RuleValueScope,
-    StartAgentIfBound,
+    HookRuleTriggeringStatus, PluginContributionKind as Kind, RuleAction, RuleNode, RuleValue,
+    RuleValueScope, StartAgentIfBound,
 };
 
 mod admissions;
@@ -524,9 +524,9 @@ pub async fn tick(s: &Arc<Service>) -> Result<usize> {
                         let saved = s.store
                             .transaction(move |db| {
                                 if let Some(t) = db.hook_triggering(&id)?
-                                    && t.status == "running"
+                                    && t.status == HookRuleTriggeringStatus::Running
                                 {
-                                    db.save_hook_triggering(&t, "failed", None, Some(&error.message))?;
+                                    db.save_hook_triggering(&t, HookRuleTriggeringStatus::Failed, None, Some(&error.message))?;
                                 }
                                 Ok(())
                             })
@@ -594,7 +594,7 @@ async fn load(s: &Service, id: &str) -> Result<Option<Loaded>> {
 async fn finish(
     s: &Service,
     t: Triggering,
-    status: &'static str,
+    status: HookRuleTriggeringStatus,
     error: Option<String>,
 ) -> Result<()> {
     s.store
@@ -602,7 +602,7 @@ async fn finish(
             let Some(current) = db.hook_triggering(&t.id)? else {
                 return Ok(());
             };
-            if current.status != "running" {
+            if current.status != HookRuleTriggeringStatus::Running {
                 return Ok(());
             }
             db.save_hook_triggering(&t, status, None, error.as_deref())?;

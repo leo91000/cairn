@@ -891,6 +891,16 @@ struct InstructionWrite {
 }
 
 impl InstructionWrite {
+    /// Reads the digest, writer, account and time columns, in this order.
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            digest: row.get(0)?,
+            writer: row.get(1)?,
+            account: row.get(2)?,
+            written_at: row.get(3)?,
+        })
+    }
+
     fn by(&self, account: &str) -> bool {
         self.writer == "person" && self.account.as_deref() == Some(account)
     }
@@ -900,14 +910,7 @@ fn writes(db: &Db<'_>, sql: &str, key: &str) -> Result<Vec<InstructionWrite>> {
     Ok(db
         .0
         .prepare_cached(sql)?
-        .query_map([key], |row| {
-            Ok(InstructionWrite {
-                digest: row.get(0)?,
-                writer: row.get(1)?,
-                account: row.get(2)?,
-                written_at: row.get(3)?,
-            })
-        })?
+        .query_map([key], InstructionWrite::from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -915,14 +918,7 @@ fn skill_writes(db: &Db<'_>, scope: &str, name: &str, root: &str) -> Result<Vec<
     Ok(db
         .0
         .prepare_cached("SELECT revision,writer,account_id,written_at FROM skill_writers WHERE name=? AND (scope=? OR root=?) ORDER BY key")?
-        .query_map(params![name, scope, root], |row| {
-            Ok(InstructionWrite {
-                digest: row.get(0)?,
-                writer: row.get(1)?,
-                account: row.get(2)?,
-                written_at: row.get(3)?,
-            })
-        })?
+        .query_map(params![name, scope, root], InstructionWrite::from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -1152,9 +1148,7 @@ fn check_instruction_digest(
             "SELECT digest,writer,account_id,written_at FROM agent_instruction_writers WHERE agent_id=? ORDER BY key", agent)?,
         InstructionSource::Native { scope, provider } => db.0.prepare_cached(
             "SELECT digest,writer,account_id,written_at FROM native_instruction_writers WHERE scope=? AND provider=? ORDER BY key",
-        )?.query_map(params![scope,provider],|row| Ok(InstructionWrite {
-            digest:row.get(0)?,writer:row.get(1)?,account:row.get(2)?,written_at:row.get(3)?,
-        }))?.collect::<rusqlite::Result<Vec<_>>>()?,
+        )?.query_map(params![scope,provider],InstructionWrite::from_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
         InstructionSource::Empty if empty => return Ok(()),
         InstructionSource::Empty | InstructionSource::Unknown => return Err(refused("Cairn did not record the source of this turn's instructions.")),
     };

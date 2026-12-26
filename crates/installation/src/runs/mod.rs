@@ -3,6 +3,7 @@
 use crate::store::columns;
 use crate::{
     error::{Error, Result, required},
+    provider::Provider,
     store::{Db, Store},
 };
 use cairn_contracts::{AgentProvider, ConversationSnapshot, ExecutionState, Retry, RunStatus};
@@ -171,15 +172,6 @@ impl RunRecord {
         value["wakeup"] = serde_json::to_value(self.wakeup)?;
         value["nativeCleanupPending"] = self.native_cleanup_pending.into();
         Ok(value)
-    }
-}
-
-fn provider_str(provider: &AgentProvider) -> &'static str {
-    match provider {
-        AgentProvider::Codex => "codex",
-        AgentProvider::Claude => "claude",
-        AgentProvider::Opencode => "opencode",
-        AgentProvider::Antigravity => "antigravity",
     }
 }
 
@@ -559,8 +551,8 @@ impl Db<'_> {
                 state.account_id,
                 state.account_name,
                 state.account_wait_reason,
-                state.account_required.as_ref().map(provider_str),
-                provider.as_ref().map(provider_str),
+                state.account_required.as_ref().map(|provider| Provider::from(*provider).as_str()),
+                provider.as_ref().map(|provider| Provider::from(*provider).as_str()),
                 state.capacity_wait_until,
                 state
                     .retry
@@ -751,8 +743,8 @@ impl Db<'_> {
                 state.account_id,
                 state.account_name,
                 state.account_wait_reason,
-                state.account_required.as_ref().map(provider_str),
-                state.provider.as_ref().map(provider_str),
+                state.account_required.as_ref().map(|provider| Provider::from(*provider).as_str()),
+                state.provider.as_ref().map(|provider| Provider::from(*provider).as_str()),
                 state.capacity_wait_until,
                 state
                     .retry

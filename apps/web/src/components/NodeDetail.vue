@@ -471,7 +471,7 @@ const reserve = computed(() => {
               </dd>
               <template v-if="node.diskAccounting.deduplicatedBytes != null">
                 <dt class="text-muted">
-                  Deduplicated since machine start
+                  Deduplicated since Cairn started
                 </dt>
                 <dd class="text-right tabular-nums">
                   {{ formatBytes(node.diskAccounting.deduplicatedBytes) }}

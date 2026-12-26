@@ -63,6 +63,7 @@ impl Authority {
         required_scope: &str,
         accepted: bool,
     ) -> Result<Self> {
+        context.require_scope(required_scope)?;
         let preparation = match context {
             ResumeContext::Human(account) if required_scope == "manage" => {
                 plugin_packages::Authority::human(s, &account).await?
@@ -77,12 +78,7 @@ impl Authority {
                         .1
                 }
             }
-            ResumeContext::Public(scopes, credential) => {
-                if !scopes.iter().any(|scope| scope == required_scope) {
-                    return Err(Error::forbidden(format!(
-                        "The {required_scope} scope is required."
-                    )));
-                }
+            ResumeContext::Public(_, credential) => {
                 if required_scope == "manage" && credential.is_none() {
                     return Err(Error::unauthorized(
                         "A current public MCP authorization is required.",

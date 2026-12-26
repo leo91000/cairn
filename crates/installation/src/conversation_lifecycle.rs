@@ -230,14 +230,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
 
 impl Service {
     pub async fn conversation_retention(&self) -> Result<Value> {
-        self.conversation_retention_authorized(|_| Ok(())).await
-    }
-
-    pub(crate) async fn conversation_retention_authorized<F>(&self, authorize: F) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.conversation_retention_live(crate::authorization::Authorization::once(authorize))
+        self.conversation_retention_live(crate::authorization::Authorization::default())
             .await
     }
 
@@ -255,23 +248,8 @@ impl Service {
     }
 
     pub async fn save_conversation_retention(&self, input: Value) -> Result<Value> {
-        self.save_conversation_retention_authorized(input, |_| Ok(()))
+        self.save_conversation_retention_live(input, crate::authorization::Authorization::default())
             .await
-    }
-
-    pub(crate) async fn save_conversation_retention_authorized<F>(
-        &self,
-        input: Value,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.save_conversation_retention_live(
-            input,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
     }
 
     pub(crate) async fn save_conversation_retention_live(
@@ -327,22 +305,10 @@ impl Service {
     }
 
     pub async fn chat_delete(&self, id: &str, confirmed: bool) -> Result<Value> {
-        self.chat_delete_authorized(id, confirmed, |_| Ok(())).await
-    }
-
-    pub(crate) async fn chat_delete_authorized<F>(
-        &self,
-        id: &str,
-        confirmed: bool,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
         self.chat_delete_live(
             id,
             confirmed,
-            crate::authorization::Authorization::once(authorize),
+            crate::authorization::Authorization::default(),
         )
         .await
     }
@@ -587,7 +553,7 @@ impl Service {
                     current.retry_after = Some(now() + PURGE_RETRY_MS);
                     db.save_conversation(&current)?;
                     if db.run_state(&current.id)?.is_some() {
-                        crate::environment_expiration::defer_purge_releases(db, &current.id)?;
+                        crate::nodes::capacity_release::defer_purge_releases(db, &current.id)?;
                     }
                 }
                 Ok(())
@@ -670,8 +636,8 @@ mod tests {
 
     #[tokio::test]
     async fn claiming_a_purge_fences_every_known_node_before_cleanup() {
-        use crate::environment_expiration::{ScheduledRetirement, scheduled_retirement};
         use crate::node_fixture::DbNodeFixture;
+        use crate::nodes::capacity_release::{ScheduledRetirement, scheduled_retirement};
 
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::common::config(root.path()))
@@ -710,7 +676,7 @@ mod tests {
         service
             .store
             .read(move |db| {
-                let pending = crate::environment_expiration::pending_purge_nodes(db, &run)?;
+                let pending = crate::nodes::capacity_release::pending_purge_nodes(db, &run)?;
                 assert_eq!(pending.len(), nodes.len());
                 for node in &nodes {
                     assert!(pending.contains(node));

@@ -228,7 +228,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Desktop").performScrollTo().performClick()
             showDetails()
             compose
-                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de la machine")
+                .onNodeWithText("4 Kio dédupliqués depuis le démarrage de Cairn")
                 .performScrollTo()
                 .assertIsDisplayed()
             compose

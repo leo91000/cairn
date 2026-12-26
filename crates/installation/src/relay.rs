@@ -291,6 +291,14 @@ fn origin(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+fn beacon_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(Error::internal)
+}
+
 /// The claim code is supplied in memory, never logged or included in a URL.
 pub async fn claim(beacon: &str, directory: &Path, code: &str, name: &str) -> Result<()> {
     let beacon = origin(beacon)?;
@@ -305,11 +313,7 @@ pub async fn claim(beacon: &str, directory: &Path, code: &str, name: &str) -> Re
         .map_err(|_| Error::conflict("Installation identity exists or is not writable."))?;
 
     let result = async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(Error::internal)?;
+        let client = beacon_client()?;
         let response = client
             .post(beacon.join("api/relay/claim").map_err(Error::internal)?)
             .json(&serde_json::json!({
@@ -467,11 +471,7 @@ pub async fn rotate_token(directory: &Path) -> Result<()> {
     }
 
     if !already_saved {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(Error::internal)?;
+        let client = beacon_client()?;
         let response = client
             .post(
                 beacon
@@ -530,11 +530,7 @@ pub async fn device_claim(
             "Beacon origin differs from the private identity. Detach and back up that identity before changing origins.",
         ));
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(Error::internal)?;
+    let client = beacon_client()?;
     let start = client
         .post(
             beacon

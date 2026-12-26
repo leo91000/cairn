@@ -54,8 +54,8 @@ and enrolling component must carry the current identity and version.
 Revoking it from there also returns conversations fixed
 to or preferring that node to automatic placement; a plain revocation keeps those
 explicit choices waiting. Switch each agent's backend on its page and allow the
-new node. Existing conversations show **Migrate this conversation…** in their
-execution machine details on web and Android. Confirming discards the working files:
+new node. Existing conversations show **Migrate this conversation…** under
+**Execution machine** on web and « Node d’exécution » on Android. Confirming discards the working files:
 the environment expires and its first empty environment starts on the selected
 node. History, attachments and artifacts remain. The current turn stops, questions
 close, and queued messages and waits keep their continuations. An agent changing
@@ -70,7 +70,7 @@ and retirement controls: `list_nodes`, `list_native_callers`,
 access is required for mutations; read-only public MCP access cannot enroll,
 configure or revoke a node. Agent installation grants are checked again in each
 mutation transaction. Enroll the other backend, wait for the returned `nodeId`,
-configure its native trust when applicable, and grant agents through `update_agent`.
+configure its native trust when applicable, and grant agents through `replace_agent`.
 Only after the replacement is ready, revoke the old identity with
 `discardWorkingFiles: true` and `releasePlacements: true`. Plain revocation also
 requires the discard confirmation but preserves existing placement choices.
@@ -278,17 +278,24 @@ Cargo and Gradle wrapper invocations. Explicit `-j` or `--max-workers` options
 can override these defaults. Multiple builds in one conversation still share
 the same cgroup limits.
 
-On a base cache miss, the controller assigns workspace ownership while the
-initial seed is still disposable. The existing seed writeback barrier covers
-the assignment. An interruption before publication discards the staged copy.
-After a controller crash, recovery fences the workload and directory consumers,
-locks the environment and reclaims the unpublished seed before the next
-admission counts its replacement. An existing, unfinished directory still
-receives the original project archives and extraction allowance even if a
-prepared base has since become available. A completed seed stays in place.
-Retained files and interrupted ownership transitions still use the replayable
-journal with a filesystem sync per 32 changed entries. This avoids charging
-each new project the cost of repeatedly flushing a pool shared with busy builds.
+On a base cache miss, a first start expands the project archives into its own
+directory. If another start of the same projects does so already and the pool
+shares blocks, it waits in phase `filesystem_initialize` until a base is built,
+then clones it; see [first start of a
+revision](NATIVE-BASES.md#first-start-of-a-revision). When no base can serve it,
+or a protected start would have to change the owner of every cloned file, it
+expands the archives as well. After an expansion, the controller assigns
+workspace ownership while the initial seed is still disposable. The existing
+seed writeback barrier covers the assignment. An interruption before publication
+discards the staged copy. After a controller crash, recovery fences the workload
+and directory consumers, locks the environment and reclaims the unpublished seed
+before the next admission counts its replacement. An existing, unfinished
+directory still receives the original project archives and extraction allowance
+even if a prepared base has since become available. A completed seed stays in
+place. Retained files and interrupted ownership transitions still use the
+replayable journal with a filesystem sync per 32 changed entries. This avoids
+charging each new project the cost of repeatedly flushing a pool shared with
+busy builds.
 
 When preparation takes longer than one 20-second turn-start poll, look for
 `native_preparation_wait` in the controller performance log. Compare its

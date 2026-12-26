@@ -622,15 +622,11 @@ async fn page(s: &Service, scope: Scope, request: Request) -> Result<Page> {
     // Read before the snapshot starts, so the snapshot includes this revision.
     let revision = s.store.revision();
     s.store
-        .read(move |db| {
+        .read_snapshot(move |db| {
             let queue = started.elapsed();
             let read = Instant::now();
             // A single SQLite snapshot covers metadata and the event boundary.
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = read_page(&Db(&tx), &scope, request, &lists, revision, permit);
+            let result = read_page(db, &scope, request, &lists, revision, permit);
             lists.record_page(queue, read.elapsed());
             result
         })
@@ -1011,14 +1007,9 @@ impl Subscription {
             let continuation = self
                 .s
                 .store
-                .read(move |db| {
-                    let tx = rusqlite::Transaction::new_unchecked(
-                        db.0,
-                        rusqlite::TransactionBehavior::Deferred,
-                    )?;
-                    let db = Db(&tx);
+                .read_snapshot(move |db| {
                     let chat = if scope.single_chat() {
-                        crate::chats::public_stream_detail(&db, &scope.id, window)?
+                        crate::chats::public_stream_detail(db, &scope.id, window)?
                     } else {
                         Value::Null
                     };
@@ -1027,13 +1018,13 @@ impl Subscription {
                     {
                         return Ok(None);
                     }
-                    let (first, _) = event_bounds(&db, &next.run)?;
-                    if expected != history_token(&db, &next.run, first)? {
+                    let (first, _) = event_bounds(db, &next.run)?;
+                    if expected != history_token(db, &next.run, first)? {
                         return Err(Error::conflict(
                             "History changed while reading timeline cards.",
                         ));
                     }
-                    let (entries, more) = next.read(&db)?;
+                    let (entries, more) = next.read(db)?;
                     Ok(Some((entries, more, next)))
                 })
                 .await?;
@@ -1121,20 +1112,15 @@ pub async fn activity(s: &Service, id: &str, input: &Input) -> Result<Value> {
     args.validate().map_err(Error::bad)?;
     let id = id.to_owned();
     s.store
-        .read(move |db| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let db = Db(&tx);
-            let chat = crate::chats::history_run(&db, &id)?;
+        .read_snapshot(move |db| {
+            let chat = crate::chats::history_run(db, &id)?;
             if chat != args.chat_id.to_string() {
                 return Err(Error::conflict(
                     "Conversation history changed. Reconnect before reading activity.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(&db, &chat)?;
-            Ok(serde_json::to_value(activity_page(&db, &args)?)?)
+            crate::conversation_lifecycle::require_active_run(db, &chat)?;
+            Ok(serde_json::to_value(activity_page(db, &args)?)?)
         })
         .await
 }
@@ -1246,16 +1232,11 @@ pub async fn history(s: &Service, id: &str, input: &Input) -> Result<Value> {
     let id = id.to_owned();
     let page = s
         .store
-        .read(move |db| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let db = Db(&tx);
-            let chat = crate::chats::history_run(&db, &id)?;
-            let mut page = history_page(&db, &chat, before, expected.as_deref().unwrap(), true)?;
+        .read_snapshot(move |db| {
+            let chat = crate::chats::history_run(db, &id)?;
+            let mut page = history_page(db, &chat, before, expected.as_deref().unwrap(), true)?;
             let from = if page.has_older { page.oldest } else { 0 };
-            let (entries, limited) = crate::timeline::between_bounded(&db, &chat, from, before)?;
+            let (entries, limited) = crate::timeline::between_bounded(db, &chat, from, before)?;
             if limited {
                 page.oldest = entries
                     .first()
@@ -1294,13 +1275,8 @@ pub async fn content(s: &Service, id: &str, input: &Input) -> Result<Value> {
     }
     let id = id.to_owned();
     s.store
-        .read(move |db| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let db = Db(&tx);
-            let chat = crate::chats::history_run(&db, &id)?;
+        .read_snapshot(move |db| {
+            let chat = crate::chats::history_run(db, &id)?;
             let args: cairn_contracts::ReadChatContentInput =
                 serde_json::from_value(serde_json::json!({
                     "chatId": chat,
@@ -1308,7 +1284,7 @@ pub async fn content(s: &Service, id: &str, input: &Input) -> Result<Value> {
                     "offset": input.offset,
                     "sha256": input.sha256,
                 }))?;
-            let snapshot = crate::timeline::snapshot_from_source(&db, &chat, input.snapshot)?;
+            let snapshot = crate::timeline::snapshot_from_source(db, &chat, input.snapshot)?;
             crate::mcp_server::chunk_chat_content(&serde_json::to_string(&snapshot)?, &args)
         })
         .await
@@ -1336,20 +1312,15 @@ pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value
     }
     let id = id.to_owned();
     s.store
-        .read(move |db| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let db = Db(&tx);
-            let chat = crate::chats::history_run(&db, &id)?;
+        .read_snapshot(move |db| {
+            let chat = crate::chats::history_run(db, &id)?;
             if chat != args.chat_id.to_string() {
                 return Err(Error::conflict(
                     "Conversation history changed. Reconnect before reading content.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(&db, &chat)?;
-            crate::mcp_server::read_chat_event_content(&db, &args)
+            crate::conversation_lifecycle::require_active_run(db, &chat)?;
+            crate::mcp_server::read_chat_event_content(db, &args)
         })
         .await
 }

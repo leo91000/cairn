@@ -1027,7 +1027,7 @@ pub(crate) async fn wait_for_exit(
     url: &str,
     token: &str,
 ) -> Result<ControllerResult> {
-    wait_result(http, url, token, "", None).await
+    wait_result(http, url, token, "").await
 }
 
 pub(crate) async fn read_codex_close(
@@ -1050,7 +1050,7 @@ pub(crate) async fn observe_cleanup_retirement(
     url: &str,
     token: &str,
 ) -> Result<ControllerResult> {
-    wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
+    wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY).await
 }
 
 /// Attempt-scoped flush or supervision failure. A structured Native receipt must be
@@ -1073,7 +1073,7 @@ pub(crate) async fn observe_fence_outcome(
     url: &str,
     token: &str,
 ) -> Result<Option<ControllerResult>> {
-    let value = wait_value(http, url, token, "", None).await?;
+    let value = wait_value(http, url, token, "").await?;
     let attempt = url.rsplit('/').next().unwrap_or_default();
     Ok(start_refusal(&value, attempt).or_else(|| fence_failure(&value)))
 }
@@ -1083,21 +1083,14 @@ async fn wait_result(
     url: &str,
     token: &str,
     query: &str,
-    timeout: Option<Duration>,
 ) -> Result<ControllerResult> {
-    let value = wait_value(http, url, token, query, timeout).await?;
+    let value = wait_value(http, url, token, query).await?;
     let attempt = url.rsplit('/').next().unwrap_or_default();
     terminal_result(&value, attempt)
 }
 
-async fn wait_value(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    query: &str,
-    timeout: Option<Duration>,
-) -> Result<Value> {
-    decode_wait_response(wait_response(http, url, token, query, timeout).await?).await
+async fn wait_value(http: &reqwest::Client, url: &str, token: &str, query: &str) -> Result<Value> {
+    decode_wait_response(wait_response(http, url, token, query, None).await?).await
 }
 
 async fn wait_response(

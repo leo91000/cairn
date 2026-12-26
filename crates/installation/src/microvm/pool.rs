@@ -379,13 +379,7 @@ impl Pool {
                 let memory = budget::memory_usage(&envelope)? / 1_048_576;
                 let disk = budget::disk_bytes(&state)?;
                 let (total, free) = crate::storage::policy::space(&state)?;
-                let policy = match std::fs::read(state.join("storage-policy.json")) {
-                    Ok(bytes) => crate::storage::policy::saved(&bytes)?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        crate::storage::policy::Policy::default()
-                    }
-                    Err(error) => return Err(error.into()),
-                };
+                let policy = crate::storage::policy::read_saved(&state)?.unwrap_or_default();
                 let reserve = policy.reserve(total);
                 let pressure = budget::pressure(memory, budget.limits.memory_mi_b, free, reserve);
                 Ok((
@@ -705,15 +699,6 @@ impl Pool {
 
     /// Reap a retained VM before taking its disk lock; its local image stays owned.
     pub async fn evict_conversation(&self, run: &str) -> Result<()> {
-        self.evict_retained(run).await
-    }
-
-    /// Stop a retained VM for the caller's identity-qualified environment retirement.
-    pub async fn retire_conversation(&self, run: &str) -> Result<()> {
-        self.evict_retained(run).await
-    }
-
-    async fn evict_retained(&self, run: &str) -> Result<()> {
         let _admission = self.admission.lock().await;
         let idle = {
             let mut slots = self.slots.lock().await;
@@ -982,18 +967,7 @@ impl Reservation {
         self.finish().await;
     }
 
-    pub async fn execute(
-        self,
-        plan: Plan,
-        socket: Arc<OnceCell<PathBuf>>,
-        control: Arc<Mutex<()>>,
-        stop: CancellationToken,
-    ) -> Result<i32> {
-        self.execute_attempt(plan, socket, control, Arc::default(), stop)
-            .await
-    }
-
-    pub(crate) async fn execute_attempt(
+    pub(crate) async fn execute(
         mut self,
         mut plan: Plan,
         socket: Arc<OnceCell<PathBuf>>,
@@ -1896,7 +1870,13 @@ mod tests {
         let held_capture = control.lock().await;
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            reservation.execute(plan, Arc::default(), control.clone(), stop.clone()),
+            reservation.execute(
+                plan,
+                Arc::default(),
+                control.clone(),
+                Arc::default(),
+                stop.clone(),
+            ),
         )
         .await
         .unwrap();
@@ -1928,7 +1908,7 @@ mod tests {
 
             // An invalid plan reaches normal finalization without booting a VM.
             let plan = Plan::new(serde_json::json!({ "runId": "run" }));
-            let mut execution = tokio::spawn(reservation.execute_attempt(
+            let mut execution = tokio::spawn(reservation.execute(
                 plan,
                 Arc::default(),
                 Arc::default(),
@@ -2003,7 +1983,13 @@ mod tests {
         let mut physical = reservation.subscribe_teardown();
         let stop = CancellationToken::new();
         let result = reservation
-            .execute(cold_plan("run"), Arc::default(), Arc::default(), stop)
+            .execute(
+                cold_plan("run"),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                stop,
+            )
             .await;
         assert!(result.is_err());
         physical.wait_for(|done| *done).await.unwrap();

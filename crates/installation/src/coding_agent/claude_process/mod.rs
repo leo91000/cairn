@@ -1,5 +1,7 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
 use crate::{
+    chat_inbox::MessageKind,
+    chats::side_questions,
     claude,
     config::Config,
     context_usage::ContextUsage,
@@ -25,7 +27,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const WORKSPACE_WAIT: &str = "mcp__cairn_workspace__wait_for";
-const STOPPED: &str = "Claude execution stopped.";
+pub(crate) const STOPPED: &str = "Claude execution stopped.";
 const DISCONNECTED: &str = "Claude Code disconnected before completing its response.";
 pub(crate) const MAX_LINE: usize = 32_000_000;
 const TEXT_IDLE_FLUSH: Duration = Duration::from_millis(250);
@@ -350,15 +352,7 @@ impl Turn<'_> {
         if compacting(self.plan) {
             return Ok(());
         }
-        let Some(bytes) =
-            crate::chat_inbox::read(self.inbox, crate::chat_inbox::ADAPTER_LIMIT).await?
-        else {
-            return Ok(());
-        };
-        let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return Ok(());
-        };
-        for message in messages {
+        for message in crate::chat_inbox::poll(self.inbox).await? {
             let id = text(&message, "id");
             if message["operationalNotice"] == true {
                 self.operational_notices.insert(id.to_owned());
@@ -366,30 +360,35 @@ impl Turn<'_> {
             if self.submitted.contains(id) || !crate::chat_inbox::joins_turn(&message, self.plan) {
                 continue;
             }
-            let side =
-                message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true;
+            let kind = MessageKind::of(&message);
+            let side = matches!(
+                kind,
+                MessageKind::SideQuestion(_) | MessageKind::SideWithdrawal(_)
+            );
             if side && !self.side_available {
                 continue;
             }
             self.flush_preview().await?;
-            if message["sideQuestionCancelled"] == true {
-                self.withdraw_side(text(&message, "sideQuestionId")).await?;
-                self.submitted.insert(id.into());
-                continue;
-            }
-            if message["sideQuestion"].is_object() {
-                // Leave stale entries unsubmitted until compaction finishes. Withdrawals
-                // above remain independent, including for a side request already in flight.
-                if self.compaction.is_some() {
+            match kind {
+                MessageKind::SideWithdrawal(question) => {
+                    self.withdraw_side(question).await?;
+                    self.submitted.insert(id.into());
                     continue;
                 }
-                self.ask_side(&message["sideQuestion"]).await?;
-                self.submitted.insert(id.into());
-                continue;
-            }
-            if message["questionCancelled"] == true {
-                self.submitted.insert(id.into());
-                continue;
+                MessageKind::SideQuestion(side) => {
+                    // Leave stale entries unsubmitted until compaction finishes. Withdrawals
+                    // above remain independent, including for a side request already in flight.
+                    if self.compaction.is_none() {
+                        self.ask_side(side).await?;
+                        self.submitted.insert(id.into());
+                    }
+                    continue;
+                }
+                MessageKind::QuestionWithdrawal => {
+                    self.submitted.insert(id.into());
+                    continue;
+                }
+                MessageKind::Input => {}
             }
             send(&mut self.stdin, input(&message, self.inbox).await?).await?;
             self.submitted.insert(id.into());
@@ -483,17 +482,8 @@ impl Turn<'_> {
             && !text(answer, "response").trim().is_empty();
         if answered {
             let answer = text(answer, "response");
-            if !crate::chats::side_questions::answer_fits(answer) {
-                return self
-                    .side_failed(question, "The side answer exceeded the size limit.")
-                    .await;
-            }
             return self
-                .emit(json!({
-                    "type": "chat.side.answered",
-                    "sideQuestionId": question,
-                    "text": answer,
-                }))
+                .emit(side_questions::answered_event(question, answer))
                 .await;
         }
         // A synthetic answer is Claude Code's own explanation, such as a tool it refused.
@@ -510,17 +500,8 @@ impl Turn<'_> {
     }
 
     async fn side_failed(&mut self, question: &str, error: &str) -> Result<()> {
-        let error = if crate::chats::side_questions::error_fits(error) {
-            error
-        } else {
-            "The side question error exceeded the size limit."
-        };
-        self.emit(json!({
-            "type": "chat.side.failed",
-            "sideQuestionId": question,
-            "error": error,
-        }))
-        .await
+        self.emit(side_questions::failed_event(question, error))
+            .await
     }
 
     /// Handles one stream-json line. Answers whether the request is complete.

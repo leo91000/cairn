@@ -8,7 +8,6 @@ use crate::{
         jsonrpc::{Frame, METHOD_NOT_FOUND, Message},
     },
     service::Service,
-    store::Db,
     validation::{encoded_size, text},
 };
 use reqwest::{
@@ -140,18 +139,7 @@ impl Client {
     /// Connects with the stored credentials, refreshing OAuth tokens that expired
     /// or that the server rejects.
     pub async fn connect_server(s: &Service, server: &McpServer) -> Result<Self> {
-        Self::connect_server_authorized(s, server, |_| Ok(())).await
-    }
-
-    pub(crate) async fn connect_server_authorized<F>(
-        s: &Service,
-        server: &McpServer,
-        authorize: F,
-    ) -> Result<Self>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
-    {
-        Self::connect_authorized(s, server, Authorization::new(s, authorize)).await
+        Self::connect_authorized(s, server, Authorization::default()).await
     }
 
     pub(crate) async fn connect_server_live(
@@ -263,23 +251,6 @@ impl Client {
     }
 
     /// Connects, reads the tool catalog and disconnects.
-    pub async fn list_tools(s: &Service, server: &McpServer) -> Result<Vec<Value>> {
-        Self::list_tools_authorized(s, server, |_| Ok(())).await
-    }
-
-    pub(crate) async fn list_tools_authorized<F>(
-        s: &Service,
-        server: &McpServer,
-        authorize: F,
-    ) -> Result<Vec<Value>>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
-    {
-        Self::list_tools_live(s, server, Authorization::new(s, authorize))
-            .await
-            .map(|catalogue| catalogue.tools)
-    }
-
     pub(crate) async fn list_tools_live(
         s: &Service,
         server: &McpServer,
@@ -967,6 +938,7 @@ pub fn sse_result(bytes: &[u8], id: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::store::Db;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},

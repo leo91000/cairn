@@ -775,7 +775,7 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
   return found
 }
 
-/** "3 projects · 2 nodes · 1Password" for the agents list. */
+/** "3 projects · 2 machines · 1Password" for the agents list. */
 export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 'connections'> & { nodes?: ExecutionNode[] }) {
   const { access } = agent
   const plugins = agent.plugins ?? []

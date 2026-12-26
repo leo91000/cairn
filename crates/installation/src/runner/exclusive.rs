@@ -454,11 +454,8 @@ pub(crate) trait Reservations: Send + Sync + Sized {
 
     async fn inspect_exclusive(&self) -> Result<Value> {
         // Read the last durable transition without waiting behind a slow VM pause.
-        let ledger = match tokio::fs::read(self.state().join(FILE)).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let mut ledger = Ledger::default();
+        self.read_exclusive(&mut ledger).await?;
         self.exclusive_response(&ledger).await
     }
 
@@ -534,14 +531,7 @@ impl Reservations for Broker {
                 .get(id)
                 .filter(|attempt| !attempt.stop.is_cancelled())
                 .ok_or_else(|| Error::conflict("Exclusive member attempt is no longer active."))?;
-            if attempt.plan.node_lease_required()
-                && !self
-                    .leases
-                    .lock()
-                    .await
-                    .get(id)
-                    .is_some_and(|until| *until > crate::nodes::boot_ms())
-            {
+            if attempt.plan.node_lease_required() && !self.lease_valid(id).await {
                 return Err(Error::conflict(
                     "Exclusive member execution lease is missing or expired.",
                 ));
@@ -617,15 +607,7 @@ impl Reservations for Broker {
         }
         let transition = async {
             let _control = control.lock().await;
-            if !paused
-                && leased
-                && !self
-                    .leases
-                    .lock()
-                    .await
-                    .get(id)
-                    .is_some_and(|until| *until > crate::nodes::boot_ms())
-            {
+            if !paused && leased && !self.lease_valid(id).await {
                 suspension::settle_reason(&self.state, id, &Reason::Revoked, true, &self.stop)
                     .await?;
                 stop.cancel();

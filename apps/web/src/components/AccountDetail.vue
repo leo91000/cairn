@@ -282,8 +282,9 @@ const note = computed(() => {
           </span>
         </div>
         <div class="flex items-center justify-between gap-4 text-sm">
-          <span>Use for new runs<small class="block text-2xs text-muted">Turn off to pause this account</small></span>
+          <label for="account-new-runs" class="block! flex-1 cursor-pointer text-sm! font-normal! text-ink!">Use for new runs<small class="block text-2xs! text-muted!">Turn off to pause this account</small></label>
           <UiSwitch
+            input-id="account-new-runs"
             :model-value="account.enabled"
             label="Use for new runs"
             :disabled="busy || account.state === 'pending'"

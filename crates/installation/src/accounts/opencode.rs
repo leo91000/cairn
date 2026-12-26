@@ -15,10 +15,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 pub const USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 const USAGE_TTL: i64 = 60_000;
@@ -359,24 +356,12 @@ impl Driver for Opencode {
         true
     }
 
-    fn home(&self, s: &Service, run_id: &str) -> PathBuf {
-        s.config
-            .data_dir
-            .join("runs")
-            .join(run_id)
-            .join("home/.opencode")
-    }
-
     async fn prepare(&self, _s: &Service, _id: &str, home: &Path) -> Result<()> {
         private_dir(home).await
     }
 
     async fn clear(&self, home: &Path) -> Result<()> {
         remove_file(&home.join("data/opencode/auth.json")).await
-    }
-
-    async fn recover(&self, s: &Service, run_id: &str) -> Result<()> {
-        self.clear(&self.home(s, run_id)).await
     }
 
     async fn access(

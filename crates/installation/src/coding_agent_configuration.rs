@@ -245,22 +245,9 @@ pub(crate) fn attach_defaults(db: &Db<'_>, agents: &mut [Agent]) -> Result<()> {
         return Ok(());
     }
     let scope = (agents.len() == 1).then(|| agents[0].id.to_string());
-    let statement = db
-        .0
-        .prepare_cached("SELECT scope,provider,document,removed FROM coding_agent_configurations WHERE ?1 IS NULL OR scope='' OR scope=?1");
-    let mut statement = match statement {
-        Ok(statement) => statement,
-        // Earlier migrations read agent grants before this additive table exists.
-        Err(_)
-            if db
-                .0
-                .pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))?
-                < 25 =>
-        {
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let mut statement = db.0.prepare_cached(
+        "SELECT scope,provider,document,removed FROM coding_agent_configurations WHERE ?1 IS NULL OR scope='' OR scope=?1",
+    )?;
     let records = statement
         .query_map([scope], |row| {
             Ok((

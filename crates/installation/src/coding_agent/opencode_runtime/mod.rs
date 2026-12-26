@@ -3,6 +3,7 @@
 mod history;
 mod turn;
 
+pub(crate) use turn::STOPPED;
 pub use turn::run;
 
 use crate::{
@@ -33,7 +34,7 @@ use tokio::{
 /// native test before validation (scripts/release/cli-updates.mjs).
 pub const MINIMUM: &str = "2.6.4";
 const LIMIT: usize = 16_000_000;
-// V1 reads config/opencode/AGENTS.md on rollback alongside its own system prompt.
+// Kept apart from the V1 configuration an older conversation can still hold.
 const CONFIG_DIR: &str = "config-v2/opencode";
 
 const API_PROVIDERS: &[&str] = &[

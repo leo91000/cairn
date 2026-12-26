@@ -274,12 +274,6 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub fn remove_plugin_receipt(&self, id: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM plugin_http_receipts WHERE id=?1", [id])?;
-        Ok(())
-    }
-
     pub fn plugin_storage(&self, instance: &str, key: &str) -> Result<Option<Value>> {
         let mut stmt = self
             .0

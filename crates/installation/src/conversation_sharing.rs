@@ -1,6 +1,6 @@
 //! Expiring bearer links. The installation retains content; Beacon only relays it.
 use crate::{
-    capabilities::ResumeContext,
+    capabilities::{ResumeContext, conversations::ChatOperationId},
     config::{id, now},
     error::{Error, Result, required},
     service::Service,
@@ -40,13 +40,13 @@ pub(crate) fn revoke(db: &Db<'_>, chat: &str) -> Result<()> {
 
 pub(crate) async fn manage(
     s: &Service,
-    name: &str,
+    operation: ChatOperationId,
     args: Value,
     context: ResumeContext,
 ) -> Result<Value> {
     // Sharing is an owner/management capability even when merely reading its URL.
     let authority = Authority::new(s, context, "manage", false).await?;
-    let (chat, hours) = if name == "set_chat_share" {
+    let (chat, hours) = if operation == ChatOperationId::SetChatShare {
         let input: SetChatShareInput =
             serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
         if !(1..=720).contains(&input.expires_in_hours) {
@@ -64,13 +64,12 @@ pub(crate) async fn manage(
         String::new()
     };
     authority.recheck(s).await?;
-    let name = name.to_owned();
     s.store
         .transaction(move |db| {
             authority.authorize(db)?;
             active(db, &chat)?;
             let key = format!("conversation-share:{chat}");
-            if name == "get_chat_share" {
+            if operation == ChatOperationId::GetChatShare {
                 return Ok(serde_json::to_value(
                     db.kv_as::<ChatShare>(&key)?.unwrap_or_default(),
                 )?);

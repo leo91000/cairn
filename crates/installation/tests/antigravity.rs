@@ -112,7 +112,7 @@ async fn fixture_paid_retry(s: &Service, root: &TempDir, body: &str) -> Value {
 
 /// The lease's native home, where the fixture keeps its log and conversations.
 fn native_home(s: &Service) -> PathBuf {
-    Provider::Antigravity.driver().home(s, RUN)
+    common::run_home(s, Provider::Antigravity, RUN)
 }
 
 fn records(home: &Path, kind: &str) -> Vec<Value> {

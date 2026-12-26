@@ -106,7 +106,7 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
 
 /**
  * After an update: the control that had the focus keeps it when it only moved, and leaves it to `fallback` when it is gone.
- * One that moved does not bring the page back to it: the reader may have scrolled elsewhere.
+ * Neither brings the page back for someone who used the mouse: they may have scrolled elsewhere meanwhile.
  */
 export function keepFocusOn(held: Element | null, fallback: HTMLElement | null | undefined) {
   if (!(held instanceof HTMLElement) || !focusIsUnclaimed(held.ownerDocument))
@@ -115,8 +115,12 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
   if (held.isConnected)
     held.focus({ preventScroll: true })
 
-  if (focusIsUnclaimed(held.ownerDocument))
-    focusAndReveal(fallback)
+  if (!focusIsUnclaimed(held.ownerDocument) || !fallback?.getClientRects().length || fallback.matches(':disabled'))
+    return
+
+  fallback.focus({ preventScroll: true })
+  if (fallback.matches(':focus-visible'))
+    fallback.scrollIntoView({ block: 'nearest' })
 }
 
 /**
@@ -409,10 +413,11 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     // the editor, can push the focused control out of view without resizing the list or the
     // window. Input events rather than scroll positions tell a person's scroll apart: the
     // scroll offset clamped by that same layout change arrives before the resize callback.
-    // Fields keep their caret in view themselves.
+    // Fields keep their caret in view themselves, and a section that holds the keyboard as a whole
+    // has no single place to come back to.
     const onContentResize = () => {
       const active = document.activeElement
-      if (!scrolledAway && active && editor.contains(active) && !isEditable(active as HTMLElement))
+      if (!scrolledAway && active && !active.matches('section[tabindex="-1"]') && editor.contains(active) && !isEditable(active as HTMLElement))
         revealClippedFocus(active, { scrollPadding: true })
     }
 

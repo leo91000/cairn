@@ -6,7 +6,7 @@ use cairn_installation::{
     accounts::{
         Lease, broker,
         codex::{Client, normalize},
-        usage::{blocked, recovered, remaining},
+        usage::Usage,
     },
     chat_process,
     config::{Config, id, now},
@@ -1812,21 +1812,22 @@ fn codex_usage_requires_observed_capacity_and_respects_model_limits() {
         },
         "rateLimitResetCredits": { "availableCount": 2 },
     });
-    assert_eq!(remaining(&normalize(&before), ""), Some(0.));
+    let usage = |limits: &Value| Usage::from_value(&normalize(limits));
+    assert_eq!(usage(&before).remaining(""), Some(0.));
     assert_eq!(normalize(&before)["resets"]["available"], 2);
     let mut after = before.clone();
     after["rateLimits"]["primary"]["resetsAt"] = 9_999_999_999_i64.into();
-    assert!(!recovered(&normalize(&before), &normalize(&after), ""));
+    assert!(!Usage::recovered(&usage(&before), &usage(&after), ""));
     after["rateLimits"]["primary"]["usedPercent"] = 0.into();
-    assert!(recovered(&normalize(&before), &normalize(&after), ""));
-    assert_eq!(remaining(&normalize(&after), ""), Some(60.));
-    assert_eq!(remaining(&normalize(&after), "model-x"), Some(5.));
-    assert_eq!(remaining(&normalize(&after), "special"), Some(5.));
+    assert!(Usage::recovered(&usage(&before), &usage(&after), ""));
+    assert_eq!(usage(&after).remaining(""), Some(60.));
+    assert_eq!(usage(&after).remaining("model-x"), Some(5.));
+    assert_eq!(usage(&after).remaining("special"), Some(5.));
     after["rateLimitsByLimitId"]["model"]["spendControlReached"] = true.into();
-    assert!(blocked(&normalize(&after), "model-x"));
-    assert!(!blocked(&normalize(&after), ""));
+    assert!(usage(&after).blocked("model-x"));
+    assert!(!usage(&after).blocked(""));
     after["ordinaryUsageAllowed"] = false.into();
-    assert!(blocked(&normalize(&after), ""));
+    assert!(usage(&after).blocked(""));
 }
 
 /// Two runs share one account: refreshes are serialized and neither run can

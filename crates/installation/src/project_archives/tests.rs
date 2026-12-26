@@ -182,7 +182,7 @@ async fn checksum_verification_covers_zip_permissions_outside_the_payload_crc() 
     let damaged = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(damaged.path(), &bytes).unwrap();
     let unverified = root.path().join("unverified");
-    archive::extract(damaged.reopen().unwrap(), &unverified, 4096).unwrap();
+    archive::extract(&damaged.reopen().unwrap(), &unverified, 4096).unwrap();
     assert_ne!(
         std::fs::metadata(unverified.join("script"))
             .unwrap()

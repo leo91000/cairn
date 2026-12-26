@@ -95,11 +95,13 @@ const groups = computed(() => (Object.keys(providers) as Provider[]).map((provid
 }).filter(group => group.items.length).sort((a, b) => Number(b.waits) - Number(a.waits)))
 const missing = computed(() => awaited.value.filter(provider => !groups.value.some(group => group.provider === provider)))
 // A sign-in that is still pending or failed reopens its window, including after a reload.
-const signingIn = computed(() => adding.value !== undefined || ['pending', 'failed'].includes(accounts.signIn.value?.state ?? ''))
+// Started elsewhere, it waits until the form in use here is closed: closing its window would cancel it.
+const addingMcp = ref(false)
+const signingIn = computed(() => adding.value !== undefined || (!detail.value && !addingMcp.value && ['pending', 'failed'].includes(accounts.signIn.value?.state ?? '')))
 
 // The card of a coding agent without account leaves the page once its sign-in starts.
 // Each window starts and ends without the refusal of the previous one.
-watch([opened, adding], () => accounts.clearError())
+watch([opened, adding, signingIn], () => accounts.clearError())
 const heading = ref<HTMLElement>()
 let card: HTMLElement | undefined
 
@@ -247,7 +249,6 @@ useSteadyFocus((held) => {
     return () => heading.value
   return toolList.value?.contains(held) ? () => toolsHeading.value : undefined
 })
-const addingMcp = ref(false)
 const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].join(' ')
 </script>
 
@@ -430,7 +431,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     <p v-if="!toolsRead && !tools.length && !plugins.error.value && listStatus.mcps.phase !== 'error'" class="py-4 text-muted" role="status">
       Loading tools…
     </p>
-    <p v-else-if="toolsRead && !tools.length" class="mb-3 text-[13.5px] text-muted">
+    <p v-else-if="toolsRead && !tools.length && !plugins.error.value && listStatus.mcps.phase !== 'error'" class="mb-3 text-[13.5px] text-muted">
       No tool yet. A plugin such as GitHub, or an MCP server, gives your agents new abilities.
     </p>
     <div class="@container">
@@ -479,8 +480,11 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
     @close="opened = undefined"
     @reconnect="reconnect(detail)"
   />
+  <!-- The form that closes leaves a sign-in waiting behind it a window of its own. -->
   <AccountSignIn
     v-if="signingIn"
+    :key="adding === undefined ? 'waiting' : 'form'"
+    :form="adding !== undefined"
     :accounts="accounts"
     :provider="adding === 'any' ? undefined : adding"
     :account="replacing"

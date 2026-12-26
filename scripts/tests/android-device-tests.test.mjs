@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import {
   describe,
   expect,
@@ -6,10 +8,12 @@ import {
 } from 'vitest'
 import {
   downloadArtifact,
+  instrument,
   junitXml,
   parseArguments,
   parseInstrumentation,
   planShards,
+  progressPrinter,
   waitForArtifact,
 } from '../android/android-device-tests.mjs'
 
@@ -88,6 +92,118 @@ INSTRUMENTATION_CODE: -1`))
 INSTRUMENTATION_FAILED: build.cairn.app.test/androidx.test.runner.AndroidJUnitRunner
 INSTRUMENTATION_CODE: 1`))
     expect(report.ok).toBe(false)
+  })
+})
+
+describe('live progress', () => {
+  it('prints each test as it ends with its duration and position', () => {
+    const log = vi.fn()
+    const print = progressPrinter(2, log)
+    for (const line of output(`
+${status('first', 1)}
+${status('first', 0)}
+${status('second', 1)}
+${status('second', -2, `
+INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: test=ignored
+${'\t'}at build.cairn.app.ui.FooTest.second(FooTest.kt:20)`)}`))
+      print(line)
+    expect(log.mock.calls).toEqual([
+      ['[1/2] passed     8.0s  FooTest#first'],
+      ['[2/2] failure   10.0s  FooTest#second'],
+    ])
+  })
+})
+
+function fakeAdb() {
+  const child = new EventEmitter()
+  child.stdout = new PassThrough()
+  child.kill = vi.fn(() => {
+    child.stdout.end()
+    child.stdout.once('close', () => child.emit('close'))
+  })
+  return child
+}
+
+describe('stalled instrumentation', () => {
+  it('stops a run whose test prints nothing for too long and reports the test', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      const running = instrument(['-e', 'class', 'x'], undefined, { stallMs: 1000, start: () => child, now: () => 0 })
+      child.stdout.write(`${status('first', 1).trim()}\n`)
+      await vi.advanceTimersByTimeAsync(999)
+      expect(child.kill).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(child.kill).toHaveBeenCalledOnce()
+      const report = parseInstrumentation(await running)
+      expect(report.ok).toBe(false)
+      expect(report.tests).toEqual([expect.objectContaining({ name: 'first', status: 'error', stack: 'No test output for 1s; stopped the run' })])
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops watching once the run reports its final code', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      const running = instrument([], undefined, { stallMs: 1000, start: () => child })
+      child.stdout.write('INSTRUMENTATION_CODE: -1\n')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(child.kill).not.toHaveBeenCalled()
+      child.stdout.end()
+      child.emit('close')
+      expect(parseInstrumentation(await running).problems).toEqual([])
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('kills an adb client that ignores the first stop', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      child.kill = vi.fn((signal) => {
+        if (signal !== 'SIGKILL')
+          return
+        child.stdout.end()
+        child.stdout.once('close', () => child.emit('close'))
+      })
+      const running = instrument([], undefined, { stallMs: 1000, killGraceMs: 500, start: () => child })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(child.kill.mock.calls).toEqual([[]])
+      child.stdout.write('late output from the stopped client\n')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
+      const lines = await running
+      expect(lines.filter(line => line.text.startsWith('INSTRUMENTATION_FAILED'))).toHaveLength(1)
+      expect(lines.at(-1).text).toBe('late output from the stopped client')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a run alive while tests keep reporting', async () => {
+    vi.useFakeTimers()
+    try {
+      const child = fakeAdb()
+      const running = instrument([], undefined, { stallMs: 1000, start: () => child })
+      for (let index = 0; index < 5; index++) {
+        child.stdout.write('INSTRUMENTATION_STATUS: test=first\n')
+        await vi.advanceTimersByTimeAsync(900)
+      }
+
+      expect(child.kill).not.toHaveBeenCalled()
+      child.stdout.end()
+      child.emit('close')
+      expect(await running).toHaveLength(5)
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })
 

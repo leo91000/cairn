@@ -1,5 +1,7 @@
 //! Adapter for conversations on the Codex app-server.
 use crate::{
+    chat_inbox::MessageKind,
+    chats::side_questions,
     config::Config,
     context_usage::ContextUsage,
     error::{Error, Result},
@@ -29,7 +31,7 @@ pub(crate) use receipts::Receipts;
 
 use streamed_text::StreamedText;
 
-const STOPPED: &str = "Conversation stopped.";
+pub(crate) const STOPPED: &str = "Conversation stopped.";
 const MAX_MESSAGE: usize = 5_000_000;
 /// Each history request costs a guest round trip on resume. Codex shortens each listed
 /// item to about 250 KB, so a page stays within about 25 MB; on a 1 GB rollout of
@@ -1543,31 +1545,13 @@ impl Chat<'_> {
         if answer.trim().is_empty() {
             return self.side_failed(&question, SIDE_EMPTY).await;
         }
-        if !crate::chats::side_questions::answer_fits(answer) {
-            return self
-                .side_failed(&question, "The side answer exceeded the size limit.")
-                .await;
-        }
-        self.emit(json!({
-            "type": "chat.side.answered",
-            "sideQuestionId": question,
-            "text": answer,
-        }))
-        .await
+        self.emit(side_questions::answered_event(&question, answer))
+            .await
     }
 
     async fn side_failed(&mut self, question: &str, error: &str) -> Result<()> {
-        let error = if crate::chats::side_questions::error_fits(error) {
-            error
-        } else {
-            "The side question error exceeded the size limit."
-        };
-        self.emit(json!({
-            "type": "chat.side.failed",
-            "sideQuestionId": question,
-            "error": error,
-        }))
-        .await
+        self.emit(side_questions::failed_event(question, error))
+            .await
     }
 
     /// Stops taking side questions once the turn ends, after recording answers that
@@ -1767,21 +1751,17 @@ impl Chat<'_> {
         if compacting(plan) {
             return Ok(());
         }
-        let Some(bytes) =
-            crate::chat_inbox::read(inbox(plan), crate::chat_inbox::ADAPTER_LIMIT).await?
-        else {
-            return Ok(());
-        };
-        let Ok(messages) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-            return Ok(());
-        };
-        for message in messages {
+        for message in crate::chat_inbox::poll(inbox(plan)).await? {
             let id = text(&message, "id");
-            if message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true {
+            let kind = MessageKind::of(&message);
+            if matches!(
+                kind,
+                MessageKind::SideQuestion(_) | MessageKind::SideWithdrawal(_)
+            ) {
                 // A release that did not announce side questions leaves them unread, and
                 // never mistakes one for steering. Until Codex records the turn's request,
                 // a sample would not see it: they wait in the inbox, as during compaction.
-                let asking = message["sideQuestion"].is_object();
+                let asking = matches!(kind, MessageKind::SideQuestion(_));
                 if self.completed.is_some()
                     || !self.side_available
                     || !self.turn_recorded
@@ -1790,10 +1770,10 @@ impl Chat<'_> {
                 {
                     continue;
                 }
-                if asking {
-                    self.ask_side(&message["sideQuestion"]).await?;
-                } else {
-                    self.withdraw_side(text(&message, "sideQuestionId")).await?;
+                match kind {
+                    MessageKind::SideQuestion(side) => self.ask_side(side).await?,
+                    MessageKind::SideWithdrawal(question) => self.withdraw_side(question).await?,
+                    MessageKind::QuestionWithdrawal | MessageKind::Input => {}
                 }
                 continue;
             }
@@ -1809,7 +1789,7 @@ impl Chat<'_> {
             {
                 continue;
             }
-            if message["questionCancelled"] == true {
+            if matches!(kind, MessageKind::QuestionWithdrawal) {
                 continue;
             }
             let input = crate::attachments::input(

@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -239,6 +239,7 @@ fn write_archive(
     Ok(logical)
 }
 
+#[derive(Clone)]
 struct Stoppable<'a, R> {
     input: R,
     stop: &'a tokio_util::sync::CancellationToken,
@@ -335,48 +336,93 @@ pub(super) fn allocation_budget(
     Ok(logical.saturating_add((archive.len() as u64 + 1).saturating_mul(entry_bytes)))
 }
 
-pub(crate) fn extract(file: File, target: &Path, budget: u64) -> Result<u64> {
-    extract_with_stop(
+/// Payload accepted by one admission, and written before the next one.
+const BATCH_BYTES: u64 = 1024 * 1024;
+const BATCH_ENTRIES: usize = 64;
+
+/// How one archive may be expanded.
+pub(super) struct Extraction<'a> {
+    pub budget: u64,
+    pub allocation_unit: u64,
+    pub stop: &'a tokio_util::sync::CancellationToken,
+    /// Called with every allocation before it is written, possibly by several
+    /// threads at once.
+    pub admit: &'a (dyn Fn(u64) -> Result<()> + Sync),
+    pub pace: &'a dyn crate::parallel::Pace,
+}
+
+/// A private read position on a shared descriptor, so that threads can read
+/// different entries of one archive.
+#[derive(Clone)]
+struct PositionedFile<'a> {
+    file: &'a File,
+    position: u64,
+    length: u64,
+}
+
+impl Read for PositionedFile<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read_at(bytes, self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for PositionedFile<'_> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        let position = match position {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::End(offset) => self.length.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        };
+        self.position =
+            position.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.position)
+    }
+}
+
+type Reader<'a> = ZipArchive<Stoppable<'a, PositionedFile<'a>>>;
+
+/// A file or link below directories that this extraction created.
+struct Leaf {
+    index: usize,
+    destination: PathBuf,
+    mode: u32,
+    size: u64,
+}
+
+struct Layout {
+    directories: Vec<(PathBuf, u32)>,
+    leaves: Vec<Leaf>,
+    bytes: u64,
+}
+
+pub(crate) fn extract(file: &File, target: &Path, budget: u64) -> Result<u64> {
+    extract_checked(
         file,
         target,
-        budget,
-        &tokio_util::sync::CancellationToken::new(),
+        &Extraction {
+            budget,
+            allocation_unit: 4096,
+            stop: &tokio_util::sync::CancellationToken::new(),
+            admit: &|_| Ok(()),
+            pace: &crate::parallel::Foreground,
+        },
     )
 }
 
-pub(super) fn extract_with_stop(
-    file: impl Read + Seek,
-    target: &Path,
-    budget: u64,
-    stop: &tokio_util::sync::CancellationToken,
-) -> Result<u64> {
-    extract_checked(file, target, budget, stop, 4096, &mut |_| Ok(()))
-}
-
-pub(super) fn extract_checked(
-    file: impl Read + Seek,
-    target: &Path,
-    budget: u64,
-    stop: &tokio_util::sync::CancellationToken,
-    allocation_unit: u64,
-    admit: &mut impl FnMut(u64) -> Result<()>,
-) -> Result<u64> {
-    let mut archive =
-        ZipArchive::new(Stoppable { input: file, stop }).map_err(extraction_archive_error)?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(Error::too_large("Too many project archive entries."));
-    }
-    let entry_allocation = allocation_unit.max(4096).saturating_add(1024);
-    admit(entry_allocation)?;
-    std::fs::create_dir(target)?;
-    let mut used = 0u64;
+/// Validate every entry before writing any. A parent must be a directory entry
+/// that precedes its children, so no write can pass through an archived link.
+fn layout(archive: &mut Reader<'_>, target: &Path, limits: &Extraction<'_>) -> Result<Layout> {
+    let mut bytes = 0u64;
     let mut seen = HashSet::new();
+    let mut parents = HashSet::from([PathBuf::new()]);
     let mut directories = Vec::new();
+    let mut leaves = Vec::new();
     for index in 0..archive.len() {
-        if stop.is_cancelled() {
-            return Err(Error::conflict("Project extraction stopped."));
-        }
-        let mut entry = archive.by_index(index).map_err(extraction_archive_error)?;
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(extraction_archive_error)?;
         let path = entry
             .enclosed_name()
             .ok_or_else(|| Error::bad("Project archive escapes its root."))?;
@@ -388,73 +434,186 @@ pub(super) fn extract_checked(
         {
             return Err(Error::bad("Invalid or duplicate project archive path."));
         }
-        let mut parent = target.to_owned();
-        for part in path.parent().into_iter().flat_map(Path::components) {
-            parent.push(part);
-            let metadata = std::fs::symlink_metadata(&parent)?;
-            if !metadata.is_dir() || metadata.is_symlink() {
-                return Err(Error::bad("Project archive parent is not a directory."));
-            }
+        if !path.parent().is_some_and(|parent| parents.contains(parent)) {
+            return Err(Error::bad("Project archive parent is not a directory."));
         }
-        used = used
+        bytes = bytes
             .checked_add(entry.size())
-            .filter(|size| *size <= budget)
+            .filter(|size| *size <= limits.budget)
             .ok_or_else(|| Error::too_large("Project archive exceeds disk budget."))?;
-        let destination = target.join(path);
+
+        let destination = target.join(&path);
         let mode = entry.unix_mode().unwrap_or(0o600);
-        admit(entry_allocation)?;
         if entry.is_dir() {
-            std::fs::create_dir(&destination)?;
+            parents.insert(path);
             directories.push((destination, mode & 0o777));
-        } else if mode & libc::S_IFMT == libc::S_IFLNK {
+            continue;
+        }
+        if mode & libc::S_IFMT == libc::S_IFLNK {
             if entry.size() > 4096 {
                 return Err(Error::bad("Project archive symlink is too long."));
             }
-            let mut link = String::new();
-            entry
-                .read_to_string(&mut link)
-                .map_err(extraction_io_error)?;
-            symlink(link, destination)?;
-        } else {
-            if mode & libc::S_IFMT != 0 && mode & libc::S_IFMT != libc::S_IFREG {
-                return Err(Error::bad("Unsupported project archive entry."));
+        } else if mode & libc::S_IFMT != 0 && mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(Error::bad("Unsupported project archive entry."));
+        }
+        leaves.push(Leaf {
+            index,
+            destination,
+            mode,
+            size: entry.size(),
+        });
+    }
+    Ok(Layout {
+        directories,
+        leaves,
+        bytes,
+    })
+}
+
+/// Large files first, so that none starts last and runs alone. Small ones keep
+/// the archive order, which leaves each directory to few threads.
+fn batches(mut leaves: Vec<Leaf>) -> Vec<Vec<Leaf>> {
+    leaves.sort_by_key(|leaf| {
+        let large = leaf.size >= BATCH_BYTES;
+        std::cmp::Reverse(if large { leaf.size } else { 0 })
+    });
+    let mut batches: Vec<Vec<Leaf>> = Vec::new();
+    let mut filled = u64::MAX;
+    for leaf in leaves {
+        match batches.last_mut() {
+            Some(batch)
+                if batch.len() < BATCH_ENTRIES
+                    && filled.saturating_add(leaf.size) <= BATCH_BYTES =>
+            {
+                filled += leaf.size;
+                batch.push(leaf);
             }
-            let expected = entry.size();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode & 0o777)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(destination)?;
-            let input = entry.take(expected + 1);
-            let mut input = Stoppable { input, stop };
-            let mut copied = 0u64;
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                let count = input.read(&mut buffer).map_err(extraction_io_error)?;
-                if count == 0 {
-                    break;
-                }
-                admit(count as u64)?;
-                file.write_all(&buffer[..count])?;
-                copied += count as u64;
+            _ => {
+                filled = leaf.size;
+                batches.push(vec![leaf]);
             }
-            if copied != expected {
-                return Err(Error::bad("Project archive size changed."));
-            }
-            file.flush()?;
-            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
         }
     }
-    for (directory, mode) in directories.into_iter().rev() {
+    batches
+}
+
+fn write_batch(
+    archive: &mut Reader<'_>,
+    batch: &[Leaf],
+    entry_allocation: u64,
+    buffer: &mut [u8],
+    limits: &Extraction<'_>,
+) -> Result<()> {
+    let metadata = entry_allocation.saturating_mul(batch.len() as u64);
+    let payload = batch.iter().map(|leaf| leaf.size).sum::<u64>();
+    // A larger payload is a single file, admitted in parts as it is written.
+    let admitted_together = payload <= BATCH_BYTES;
+    (limits.admit)(metadata.saturating_add(if admitted_together { payload } else { 0 }))?;
+
+    for leaf in batch {
+        if limits.stop.is_cancelled() {
+            return Err(Error::conflict("Project extraction stopped."));
+        }
+        let entry = archive
+            .by_index(leaf.index)
+            .map_err(extraction_archive_error)?;
+        // A lying size must not write beyond what was admitted.
+        let mut input = entry.take(leaf.size + 1);
+        if leaf.mode & libc::S_IFMT == libc::S_IFLNK {
+            let mut link = String::new();
+            input
+                .read_to_string(&mut link)
+                .map_err(extraction_io_error)?;
+            if link.len() as u64 != leaf.size {
+                return Err(Error::bad("Project archive size changed."));
+            }
+            symlink(link, &leaf.destination)?;
+            continue;
+        }
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(leaf.mode & 0o777)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&leaf.destination)?;
+        let mut copied = 0u64;
+        let mut admitted = if admitted_together { leaf.size } else { 0 };
+        loop {
+            let count = input.read(buffer).map_err(extraction_io_error)?;
+            if count == 0 {
+                break;
+            }
+            copied += count as u64;
+            if copied > leaf.size {
+                break;
+            }
+            if copied > admitted {
+                limits.pace.advance();
+                let part = (leaf.size - admitted).min(BATCH_BYTES);
+                (limits.admit)(part)?;
+                admitted += part;
+            }
+            file.write_all(&buffer[..count])?;
+        }
+        if copied != leaf.size {
+            return Err(Error::bad("Project archive size changed."));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(leaf.mode & 0o777))?;
+    }
+    Ok(())
+}
+
+pub(super) fn extract_checked(file: &File, target: &Path, limits: &Extraction<'_>) -> Result<u64> {
+    let input = PositionedFile {
+        file,
+        position: 0,
+        length: file.metadata()?.len(),
+    };
+    let mut archive = ZipArchive::new(Stoppable {
+        input,
+        stop: limits.stop,
+    })
+    .map_err(extraction_archive_error)?;
+    if archive.len() > MAX_ENTRIES {
+        return Err(Error::too_large("Too many project archive entries."));
+    }
+    let layout = layout(&mut archive, target, limits)?;
+
+    let entry_allocation = limits.allocation_unit.max(4096).saturating_add(1024);
+    (limits.admit)(entry_allocation)?;
+    std::fs::create_dir(target)?;
+    for directories in layout.directories.chunks(BATCH_ENTRIES) {
+        if limits.stop.is_cancelled() {
+            return Err(Error::conflict("Project extraction stopped."));
+        }
+        (limits.admit)(entry_allocation.saturating_mul(directories.len() as u64))?;
+        for (directory, _) in directories {
+            std::fs::create_dir(directory)?;
+        }
+    }
+
+    // Threads start only here: they inherit the quota boundary and the priority
+    // that the caller chose for its own thread.
+    let batches = batches(layout.leaves);
+    crate::parallel::for_each(
+        batches.len(),
+        limits.pace,
+        || (archive.clone(), vec![0; 64 * 1024]),
+        |(archive, buffer), index| {
+            write_batch(archive, &batches[index], entry_allocation, buffer, limits)
+        },
+    )?;
+    for (directory, mode) in layout.directories.into_iter().rev() {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))?;
     }
-    Ok(used)
+    Ok(layout.bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     fn pack_payload() -> Vec<u8> {
         use rand::{RngCore, SeedableRng};
@@ -519,7 +678,7 @@ mod tests {
             zip::CompressionMethod::Stored
         );
         let target = root.path().join("target");
-        assert_eq!(extract(output, &target, logical).unwrap(), logical);
+        assert_eq!(extract(&output, &target, logical).unwrap(), logical);
         assert_eq!(std::fs::read(target.join(name)).unwrap(), bytes);
 
         bytes[..4].fill(0);
@@ -595,7 +754,7 @@ mod tests {
             zip::CompressionMethod::Deflated
         );
         let target = root.path().join("target");
-        assert_eq!(extract(output, &target, logical).unwrap(), logical);
+        assert_eq!(extract(&output, &target, logical).unwrap(), logical);
         assert_eq!(std::fs::read(target.join(name)).unwrap(), bytes);
         assert_eq!(
             std::fs::read(target.join(".git/objects/pack/z")).unwrap(),
@@ -607,33 +766,58 @@ mod tests {
         assert!(output.metadata().unwrap().len() <= MIN_PACK_BYTES);
     }
 
+    fn archive_of(entries: &[(&str, Vec<u8>)]) -> File {
+        let file = tempfile::tempfile().unwrap();
+        let mut writer = ZipWriter::new(file.try_clone().unwrap());
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, contents) in entries {
+            if name.ends_with('/') {
+                writer.add_directory(*name, options).unwrap();
+            } else {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(contents).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        file
+    }
+
+    fn extract_with(
+        file: &File,
+        target: &Path,
+        budget: u64,
+        stop: &tokio_util::sync::CancellationToken,
+        admit: &(dyn Fn(u64) -> Result<()> + Sync),
+    ) -> Result<u64> {
+        extract_checked(
+            file,
+            target,
+            &Extraction {
+                budget,
+                allocation_unit: 4096,
+                stop,
+                admit,
+                pace: &crate::parallel::Foreground,
+            },
+        )
+    }
+
     #[test]
     fn extraction_admission_stops_before_the_next_payload_write() {
         let root = tempfile::tempdir().unwrap();
-        let file = tempfile::tempfile().unwrap();
-        let mut writer = ZipWriter::new(file.try_clone().unwrap());
-        writer
-            .start_file(
-                "payload",
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        writer.write_all(&vec![42; 192 * 1024]).unwrap();
-        writer.finish().unwrap();
+        let size = 3 * BATCH_BYTES;
+        let file = archive_of(&[("payload", vec![42; size as usize])]);
         let target = root.path().join("target");
-        let mut chunks = 0;
-        let error = extract_checked(
-            file,
+        let parts = AtomicUsize::new(0);
+        let error = extract_with(
+            &file,
             &target,
-            192 * 1024,
+            size,
             &tokio_util::sync::CancellationToken::new(),
-            4096,
-            &mut |bytes| {
-                if bytes == 64 * 1024 {
-                    chunks += 1;
-                    if chunks == 2 {
-                        return Err(Error::new(507, "Current reserve exhausted"));
-                    }
+            &|bytes| {
+                if bytes == BATCH_BYTES && parts.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(Error::new(507, "Current reserve exhausted"));
                 }
                 Ok(())
             },
@@ -642,8 +826,259 @@ mod tests {
         assert_eq!(error.status, 507);
         assert_eq!(
             std::fs::metadata(target.join("payload")).unwrap().len(),
-            64 * 1024
+            BATCH_BYTES
         );
+    }
+
+    fn file_bytes(directory: &Path) -> u64 {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                if metadata.is_dir() {
+                    file_bytes(&entry.path())
+                } else {
+                    metadata.len()
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn every_written_byte_and_entry_is_admitted_first() {
+        let root = tempfile::tempdir().unwrap();
+        let mut entries = vec![("directory/".to_owned(), Vec::new())];
+        for index in 0..300 {
+            entries.push((format!("directory/{index}"), vec![7; index * 40]));
+        }
+        entries.push(("large".into(), vec![8; 5 * BATCH_BYTES as usize / 2]));
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, contents)| (name.as_str(), contents.clone()))
+            .collect();
+        let logical = entries
+            .iter()
+            .map(|(_, contents)| contents.len() as u64)
+            .sum::<u64>();
+        let file = archive_of(&entries);
+        let target = root.path().join("target");
+        let admitted = AtomicU64::new(0);
+        extract_with(
+            &file,
+            &target,
+            logical,
+            &tokio_util::sync::CancellationToken::new(),
+            &|bytes| {
+                // Measured first: other threads write as soon as they may.
+                let written = if target.exists() {
+                    file_bytes(&target)
+                } else {
+                    0
+                };
+                assert!(written <= admitted.fetch_add(bytes, Ordering::SeqCst));
+                Ok(())
+            },
+        )
+        .unwrap();
+        // The same bound as `allocation_budget`, which callers reserve.
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            logical + (entries.len() as u64 + 1) * (4096 + 1024)
+        );
+        for (name, contents) in &entries {
+            if !name.ends_with('/') {
+                assert_eq!(&std::fs::read(target.join(name)).unwrap(), contents);
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_entry_is_refused_before_any_write() {
+        let root = tempfile::tempdir().unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let link = |name: &str, child: &str| {
+            let file = tempfile::tempfile().unwrap();
+            let mut writer = ZipWriter::new(file.try_clone().unwrap());
+            let options = SimpleFileOptions::default();
+            writer.start_file("first", options).unwrap();
+            writer
+                .add_symlink(name, root.path().to_str().unwrap(), options)
+                .unwrap();
+            writer.start_file(child, options).unwrap();
+            writer.finish().unwrap();
+            file
+        };
+        let fifo = archive_with_field(
+            |writer| {
+                let options = SimpleFileOptions::default();
+                writer.start_file("pipe", options).unwrap();
+            },
+            EXTERNAL_ATTRIBUTES,
+            (libc::S_IFIFO | 0o600) << 16,
+        );
+        let long_link = {
+            let file = tempfile::tempfile().unwrap();
+            let mut writer = ZipWriter::new(file.try_clone().unwrap());
+            let options = SimpleFileOptions::default();
+            writer
+                .add_symlink("link", "a".repeat(4097), options)
+                .unwrap();
+            writer.finish().unwrap();
+            file
+        };
+        for (file, budget, message) in [
+            (fifo, 4096, "Unsupported project archive entry."),
+            (long_link, 8192, "Project archive symlink is too long."),
+            (
+                link("link", "link/escaped"),
+                4096,
+                "Project archive parent is not a directory.",
+            ),
+            (
+                archive_of(&[("first", vec![1]), ("missing/child", vec![1])]),
+                4096,
+                "Project archive parent is not a directory.",
+            ),
+            (
+                archive_of(&[("first", vec![1]), ("first/child", vec![1])]),
+                4096,
+                "Project archive parent is not a directory.",
+            ),
+            (
+                archive_of(&[("first", vec![1]), ("../escaped", vec![1])]),
+                4096,
+                "Project archive escapes its root.",
+            ),
+            (
+                archive_of(&[("first", vec![1; 64]), ("second", vec![1; 64])]),
+                100,
+                "Project archive exceeds disk budget.",
+            ),
+        ] {
+            let target = root.path().join("target");
+            let error = extract_with(&file, &target, budget, &stop, &|_| {
+                panic!("nothing may be allocated")
+            })
+            .unwrap_err();
+            assert_eq!(error.message, message);
+            assert!(!target.exists());
+        }
+        assert!(!root.path().join("escaped").exists());
+    }
+
+    /// One archived entry whose central directory was changed at `offset`.
+    fn archive_with_field(
+        add: impl FnOnce(&mut ZipWriter<&mut std::io::Cursor<Vec<u8>>>),
+        offset: usize,
+        value: u32,
+    ) -> std::fs::File {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut writer = ZipWriter::new(&mut bytes);
+        add(&mut writer);
+        writer.finish().unwrap();
+        let mut bytes = bytes.into_inner();
+        let entry = bytes
+            .windows(4)
+            .rposition(|signature| signature == b"PK\x01\x02")
+            .unwrap();
+        bytes[entry + offset..entry + offset + 4].copy_from_slice(&value.to_le_bytes());
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        file
+    }
+
+    const UNCOMPRESSED_SIZE: usize = 24;
+    const EXTERNAL_ATTRIBUTES: usize = 38;
+
+    #[test]
+    fn a_wrong_declared_size_never_writes_beyond_its_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let size = 3 * BATCH_BYTES;
+        for declared in [100, BATCH_BYTES + 100, size + 100] {
+            let file = archive_with_field(
+                |writer| {
+                    let options = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+                    writer.start_file("payload", options).unwrap();
+                    writer.write_all(&vec![42; size as usize]).unwrap();
+                },
+                UNCOMPRESSED_SIZE,
+                declared as u32,
+            );
+            let target = root.path().join(declared.to_string());
+            let error = extract_with(
+                &file,
+                &target,
+                u64::MAX,
+                &tokio_util::sync::CancellationToken::new(),
+                &|_| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(error.message, "Project archive size changed.");
+            assert!(file_bytes(&target) <= declared.min(size));
+        }
+    }
+
+    #[test]
+    fn a_damaged_payload_of_the_declared_size_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        for size in [100, 3 * BATCH_BYTES as usize] {
+            let file = archive_of(&[("payload", vec![42; size])]);
+            let mut bytes = Vec::new();
+            (&file).seek(std::io::SeekFrom::Start(0)).unwrap();
+            (&file).read_to_end(&mut bytes).unwrap();
+            let payload = bytes.windows(64).position(|part| part == [42; 64]).unwrap();
+            file.write_all_at(&[43], payload as u64 + size as u64 / 2)
+                .unwrap();
+
+            let target = root.path().join(size.to_string());
+            let stop = tokio_util::sync::CancellationToken::new();
+            assert!(extract_with(&file, &target, u64::MAX, &stop, &|_| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_link_with_a_wrong_declared_size_is_not_created() {
+        let root = tempfile::tempdir().unwrap();
+        for declared in [3, 7] {
+            let file = archive_with_field(
+                |writer| {
+                    let options = SimpleFileOptions::default();
+                    writer.add_symlink("link", "file", options).unwrap();
+                },
+                UNCOMPRESSED_SIZE,
+                declared,
+            );
+            let target = root.path().join(declared.to_string());
+            let stop = tokio_util::sync::CancellationToken::new();
+            assert!(extract_with(&file, &target, 4096, &stop, &|_| Ok(())).is_err());
+            assert!(std::fs::symlink_metadata(target.join("link")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_failing_batch_stops_the_extraction_with_its_own_error() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (0..40 * BATCH_ENTRIES).map(|n| n.to_string()).collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), vec![1; 16]))
+            .collect();
+        let calls = AtomicUsize::new(0);
+        let error = extract_with(
+            &archive_of(&entries),
+            &root.path().join("target"),
+            u64::MAX,
+            &tokio_util::sync::CancellationToken::new(),
+            &|_| match calls.fetch_add(1, Ordering::Relaxed) {
+                0..4 => Ok(()),
+                _ => Err(Error::new(507, "Current reserve exhausted")),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 507);
+        assert!(calls.load(Ordering::Relaxed) < 40);
     }
 
     #[test]
@@ -659,62 +1094,32 @@ mod tests {
         );
         let target = tempfile::tempdir().unwrap();
         assert_eq!(
-            extract_with_stop(file.try_clone().unwrap(), target.path(), 4096, &stop)
+            extract_with(&file, target.path(), 4096, &stop, &|_| Ok(()))
                 .unwrap_err()
                 .status,
             409
         );
-        assert_eq!(extract(file, target.path(), 4096).unwrap_err().status, 400);
+        assert_eq!(extract(&file, target.path(), 4096).unwrap_err().status, 400);
     }
 
     #[test]
     fn interrupted_archive_payload_is_retryable_without_an_internal_error() {
-        struct CancelPayload {
-            file: File,
-            destination: std::path::PathBuf,
-            stop: tokio_util::sync::CancellationToken,
-        }
-
-        impl Read for CancelPayload {
-            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-                let length = bytes.len().min(512);
-                let count = self.file.read(&mut bytes[..length])?;
-                if count > 0 && self.destination.exists() {
-                    self.stop.cancel();
-                }
-                Ok(count)
-            }
-        }
-
-        impl Seek for CancelPayload {
-            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-                self.file.seek(position)
-            }
-        }
-
         let root = tempfile::tempdir().unwrap();
-        let file = tempfile::tempfile().unwrap();
-        let mut writer = ZipWriter::new(file.try_clone().unwrap());
-        writer
-            .start_file(
-                "payload",
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
-            )
-            .unwrap();
-        let payload = vec![42; 64 * 1024];
-        writer.write_all(&payload).unwrap();
-        writer.finish().unwrap();
+        let size = 3 * BATCH_BYTES;
+        let file = archive_of(&[("payload", vec![42; size as usize])]);
         let stop = tokio_util::sync::CancellationToken::new();
         let target = root.path().join("target");
-        let reader = CancelPayload {
-            file,
-            destination: target.join("payload"),
-            stop: stop.clone(),
-        };
-        let error = extract_with_stop(reader, &target, payload.len() as u64, &stop).unwrap_err();
+        let error = extract_with(&file, &target, size, &stop, &|_| {
+            let written = std::fs::metadata(target.join("payload"));
+            if written.is_ok_and(|payload| payload.len() > 0) {
+                stop.cancel();
+            }
+            Ok(())
+        })
+        .unwrap_err();
         assert!(stop.is_cancelled());
         let partial = std::fs::metadata(target.join("payload")).unwrap().len();
-        assert!(partial > 0 && partial < payload.len() as u64);
+        assert!(partial > 0 && partial < size);
         assert_eq!(error.status, 409, "{error}");
     }
 
@@ -733,11 +1138,22 @@ mod tests {
         )
         .unwrap();
         symlink("script", source.join("link")).unwrap();
+        // A directory without write permission still receives its file.
+        let sealed = |root: &Path| root.join("outer/sealed");
+        std::fs::create_dir_all(sealed(&source)).unwrap();
+        std::fs::write(sealed(&source).join("file"), "data").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(&sealed(&source), 0o555);
+        set_mode(&source.join("outer"), 0o710);
+
         let output = tempfile::tempfile().unwrap();
         let logical = pack(&source, output.try_clone().unwrap()).unwrap();
         let target = root.path().join("target");
-        assert_eq!(logical, 16); // Script bytes plus the symlink target.
-        assert_eq!(extract(output, &target, logical).unwrap(), logical);
+        assert_eq!(logical, 20); // Both files plus the symlink target.
+        assert_eq!(extract(&output, &target, logical).unwrap(), logical);
         assert_eq!(
             std::fs::read_link(target.join("link")).unwrap(),
             Path::new("script")
@@ -752,6 +1168,15 @@ mod tests {
         );
         assert!(!target.join(".codex").exists());
         assert!(!target.join(".agents/skills").exists());
+        assert_eq!(mode(&target.join("outer")), 0o710);
+        assert_eq!(mode(&sealed(&target)), 0o555);
+        assert_eq!(
+            std::fs::read(sealed(&target).join("file")).unwrap(),
+            b"data"
+        );
+        for root in [&source, &target] {
+            set_mode(&sealed(root), 0o755); // Let the fixture be removed.
+        }
     }
 
     #[test]
@@ -780,7 +1205,7 @@ mod tests {
             writer.finish().unwrap();
             let budget = if scenario == "budget" { 1 } else { 100 };
             assert!(
-                extract(file, &root.path().join("target"), budget).is_err(),
+                extract(&file, &root.path().join("target"), budget).is_err(),
                 "{scenario}"
             );
             assert!(!root.path().join("escape").exists());

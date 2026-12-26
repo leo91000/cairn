@@ -87,15 +87,13 @@ class NodesTest {
             "Compte Claude Code requis pour continuer",
             slotState(chats[2].copy(accountRequired = "claude")),
         )
-        assertEquals(
-            "Bloquée · En attente de la CI",
-            slotState(
-                chats[2].copy(
-                    status = "succeeded",
-                    outcome = TaskOutcome(status = "blocked", reason = "En attente de la CI"),
-                )
-            ),
-        )
+        val blocked =
+            chats[2].copy(
+                status = "succeeded",
+                outcome = TaskOutcome(status = "blocked", reason = "En attente de la CI"),
+            )
+        assertEquals("Bloquée · En attente de la CI", slotState(blocked))
+        assertEquals("Bloquée · En attente de la CI", slotState(blocked.copy(paused = true)))
         // Once read, what it waits for matters more than why it stopped.
         assertEquals(
             "Reprise prévue",

@@ -2,11 +2,6 @@
 pub use cairn_contracts::{
     AccountResets as Resets, AccountUsage as Usage, AccountWindow as Window,
 };
-use serde_json::Value;
-
-pub fn empty() -> Value {
-    Usage::default().to_value()
-}
 
 pub fn duration_label(minutes: Option<i64>) -> String {
     match minutes {
@@ -18,82 +13,75 @@ pub fn duration_label(minutes: Option<i64>) -> String {
     }
 }
 
-/// The lowest remaining percentage among the windows limiting `model` ("" for any model).
-pub fn remaining(usage: &Value, model: &str) -> Option<f64> {
-    Usage::from_value(usage).remaining(model)
-}
-
-pub fn blocked(usage: &Value, model: &str) -> bool {
-    Usage::from_value(usage).blocked(model)
-}
-
-/// Compare each window: one can reset while another still limits total capacity.
-pub fn recovered(before: &Value, after: &Value, model: &str) -> bool {
-    Usage::recovered(&Usage::from_value(before), &Usage::from_value(after), model)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    fn usage(general: f64, model: f64) -> Value {
-        json!({
+    fn read(value: &Value) -> Usage {
+        Usage::parse(value).unwrap()
+    }
+
+    fn usage(general: f64, model: f64) -> Usage {
+        read(&json!({
             "allowed": true,
             "windows": [
                 { "id": "main:primary", "usedPercent": general, "models": [] },
                 { "id": "main:secondary", "usedPercent": 10.0, "models": [] },
                 { "id": "spark:primary", "usedPercent": model, "models": ["gpt-spark"] },
             ],
-        })
+        }))
     }
 
     #[test]
     fn model_windows_only_limit_their_models() {
-        assert_eq!(remaining(&usage(20., 95.), ""), Some(80.));
-        assert_eq!(remaining(&usage(20., 95.), "gpt-spark"), Some(5.));
-        let limiting = Usage::from_value(&usage(20., 95.));
-        assert_eq!(limiting.limiting("gpt-spark").unwrap().id, "spark:primary");
-        assert_eq!(remaining(&empty(), ""), None);
-        assert_eq!(remaining(&usage(130., 0.), ""), Some(0.));
+        assert_eq!(usage(20., 95.).remaining(""), Some(80.));
+        assert_eq!(usage(20., 95.).remaining("gpt-spark"), Some(5.));
+        assert_eq!(
+            usage(20., 95.).limiting("gpt-spark").unwrap().id,
+            "spark:primary"
+        );
+        assert_eq!(Usage::default().remaining(""), None);
+        assert_eq!(usage(130., 0.).remaining(""), Some(0.));
     }
 
     #[test]
     fn blocked_and_recovered_consider_each_window() {
         let mut reached = usage(20., 40.);
-        reached["windows"][2]["reached"] = true.into();
-        assert!(blocked(&reached, "gpt-spark"));
-        assert!(!blocked(&reached, ""));
-        assert!(recovered(&reached, &usage(20., 40.), "gpt-spark"));
-        assert!(!recovered(&reached, &usage(20., 40.), ""));
-        assert!(!recovered(&reached, &usage(100., 40.), "gpt-spark"));
-        assert!(blocked(&json!({ "allowed": false, "windows": [] }), ""));
-        assert!(recovered(&usage(100., 0.), &usage(40., 0.), ""));
-        assert!(!recovered(&usage(40., 0.), &usage(40., 0.), ""));
-        assert!(!recovered(&usage(100., 0.), &usage(100., 0.), ""));
-        let before = json!({ "allowed": false, "windows": [{ "id": "w", "usedPercent": 10.0 }] });
-        assert!(recovered(&before, &usage(10., 0.), ""));
+        reached.windows[2].reached = true;
+        assert!(reached.blocked("gpt-spark"));
+        assert!(!reached.blocked(""));
+        assert!(Usage::recovered(&reached, &usage(20., 40.), "gpt-spark"));
+        assert!(!Usage::recovered(&reached, &usage(20., 40.), ""));
+        assert!(!Usage::recovered(&reached, &usage(100., 40.), "gpt-spark"));
+        assert!(read(&json!({ "allowed": false, "windows": [] })).blocked(""));
+        assert!(Usage::recovered(&usage(100., 0.), &usage(40., 0.), ""));
+        assert!(!Usage::recovered(&usage(40., 0.), &usage(40., 0.), ""));
+        assert!(!Usage::recovered(&usage(100., 0.), &usage(100., 0.), ""));
+        let before =
+            read(&json!({ "allowed": false, "windows": [{ "id": "w", "usedPercent": 10.0 }] }));
+        assert!(Usage::recovered(&before, &usage(10., 0.), ""));
     }
 
     #[test]
     fn paid_balance_does_not_turn_an_unrelated_window_reset_into_recovery() {
         let mut before = usage(100., 50.);
-        before["useBalance"] = true.into();
-        before["windows"][0]["reached"] = true.into();
+        before.use_balance = true;
+        before.windows[0].reached = true;
         let mut after = before.clone();
-        after["windows"][2]["usedPercent"] = 0.into();
-        assert_eq!(remaining(&after, "gpt-spark"), Some(0.));
-        assert!(!recovered(&before, &after, "gpt-spark"));
+        after.windows[2].used_percent = Some(0.into());
+        assert_eq!(after.remaining("gpt-spark"), Some(0.));
+        assert!(!Usage::recovered(&before, &after, "gpt-spark"));
 
-        after["windows"][0]["usedPercent"] = 20.into();
-        after["windows"][0]["reached"] = false.into();
-        assert!(recovered(&before, &after, "gpt-spark"));
+        after.windows[0].used_percent = Some(20.into());
+        after.windows[0].reached = false;
+        assert!(Usage::recovered(&before, &after, "gpt-spark"));
     }
 
     #[test]
     fn empty_usage_keeps_its_shape() {
         assert_eq!(
-            empty(),
+            Usage::default().to_value(),
             json!({ "allowed": true, "windows": [], "resets": null })
         );
     }

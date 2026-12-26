@@ -28,11 +28,6 @@ const POLL_MS: i64 = 30_000;
 const BATCH_SIZE: usize = 16;
 const MAX_OBSERVATION_BYTES: usize = 65_536;
 
-/// Whether a wait condition belongs to a plugin.
-pub fn is_condition(condition: &Value) -> bool {
-    condition["pluginId"].is_string()
-}
-
 /// Packages with conditions and the enabled instances granting `agent_id`.
 async fn granted(s: &Service, agent_id: &str) -> Result<Vec<(Package, Vec<Connection>)>> {
     let mut by_plugin = BTreeMap::<String, Vec<Connection>>::new();
