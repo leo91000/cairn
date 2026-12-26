@@ -13,6 +13,38 @@ pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
     }
 }
 
+/// The instance of a tool and its package, when the tool exists there and takes this input.
+pub(super) async fn callable(
+    s: &Service,
+    instance: &str,
+    tool: &str,
+    input: &Json,
+) -> Result<(
+    crate::plugins::connections::Connection,
+    crate::plugins::registry::Package,
+)> {
+    let connection = required(
+        s.store.plugin_instance(instance).await?,
+        "This plugin instance no longer exists.",
+    )?;
+    if !connection.enabled {
+        return Err(Error::conflict("This plugin instance is disabled."));
+    }
+    let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
+    let declaration = package.manifest.tool(tool).ok_or_else(|| {
+        Error::bad(format!(
+            "{} has no tool named {tool}.",
+            package.manifest.name
+        ))
+    })?;
+    let valid = jsonschema::validator_for(&declaration.input_schema)
+        .is_ok_and(|validator| validator.is_valid(input));
+    if !valid {
+        return Err(Error::bad(format!("The input does not fit {tool}.")));
+    }
+    Ok((connection, package))
+}
+
 pub(super) async fn call_tool(
     s: &Service,
     triggering: &str,
@@ -22,25 +54,7 @@ pub(super) async fn call_tool(
     input: &Json,
 ) -> Result<Json> {
     let prepared: Result<_> = async {
-        let connection = required(
-            s.store.plugin_instance(instance).await?,
-            "This plugin instance no longer exists.",
-        )?;
-        if !connection.enabled {
-            return Err(Error::conflict("This plugin instance is disabled."));
-        }
-        let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
-        let declaration = package.manifest.tool(tool).ok_or_else(|| {
-            Error::bad(format!(
-                "{} has no tool named {tool}.",
-                package.manifest.name
-            ))
-        })?;
-        let valid = jsonschema::validator_for(&declaration.input_schema)
-            .is_ok_and(|validator| validator.is_valid(input));
-        if !valid {
-            return Err(Error::bad(format!("The input does not fit {tool}.")));
-        }
+        let (connection, package) = callable(s, instance, tool, input).await?;
         let profile = required(
             s.store.agent_snapshot(agent).await?,
             "The execution agent no longer exists.",
@@ -1385,7 +1399,7 @@ fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Summary> {
 }
 
 // A bad stored field affects just its record. Propagate query and storage failures.
-fn unreadable_field(error: &rusqlite::Error) -> bool {
+pub(super) fn unreadable_field(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::FromSqlConversionFailure(..)

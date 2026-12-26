@@ -25,7 +25,8 @@ the plugin maintenance pass writes them in the transaction it already runs every
 seconds. A stop, or new settings, can lose the last ones, which only makes a trial shorter.
 
 A trial runs the planner of the engine on a triggering that is never stored. It supposes
-that each action succeeds, unless the conversation of its key would refuse it now, and stops where something reads a result nobody has: that of
+that each action succeeds, unless the conversation of its key would refuse it now or its tool
+does not take its input, and stops where something reads a result nobody has: that of
 a tool or of a new conversation, or whether a conversation still works after an action
 that would change it. We considered inventing results to go further. The rest would then
 be a guess shown as a fact.

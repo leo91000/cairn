@@ -286,9 +286,11 @@ Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`
 with their evaluated inputs, supposing that each one succeeds. For a creator, an action the
 conversation of its key would refuse now is `failed`: none is bound to the key, or one
 already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
-question. A value the rule could not remember with the others fails too. A start that would send nothing, because the conversation already received its
-`deduplicationKey` or waits for a person, is not an action. This is not known anymore after
-an action that would change conversations, which are then supposed to accept the next ones.
+question. A value the rule could not remember with the others fails too, as does an input its
+tool does not take, or a tool whose instance is disabled. A start that would send nothing,
+because the conversation already received its `deduplicationKey` or waits for a person, is not
+an action. This is not known anymore after an action that would change conversations, which are
+then supposed to accept the next ones.
 The trial stops where an
 expression or the code reads the result of an action that did not run, or the state of
 conversations it would have changed: `continues` then tells that the rest depends on it,

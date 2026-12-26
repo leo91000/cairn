@@ -355,14 +355,15 @@ fun RuleEditorScreen(
         }
     }
 
-    val ready =
+    // Saving does not change what is tried.
+    val valid =
         checked &&
             problems.isEmpty() &&
             checkedDraft == draft &&
             canEdit &&
             catalog != null &&
-            !saving &&
             !loading
+    val ready = valid && !saving
     fun save() {
         val submittedDefinition = definition ?: return
         if (!ready || checkedDraft != draft || saving) return
@@ -698,7 +699,7 @@ fun RuleEditorScreen(
                     RuleTrial(
                         vm.api,
                         targetRuleId,
-                        definition?.takeIf { ready },
+                        definition?.takeIf { valid },
                         catalog,
                     ) { id ->
                         catalog?.agents?.find { it.agentId == id }?.name ?: "un agent"

@@ -2,7 +2,7 @@
 // The helpers below nest JSON literals, which read better by value.
 #![allow(clippy::needless_pass_by_value)]
 
-use crate::{fixture, hooks};
+use crate::{common, fixture, hooks};
 use axum::http::StatusCode;
 use cairn_installation::{
     config::{MAIN_AGENT_ID, now},
@@ -12,6 +12,7 @@ use cairn_installation::{
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 
+use common::agent_fixture::AgentFixture;
 use fixture::Fixture;
 use hooks::{MEMBER, OWNER, granted, queue_on};
 
@@ -241,6 +242,20 @@ async fn a_trial_goes_on_after_known_results_and_stops_where_a_real_one_decides(
     let output = tried(&f, definition(&f, steps)).await;
     assert_eq!(kinds(&output["trials"][0]), ["startAgent"], "{output}");
     assert_eq!(output["trials"][0]["continues"], true);
+}
+
+#[tokio::test]
+async fn an_input_its_tool_does_not_take_fails_in_a_trial_too() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    // Only known once it is evaluated: a rule cannot be saved with a wrong literal.
+    let mut wrong = post(&f);
+    wrong["input"]["channel"] = json!({ "type": "formula", "expression": "author == 'alice'" });
+    let output = tried(&f, definition(&f, json!([action("post", wrong)]))).await;
+    let trial = &output["trials"][0];
+    assert_eq!(trial["outcome"], "failed", "{output}");
+    assert!(text(trial, "error").contains("does not fit"), "{output}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -488,23 +503,35 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
     let f = granted().await;
     let mut definition = definition(&f, json!([action("begin", start(literal(json!("Go"))))]));
     definition["trigger"] = json!({ "type": "cairn", "hook": "replyReady" });
-    let (status, rule) = f
-        .post(
-            OWNER,
-            "/api/hook-rules",
-            json!({ "definition": definition, "enabled": false }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{rule}");
-    let (status, chat) = f
-        .post(OWNER, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{chat}");
-    let (id, chat) = (text(&rule, "id").to_owned(), text(&chat, "id").to_owned());
-    let known = chat.clone();
+    common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
+    let mut rules = Vec::new();
+    for account in [OWNER, MEMBER] {
+        let body = json!({ "definition": definition, "enabled": false });
+        let (status, rule) = f.post(account, "/api/hook-rules", body).await;
+        assert_eq!(status, StatusCode::OK, "{rule}");
+        rules.push(text(&rule, "id").to_owned());
+    }
+    // An agent created later is the owner's alone.
+    let private =
+        f.s.agent_fixture(json!({ "name": "Private" }), None)
+            .await
+            .unwrap();
+    let mut chats = Vec::new();
+    for agent in [MAIN_AGENT_ID, text(&private, "id")] {
+        let (status, chat) = f
+            .post(OWNER, "/api/chats", json!({ "agentId": agent }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{chat}");
+        chats.push(text(&chat, "id").to_owned());
+    }
+    let chat = chats[0].clone();
     f.s.store
         .transaction(move |db| {
-            for (external, chat) in [("kept", known.as_str()), ("gone", "gone")] {
+            let events = [("kept", chats[0].as_str()), ("private", &chats[1]), ("gone", "gone")];
+            for (rule, (external, chat)) in rules
+                .iter()
+                .flat_map(|rule| events.map(|event| (rule, event)))
+            {
                 let event = json!({
                     "id": external, "hook": "replyReady", "instanceId": null,
                     "payload": { "text": external }, "receivedAt": now(), "payloadFields": [],
@@ -516,7 +543,7 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
                      VALUES(?1,?2,1,?3,?4,'completed','{}',0,0,0,0,?5,?5,?5,0)",
                     rusqlite::params![
                         cairn_installation::config::id(),
-                        id,
+                        rule,
                         external,
                         event.to_string(),
                         now(),
@@ -528,11 +555,23 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
         .await
         .unwrap();
 
+    let shown = |output: &Value| {
+        let trials = output["trials"].as_array().unwrap();
+        let mut shown: Vec<_> = trials
+            .iter()
+            .map(|trial| text(&trial["event"]["payload"], "text").to_owned())
+            .collect();
+        shown.sort();
+        shown
+    };
     let output = tried(&f, definition.clone()).await;
     assert_eq!(output["withheld"], 1, "{output}");
-    let trials = output["trials"].as_array().unwrap();
-    assert_eq!(trials.len(), 1, "{output}");
-    assert_eq!(trials[0]["event"]["payload"]["text"], "kept");
+    assert_eq!(shown(&output), ["kept", "private"]);
+    let body = json!({ "definition": definition.clone() });
+    let (status, output) = attempt(&f, MEMBER, body).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert_eq!(output["withheld"], 2, "{output}");
+    assert_eq!(shown(&output), ["kept"]);
 
     // An agent of the installation has no creator, and reads no more of what is gone.
     let (status, sent) = f
@@ -550,7 +589,7 @@ async fn an_event_of_a_conversation_the_creator_may_no_longer_use_is_withheld() 
         .await;
     let output = hooks::mcp_result(&output);
     assert_eq!(output["withheld"], 1, "{output}");
-    assert_eq!(output["trials"][0]["event"]["payload"]["text"], "kept");
+    assert_eq!(shown(output), ["kept", "private"]);
 }
 
 /// A conversation of the owner bound to `key`, as a rule leaves it.

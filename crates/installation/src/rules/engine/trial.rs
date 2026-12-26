@@ -251,8 +251,16 @@ fn history(
     let rows = statement.query_map(params![creator, hook, instance, EVENTS as i64], |row| {
         crate::store::columns::json::<Json>(row, 0)
     })?;
-    // One unreadable event does not hide the others.
-    Ok(rows.filter_map(std::result::Result::ok).collect())
+    let mut events = Vec::new();
+    for row in rows {
+        match row {
+            Ok(event) => events.push(event),
+            // One unreadable event does not hide the others.
+            Err(error) if steps::unreadable_field(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(events)
 }
 
 async fn attempt(
@@ -373,7 +381,16 @@ async fn attempt(
             RuleAction::Wait { .. } => steps::wait_seconds(&acting.node, &acting.input).map(
                 |seconds| json!({ "resumesAt": triggering.created_at + (seconds * 1000.0) as i64 }),
             ),
-            RuleAction::CallTool { .. } => Ok(steps::unknown_result()),
+            RuleAction::CallTool {
+                instance_id, tool, ..
+            } => {
+                let instance = instance_id.to_string();
+                match steps::callable(s, &instance, tool, &acting.input).await {
+                    Ok(_) => Ok(steps::unknown_result()),
+                    Err(error) if error.status < 500 => Err(error.message),
+                    Err(error) => return Err(error),
+                }
+            }
             _ => match foreseen(
                 s,
                 trying,
