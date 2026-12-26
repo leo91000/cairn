@@ -99,6 +99,17 @@ pub(crate) fn update(
             }
             _ => {}
         }
+
+        // A follow-up cannot schedule another one in the same conversation,
+        // even through the installation tool.
+        if source == &chat_id && input.action == "schedule" {
+            let turn = text(&run["chatExecution"], "messageId");
+            if conversation_writers::person(db, source, turn)?.is_none() {
+                return Err(Error::forbidden(
+                    "Only a turn started by a person may automatically schedule a follow-up.",
+                ));
+            }
+        }
     }
 
     let body = input.text.as_deref().unwrap_or_default().trim();
@@ -295,18 +306,7 @@ pub(crate) async fn for_agent(s: &Service, bearer: &str, args: &Value) -> Result
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
             let chat = text(&run, "chatId");
             let agent = required(db.agent(crate::nodes::run_agent(&run))?, "Agent not found")?;
-            let ask = match agent.settings.followup_mode.as_deref() {
-                Some("disabled") => return Err(Error::forbidden("Agent follow-ups are disabled.")),
-                Some("ask") => true,
-                _ => false,
-            };
-            // An automatic check cannot schedule an endless chain of subsequent checks.
-            let turn = text(&run["chatExecution"], "messageId");
-            if !ask && conversation_writers::person(db, chat, turn)?.is_none() {
-                return Err(Error::forbidden(
-                    "Only a turn started by a person may automatically schedule a follow-up.",
-                ));
-            }
+            let ask = agent.settings.followup_mode.as_deref() == Some("ask");
             args["action"] = if ask { "suggest" } else { "schedule" }.into();
             args["chatId"] = chat.into();
             let input = serde_json::from_value(args).map_err(|e| Error::bad(e.to_string()))?;

@@ -5,7 +5,12 @@ import { computed, ref } from 'vue'
 import { updateChatFollowup } from '../../../../packages/contracts/generated/updateChatFollowup'
 import { analytics } from '../analytics'
 import { api } from '../api'
-import { CalendarClock, Clock, Pencil, X } from '../icons'
+import {
+  CalendarClock,
+  Clock,
+  Pencil,
+  X,
+} from '../icons'
 import { localDateTime, scheduledTimestamp, scheduleTimeFormatter } from '../schedule-time'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -29,6 +34,7 @@ const month = new Intl.DateTimeFormat('en', { month: 'short' })
 const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 const day = new Intl.DateTimeFormat('en', { weekday: 'long', month: 'short', day: 'numeric' })
 const preset = ref(0)
+
 function dueLabel(timestamp: number) {
   const date = new Date(timestamp)
   const today = new Date()
@@ -117,7 +123,9 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
             {{ item.suggestion ? 'Suggested' : chat.paused ? 'Paused' : 'Scheduled' }}
           </span>
         </div>
-        <div class="mt-1 whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">{{ item.text }}</div>
+        <div class="mt-1 whitespace-pre-wrap text-muted [overflow-wrap:anywhere]">
+          {{ item.text }}
+        </div>
         <div v-if="!readOnly" class="mt-2 flex flex-wrap items-center gap-1">
           <UiButton
             size="small"
@@ -128,16 +136,32 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
           >
             {{ item.suggestion ? 'Schedule' : 'Send now' }}
           </UiButton>
-          <button type="button" class="flex min-h-8 items-center gap-1.5 rounded-full px-2 font-semibold text-muted hover:bg-hover" :disabled="disabled || busy" @click="open('', item)">
+          <button
+            type="button"
+            class="flex min-h-8 items-center gap-1.5 rounded-full px-2 font-semibold text-muted hover:bg-hover"
+            :disabled="disabled || busy"
+            @click="open('', item)"
+          >
             <Icon :name="Pencil" :size="14" /> Edit
           </button>
-          <button type="button" class="flex min-h-8 items-center gap-1 rounded-full px-2 text-muted hover:bg-hover hover:text-danger" :disabled="disabled || busy" @click="change('cancel', item)">
+          <button
+            type="button"
+            class="flex min-h-8 items-center gap-1 rounded-full px-2 text-muted hover:bg-hover hover:text-danger"
+            :disabled="disabled || busy"
+            @click="change('cancel', item)"
+          >
             <Icon :name="X" :size="15" /> {{ item.suggestion ? 'Dismiss' : 'Cancel' }}
           </button>
         </div>
       </div>
     </article>
-    <button v-if="items.length > 1" type="button" class="w-full py-2 text-xs font-semibold text-accent hover:bg-hover" :aria-expanded="expanded" @click="expanded = !expanded">
+    <button
+      v-if="items.length > 1"
+      type="button"
+      class="w-full py-2 text-xs font-semibold text-accent hover:bg-hover"
+      :aria-expanded="expanded"
+      @click="expanded = !expanded"
+    >
       {{ expanded ? 'Show less' : `Show all (${items.length})` }}
     </button>
   </div>
@@ -154,8 +178,12 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
       <div class="flex items-center gap-3 rounded-2xl bg-soft p-4 text-accent">
         <Icon :name="CalendarClock" :size="24" />
         <div class="min-w-0">
-          <div class="font-semibold">{{ at ? dueLabel(at) : 'Choose a time' }}</div>
-          <div class="mt-0.5 truncate text-xs text-muted">{{ chat.title || chat.agentName }} · Once</div>
+          <div class="font-semibold">
+            {{ at ? dueLabel(at) : 'Choose a time' }}
+          </div>
+          <div class="mt-0.5 truncate text-xs text-muted">
+            {{ chat.title || chat.agentName }} · Once
+          </div>
         </div>
       </div>
       <div class="grid grid-cols-3 gap-2">
@@ -175,10 +203,25 @@ async function change(action: 'schedule' | 'send' | 'cancel', item?: ChatFollowu
         <span class="flex flex-wrap items-center gap-1.5">Date and time
           <span class="ml-auto flex items-center gap-1 text-xs font-normal text-muted"><Icon :name="Clock" :size="14" />{{ zone }}</span>
         </span>
-        <input v-model="editor.date" required :disabled="busy" type="datetime-local" class="min-w-0 font-normal" @input="preset = 0">
+        <input
+          v-model="editor.date"
+          required
+          :disabled="busy"
+          type="datetime-local"
+          class="min-w-0 font-normal"
+          @input="preset = 0"
+        >
       </label>
       <label class="grid gap-2 text-sm font-semibold">Message
-        <textarea v-model="editor.text" required :disabled="busy" rows="3" maxlength="4000" placeholder="What should Cairn check?" class="w-full font-normal" />
+        <textarea
+          v-model="editor.text"
+          required
+          :disabled="busy"
+          rows="3"
+          maxlength="4000"
+          placeholder="What should Cairn check?"
+          class="w-full font-normal"
+        />
       </label>
       <p v-if="error || !at || at <= Date.now()" role="alert" class="text-sm text-danger">
         {{ error || 'Choose a future time.' }}

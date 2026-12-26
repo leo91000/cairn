@@ -1666,7 +1666,7 @@ async fn scheduled_followups_match_public_mcp_and_installation_tools() {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
-        let (_, client) = active_run(&s, &main).await;
+        let (source, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
         let chat = text(&target, "chatId");
         let invoke = client.caller(internal, &["read", "run"]);
@@ -1677,6 +1677,12 @@ async fn scheduled_followups_match_public_mcp_and_installation_tools() {
             "text": "Check again",
             "at": 4_102_444_800_000_i64,
         });
+        if internal {
+            let mut own = request.clone();
+            own["chatId"] = source["chatId"].clone();
+            let denied = invoke("update_chat_followup", own).await;
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+        }
         let saved = invoke("update_chat_followup", request.clone()).await;
         assert_ne!(saved["result"]["isError"], true, "{saved}");
         let read = invoke("get_chat", json!({ "chatId": chat })).await;
