@@ -720,28 +720,31 @@ mod tests {
 
     #[tokio::test]
     async fn a_keep_that_reaches_the_fixed_deadline_ran_out() {
-        with_store(|db| {
-            let at = now();
-            let deadline = at + 600_000;
-            apply(db, call("keep", MAX_SECONDS, "Postgres", deadline), at)?;
-            let mut saved = RunCheckpoint::load_in(db, CHAT)?.unwrap();
-            super::super::held::settle_retirement(
-                db,
-                CHAT,
-                &mut saved,
-                super::super::held::Retirement::Deadline,
-                deadline,
-                Some(deadline),
-            )?;
-            let ends = keep_events(db)?
-                .iter()
-                .filter_map(|keep| keep["ended"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
-            assert_eq!(ends, ["expired"]);
-            assert!(db.kv(&key(CHAT))?.is_none());
-            Ok(())
-        })
-        .await;
+        for reached in [true, false] {
+            with_store(move |db| {
+                // An agent time limit retires the environment before the keep's end.
+                let at = if reached { now() - 700_000 } else { now() };
+                let deadline = at + 600_000;
+                apply(db, call("keep", MAX_SECONDS, "Postgres", deadline), at)?;
+                let mut saved = RunCheckpoint::load_in(db, CHAT)?.unwrap();
+                super::super::held::settle_retirement(
+                    db,
+                    CHAT,
+                    &mut saved,
+                    super::super::held::Retirement::Deadline,
+                    deadline,
+                    Some(deadline),
+                )?;
+                let ends = keep_events(db)?
+                    .iter()
+                    .filter_map(|keep| keep["ended"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                assert_eq!(ends, if reached { vec!["expired"] } else { vec![] });
+                assert!(db.kv(&key(CHAT))?.is_none());
+                Ok(())
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

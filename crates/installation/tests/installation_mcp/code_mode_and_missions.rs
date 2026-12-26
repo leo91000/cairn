@@ -985,7 +985,7 @@ async fn ending_an_environment_keep_matches_public_mcp_and_installation_tools() 
                 &format!("environment-keep:{chat_id}"),
                 json!({
                     "attempt": attempt, "until": until, "reason": "Postgres for the next step",
-                    "keptAt": cairn_installation::config::now(), "calls": [],
+                    "keptAt": cairn_installation::config::now(),
                 }),
                 None,
             )

@@ -315,8 +315,9 @@ pub(super) fn settle_retirement(
     if matches!(reason, Retirement::Deadline)
         && let Some(attempt) = saved.runner_id()
     {
-        // A keep that lasted to the fixed deadline ran out there.
-        super::keep::expire(db, id, attempt, held_deadline)?;
+        // A keep that lasted to the fixed deadline ran out there. One an agent
+        // time limit cut short ends with its environment, without a card.
+        super::keep::expire(db, id, attempt, now())?;
     }
     // The keep belongs to the environment being retired.
     super::keep::forget(db, id)?;

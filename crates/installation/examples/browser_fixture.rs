@@ -271,7 +271,7 @@ async fn main() -> Result<()> {
                         &format!("environment-keep:{id}"),
                         &json!({
                             "attempt": attempt, "until": until, "reason": reason,
-                            "keptAt": now, "calls": [],
+                            "keptAt": now,
                         }),
                         None,
                     )?;
