@@ -4,6 +4,7 @@ use super::{
     protocol::{Event, Request},
 };
 use crate::error::{Error, Result};
+use crate::platform::libc;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
@@ -236,6 +237,48 @@ struct State {
     native_bindings: Vec<NativeBinding>,
 }
 
+/// Windows has no bind mounts. The workload reads a copy in its own home, and a
+/// refresh writes the new content of the runtime file into that copy.
+#[cfg(windows)]
+#[derive(Clone)]
+struct NativeBinding {
+    source: std::path::PathBuf,
+    target: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl NativeBinding {
+    fn refresh(&self) -> std::io::Result<()> {
+        use crate::platform::os::unix::fs::OpenOptionsExt;
+        use std::io::{Read, Write};
+
+        let source = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.source)?;
+        if !source.metadata()?.is_file() {
+            return Err(std::io::Error::other(
+                "Runtime source is not a regular file.",
+            ));
+        }
+        let mut bytes = Vec::new();
+        source.take(2_000_001).read_to_end(&mut bytes)?;
+        if bytes.len() > 2_000_000 {
+            return Err(std::io::Error::other("Runtime source exceeds its limit."));
+        }
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.target)?;
+        if !target.metadata()?.is_file() {
+            return Err(std::io::Error::other("Runtime copy was replaced."));
+        }
+        target.set_len(0)?;
+        target.write_all(&bytes)
+    }
+}
+
+#[cfg(unix)]
 #[derive(Clone)]
 struct NativeBinding {
     parent: Arc<std::fs::File>,
@@ -243,15 +286,14 @@ struct NativeBinding {
     file: Arc<std::fs::File>,
 }
 
+#[cfg(unix)]
 impl NativeBinding {
     fn refresh(&self) -> std::io::Result<()> {
-        use std::{
-            io::Read,
-            os::{
-                fd::{AsRawFd, FromRawFd},
-                unix::fs::FileExt,
-            },
+        use crate::platform::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::fs::FileExt,
         };
+        use std::io::Read;
         // Pin the source parent before the workload starts. Never follow a
         // replaced parent, symlink, FIFO or device while renewing credentials.
         let fd = unsafe {
@@ -317,11 +359,29 @@ impl Control {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub(crate) async fn bind_native_files(
         &self,
-        bindings: &[crate::native::home::Binding],
+        bindings: &[crate::native::layout::Binding],
     ) -> Result<()> {
-        use std::os::unix::{
+        let files = bindings
+            .iter()
+            .filter(|binding| binding.read_only && binding.source.is_file())
+            .map(|binding| NativeBinding {
+                source: binding.source.clone(),
+                target: binding.target.clone(),
+            })
+            .collect();
+        self.state.lock().await.native_bindings = files;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn bind_native_files(
+        &self,
+        bindings: &[crate::native::layout::Binding],
+    ) -> Result<()> {
+        use crate::platform::os::unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
         };
@@ -661,6 +721,10 @@ impl Control {
             }
             return channel.request(request).await;
         }
+        // Only Linux nodes run guests.
+        #[cfg(windows)]
+        let _ = (guest_socket, first_turn);
+        #[cfg(unix)]
         if let Some(socket) = guest_socket {
             if !first_turn && matches!(request, Request::ResumeTurn { .. }) {
                 let plan = self
@@ -960,7 +1024,7 @@ impl Control {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1065,7 +1129,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cursor_wait_wakes_on_publication_during_the_stop_drain() {
         let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
-        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (manager, _peer) = crate::platform::net::UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         assert_eq!(
@@ -1093,7 +1157,7 @@ mod tests {
         tokio::pin!(poll);
         assert!(futures_util::poll!(&mut poll).is_pending());
 
-        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (manager, _peer) = crate::platform::net::UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         assert_eq!(poll.await.unwrap(), (None, Some(Duration::ZERO)));
@@ -1357,7 +1421,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_seals_the_exact_retained_turn_before_its_request_arrives() {
-        use tokio::net::UnixStream;
+        use crate::platform::net::UnixStream;
 
         let plan = serde_json::json!({
             "id": "attempt", "runId": "run", "turnId": "previous-turn",
@@ -1388,7 +1452,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_seals_a_retained_turn_that_is_still_refreshing_its_files() {
-        use tokio::net::UnixStream;
+        use crate::platform::net::UnixStream;
 
         let plan = serde_json::json!({
             "id": "attempt", "runId": "run", "turnId": "previous-turn",
@@ -1440,8 +1504,8 @@ mod tests {
 
     #[tokio::test]
     async fn storage_pressure_or_stop_during_file_refresh_refuses_before_dispatch() {
+        use crate::platform::net::UnixStream;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::net::UnixStream;
 
         for (quota, stop) in [(false, false), (true, false), (false, true)] {
             let plan = serde_json::json!({"id":"attempt","runId":"run","turnId":"previous-turn"});
@@ -1632,7 +1696,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_file_refresh_keeps_the_original_bound_inode() {
-        use std::os::unix::fs::MetadataExt;
+        use crate::platform::os::unix::fs::MetadataExt;
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("runtime");
         std::fs::write(&source, b"original").unwrap();
@@ -1640,7 +1704,7 @@ mod tests {
         let inode = held.metadata().unwrap().ino();
         let control = Control::default();
         control
-            .bind_native_files(&[crate::native::home::Binding {
+            .bind_native_files(&[crate::native::layout::Binding {
                 source: source.clone(),
                 target: "/home/node/config".into(),
                 read_only: true,
@@ -1659,7 +1723,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_refresh_rejects_redirects_and_keeps_original_parent() {
-        use std::os::unix::fs::FileExt;
+        use crate::platform::os::unix::fs::FileExt;
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("parent");
         std::fs::create_dir(&parent).unwrap();
@@ -1668,7 +1732,7 @@ mod tests {
         let retained = std::fs::File::open(&path).unwrap();
         let control = Control::default();
         control
-            .bind_native_files(&[crate::native::home::Binding {
+            .bind_native_files(&[crate::native::layout::Binding {
                 source: path.clone(),
                 target: "/home/node/config".into(),
                 read_only: true,
@@ -1688,7 +1752,7 @@ mod tests {
         assert_eq!(&bytes, b"updated");
         assert_eq!(std::fs::read(path).unwrap(), b"foreign");
         std::fs::remove_file(original.join("credential")).unwrap();
-        std::os::unix::fs::symlink("/dev/zero", original.join("credential")).unwrap();
+        crate::platform::os::unix::fs::symlink("/dev/zero", original.join("credential")).unwrap();
         assert!(binding.refresh().is_err());
     }
 

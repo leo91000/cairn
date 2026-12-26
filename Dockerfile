@@ -12,9 +12,15 @@ COPY apps/web ./apps/web
 COPY packages/contracts ./packages/contracts
 RUN pnpm build
 
+# The manager also serves the Windows build of the same release to its nodes.
 FROM rust:1.97.1-bookworm AS backend
-RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev g++-mingw-w64-x86-64-posix \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-pc-windows-gnu \
+    && mkdir /opt/mingw-static \
+    && ln -s "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)" "$(x86_64-w64-mingw32-g++ -print-file-name=libwinpthread.a)" /opt/mingw-static/
+# Windows has no GNU C++ runtime. The linker finds only its static library here.
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=/opt/mingw-static"
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
@@ -49,7 +55,9 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf '' > crates/installation/src/lib.rs \
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/protocol/src/lib.rs \
-    && printf '' > crates/beacon/src/lib.rs && cargo build --locked --release --bin cairn
+    && printf '' > crates/beacon/src/lib.rs \
+    && cargo build --locked --release --bin cairn \
+    && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn
 COPY crates/code-mode ./crates/code-mode
 COPY crates/contracts ./crates/contracts
 COPY crates/plugin-api ./crates/plugin-api
@@ -65,18 +73,21 @@ COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
-    cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn
+    cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn \
+    && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn \
+    && ! x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/cairn.exe | grep -i 'DLL Name: lib' \
+    && install -D -m 0644 target/x86_64-pc-windows-gnu/release/cairn.exe /usr/local/lib/cairn-windows/cairn.exe
 
 # Beacon builds independently: no worker CLI, VM or kernel layers.
 FROM rust:1.97.1-bookworm AS beacon-backend
 ENV CARGO_BUILD_JOBS=4 CC_x86_64_unknown_linux_musl=musl-gcc
 # The node gateway Beacon serves is static: it runs on any x86-64 Linux node.
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools g++-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/include/linux /usr/include/x86_64-linux-musl/linux \
     && ln -s /usr/include/asm-generic /usr/include/x86_64-linux-musl/asm-generic \
     && ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm \
-    && rustup target add x86_64-unknown-linux-musl
+    && rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
@@ -109,7 +120,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf '' > crates/beacon/src/lib.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && cargo build --locked --release --bin cairn-beacon \
-    && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway
+    && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway \
+    && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn-node-gateway
 COPY crates/contracts ./crates/contracts
 COPY crates/plugin-api ./crates/plugin-api
 COPY crates/beacon ./crates/beacon
@@ -124,8 +136,10 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     crates/node-gateway/src/main.rs crates/node-gateway/src/lib.rs crates/node-transport/src/lib.rs \
     && cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway \
+    && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn-node-gateway \
     && cp target/release/cairn-beacon /usr/local/bin/cairn-beacon \
-    && install -D -m 0755 target/x86_64-unknown-linux-musl/release/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway
+    && install -D -m 0755 target/x86_64-unknown-linux-musl/release/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway \
+    && install -D -m 0644 target/x86_64-pc-windows-gnu/release/cairn-node-gateway.exe /usr/local/lib/cairn/cairn-node-gateway.exe
 
 FROM debian:bookworm-slim AS beacon
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -133,7 +147,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && groupadd --gid 1000 cairn && useradd --uid 1000 --gid cairn cairn
 WORKDIR /app
 COPY --from=beacon-backend /usr/local/bin/cairn-beacon /usr/local/bin/cairn-beacon
-COPY --from=beacon-backend /usr/local/lib/cairn/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway
+COPY --from=beacon-backend /usr/local/lib/cairn/ /usr/local/lib/cairn/
 COPY --from=build /app/dist ./dist
 ARG VCS_REF=development
 ENV APP_COMMIT=$VCS_REF APP_RUNTIME_ID=$VCS_REF CAIRN_BEACON_LISTEN=0.0.0.0:4311 CAIRN_BEACON_WEB_DIR=/app/dist
@@ -256,6 +270,18 @@ EXPOSE 4310
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --start-interval=1s CMD /usr/local/bin/node -e "fetch('http://127.0.0.1:4310/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["/usr/local/bin/cairn", "serve"]
 
+# Windows builds of the same pinned tools. Nothing here runs in this image.
+FROM base AS windows-tools
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates bzip2 unzip zip \
+    && rm -rf /var/lib/apt/lists/*
+ARG GH_VERSION
+ARG CODEX_VERSION
+ARG CLAUDE_VERSION
+ARG OPENCODE_VERSION
+COPY deploy/nodes/bundle-windows-tools.mjs /opt/cairn-node/bundle-windows-tools.mjs
+RUN APP_GH_VERSION=$GH_VERSION APP_CODEX_VERSION=$CODEX_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION \
+    node /opt/cairn-node/bundle-windows-tools.mjs /opt/cairn-windows/tools.zip
+
 # Guest kernel is built from a pinned upstream LTS source, not demo VM assets.
 FROM debian:bookworm-slim AS guest-kernel
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev curl ca-certificates xz-utils && rm -rf /var/lib/apt/lists/*
@@ -316,6 +342,8 @@ COPY --from=guest-kernel /kernel/LICENSES /opt/cairn-vm/kernel-licenses
 COPY --from=guest-control /control.squashfs /opt/cairn-vm/control.squashfs
 COPY --from=guest-disk /root.ext4.zst /opt/cairn-vm/root.ext4.zst
 COPY --chmod=755 deploy/microvm/init deploy/microvm/docker deploy/microvm/install-docker /opt/cairn-vm/
+COPY --from=backend /usr/local/lib/cairn-windows/cairn.exe /opt/cairn-windows/cairn.exe
+COPY --from=windows-tools /opt/cairn-windows/tools.zip /opt/cairn-windows/tools.zip
 COPY --chmod=755 deploy/nodes /opt/cairn-node
 RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools \
     && node /opt/cairn-node/bundle-native-browser.mjs && rm -rf /opt/cairn-native-browser

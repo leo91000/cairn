@@ -1,3 +1,7 @@
+// A Windows build contains a node, and shares its sources with the manager and
+// the Linux backends. What only those reach would otherwise need its own gate.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 pub mod accounts;
 pub(crate) mod admission_priority;
 pub(crate) mod agent_access;
@@ -59,6 +63,7 @@ pub mod notifications;
 pub mod outcome;
 pub(crate) mod parallel;
 pub mod performance;
+pub(crate) mod platform;
 pub mod plugins;
 pub mod process;
 pub(crate) mod project_archives;
@@ -82,6 +87,7 @@ pub mod service;
 pub mod skills;
 pub mod storage;
 pub mod store;
+#[cfg_attr(windows, path = "supervisor_unavailable.rs")]
 pub mod supervisor;
 pub(crate) mod task_storage;
 pub mod timeline;

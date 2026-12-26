@@ -48,6 +48,14 @@ const val NATIVE_BACKEND = "native"
 /** The default execution backend: a Firecracker VM. */
 const val VM_BACKEND = "firecracker"
 
+/** The operating systems of machines. Windows only runs native environments, as administrator. */
+const val LINUX = "linux"
+
+const val WINDOWS = "windows"
+
+val ExecutionNode.windows
+    get() = capabilities.os == WINDOWS
+
 /** Whether the node runs on the agent's execution backend: the server refuses any other grant. */
 fun ExecutionNode.accepts(agent: Agent) =
     agent.access.backend == "auto" ||

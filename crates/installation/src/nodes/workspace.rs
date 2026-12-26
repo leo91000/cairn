@@ -1,10 +1,13 @@
 //! Master-owned run scope for remote seed files, inboxes, results, access-token
 //! relay and run-scoped MCP.
+use crate::platform::libc;
+
 pub(super) mod plan_observation;
 pub(super) mod seed_observation;
 mod skill_cache;
 
 use super::executor::Session;
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     error::{Error, Result},
     http::{App, Input},
@@ -23,7 +26,6 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -281,7 +283,7 @@ pub(crate) fn prepared_seed_bound(
                 }
             }
             if let Ok(relative) = path.strip_prefix("home") {
-                if crate::native::home::persists_target(relative) {
+                if crate::native::persists_target(relative) {
                     home.inodes += 1;
                 }
             } else if part_of_project {
@@ -1122,7 +1124,7 @@ async fn relay_auth(path: &Path, value: &Value) -> Result<Value> {
         return Err(Error::bad("Invalid authentication request."));
     }
     tokio::time::timeout(Duration::from_secs(45), async {
-        let mut stream = BufReader::new(tokio::net::UnixStream::connect(path).await?);
+        let mut stream = BufReader::new(crate::platform::net::UnixStream::connect(path).await?);
         crate::microvm::wire::write(stream.get_mut(), value).await?;
         crate::microvm::wire::read(&mut stream)
             .await?
@@ -1735,7 +1737,7 @@ pub(super) async fn seed_with_stop(
     }
     tokio::fs::rename(temp.path(), target).await?;
     if staged {
-        tokio::fs::File::open(parent).await?.sync_all().await?;
+        crate::platform::fs::sync_directory_async(parent).await?;
     }
     timing.finish();
     Ok(())
@@ -1770,8 +1772,6 @@ async fn publish_project(
 /// Inbox bytes stay in private host staging and are mounted read-only into the
 /// unprivileged workload. Every entry must be readable before publication.
 pub(crate) async fn prepare_native_inbox(root: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let metadata = match tokio::fs::symlink_metadata(&path).await {
@@ -1787,7 +1787,7 @@ pub(crate) async fn prepare_native_inbox(root: &Path) -> Result<()> {
             while let Some(entry) = entries.next_entry().await? {
                 pending.push(entry.path());
             }
-        } else if metadata.is_file() && metadata.nlink() == 1 {
+        } else if metadata.is_file() && crate::platform::fs::links(&path, &metadata)? == 1 {
             tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).await?;
         } else {
             return Err(Error::bad(
@@ -1833,7 +1833,7 @@ async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<
             .set_permissions(std::fs::Permissions::from_mode(0o444))?;
         file.as_file().sync_all()?;
         file.persist(root.join(name)).map_err(|error| error.error)?;
-        std::fs::File::open(root)?.sync_all()
+        crate::platform::fs::sync_directory(root)
     })
     .await
     .map_err(Error::internal)??;
@@ -1916,7 +1916,7 @@ pub async fn auth_listener(
     if path.exists() {
         tokio::fs::remove_file(&path).await?;
     }
-    let listener = tokio::net::UnixListener::bind(&path)?;
+    let listener = crate::platform::net::UnixListener::bind(&path)?;
     tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
     loop {
         let accepted = tokio::select! {
@@ -1950,7 +1950,7 @@ pub async fn auth_listener(
 #[cfg(test)]
 mod native_inbox_tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use crate::platform::os::unix::fs::MetadataExt;
 
     #[tokio::test]
     async fn controller_notice_keeps_live_inbox_and_user_steering_readable() {
@@ -2852,7 +2852,8 @@ mod seed_tests {
 /// Runtime refresh never removes the parent inode or the live broker sockets.
 /// Only regular generated files from the manager replace their matching paths.
 async fn install_runtime_files(source: &Path, target: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    use crate::platform::os::unix::fs::MetadataExt;
     let mut pending = vec![(source.to_owned(), target.to_owned())];
     while let Some((source, target)) = pending.pop() {
         let metadata = tokio::fs::symlink_metadata(&source).await?;
@@ -2874,6 +2875,8 @@ async fn install_runtime_files(source: &Path, target: &Path) -> Result<()> {
             {
                 return Err(Error::forbidden("Runtime file was redirected."));
             }
+            // A Windows file inherits the access of its directory.
+            #[cfg(unix)]
             let owner = tokio::fs::metadata(&target)
                 .await
                 .ok()
@@ -2885,8 +2888,13 @@ async fn install_runtime_files(source: &Path, target: &Path) -> Result<()> {
                 .await
                 .ok());
             crate::skills::atomic_write(&target, &tokio::fs::read(&source).await?).await?;
+            #[cfg(unix)]
             if let Some(owner) = owner {
-                std::os::unix::fs::lchown(&target, Some(owner.uid()), Some(owner.gid()))?;
+                crate::platform::os::unix::fs::lchown(
+                    &target,
+                    Some(owner.uid()),
+                    Some(owner.gid()),
+                )?;
             }
         } else {
             return Err(Error::forbidden(

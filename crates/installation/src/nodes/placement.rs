@@ -214,6 +214,13 @@ impl<'a> Request<'a> {
         {
             return false;
         }
+        // The Windows tool bundle has no Antigravity engine.
+        if node["capabilities"]["os"] == "windows"
+            && self.run["snapshot"]["agent"]["provider"] == "antigravity"
+        {
+            return false;
+        }
+
         !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
             && has_tags
             && only("targetNodeId")
@@ -3070,6 +3077,28 @@ mod preparation_measurements;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[test]
+    fn antigravity_never_goes_to_a_windows_node() {
+        let access = json!({ "backend": "native", "nodes": null });
+        for (os, provider, expected) in [
+            ("windows", "antigravity", false),
+            ("windows", "claude", true),
+            ("linux", "antigravity", true),
+        ] {
+            let run = json!({
+                "isolated": true,
+                "snapshot": { "agent": { "provider": provider, "access": access } },
+            });
+            let node = json!({ "id": "node", "capabilities": { "os": os, "backend": "native" } });
+            let request = Request::new(&run, &access, &Value::Null);
+            assert_eq!(
+                request.allowed_destination(&node, true),
+                expected,
+                "{os} {provider}"
+            );
+        }
+    }
 
     #[test]
     fn elastic_starts_leave_half_the_quota_for_growth_and_respect_inode_pressure() {

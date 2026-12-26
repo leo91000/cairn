@@ -1,25 +1,23 @@
+#[cfg(unix)]
+use crate::platform::{libc, net::UnixStream, os::fd::AsRawFd};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::Stdio,
 };
-
-use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-    sync::watch,
-};
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Receipt, Request, process::ProcessReceipt};
+use super::{Receipt, Request, request::ProcessReceipt};
 use crate::{
     error::{Error, Result},
     process::Environment,
 };
 
 const MAX_JOBS: usize = 64;
+#[cfg(unix)]
 const RECEIPT_LIMIT: u64 = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,7 +96,7 @@ pub(super) struct Poison {
 
 impl Poison {
     pub fn report(&self, bytes: &[u8]) {
-        if let Ok(failure) = serde_json::from_slice::<super::process::Unstopped>(bytes) {
+        if let Ok(failure) = serde_json::from_slice::<super::request::Unstopped>(bytes) {
             let _ = self.uid.set(failure.uid);
         }
         self.stop.cancel();
@@ -178,7 +176,7 @@ impl Registry {
                 "This environment has reached its managed job limit.",
             ));
         }
-        let now = super::process::boot_ms()?;
+        let now = super::request::boot_ms()?;
         if now >= self.deadline_boot_ms {
             return Err(Error::conflict(
                 "The environment's work deadline has expired.",
@@ -193,44 +191,15 @@ impl Registry {
             native_startup_space: None,
             deadline_boot_ms: self.deadline_boot_ms.min(now.saturating_add(86_400_000)),
         })?;
-        if request.len() > super::process::MAX_REQUEST {
+        if request.len() > super::request::MAX_REQUEST {
             return Err(Error::too_large(
                 "The encoded job request exceeds its limit.",
             ));
         }
-        let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
-        parent.set_nonblocking(true)?;
-        let mut control = UnixStream::from_std(parent)?;
-        let descriptor = child_control.as_raw_fd();
-        let mut process = crate::process::command(
-            self.executable
-                .to_str()
-                .ok_or_else(|| Error::bad("Invalid job supervisor path."))?,
-            &["background-job-helper".into()],
-            &Environment::from([
-                ("PATH".into(), "/usr/bin:/bin".into()),
-                ("LANG".into(), "C.UTF-8".into()),
-            ]),
-            Some(&self.cwd),
-        );
-        if self.allow_sudo {
-            process.env(super::process::SUDO_FALLBACK, "1");
-        }
-        process
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(false);
-        unsafe {
-            process.pre_exec(move || {
-                if libc::dup2(descriptor, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = process.spawn()?;
-        drop(child_control);
+        #[cfg(unix)]
+        let (child, mut control) = self.spawn_helper()?;
+        #[cfg(windows)]
+        let cwd = self.cwd.clone();
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, result) = watch::channel(Outcome::Running);
         let stop = self.stopped.child_token();
@@ -248,7 +217,10 @@ impl Registry {
         let admission = self.stopped.clone();
         let poisoned = self.poisoned.clone();
         tokio::spawn(async move {
+            #[cfg(unix)]
             let observed = observe(child, &mut control, &request, stop, &poisoned).await;
+            #[cfg(windows)]
+            let observed = super::windows::job(&request, &cwd, &stop).await;
             let outcome = match observed {
                 Ok(ProcessReceipt {
                     receipt,
@@ -269,6 +241,47 @@ impl Registry {
             let _ = sender.send(outcome);
         });
         Ok(id)
+    }
+
+    /// Starts the helper that will own the job, before it receives the command.
+    #[cfg(unix)]
+    fn spawn_helper(&self) -> Result<(tokio::process::Child, UnixStream)> {
+        use std::process::Stdio;
+
+        let (parent, child_control) = crate::platform::os::unix::net::UnixStream::pair()?;
+        parent.set_nonblocking(true)?;
+        let control = UnixStream::from_std(parent)?;
+        let descriptor = child_control.as_raw_fd();
+        let mut process = crate::process::command(
+            self.executable
+                .to_str()
+                .ok_or_else(|| Error::bad("Invalid job supervisor path."))?,
+            &["background-job-helper".into()],
+            &Environment::from([
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("LANG".into(), "C.UTF-8".into()),
+            ]),
+            Some(&self.cwd),
+        );
+        if self.allow_sudo {
+            process.env(super::request::SUDO_FALLBACK, "1");
+        }
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        unsafe {
+            process.pre_exec(move || {
+                if libc::dup2(descriptor, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = process.spawn()?;
+        drop(child_control);
+        Ok((child, control))
     }
 
     pub fn lookup(&self, call_id: &str) -> Option<String> {
@@ -349,6 +362,7 @@ impl Drop for Registry {
     }
 }
 
+#[cfg(unix)]
 async fn observe(
     mut child: tokio::process::Child,
     control: &mut UnixStream,
@@ -359,7 +373,7 @@ async fn observe(
     if stop.is_cancelled() {
         control.shutdown().await?;
         let _ = child.wait().await;
-        return Ok(super::process::stopped_startup(false));
+        return Ok(super::request::stopped_startup(false));
     }
     let delivery = async {
         control.write_all(request).await?;
@@ -393,7 +407,7 @@ async fn observe(
         poisoned.report(&bytes);
         if let Some(&uid) = poisoned.uid.get() {
             return Err(Error::unavailable(
-                super::process::Unstopped { uid }.to_string(),
+                super::request::Unstopped { uid }.to_string(),
             ));
         }
         return Err(Error::unavailable(
@@ -407,7 +421,7 @@ async fn observe(
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -417,7 +431,7 @@ mod tests {
             Path::new("/nonexistent/helper"),
             Path::new("/"),
             Environment::new(),
-            super::super::process::boot_ms().unwrap() + 5000,
+            super::super::request::boot_ms().unwrap() + 5000,
         );
         jobs.stop();
         let error = jobs
@@ -430,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_before_delivery_never_sends_command() {
-        let (parent, child_socket) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (parent, child_socket) = crate::platform::os::unix::net::UnixStream::pair().unwrap();
         parent.set_nonblocking(true).unwrap();
         let mut parent = UnixStream::from_std(parent).unwrap();
         let fd = child_socket.as_raw_fd();
@@ -472,7 +486,7 @@ mod tests {
             Path::new("/nonexistent/helper"),
             Path::new("/"),
             Environment::new(),
-            super::super::process::boot_ms().unwrap() + 5000,
+            super::super::request::boot_ms().unwrap() + 5000,
         );
         let error = jobs
             .start("call", "name", &format!("#{}", "\u{1}".repeat(45000)))

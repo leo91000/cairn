@@ -6,6 +6,8 @@ provides less isolation than Firecracker. GPU memory exhaustion, desktop slowdow
 and driver bugs remain possible; no software boundary can promise a GPU job will
 never crash a driver. Review code before testing on a personal workstation.
 
+This page covers Linux. For a Windows computer, see [Windows nodes](NATIVE-WINDOWS.md).
+
 ## Requirements and enrollment
 
 Use Linux x86-64 with systemd 255+, cgroup v2, Python 3, curl, useradd/usermod,

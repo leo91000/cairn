@@ -10,6 +10,17 @@ use tokio::{
 
 pub type Environment = HashMap<String, String>;
 
+/// Completes when the system or a person asks this process to stop.
+pub async fn stop_requested() {
+    use crate::platform::signal::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate()).expect("signal handler");
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
 pub fn storage_key(key: &str) -> bool {
     key.starts_with("AWS_") || key.starts_with("ARCHIVE_") || key.starts_with("STORAGE_S3_")
 }

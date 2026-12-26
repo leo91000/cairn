@@ -11,6 +11,7 @@
 //! announces it. Adapters that do not announce it never receive side questions in their
 //! inbox and cannot mistake one for steering.
 use super::{chat_for_run, conversation, is_compaction, require_live};
+use crate::platform::libc;
 use crate::{
     config::now,
     error::{Error, Result, required},
@@ -760,9 +761,17 @@ pub(super) async fn inbox_already_empty(directory: &std::path::Path) -> Result<b
         .map_err(Error::internal)
 }
 
+/// The optimization relies on Unix ownership. The normal path is always valid.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "Linux reads the directory")]
+fn empty_inbox(_directory: &std::path::Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
 fn empty_inbox(directory: &std::path::Path) -> std::io::Result<bool> {
+    use crate::platform::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let owner = unsafe { libc::geteuid() };
     let parent = std::fs::symlink_metadata(directory)?;

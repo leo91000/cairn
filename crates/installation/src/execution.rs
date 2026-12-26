@@ -5,6 +5,8 @@ mod restore;
 mod sandbox;
 mod workspace;
 
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
 pub use prepared::{Backend, Mount, Prepared, Workspace, WorkspaceKind};
 pub use sandbox::Sandbox;
 
@@ -86,7 +88,7 @@ pub(crate) fn project_seed_path(root: &Path, plan: &Value, project: &str) -> Res
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(is_workspace_generation);
-    if !project_root.is_absolute() || project_root.parent() != Some(root) || !managed {
+    if !project_root.has_root() || project_root.parent() != Some(root) || !managed {
         return Err(Error::bad("Project seed is outside this run's workspace."));
     }
     Ok(project_root.join(project))
@@ -401,7 +403,8 @@ pub async fn codex_home(config: &Config, home: &Path) -> Result<()> {
         if !tokio::fs::try_exists(source.join(directory)).await? {
             continue;
         }
-        match tokio::fs::symlink(source.join(directory), home.join(directory)).await {
+        match crate::platform::fs::symlink_async(source.join(directory), home.join(directory)).await
+        {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
@@ -469,7 +472,7 @@ mod seed_source_tests {
             );
         }
         let workspace = root.join("workspace-symlink");
-        std::os::unix::fs::symlink(root.join("workspace"), &workspace).unwrap();
+        crate::platform::os::unix::fs::symlink(root.join("workspace"), &workspace).unwrap();
         assert!(
             project_seed_source(&root, &json!({ "projectRoot": workspace }), &project)
                 .await
@@ -478,7 +481,7 @@ mod seed_source_tests {
 
         let project_root = root.join("workspace-project-symlink");
         std::fs::create_dir(&project_root).unwrap();
-        std::os::unix::fs::symlink(
+        crate::platform::os::unix::fs::symlink(
             root.join("workspace").join(&project),
             project_root.join(&project),
         )

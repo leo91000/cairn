@@ -221,7 +221,7 @@ pub(crate) trait Reservations: Send + Sync + Sized {
     async fn save_exclusive(&self, ledger: &Ledger) -> Result<()> {
         atomic_write(&self.state().join(FILE), &serde_json::to_vec(ledger)?).await?;
         let state = self.state().to_owned();
-        tokio::task::spawn_blocking(move || std::fs::File::open(state)?.sync_all())
+        tokio::task::spawn_blocking(move || crate::platform::fs::sync_directory(state))
             .await
             .map_err(Error::internal)??;
         Ok(())

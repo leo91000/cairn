@@ -1,5 +1,7 @@
 //! Bounded project archives. Extraction never follows repository symlinks and
 //! durability is committed once by the caller, rather than once per file.
+use crate::platform::libc;
+use crate::platform::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink};
 use crate::{
     error::{Error, Result},
     execution::PRIVATE_STATE,
@@ -8,7 +10,6 @@ use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};

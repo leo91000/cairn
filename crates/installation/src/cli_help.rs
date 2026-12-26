@@ -72,6 +72,11 @@ const COMMANDS: &[Command] = &[
 
 const RUNTIME: &[Command] = &[
     Command {
+        usage: "node-service <install <manager-origin>|run> <directory>",
+        description: "Install or run the node service on Windows.",
+        details: "Used by native-install.ps1. The installation reads its enrollment code from stdin;\nonly the Windows service manager can start the run command.",
+    },
+    Command {
         usage: "guest",
         description: "Run the VM guest service.",
         details: "Started by the managed VM runtime.",
