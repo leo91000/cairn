@@ -806,44 +806,42 @@ jobs:
         include:
           - group: journeys-1
             projects: journeys*
-            shard: 1/4
-            # Real polling delays in the node journeys can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 1/6
           - group: journeys-2
             projects: journeys*
-            shard: 2/4
+            shard: 2/6
           - group: journeys-3
             projects: journeys*
-            shard: 3/4
-            # Subdomain draft and conversation suites can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 3/6
           - group: journeys-4
             projects: journeys*
-            shard: 4/4
-            # MCP, skill bundle and layout suites can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 4/6
+          - group: journeys-5
+            projects: journeys*
+            shard: 5/6
+          - group: journeys-6
+            projects: journeys*
+            shard: 6/6
           - group: chromium-1
             projects: layout-chromium-*
           - group: webkit-1
             projects: layout-webkit-*
-            shard: 1/4
-            # Node polling and conversation tests can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 1/6
           - group: webkit-2
             projects: layout-webkit-*
-            shard: 2/4
-            # Subdomain draft transfers can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 2/6
           - group: webkit-3
             projects: layout-webkit-*
-            shard: 3/4
-            # Subdomain draft and conversation suites can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 3/6
           - group: webkit-4
             projects: layout-webkit-*
-            shard: 4/4
-            # MCP, skill bundle and layout suites can push this shard past ten minutes.
-            test-timeout-minutes: 14
+            shard: 4/6
+          - group: webkit-5
+            projects: layout-webkit-*
+            shard: 5/6
+          - group: webkit-6
+            projects: layout-webkit-*
+            shard: 6/6
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm
@@ -854,7 +852,8 @@ jobs:
       - name: Qualify the bundled SQL fixture against disposable Postgres
         run: pnpm exec tsx scripts/ci/qualify-beacon-sql-fixture.ts
       - name: Run browser shard
-        timeout-minutes: ${{ matrix.test-timeout-minutes || 10 }}
+        # Playwright balances shards by test count. The longest one takes about 12 minutes.
+        timeout-minutes: 14
         run: |
           args=(--project="$BROWSER_PROJECTS" --workers="$BROWSER_WORKERS" --fail-on-flaky-tests)
           if [[ -n "$BROWSER_SHARD" ]]; then
