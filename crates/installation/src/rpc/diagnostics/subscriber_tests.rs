@@ -3,7 +3,6 @@
 use super::*;
 use std::{
     fmt,
-    io::Read,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Weak,
@@ -291,52 +290,27 @@ fn callback_failures_during_unwind_are_contained() {
         return;
     }
 
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "rpc::diagnostics::subscriber_tests::callback_failures_during_unwind_are_contained",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut output = String::new();
-                child
-                    .stdout
-                    .take()
-                    .unwrap()
-                    .take(4097)
-                    .read_to_string(&mut output)
-                    .unwrap();
-                assert!(
-                    status.success(),
-                    "Subscriber failure during unwind must not abort the test child"
-                );
-                assert!(output.len() <= 4096);
-                assert!(
-                    output.contains(REACHED),
-                    "the exact child regression must execute, not select zero tests"
-                );
-                break;
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("could not observe Subscriber unwind test child");
-            }
-        }
-        if started.elapsed() >= Duration::from_secs(5) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("Subscriber unwind test child exceeded its bound");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Only a hang watchdog bounds the child: starting this large test binary
+    // on a loaded host can take far longer than the regression itself.
+    let child = crate::test_process::run_exact(
+        "rpc::diagnostics::subscriber_tests::callback_failures_during_unwind_are_contained",
+        |command| {
+            command.env(CHILD, "1");
+        },
+    );
+    assert!(
+        child.status.success(),
+        "{}",
+        child.failure("failed; a Subscriber failure during unwind must not abort it")
+    );
+    assert!(
+        child.stdout.len() <= 4096,
+        "{}",
+        child.failure("wrote more than 4096 bytes")
+    );
+    assert!(
+        child.stdout.contains(REACHED),
+        "{}",
+        child.failure("did not execute the exact child regression; it must not select zero tests")
+    );
 }

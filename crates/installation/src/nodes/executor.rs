@@ -1098,25 +1098,20 @@ mod tests {
 
     #[test]
     fn a_deferred_archive_is_requested_only_without_an_initialized_disk() {
-        let fixture = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "nodes::executor::tests::native_deferred_archive_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("CAIRN_NODE_BACKEND", "native")
-            .env("DATA_DIR", fixture.path().join("data"))
-            .env("RUNNER_STATE_DIR", fixture.path().join("state"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // Staging syncs the fixture's filesystem; keep it off the host's disk.
+        let fixture =
+            crate::test_process::tmpfs_tempdir().unwrap_or_else(|| tempfile::tempdir().unwrap());
+        crate::test_process::run_exact(
+            "nodes::executor::tests::native_deferred_archive_child",
+            |command| {
+                command
+                    .arg("--ignored")
+                    .env("CAIRN_NODE_BACKEND", "native")
+                    .env("DATA_DIR", fixture.path().join("data"))
+                    .env("RUNNER_STATE_DIR", fixture.path().join("state"));
+            },
+        )
+        .assert_passed_once();
     }
 
     #[tokio::test]
@@ -1304,23 +1299,42 @@ mod tests {
         let executor = Arc::new(Executor::default());
         let preparing = executor.prepare(session.clone());
         tokio::pin!(preparing);
+        let lock = std::fs::canonicalize(
+            crate::native::state_dir()
+                .join("native-staging-locks")
+                .join(run),
+        )
+        .unwrap();
+        // The preparation opens the fence's lock only once it has settled the
+        // deferred answer against the initialized disk. Waiting for that, not
+        // for an interval, keeps a slow host from settling it after the loss.
         let waiting = async {
-            while !planned() {
+            while !planned() || open_descriptors(&lock) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // Leaves time to settle the answer and reach the fence.
-            tokio::time::sleep(Duration::from_millis(500)).await;
         };
         tokio::select! {
             _ = &mut preparing => panic!("preparation must wait for the staging fence"),
-            () = waiting => {}
+            () = crate::test_process::step("preparation reaching the staging fence", waiting) => {}
         }
         std::fs::remove_file(retained.join("block-initialized")).unwrap();
         *reply.lock().unwrap() = complete.clone();
         drop(fence);
         // The fixture grants no lease, so preparation ends after staging.
-        let ended = tokio::time::timeout(Duration::from_secs(30), &mut preparing).await;
-        assert!(ended.unwrap().is_err());
+        let ended = crate::test_process::step("preparation after the fence", preparing).await;
+        assert!(ended.is_err());
+    }
+
+    /// How many descriptors of this process have `path` open.
+    fn open_descriptors(path: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter(|entry| {
+                entry.as_ref().is_ok_and(|entry| {
+                    std::fs::read_link(entry.path()).is_ok_and(|target| target == path)
+                })
+            })
+            .count()
     }
 
     async fn serve_staging_budget(data: &Path, state: &Path) -> tokio::task::JoinHandle<()> {
