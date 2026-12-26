@@ -597,6 +597,8 @@ test('new work in the shown project goes to an agent that may work there', async
   // A link to an agent keeps that agent, without a project it may not use.
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true }).click()
   await page.getByRole('link', { name: /Accountant/ }).first().click()
+  await expect(page).toHaveURL(new RegExp(`/agents/${outside.id}`))
+  await expect(page.getByRole('heading', { name: 'Accountant', level: 1 })).toBeVisible()
   await page.getByRole('main').getByRole('link', { name: /conversation|task/i }).first().click()
   await expect(page).toHaveURL(new RegExp(`agent=${outside.id}`))
   await expectTarget(page, 'Agent', 'Accountant')
