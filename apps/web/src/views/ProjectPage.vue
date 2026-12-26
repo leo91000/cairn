@@ -127,13 +127,13 @@ async function remove(removed: string) {
 // What changes elsewhere takes a row away: the keyboard goes to the title of the page.
 useSteadyFocus(() => () => heading.value)
 
-const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-center gap-2 rounded-full border border-line bg-surface text-[13px] font-semibold text-ink shadow-card hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:h-11'
+const pill = 'press inline-flex h-9 items-center justify-center gap-2 rounded-full border border-line bg-surface text-[13px] font-semibold text-ink shadow-card hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:h-11'
 </script>
 
 <template>
   <div class="relative flex min-h-full w-full min-w-0 flex-col">
     <div aria-hidden="true" class="project-halo pointer-events-none absolute -inset-x-9 -top-8 h-72 tablet:-inset-x-6 phone:-inset-x-3 phone:h-56" :style="{ '--project-color': identityColor(id) }" />
-    <div class="pointer-events-none sticky top-3.5 z-20 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:top-1 phone:-mt-1.5 phone:h-11">
+    <div class="relative z-10 -mt-4.5 flex h-9 shrink-0 items-center gap-2 phone:-mt-1.5 phone:h-11">
       <WorkspaceLink
         to="/projects"
         class="hidden! w-11 phone:inline-flex!"
