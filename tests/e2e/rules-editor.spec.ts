@@ -513,6 +513,72 @@ test('the default handler uses real event data and saves its settings separately
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Event handler')
 })
 
+test('a new rule is tried on recent events before it exists', async ({ page, workspace }, info) => {
+  const { agent, instanceId } = await rulesFixture(workspace)
+  workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'bob', content: 'Lunch?' }, 'trial-bob')
+  workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'alice', content: 'The site is down' }, 'trial-alice')
+  const conversations = (await workspace.api('/api/chats')).length
+  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await expect(editor).toHaveValue(/await cairn.storeValue/)
+  await page.getByLabel('Name', { exact: true }).fill('Triage')
+  await editor.fill(`if (payload.author === 'alice') await cairn.startAgent({ prompt: 'Look at: ' + payload.content })`)
+  const trial = page.getByRole('region', { name: 'Try it', exact: true })
+  const attempt = trial.getByRole('button', { name: 'Try recent events', exact: true })
+  await expect(attempt).toBeEnabled()
+  await attempt.press('Enter')
+  const results = trial.getByRole('list', { name: 'What it would do' }).locator(':scope > li')
+  await expect(results.filter({ hasText: 'The site is down' })).toContainText('Start a conversation with Support assistant')
+  await expect(results.filter({ hasText: 'Lunch?' })).toContainText('It would do nothing')
+  const again = trial.getByRole('button', { name: 'Try again', exact: true })
+  await expect(again).toBeFocused()
+  await expect(trial.getByRole('status')).toHaveText('2 events tried')
+
+  await results.filter({ hasText: 'The site is down' }).locator('summary').first().click()
+  await expect(trial.getByText('Look at: The site is down', { exact: true })).toBeVisible()
+
+  // A newer event takes the first place: the opened one does not hand it its details.
+  workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'alice', content: 'Still down' }, 'trial-later')
+  await again.click()
+  await expect(results).toHaveCount(3)
+  await expect(trial.getByText(/^Look at:/).filter({ visible: true })).toHaveCount(0)
+  await results.filter({ hasText: 'The site is down' }).locator('summary').first().click()
+  await trial.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: info.outputPath('rule-trial.png') })
+  expect((await workspace.api('/api/chats')).length).toBe(conversations)
+  expect((await workspace.api('/api/hook-rules')).rules.some((rule: any) => rule.name === 'Triage')).toBe(false)
+
+  // Another version of the code needs another try; one with a problem cannot be tried.
+  await editor.fill(`await cairn.startAgent({ prompt: `)
+  await expect(results).toHaveCount(0)
+  await expect(attempt).toBeDisabled()
+  await editor.fill(`if (payload.author === 'nobody') await cairn.startAgent({ prompt: 'Go' })`)
+  await expect(attempt).toBeEnabled()
+  await attempt.click()
+  await expect(results.first()).toContainText('It would do nothing')
+
+  // One that fails still tells what it would have done before.
+  await editor.fill(`await cairn.startAgent({ prompt: 'Go' }); throw new Error('Nobody is on call')`)
+  await expect(results).toHaveCount(0)
+  await attempt.click()
+  await expect(results.first()).toContainText('It would fail')
+  await results.first().locator('summary').first().click()
+  await expect(results.first()).toContainText('Nobody is on call')
+  await expect(results.first()).toContainText('Start a conversation with Support assistant')
+  await editor.fill(`if (payload.author === 'nobody') await cairn.startAgent({ prompt: 'Go' })`)
+  await expect(results).toHaveCount(0)
+
+  // Also from the page of a rule, a disabled one included.
+  await page.getByRole('button', { name: 'Create rule', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Triage', exact: true })).toBeVisible()
+  await attempt.click()
+  await expect(results.first()).toContainText('It would do nothing')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await trial.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: info.outputPath('rule-trial-phone.png') })
+})
+
 test('the settings fields save with the code and Discard returns to the saved version', async ({ page, workspace }) => {
   const { agent, instanceId } = await rulesFixture(workspace)
   const code = 'await cairn.storeValue("sender", payload.author)'

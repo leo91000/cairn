@@ -172,6 +172,18 @@ async fn main() -> Result<()> {
                                 digest, external, string(1), encoded, now,
                             ],
                         )?;
+                        // The latest events are also kept to try rules.
+                        db.0.execute(
+                            "INSERT INTO plugin_hook_samples VALUES(?1,?2,?3,?4,?5,?6)",
+                            rusqlite::params![
+                                instance.id,
+                                instance.revision,
+                                external,
+                                string(1),
+                                encoded,
+                                now
+                            ],
+                        )?;
                     }
                     json!({ "accepted": accepted > 0 })
                 }

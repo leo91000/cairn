@@ -14,8 +14,8 @@ fn rehearsal_reports_a_current_copy() {
     assert_eq!(
         store_migration::upgrade_copy(copy.path()).unwrap(),
         json!({
-            "versionBefore": 51,
-            "versionAfter": 51,
+            "versionBefore": 52,
+            "versionAfter": 52,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -32,7 +32,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [49, 50, 51, 52] {
+    for version in [49, 50, 51, 52, 53] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -55,32 +55,39 @@ fn schema(db: &Connection) -> Vec<(String, String, Option<String>)> {
 }
 
 #[tokio::test]
-async fn a_schema_50_copy_gains_goals_and_keeps_its_data() {
-    let copy = tempfile::tempdir().unwrap();
-    let store = Store::open(copy.path()).unwrap();
-    store.set("kept", json!(1), None).await.unwrap();
-    drop(store);
+async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
+    for (version, missing) in [
+        (
+            50,
+            "DROP TABLE conversation_goals; DROP TABLE plugin_hook_samples;",
+        ),
+        (51, "DROP TABLE plugin_hook_samples;"),
+    ] {
+        let copy = tempfile::tempdir().unwrap();
+        let store = Store::open(copy.path()).unwrap();
+        store.set("kept", json!(1), None).await.unwrap();
+        drop(store);
 
-    // Schema 50 is the current one without goals.
-    let file = copy.path().join("manager.db");
-    let db = Connection::open(&file).unwrap();
-    let fresh = schema(&db);
-    db.execute_batch("DROP TABLE conversation_goals; PRAGMA user_version=50;")
-        .unwrap();
-    assert_ne!(schema(&db), fresh);
-    drop(db);
+        let file = copy.path().join("manager.db");
+        let db = Connection::open(&file).unwrap();
+        let fresh = schema(&db);
+        db.execute_batch(missing).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
+        assert_ne!(schema(&db), fresh);
+        drop(db);
 
-    assert_eq!(
-        store_migration::upgrade_copy(copy.path()).unwrap(),
-        json!({
-            "versionBefore": 50,
-            "versionAfter": 51,
-            "quickCheck": "ok",
-            "foreignKeyCheck": "ok",
-        })
-    );
-    assert_eq!(schema(&Connection::open(&file).unwrap()), fresh);
+        assert_eq!(
+            store_migration::upgrade_copy(copy.path()).unwrap(),
+            json!({
+                "versionBefore": version,
+                "versionAfter": 52,
+                "quickCheck": "ok",
+                "foreignKeyCheck": "ok",
+            })
+        );
+        assert_eq!(schema(&Connection::open(&file).unwrap()), fresh);
 
-    let store = Store::open(copy.path()).unwrap();
-    assert_eq!(store.kv("kept").await.unwrap(), Some(json!(1)));
+        let store = Store::open(copy.path()).unwrap();
+        assert_eq!(store.kv("kept").await.unwrap(), Some(json!(1)));
+    }
 }

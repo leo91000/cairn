@@ -793,6 +793,95 @@ pub struct ValidateHookRuleOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TryHookRuleInput {
+    /// The rule being edited, whose remembered values the trial reads. Its creator, the owner or an agent with installation access only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub rule_id: Option<HookRuleId>,
+    /// The definition to try, saved or not. It must have no problem.
+    pub definition: HookRuleDefinition,
+}
+
+/// Where the event of a trial comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HookRuleTrialSource {
+    /// An event its source sent in the last seven days.
+    Recent,
+    /// An event of a retained triggering: of the creator's rules or, without a creator, of any.
+    History,
+    /// A coming occurrence of a schedule.
+    Upcoming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HookRuleTrialOutcome {
+    /// The rule would leave this event alone.
+    Nothing,
+    /// Nothing can be told: the rule first reads something the trial does not know.
+    Unknown,
+    /// The rule would start with these actions.
+    Acts,
+    /// The rule would skip this event: one of its conversations still works.
+    Overlap,
+    Failed,
+}
+
+/// An action the rule would run, with its evaluated input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleTrialAction {
+    pub node_id: String,
+    pub label: String,
+    /// The action kind, such as `callTool`.
+    pub kind: String,
+    #[ts(type = "any")]
+    pub input: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub instance_id: Option<PluginInstanceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub tool: Option<String>,
+}
+
+/// What a rule would do with one event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookRuleTrial {
+    #[schemars(with = "String", pattern("^(recent|history|upcoming)$"))]
+    pub source: HookRuleTrialSource,
+    pub event: HookRuleTriggeringEvent,
+    #[schemars(with = "String", pattern("^(nothing|unknown|acts|overlap|failed)$"))]
+    pub outcome: HookRuleTrialOutcome,
+    pub actions: Vec<HookRuleTrialAction>,
+    /// More may follow the last action: it depends on a real result, or the trial stopped at its 50th action.
+    pub continues: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TryHookRuleOutput {
+    /// Newest event first; for a schedule, its next occurrences in order.
+    pub trials: Vec<HookRuleTrial>,
+    /// Kept events left out because the rule may not receive them, or Cairn could not check it.
+    pub withheld: u32,
+    /// Some events were left out, for lack of time or because their answer is too large.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetHookRuleCatalogInput {
     /// Only what this execution agent holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]

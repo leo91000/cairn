@@ -30,6 +30,7 @@ pub mod registry;
 pub mod resources;
 pub mod run_credentials;
 pub mod runtime;
+pub(crate) mod samples;
 pub mod scope;
 pub mod socket;
 pub mod state;
@@ -59,6 +60,7 @@ pub struct Plugins {
     pub host: Host,
     pub changed: Notify,
     pub(crate) conditions_changed: Notify,
+    pub(crate) samples: samples::Samples,
     pub(crate) provider_sources_changed: Notify,
     pub(crate) provider_synchronization: tokio::sync::Mutex<()>,
     pub(crate) provider_reconnected: std::sync::atomic::AtomicBool,
@@ -87,6 +89,7 @@ impl Default for Plugins {
             host: Host::default(),
             changed: Notify::new(),
             conditions_changed: Notify::new(),
+            samples: samples::Samples::default(),
             provider_sources_changed: Notify::new(),
             provider_synchronization: tokio::sync::Mutex::new(()),
             provider_reconnected: std::sync::atomic::AtomicBool::new(false),

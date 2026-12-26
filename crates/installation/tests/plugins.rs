@@ -3715,6 +3715,27 @@ async fn hooks_without_a_listening_rule_are_not_recorded() {
             .unwrap(),
         false
     );
+    // It is only kept aside, so a rule on this hook can be tried before it exists.
+    cairn_installation::plugins::runtime::tidy_hooks(&s)
+        .await
+        .unwrap();
+    let kept: (i64, String) = s
+        .store
+        .read(|db| {
+            assert_eq!(
+                db.0.query_row("SELECT count(*) FROM plugin_hook_events", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(db.0.query_row(
+                "SELECT count(*),external_id FROM plugin_hook_samples",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept, (1, "unheard".to_owned()));
     common::listen(&s.store, &connection.id, "message").await;
     // The ID was never recorded, so it is admitted once a rule listens.
     assert_eq!(

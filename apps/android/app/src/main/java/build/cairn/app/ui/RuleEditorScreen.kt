@@ -355,14 +355,15 @@ fun RuleEditorScreen(
         }
     }
 
-    val ready =
+    // Saving does not change what is tried.
+    val valid =
         checked &&
             problems.isEmpty() &&
             checkedDraft == draft &&
             canEdit &&
             catalog != null &&
-            !saving &&
             !loading
+    val ready = valid && !saving
     fun save() {
         val submittedDefinition = definition ?: return
         if (!ready || checkedDraft != draft || saving) return
@@ -694,6 +695,15 @@ fun RuleEditorScreen(
                 for (warning in warnings) Text(warning)
                 if (validationError.isNotEmpty())
                     TextButton(onClick = { validationAttempt++ }) { Text("Réessayer") }
+                if (canEdit)
+                    RuleTrial(
+                        vm.api,
+                        targetRuleId,
+                        definition?.takeIf { valid },
+                        catalog,
+                    ) { id ->
+                        catalog?.agents?.find { it.agentId == id }?.name ?: "un agent"
+                    }
                 definition?.let { compiled ->
                     val trigger = compiled.obj("trigger")
                     if (trigger.text("type") == "clock" && trigger.text("cron").isNotBlank()) {

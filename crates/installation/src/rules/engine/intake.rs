@@ -118,6 +118,25 @@ pub(super) async fn deliver_hook(
     Ok(Delivery::Handled)
 }
 
+/// The payload fields a hook declares, which its events may leave out.
+fn declared_fields(manifest: &cairn_plugin_api::Manifest, hook: &str) -> Vec<String> {
+    manifest
+        .hook(hook)
+        .and_then(|hook| hook.payload_schema.get("properties"))
+        .and_then(Json::as_object)
+        .map(|fields| fields.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub(super) async fn payload_fields(s: &Service, instance: &str, hook: &str) -> Result<Vec<String>> {
+    let connection = required(
+        s.store.plugin_instance(instance).await?,
+        "Plugin instance not found",
+    )?;
+    let package = crate::plugins::registry::active(s, &connection.plugin_id).await?;
+    Ok(declared_fields(&package.manifest, hook))
+}
+
 /// Copies each shared event to bounded, private admissions before acknowledging it.
 /// No resource resolver can hold the instance's transport queue here.
 pub(super) async fn intake_instance(s: &Arc<Service>, instance: String) -> Result<usize> {
@@ -138,13 +157,7 @@ pub(super) async fn intake_instance(s: &Arc<Service>, instance: String) -> Resul
         .await?;
     let mut copied = 0;
     for event in events {
-        let fields = package
-            .manifest
-            .hook(&event.name)
-            .and_then(|hook| hook.payload_schema.get("properties"))
-            .and_then(Json::as_object)
-            .map(|fields| fields.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let fields = declared_fields(&package.manifest, &event.name);
         copied += s
             .store
             .transaction(move |db| admissions::fanout(db, &event, &fields))

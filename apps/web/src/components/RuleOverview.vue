@@ -12,6 +12,7 @@ import {
   ref,
   watch,
 } from 'vue'
+import { state } from '../api'
 import { catalogHook, describeTrigger, statusTitles } from '../hook-rules'
 import {
   Bookmark,
@@ -36,6 +37,7 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import PluginMark from './PluginMark.vue'
 import RuleRunMark from './RuleRunMark.vue'
+import RuleTrial from './RuleTrial.vue'
 import UiButton from './UiButton.vue'
 import UiHelp from './UiHelp.vue'
 
@@ -72,6 +74,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => clearInterval(timer))
 
+// Its history and remembered values are its creator's, whom the owner stands in for.
+const triable = computed(() => props.rule.allowed.edit || state.installationRole === 'owner')
 const trigger = computed(() => describeTrigger(props.rule.definition.trigger, props.catalog))
 const clock = computed(() => props.rule.definition.trigger.type === 'clock' ? props.rule.definition.trigger : undefined)
 const hook = computed(() => catalogHook(props.catalog, props.rule.definition.trigger))
@@ -214,7 +218,15 @@ watch(error, async (next) => {
       </p>
     </section>
 
-    <div class="grid min-w-0 content-start gap-9">
+    <div class="grid min-w-0 grid-cols-1 content-start gap-9">
+      <RuleTrial
+        v-if="triable"
+        :definition="rule.definition"
+        :rule-id="rule.id"
+        :catalog="catalog"
+        :agent-name="agentName"
+        :heading="heading"
+      />
       <section
         v-if="!outdated"
         ref="lately"

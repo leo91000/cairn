@@ -21,7 +21,12 @@ pub struct Scope {
     pub names: BTreeSet<String>,
     /// Actions that run before this place, readable as `steps.<id>`.
     pub steps: BTreeSet<String>,
+    /// Those of `steps` whose result nobody has, because a trial did not run them. A formula
+    /// that reads one is refused with [`UNKNOWN_RESULT`].
+    pub unknown: BTreeSet<String>,
 }
+
+pub const UNKNOWN_RESULT: &str = "The result of an earlier action is not known.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallStyle {
@@ -256,13 +261,19 @@ impl Walk<'_> {
                 if let Expr::Ident(root) = &select.operand.expr
                     && root == "steps"
                     && !self.local(root)
-                    && !select.test
-                    && !self.scope.steps.contains(&select.field)
                 {
-                    return Err(format!(
-                        "No earlier action is named `{}`: steps only holds the results of actions that run before this one.",
-                        select.field
-                    ));
+                    if !select.test && !self.scope.steps.contains(&select.field) {
+                        return Err(format!(
+                            "No earlier action is named `{}`: steps only holds the results of actions that run before this one.",
+                            select.field
+                        ));
+                    }
+                    if self.scope.unknown.contains(&select.field) {
+                        return Err(UNKNOWN_RESULT.into());
+                    }
+                    if !self.scope.unknown.is_empty() {
+                        return Ok(());
+                    }
                 }
                 self.expression(&select.operand)
             }
@@ -327,6 +338,10 @@ impl Walk<'_> {
     }
 
     fn identifier(&self, name: &str) -> Result<(), String> {
+        // Read as a whole, it holds every result.
+        if name == "steps" && !self.local(name) && !self.scope.unknown.is_empty() {
+            return Err(UNKNOWN_RESULT.into());
+        }
         if self.local(name) || self.scope.names.contains(name) || TYPES.contains(&name) {
             return Ok(());
         }
@@ -449,6 +464,7 @@ mod tests {
                 .map(String::from)
                 .collect(),
             steps: ["post"].into_iter().map(String::from).collect(),
+            unknown: BTreeSet::new(),
         }
     }
 
@@ -471,6 +487,28 @@ mod tests {
             "{'text': payload.content, 'n': 1}",
         ] {
             check(source, &scope()).unwrap_or_else(|error| panic!("{source}: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_formula_never_reads_a_result_nobody_has() {
+        let scope = Scope {
+            steps: ["post", "ask"].into_iter().map(String::from).collect(),
+            unknown: ["ask".to_owned()].into(),
+            ..scope()
+        };
+        for source in [
+            "steps.ask.id",
+            "has(steps.ask.id)",
+            "toJson(steps)",
+            "steps['ask'].id",
+            "payload.items.map(item, steps.ask.id)",
+        ] {
+            let error = check(source, &scope).unwrap_err();
+            assert_eq!(error, UNKNOWN_RESULT, "{source}");
+        }
+        for source in ["steps.post.id", "[1].map(steps, steps)", "payload.steps"] {
+            assert!(check(source, &scope).is_ok(), "{source}");
         }
     }
 

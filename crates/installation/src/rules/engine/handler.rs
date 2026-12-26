@@ -189,6 +189,8 @@ struct Replay<'a> {
     completed: usize,
     next: Option<(String, Json, String)>,
     working: Option<String>,
+    /// An earlier action of a trial would have changed the conversations.
+    unsure: bool,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +245,10 @@ impl RuleReplay for Replay<'_> {
 
         let answer = match name.as_str() {
             "ruleConversationWorking" if args == json!({}) => {
+                if self.unsure {
+                    return Err(Error::bad(steps::UNKNOWN_RESULT));
+                }
+
                 let rule = self.triggering.rule_id.clone();
                 self.working = self
                     .service
@@ -278,6 +284,7 @@ pub(super) async fn plan(
     handler: &RuleHandler,
     triggering: &Triggering,
     values: Map<String, Json>,
+    mode: steps::Mode,
 ) -> Result<Plan> {
     let body = required(definition.code.as_deref(), "Missing rule handler.")?;
     let program = format!(
@@ -299,6 +306,7 @@ pub(super) async fn plan(
         },
         "values": initial,
         "now": triggering.created_at,
+        "trial": mode != steps::Mode::Live,
     });
 
     let mut replay = Replay {
@@ -310,10 +318,11 @@ pub(super) async fn plan(
         completed: 0,
         next: None,
         working: None,
+        unsure: mode == steps::Mode::Trial { unsure: true },
     };
     service
         .code_mode
-        .plan_rule(&program, data, &mut replay)
+        .plan_rule(&program, data, &mut replay, mode == steps::Mode::Live)
         .await?;
     let completed = replay.completed;
     if replay.index < replay.calls.len()

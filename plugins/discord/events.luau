@@ -1,6 +1,7 @@
 -- What happens in the bot's server, as hooks for rules: messages, edits, reactions,
--- button presses, threads, channels and members. Cairn records only the hooks a rule
--- listens to; the Gateway session keeps running whatever an emission answers.
+-- button presses, threads, channels and members. Cairn queues only the hooks a rule
+-- listens to, and keeps the latest ones aside to try rules; the Gateway session keeps
+-- running whatever an emission answers.
 local discord = require("./lib/discord")
 
 local snowflake, displayName = discord.snowflake, discord.displayName
