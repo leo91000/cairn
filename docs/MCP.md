@@ -364,6 +364,10 @@ the recorded observation. Chat tools show bounded outcome previews. Read the
 complete authorized observation through `get_chat` or `read_chat_content` when it
 requires chunking. Those conversation reads include the authorized managed-job receipt.
 They retain the wait's deadline outcome alongside any receipt recorded later.
+When a new message replaces a retired wait, the conversation history records a
+`Saved receipts for a retired wait` event. Use its event ID with
+`read_chat_content` to read the receipts under current permissions.
+[Scheduled waits](WAIT-FOR.md#turn-that-does-not-end)
 
 After a turn, running containers no longer keep the conversation's environment
 unless a managed job, or running containers with a pending wait, hold it, or the agent asked for it with
@@ -375,10 +379,6 @@ containers with a pending wait, still hold it, or a queued message continues in 
 and stopped containers remain; containers started with `--rm` and their anonymous
 volumes are deleted. The conversation is not paused, and a repeated call
 changes nothing ([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
-When a new message replaces a retired wait, the conversation history records a
-`Saved receipts for a retired wait` event. Use its event ID with
-`read_chat_content` to read the receipts under current permissions.
-[Scheduled waits](WAIT-FOR.md#turn-that-does-not-end)
 
 Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when

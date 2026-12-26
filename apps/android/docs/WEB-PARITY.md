@@ -6,7 +6,8 @@ Running containers no longer keep a conversation's environment after a turn; an
 agent asks for it with `keep_environment`
 ([ADR-0089](../../../docs/adr/0089-background-jobs-and-live-environment-waits.md)).
 Both apps show the keep and how it ended as an `environmentKeep` timeline notice
-from the shared reducer, and a notice above the composer while it lasts: the end
+from the shared reducer, and a notice while it lasts, placed with the environment
+cleanup error (above the composer on the web, above the conversation on Android): the end
 time and the agent's reason, with **End keep** on the web and **Arrêter le
 maintien** on Android. Like Stop, the action is also offered to members who cannot
 direct the conversation. Ending it calls `end_chat_environment_keep`, also in the public MCP and
