@@ -179,7 +179,7 @@ internal fun RuleAgenda(
             return@LazyColumn
         }
         // An empty week has no section to carry the offer.
-        if (offer != null && visible.isEmpty() && week != null) {
+        if (offer != null && visible.isEmpty() && scheduled.isEmpty() && week != null) {
             offer = null
             item(key = "create") {
                 TextButton(onClick = { create?.invoke() }, Modifier.padding(horizontal = 8.dp)) {
@@ -204,8 +204,16 @@ internal fun RuleAgenda(
                 )
             }
             if (scheduled.isNotEmpty()) {
+                val offered = offer
+                offer = null
                 item(key = "messages") {
-                    SignalSection("Messages programmés", scheduled.size, RuleInset)
+                    SignalSection(
+                        "Messages programmés",
+                        scheduled.size,
+                        RuleInset,
+                        action = "Créer".takeIf { offered != null },
+                        onAction = { offered?.invoke() },
+                    )
                 }
                 itemsIndexed(scheduled, key = { _, entry -> entry.first }) { index, (_, chat, time)
                     ->

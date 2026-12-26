@@ -317,6 +317,7 @@ pub(crate) fn stop_descendants_in(
                 .as_ref()
                 .is_some_and(|r| r.status.is_active() || r.recovery_pending)
             || db.has_pending_messages(&child)?
+            || crate::chats::followups::has_scheduled(db, &child)?
             || pending_continuation(db, &child)?
             // Held by a question, a goal would start turns again once it closes.
             || crate::chats::goals::is_active(db, &child)?

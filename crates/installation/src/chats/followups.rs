@@ -37,6 +37,10 @@ pub(super) fn times(db: &Db<'_>, chat: &str) -> Result<Option<Vec<i64>>> {
     db.kv_as(&format!("followup-times:{chat}"))
 }
 
+pub(crate) fn has_scheduled(db: &Db<'_>, chat: &str) -> Result<bool> {
+    Ok(times(db, chat)?.is_some())
+}
+
 fn refresh(db: &Db<'_>, chat: &Conversation) -> Result<()> {
     let times: Vec<_> = list(db, &chat.id)?
         .into_iter()
@@ -381,6 +385,51 @@ mod tests {
                     Some("member")
                 );
                 assert!(update(db, request, &Origin::Unknown).is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_or_deleting_a_requester_holds_scheduled_messages_in_idle_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        Store::open(root.path())
+            .unwrap()
+            .transaction(|db| {
+                for delete in [false, true] {
+                    let parent = id();
+                    let child = id();
+                    db.save_conversation_boundary(&json!({ "id": parent }))?;
+                    db.save_conversation_boundary(&json!({ "id": child }))?;
+                    db.save_lineage(
+                        &child,
+                        Some(&cairn_contracts::ConversationRequester {
+                            chat_id: parent.clone(),
+                            request_id: None,
+                        }),
+                    )?;
+
+                    let at = now() + 100_000;
+                    let item = update(db, request(&child, at), &Origin::Human("member".into()))?;
+                    if delete {
+                        crate::conversation_lifecycle::delete(db, &parent, true)?;
+                    } else {
+                        crate::worker::control::stop_descendants_in(
+                            db,
+                            &parent,
+                            &Default::default(),
+                            |_| Ok(()),
+                        )?;
+                    }
+
+                    let task = conversation(db, &child)?;
+                    assert_eq!(task.requested_by.is_none(), delete);
+                    assert!(task.paused);
+                    promote(db, &child, &item.id, at)?;
+                    assert!(!db.has_pending_messages(&child)?);
+                    assert_eq!(times(db, &child)?, Some(vec![at]));
+                }
                 Ok(())
             })
             .await

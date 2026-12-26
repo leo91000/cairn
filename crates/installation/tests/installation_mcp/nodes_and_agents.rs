@@ -945,6 +945,44 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
 }
 
 #[tokio::test]
+async fn installation_followups_preserve_legacy_edits_and_reject_increased_autonomy() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let saved = s
+        .agent_fixture(json!({ "name": "Monitor", "followupMode": "ask" }), None)
+        .await
+        .unwrap();
+    let id = &saved["id"];
+    let mut legacy = replacement(
+        &s,
+        json!({ "id": id, "agent": { "description": "Legacy edit" } }),
+    )
+    .await;
+    legacy["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("followupMode");
+    let edited = client.call("replace_agent", legacy).await;
+    assert_eq!(result(&edited)["followupMode"], "ask");
+
+    for mode in ["autonomous", "disabled", "ask"] {
+        let response = client
+            .call(
+                "replace_agent",
+                json!({ "id": id, "agent": { "followupMode": mode } }),
+            )
+            .await;
+        if mode == "disabled" {
+            assert_eq!(result(&response)["followupMode"], mode);
+        } else {
+            assert_eq!(response["result"]["isError"], true, "{response}");
+        }
+    }
+    let current = s.agent_snapshot(id.as_str().unwrap()).await.unwrap();
+    assert_eq!(current["followupMode"], "disabled");
+}
+
+#[tokio::test]
 async fn agent_replacements_keep_explicit_settings_and_accept_new_engine_settings() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
