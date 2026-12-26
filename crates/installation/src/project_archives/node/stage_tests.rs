@@ -32,7 +32,11 @@ async fn preloads_do_not_replace_current_archives() {
 async fn run_child(name: &str) -> String {
     // The connector resolves the controller socket and data root from the
     // environment. Isolate those and the process-global cache lock.
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // The children bound sequences of synced writes to a few seconds, which a
+    // busy disk can exceed. Keep them in memory where possible.
+    let temp = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir_in("/tmp"))
+        .unwrap();
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
         .env("CAIRN_NODE_BACKEND", "native")
         .env("RUNNER_STATE_DIR", temp.path().join("state"))

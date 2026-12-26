@@ -140,8 +140,14 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     file.as_file().sync_all().unwrap();
     let settings = tempfile::NamedTempFile::new().unwrap();
     fs::write(settings.path(), "{}").unwrap();
-    let governor =
-        start_with_settings(&mount, slice.to_owned(), ratio, settings.path().into()).unwrap();
+    let governor = start_with_settings(
+        &mount,
+        slice.to_owned(),
+        ratio,
+        settings.path().into(),
+        share::Paths::default(),
+    )
+    .unwrap();
     let load = |group: &Path| {
         Command::new("/bin/bash")
             .args([
@@ -284,36 +290,29 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
 #[ignore = "requires a disposable cairnlab VM with a dedicated disk or direct loop mounted at /pool"]
 fn bulk_writer_borrows_beside_a_light_reader_without_starving_it() {
     for flags in ["oflag=direct", "conv=notrunc"] {
-        let (fixed, lent) = compare_beside_light_peer(flags, "/nonexistent".as_ref());
+        let (fixed, lent) = compare_beside_light_peer(flags, share::Paths::default(), 5_000);
         assert!(lent > fixed * 2.0, "the writer did not borrow");
     }
 }
 
-/// Repeats the comparison under proportional sharing. The guest command line
-/// carries the capacity of its disk as `cairnshare=<read MiB/s>,<write MiB/s>,<read IOPS>,<write IOPS>`.
+/// Repeats the comparison under proportional sharing. The kernel starts from
+/// its own disk model, so the guest command line gives the real write rate of
+/// the disk to compare with, as `cairndisk=<MiB/s>`.
 #[test]
-#[ignore = "requires a disposable cairnlab VM with io.cost and a disk of known capacity"]
+#[ignore = "requires a disposable cairnlab VM with io.cost and a disk of known speed"]
 fn proportional_sharing_uses_the_disk_and_protects_a_light_reader() {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
-    let capacity: Vec<u64> = cmdline
+    let speed: f64 = cmdline
         .split_whitespace()
-        .find_map(|arg| arg.strip_prefix("cairnshare="))
-        .expect("the disk capacity")
-        .split(',')
-        .map(|value| value.parse().unwrap())
-        .collect();
-    let settings = tempfile::NamedTempFile::new().unwrap();
-    let share = serde_json::json!({ "diskShare": {
-        "readMibS": capacity[0],
-        "writeMibS": capacity[1],
-        "readIops": capacity[2],
-        "writeIops": capacity[3],
-    }});
-    fs::write(settings.path(), share.to_string()).unwrap();
+        .find_map(|arg| arg.strip_prefix("cairndisk="))
+        .expect("the disk speed")
+        .parse()
+        .unwrap();
     let qos = || fs::read_to_string("/sys/fs/cgroup/io.cost.qos").unwrap();
     for flags in ["oflag=direct", "conv=notrunc"] {
-        let (_, rate) = compare_beside_light_peer(flags, settings.path());
-        assert!(rate > capacity[1] as f64 * 0.5, "the disk stayed idle");
+        // A full disk always queues some requests, so allow a longer tail.
+        let (_, rate) = compare_beside_light_peer(flags, share::Paths::system(), 100_000);
+        assert!(rate > speed * 0.75, "the disk stayed idle");
         assert!(
             !qos().contains("enable=1"),
             "sharing outlived its controller"
@@ -326,15 +325,13 @@ fn proportional_sharing_uses_the_disk_and_protects_a_light_reader() {
     let share = format!("/sys/dev/block/{id}/bdi/max_ratio_fine");
     let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
     let disk = Pool::open(&mount, ratio).unwrap().disk;
-    let capacity = tuning::Tuning::read(settings.path()).unwrap().disk_share;
-    let paths = share::Paths::system();
-    std::mem::forget(share::Share::enable(&disk, &paths, capacity.unwrap()).unwrap());
+    std::mem::forget(share::Share::enable(&disk, &share::Paths::system()).unwrap());
     assert!(qos().contains("enable=1"));
     release_stale("/nonexistent".as_ref()).unwrap();
     assert!(!qos().contains("enable=1"));
 }
 
-fn compare_beside_light_peer(flags: &str, settings: &Path) -> (f64, f64) {
+fn compare_beside_light_peer(flags: &str, paths: share::Paths, tail: u64) -> (f64, f64) {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
     assert!(cmdline.split_whitespace().any(|arg| arg == "cairnlab=1"));
 
@@ -460,7 +457,14 @@ for values in samples:
 
     thread::sleep(Duration::from_secs(1));
     let (fixed_rate, fixed, _, fixed_cpu) = measure();
-    let governor = start_with_settings(&mount, slice.to_owned(), ratio, settings.into()).unwrap();
+    let governor = start_with_settings(
+        &mount,
+        slice.to_owned(),
+        ratio,
+        "/nonexistent".into(),
+        paths,
+    )
+    .unwrap();
     thread::sleep(Duration::from_secs(1));
     let (lent_rate, lent, changes, lent_cpu) = measure();
     let shared = || {
@@ -476,21 +480,7 @@ for values in samples:
         set(slice, &id, limits(), [SLICE; 2]).unwrap();
         wait_for(Duration::from_secs(1), || {
             assert!(shared(), "a budget change interrupted sharing");
-            limits() == [MAX; 2]
-        });
-
-        // A new capacity replaces the kernel model, then the original returns.
-        let model = || fs::read_to_string("/sys/fs/cgroup/io.cost.model").unwrap();
-        let (original, before) = (fs::read_to_string(settings).unwrap(), model());
-        let mut smaller: serde_json::Value = serde_json::from_str(&original).unwrap();
-        smaller["diskShare"]["writeIops"] = 4000.into();
-        fs::write(settings, smaller.to_string()).unwrap();
-        wait_for(Duration::from_secs(10), || {
-            model().contains("wrandiops=3000") && shared() && limits() == [MAX; 2]
-        });
-        fs::write(settings, original).unwrap();
-        wait_for(Duration::from_secs(10), || {
-            model() == before && shared() && limits() == [MAX; 2]
+            limits() == [share::OPEN; 2]
         });
     }
     eprintln!("{flags} fixed: writer {fixed_rate:.0} MiB/s, peer {fixed:?} us, {fixed_cpu}");
@@ -502,9 +492,9 @@ for values in samples:
 
     assert!(changes <= 8, "the loan keeps toggling");
     // Paced requests must stay interactive. Allow noise on short waits.
-    for i in [1, 4] {
+    for (i, limit) in [(0, 5_000), (1, tail), (3, 5_000), (4, tail)] {
         assert!(
-            lent[i] <= (fixed[i] * 2).max(5_000),
+            lent[i] <= (fixed[i] * 2).max(limit),
             "the light peer slowed down"
         );
     }

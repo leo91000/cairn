@@ -12,7 +12,6 @@ mod cleanup;
 mod dedupe;
 pub(crate) mod directory;
 pub(crate) mod disk;
-mod disk_measure;
 pub(crate) mod disk_recovery;
 pub mod docker;
 pub(crate) mod home;
@@ -36,7 +35,6 @@ mod systemd;
 mod watchdog;
 mod workspace;
 
-pub use disk_measure::command as measure_disk;
 pub use mode::administrator;
 pub(crate) use mode::matches as mode_matches;
 pub use quota::migration::command as pool_migration;

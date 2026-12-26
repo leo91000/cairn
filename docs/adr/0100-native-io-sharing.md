@@ -1,5 +1,8 @@
 # Automatically share native pool throughput
 
+[ADR-0106](0106-proportional-native-disk-sharing.md) replaces this policy where the
+kernel can share the disk by itself. It still applies to other nodes.
+
 This decision supersedes only the fixed rates of
 [ADR-0088 on native directories](0088-native-directories-and-direct-vm-images.md).
 A single execution on a fast pool can use free throughput. Several sustained

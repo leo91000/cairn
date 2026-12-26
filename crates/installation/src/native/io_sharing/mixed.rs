@@ -319,7 +319,7 @@ impl Watch {
             return governor.pace();
         }
         self.last = Some(now);
-        if governor.share(policy.tuning.disk_share, now)? {
+        if governor.share(now)? {
             // Start observing afresh if the fixed caps return.
             policy.discard_samples();
             return Ok(());

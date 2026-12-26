@@ -1,9 +1,10 @@
-//! Lend idle bandwidth to one attempt, a qualified pair or a busy group. Otherwise
+//! Share the disk proportionally through the kernel where it can. Elsewhere, lend
+//! idle bandwidth to one attempt, a qualified pair or a busy group. Otherwise
 //! split the protected slice among sustained bulk transfers, or give one of them
 //! what its light peers leave unused.
 //! systemd retains the conservative configuration on both units. Only the
-//! running kernel cgroups change, never the loop or backing disk's queue. The
-//! optional proportional mode also configures `io.cost` on the backing disk.
+//! running kernel cgroups and the backing disk's `io.cost` policy change, never the
+//! queue of the loop or disk.
 use std::{
     collections::HashMap,
     fs,
@@ -21,8 +22,6 @@ mod pair;
 mod share;
 pub(super) mod stale;
 mod tuning;
-
-pub(super) use share::RECORD as SHARE_RECORD;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;
@@ -868,6 +867,11 @@ impl Drop for Monitor {
     }
 }
 
+/// Whether the kernel can share a disk without the fixed caps.
+pub(super) fn kernel_shares_disks() -> bool {
+    share::Paths::system().available()
+}
+
 /// Turns off proportional sharing left by a controller that stopped uncleanly.
 /// Call it before `start`, which may not support the current pool.
 pub(super) fn release_stale(slice: &Path) -> Result<()> {
@@ -875,7 +879,13 @@ pub(super) fn release_stale(slice: &Path) -> Result<()> {
 }
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
-    start_with_settings(mount, slice, ratio, tuning::FILE.into())
+    start_with_settings(
+        mount,
+        slice,
+        ratio,
+        tuning::FILE.into(),
+        share::Paths::system(),
+    )
 }
 
 fn start_with_settings(
@@ -883,6 +893,7 @@ fn start_with_settings(
     slice: PathBuf,
     ratio: u64,
     settings: PathBuf,
+    paths: share::Paths,
 ) -> Result<Monitor> {
     let mut governor = Governor {
         guards: Loans::new(),
@@ -890,7 +901,7 @@ fn start_with_settings(
         slice,
         loans: Loans::new(),
         parent: [SLICE; 2],
-        paths: share::Paths::system(),
+        paths,
         share: share::State::Off,
     };
     let (stop, receiver) = mpsc::channel();
@@ -905,6 +916,7 @@ fn start_with_settings(
             {
                 let result = if reload.update(&mut policy, &settings, Instant::now())
                     && governor.loans.len() >= 4
+                    && !matches!(governor.share, share::State::On(_))
                 {
                     watch = mixed::Watch::default();
                     governor.restore()

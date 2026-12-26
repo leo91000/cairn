@@ -286,8 +286,12 @@ pub(super) async fn wait_started(
     }).await.map_err(|_| Error::timeout("Native workload startup was not confirmed."))?
 }
 
-/// Independent of the rate temporarily granted to an idle pool's only user.
+/// Independent of the rate temporarily granted to an idle pool's only user, whose
+/// loans need this much writeback in flight.
 const POOL_DIRTY_BYTES: u64 = 256 * 1_048_576;
+/// Queued writeback delays the synchronous writes of other services. The kernel
+/// needs less of it to keep a disk that it shares by itself busy.
+const SHARED_POOL_DIRTY_BYTES: u64 = 128 * 1_048_576;
 
 /// Close, recovery and base seeding call syncfs on the whole shared pool. That
 /// call waits for every attempt's dirty pages, written back at the owning
@@ -303,7 +307,12 @@ pub(super) fn bound_pool_writeback(pool: &std::fs::File) -> Option<Writeback> {
                 "the pool shares the host root device",
             ));
         }
-        bound_writeback_in(Path::new("/sys"), metadata.dev(), POOL_DIRTY_BYTES)
+        let bytes = if super::io_sharing::kernel_shares_disks() {
+            SHARED_POOL_DIRTY_BYTES
+        } else {
+            POOL_DIRTY_BYTES
+        };
+        bound_writeback_in(Path::new("/sys"), metadata.dev(), bytes)
     });
 
     result
@@ -1620,17 +1629,17 @@ mod tests {
             let bdi = fake_bdi(sys.path(), limit, strict);
             let original = Settings::read(&bdi).unwrap();
             let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
-            assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 268435456);
+            assert_eq!(attribute(&bdi, "max_bytes").unwrap(), POOL_DIRTY_BYTES);
             assert_eq!(attribute(&bdi, "strict_limit").unwrap(), 1);
             drop(guard);
             assert_eq!(Settings::read(&bdi).unwrap(), original);
         }
 
-        let bdi = fake_bdi(sys.path(), 134217728, 1);
+        let bdi = fake_bdi(sys.path(), 67108864, 1);
         let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
         assert_eq!(guard.ratio(), 1_000_000);
         drop(guard);
-        assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 134217728);
+        assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 67108864);
 
         let bdi = fake_bdi(sys.path(), 1073741824, 0);
         let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
