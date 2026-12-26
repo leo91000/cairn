@@ -96,10 +96,36 @@ private constructor(
     var speed by mutableStateOf(draft.speed)
     var planning by mutableStateOf(draft.plan)
 
+    private var catalog by mutableStateOf(draft.catalog)
+
+    private val choosesAssistant
+        get() = model.isNotEmpty() || reasoning.isNotEmpty() || speed.isNotEmpty()
+
+    /**
+     * The coding agent this message asks for: the one chosen, or the one whose catalog was shown
+     * when a choice was made before the agent was read. Empty, the message follows its agent.
+     */
+    val codingAgent
+        get() = provider.ifEmpty { if (choosesAssistant) catalog else "" }
+
+    /** Applies a choice made in the catalog of [shown]; [known] once the agent has been read. */
+    fun choose(
+        shown: String,
+        known: Boolean,
+        model: String = this.model,
+        reasoning: String = this.reasoning,
+        speed: String = this.speed,
+    ) {
+        if (!choosesAssistant) catalog = if (known) "" else shown
+        this.model = model
+        this.reasoning = reasoning
+        this.speed = speed
+    }
+
     /** A model belongs to its coding agent: another agent's starts on its own. */
     fun changeAgent(next: String, agents: List<Agent>) {
-        fun codingAgent(id: String) = agents.find { it.id == id }?.provider
-        val kept = provider.isNotEmpty() || codingAgent(agent) == codingAgent(next)
+        fun providerOf(id: String) = agents.find { it.id == id }?.provider
+        val kept = codingAgent.isNotEmpty() || providerOf(agent) == providerOf(next)
         agent = next
         if (kept) return
         model = ""
@@ -121,6 +147,7 @@ private constructor(
         private set
 
     private var submissionKey by mutableStateOf(draft.submissionKey)
+    private var submissionProvider by mutableStateOf(draft.submissionProvider)
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -141,7 +168,9 @@ private constructor(
             editing = editing,
             submissionId = submissionId,
             submissionKey = submissionKey,
+            submissionProvider = submissionProvider,
             provider = provider,
+            catalog = catalog,
             rejected = rejected,
             plan = planning,
             speed = speed,
@@ -203,6 +232,7 @@ private constructor(
     /** The next send goes out under a new message identifier. */
     private fun forgetSubmission() {
         submissionKey = ""
+        submissionProvider = ""
         submissionId = ""
     }
 
@@ -299,21 +329,23 @@ private constructor(
                 speed = speed,
                 attachmentIds = attachments.map { it.attachment.id },
             )
-        fun keyOf(content: EditChatMessage) =
-            "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval/${objective != null}"
-        // The agent may have been read since a first try that left its coding agent to the server.
-        val content =
-            chosen.copy(provider = "").takeIf {
-                provider.isBlank() && keyOf(it) == submissionKey
-            } ?: chosen
-        val key = keyOf(content)
+        // The agent may be read, or no longer be, since a first try: only a coding agent asked for
+        // makes another message, and a retry repeats the one the first try left with.
+        val asked = wireJson.encodeToJsonElement(chosen.copy(provider = codingAgent))
+        val key = "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
         if (key != submissionKey) {
             submissionKey = key
+            submissionProvider = context.provider
             submissionId = UUID.randomUUID().toString()
         }
+        val content = chosen.copy(provider = submissionProvider)
         if (context.chatId == null)
             vm.draftProgress(context.draftKey, context.open()) {
-                it.copy(submissionKey = submissionKey, submissionId = submissionId)
+                it.copy(
+                    submissionKey = submissionKey,
+                    submissionProvider = submissionProvider,
+                    submissionId = submissionId,
+                )
             }
         val edited = editing
         if (edited == null)

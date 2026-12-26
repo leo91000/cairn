@@ -259,6 +259,7 @@ internal constructor(
                 editing = null,
                 submissionId = "",
                 submissionKey = "",
+                submissionProvider = "",
                 page = held.page.takeIf { open }.orEmpty(),
                 created = null,
             )
@@ -1512,7 +1513,11 @@ data class ChatDraft(
     val editing: String? = null,
     val submissionId: String = "",
     val submissionKey: String = "",
+    /** The coding agent the first try of this submission left with; empty when the server picks. */
+    val submissionProvider: String = "",
     val provider: String = "",
+    /** The coding agent whose catalog the choices come from, when the agent's was not read. */
+    val catalog: String = "",
     val rejected: List<RejectedAttachment> = emptyList(),
     /** The next messages are plan turns until the user turns it off or implements a plan. */
     val plan: Boolean = false,

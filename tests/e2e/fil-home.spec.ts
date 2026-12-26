@@ -182,6 +182,53 @@ test('a message sent before the agents are read leaves the coding agent to the s
   expect(sent[0]!.provider).toBe('')
 })
 
+test('a model chosen before the agents are read keeps its coding agent until it is taken back', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))
+  const sent: { provider: string, model: string }[] = []
+  await page.route('**/api/chats/*/messages', async (route) => {
+    sent.push(route.request().postDataJSON())
+    await route.fulfill({ status: 502, json: { error: 'Lost' } })
+  })
+  await page.goto(workspacePath(`/chats?project=${project.id}`))
+  await authenticateWorkspace(page)
+
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  const menu = page.getByRole('dialog', { name: 'Agent & model' })
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  const send = async (text: string) => {
+    const before = sent.length
+    await message.fill(text)
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect.poll(() => sent.length).toBe(before + 1)
+    return sent.at(-1)!
+  }
+
+  const choose = async (name: string) => {
+    await picker.click()
+    await menu.getByRole('radio', { name, exact: true }).click()
+    await page.keyboard.press('Escape')
+  }
+
+  await choose('Deep thinker')
+  expect(await send('Check the backups')).toMatchObject({ provider: 'codex', model: 'fixture-deep' })
+
+  await choose('Quick coder')
+  expect(await send('Check them again')).toMatchObject({ provider: '', model: '' })
+
+  // Another conversation starts without the choice, and without its coding agent.
+  await choose('Deep thinker')
+  await picker.click()
+  await menu.getByRole('radiogroup', { name: 'Reasoning' }).getByRole('radio', { name: 'Ultra', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('link', { name: 'New conversation', exact: true }).first().click()
+  await expect(message).toHaveValue('')
+  await expect(picker).not.toHaveAccessibleName(/Deep thinker/)
+  expect(await send('Check the logs')).toMatchObject({ provider: '', model: '' })
+})
+
 test('a retried first message repeats the first try though its agent was read since', async ({ page, workspace }) => {
   const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
   await useRelayForHttpMocks(page)

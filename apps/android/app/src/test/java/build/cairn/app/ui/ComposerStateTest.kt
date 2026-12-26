@@ -225,6 +225,24 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a choice made before the agent is read keeps its catalog until it is taken back`() {
+        val composer = ComposerState(ChatDraft())
+        assertEquals("", composer.codingAgent)
+
+        composer.choose("codex", known = false, model = "gpt-5.5", reasoning = "high")
+        assertEquals("codex", composer.codingAgent)
+        // The agent, read since, uses another coding agent.
+        composer.choose("codex", known = true, speed = "fast")
+        assertEquals("codex", composer.codingAgent)
+        assertEquals("codex", ComposerState(composer.draft(page = null)).codingAgent)
+
+        composer.choose("codex", known = true, model = "", reasoning = "", speed = "")
+        assertEquals("", composer.codingAgent)
+        composer.choose("claude", known = true, model = "opus")
+        assertEquals("", composer.codingAgent)
+    }
+
+    @Test
     fun `a first message creates its conversation, then opens it on the message`() {
         val composer = composer()
 
@@ -307,10 +325,20 @@ class ComposerStateTest {
         assertEquals(1, posts("/chats/$CREATED/messages").distinct().size)
         assertEquals(2, sentIds().size)
 
+        // Nor does it matter that the agent is no longer read.
+        composer.field.setTextAndPlaceCursorAtEnd("Encore")
+        composer.sendAndWait(context(null, provider = "claude"))
+        val resumed = ComposerState(composer.draft(PAGE))
+        resumed.sendAndWait(context(null, provider = ""))
+        val again = posts("/chats/$CREATED/messages").drop(2)
+        assertEquals(2, again.size)
+        assertEquals(1, again.distinct().size)
+        assertEquals("claude", again.first()["provider"]!!.jsonPrimitive.content)
+
         // Choosing the coding agent makes it another message.
         composer.provider = "claude"
         composer.sendAndWait(context(null, provider = "claude"))
-        assertEquals(2, sentIds().distinct().size)
+        assertEquals(3, sentIds().distinct().size)
     }
 
     @Test
@@ -543,7 +571,9 @@ class ComposerStateTest {
                 editing = "queued",
                 submissionId = "id",
                 submissionKey = "key",
+                submissionProvider = "claude",
                 provider = "claude",
+                catalog = "codex",
                 rejected = listOf(RejectedAttachment("two", "two", "text/plain", "Trop lourd")),
                 plan = true,
                 speed = "fast",

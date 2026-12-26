@@ -307,6 +307,10 @@ function setResumeReasoningIntent(intent: ResumeReasoningIntent) {
 // Names queued messages' speeds; the composer's picker keeps this catalog current.
 const codexModels = computed(() => modelCatalogs.codex.catalog.models)
 const provider = ref<'' | Provider>('')
+// The coding agent whose catalog a choice was made in while the agent's was not read.
+const catalogProvider = ref<'' | Provider>('')
+// The coding agent the message asks for; empty, it follows its agent.
+const askedProvider = computed(() => provider.value || catalogProvider.value)
 // The next messages are plan turns until the user turns it off or implements a plan.
 const planning = ref(false)
 const history = ref(false)
@@ -846,7 +850,7 @@ const savedAssistant = computed(() => {
     : { provider: currentProvider.value }
 })
 const chosenProvider = computed({
-  get: () => provider.value || currentProvider.value,
+  get: () => askedProvider.value || currentProvider.value,
   set: (value: Provider) => { provider.value = value },
 })
 
@@ -859,9 +863,12 @@ function switchedCodingAgent(value: Provider) {
 }
 
 // A choice made in a catalog keeps its coding agent, whichever the agent turns out to have.
-watch([model, reasoning, speed], (choice) => {
-  if (!provider.value && !knownProvider.value && choice.some(Boolean))
-    provider.value = currentProvider.value
+// The choice taken back, the message follows its agent again.
+watch([model, reasoning, speed], (choice, previous) => {
+  if (!choice.some(Boolean))
+    catalogProvider.value = ''
+  else if (!previous.some(Boolean))
+    catalogProvider.value = knownProvider.value ? '' : currentProvider.value
 }, { flush: 'sync' })
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
@@ -1164,7 +1171,7 @@ watch(agentId, validateProject, { flush: 'sync' })
 // A model belongs to its coding agent: another agent's starts on its own.
 watch(agentId, (next, before) => {
   const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
-  if (route.params.id || provider.value || codingAgent(next) === codingAgent(before))
+  if (route.params.id || askedProvider.value || codingAgent(next) === codingAgent(before))
     return
 
   model.value = ''
@@ -1386,8 +1393,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
-  const chosenByHand = provider.value
-  const selectedProvider: Provider | '' = chosenByHand || knownProvider.value || ''
+  const asked = askedProvider.value
+  const selectedProvider: Provider | '' = asked || knownProvider.value || ''
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
   const selectedSpeed = speed.value
@@ -1442,16 +1449,15 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
-    const keyOf = () => JSON.stringify({ chatId: chat.id, editing: editingMessage, ...content })
-    // The agent may have been read since a first try that left its coding agent to the server.
-    if (!chosenByHand && submission?.message.provider === '') {
-      content.provider = ''
-      if (submission.key !== keyOf())
-        content.provider = selectedProvider
-    }
-
-    const submissionKey = keyOf()
-    // Retain the id after a network failure only for the same target and content.
+    // Retain the id after a network failure only for the same target and content. The agent may
+    // be read, or no longer be, since a first try: only a coding agent asked for makes another
+    // message, and a retry repeats the one the first try left with.
+    const submissionKey = JSON.stringify({
+      chatId: chat.id,
+      editing: editingMessage,
+      ...content,
+      provider: asked,
+    })
     if (submission?.key !== submissionKey) {
       submission = {
         key: submissionKey,
