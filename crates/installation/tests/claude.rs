@@ -745,6 +745,7 @@ async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
     const REPLY: &str = "Continued with the replaced token.";
     const AGENT: &str = "Reply with the local model result.";
     const SUBAGENT: &str = "Answer the delegated question.";
+    const DELEGATED_REPLY: &str = "Delegated answer.";
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     let messages = move |headers: HeaderMap, body: String| {
@@ -778,9 +779,17 @@ async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
                     "tool_use",
                 )
             } else {
+                // The agent also finishes when its subagent failed: only a real answer counts.
+                let reply = if delegated {
+                    DELEGATED_REPLY
+                } else if subagent && !body.contains(DELEGATED_REPLY) {
+                    "The subagent did not answer."
+                } else {
+                    REPLY
+                };
                 (
                     json!({ "type": "text", "text": "" }),
-                    json!({ "type": "text_delta", "text": REPLY }),
+                    json!({ "type": "text_delta", "text": reply }),
                     "end_turn",
                 )
             };

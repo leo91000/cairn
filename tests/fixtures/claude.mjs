@@ -1543,7 +1543,8 @@ else {
       const token = () => JSON.parse(readFileSync(auth, 'utf8')).claudeAiOauth.accessToken
       const refused = token()
       const request = (attempt, delay) => {
-        if (token() !== refused) {
+        // The first request already left with the token it read.
+        if (attempt > 1 && token() !== refused) {
           complete('Continued with the replaced token', false, correlation)
           return
         }

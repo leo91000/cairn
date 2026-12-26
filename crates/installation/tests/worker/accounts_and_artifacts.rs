@@ -558,6 +558,10 @@ async fn running_claude_chats_continue_when_their_account_token_is_replaced() {
     fixture.stop(false).await;
     let service = fixture.service.clone();
     let account = claude_account(&service, 2).await;
+    let account_record = async |service: &Service, id: &str| {
+        serde_json::to_value(service.accounts.account(service, id).await.unwrap()).unwrap()
+    };
+    let before = account_record(&service, &account).await;
     fixture.start().await;
 
     let mut runs = Vec::new();
@@ -620,7 +624,10 @@ async fn running_claude_chats_continue_when_their_account_token_is_replaced() {
                 .any(|event| event["type"] == "engine.retry" && event["payload"]["status"] == 401)
         );
     }
-    let kept = service.accounts.account(&service, &account).await.unwrap();
-    assert_eq!(serde_json::to_value(kept).unwrap()["state"], "ready");
+    let kept = account_record(&service, &account).await;
+    assert_eq!(kept["state"], "ready");
+    for field in ["revision", "state", "error", "enabled", "identity"] {
+        assert_eq!(kept[field], before[field], "{field}");
+    }
     fixture.stop(false).await;
 }

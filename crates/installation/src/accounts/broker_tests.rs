@@ -212,6 +212,7 @@ async fn current_claude_credentials_do_not_wait_for_a_usage_check() {
     let store = async |token: &str, expires_in: i64| {
         let credentials = json!({ "claudeAiOauth": {
             "accessToken": token,
+            "refreshToken": "private-refresh",
             "expiresAt": crate::config::now() + expires_in,
             "scopes": ["user:inference"],
         } });
@@ -235,6 +236,7 @@ async fn current_claude_credentials_do_not_wait_for_a_usage_check() {
     .expect("current credentials must not wait for the account lock")
     .unwrap();
     assert_eq!(current["claudeAiOauth"]["accessToken"], "rotated-access");
+    assert!(!current.to_string().contains("private-refresh"));
 
     // A login due for rotation waits: its token may already be revoked. The replacement is
     // served once stored, although the usage check still holds the lock.
@@ -254,6 +256,7 @@ async fn current_claude_credentials_do_not_wait_for_a_usage_check() {
         replaced["claudeAiOauth"]["accessToken"],
         "replacement-access"
     );
+    assert!(!replaced.to_string().contains("private-refresh"));
     drop(usage_check);
 }
 
