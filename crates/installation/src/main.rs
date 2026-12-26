@@ -355,7 +355,7 @@ async fn provider_launch(
     let started_at_ms = cairn_installation::performance::unix_ms();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let home = cairn_installation::toolkit::workload_home()?;
+    let home = cairn_installation::process::workload_home()?;
     let inherited = std::env::vars().collect();
     let resumes_firecracker_session =
         plan["backend"] == "firecracker" && !text(&plan["chat"], "sessionId").is_empty();

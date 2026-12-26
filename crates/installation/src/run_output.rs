@@ -572,11 +572,11 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             video or HTML preview in this conversation, paste the returned inlineMarkdown \
             (![description](artifact:<id>)) in your reply. Never embed GitHub \
             user-attachments or private URLs. For other files include the returned \
-            durable URL in your reply. When the request ends blocked, call \
-            cairn_workspace.report_outcome with blocked before your final response, including \
-            when an authorized push, CI check or release did not succeed, unless \
-            ending a confirmed deferred wait with cairn_workspace.wait_for. A turn without a \
-            blocked report counts as completed: report completed only to clear an earlier \
+            durable URL in your reply. Call cairn_workspace.report_outcome with blocked before \
+            your final response only if you cannot finish your assigned work, including when \
+            a required push, CI check or release fails. Do not report blocked for a confirmed \
+            deferred wait with cairn_workspace.wait_for. A turn without a \
+            blocked report counts as completed. Report completed only to clear an earlier \
             blocked report of this turn. Never include credentials in evidence. Do not \
             present VM-local paths as downloadable links."
     } else {
@@ -715,12 +715,12 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         } else {
             ""
         },
-        requested = if run["requestedBy"].is_object() && run["isolated"] == true {
-            " Another agent's work started this run. When the steps left belong to that work, \
-                for example because it asked you to stop before them, report blocked with \
-                waitingOn requester so it goes back to that work rather than to the user."
+        requested = if run["isolated"] == true
+            && (run["requestedBy"].is_object() || run["snapshot"]["delegation"] == "delegated")
+        {
+            format!(" {}", crate::outcome::DELEGATED_OUTCOME)
         } else {
-            ""
+            String::new()
         },
         waiting = if run["isolated"] == true {
             crate::waits::INSTRUCTIONS

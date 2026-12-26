@@ -112,8 +112,13 @@ The built-in, run-scoped MCP exposes `report_outcome`:
 Agents report only `blocked` work: a turn that ends without a blocked report
 counts as completed ([ADR-0099](adr/0099-implicit-completion.md)). `completed`
 remains accepted to clear an earlier blocked report of the same turn, and it
-retires pending questionnaires. A blocked report may name who can act through
-`waitingOn`: `user`, `requester` for a delegated conversation, or `external`
+retires pending questionnaires.
+
+Judge a delegated task by its own scope. If the requester asks for a patch and
+keeps integration, testing and publication, delivering the patch completes the
+assignment. Use `waitingOn: requester` only when the requester must act before
+the agent can finish its assignment, for example to provide a missing input.
+Other blockers can specify `user` for user action or `external`
 for a check or reviewer already in progress. Use
 `cairn_workspace.ask_questions` when a reply from the user is needed.
 

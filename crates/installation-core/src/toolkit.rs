@@ -1,18 +1,13 @@
-#[cfg(windows)]
-use crate::platform::os::unix::fs::OpenOptionsExt as _;
 use crate::{
     error::{Error, Result},
     process::{Environment, bounded_output, command},
 };
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 const MISE_INSTALLS: &str = "/usr/local/share/mise/installs";
 
 async fn copy_new(source: &Path, target: &Path, optional: bool) -> Result<()> {
-    use crate::platform::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::PermissionsExt;
     let mut source = match tokio::fs::File::open(source).await {
         Ok(source) => source,
         Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -35,7 +30,7 @@ async fn copy_new(source: &Path, target: &Path, optional: bool) -> Result<()> {
 }
 
 async fn link(source: &Path, target: &Path) -> Result<()> {
-    match crate::platform::fs::symlink_async(source, target).await {
+    match tokio::fs::symlink(source, target).await {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e.into()),
@@ -165,7 +160,7 @@ fn insert_path(env: &mut Environment, key: &str, path: &Path) {
 
 /// Paths are independent of accounts and filesystem preparation. A resident
 /// native process needs these before it starts, including for non-login shells.
-pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Environment {
+pub fn toolchain_environment(home: &Path, mut env: Environment) -> Environment {
     let rustup = home.join(".rustup");
     let cargo = home.join(".cargo");
     let shims = home.join(".local/share/mise/shims");
@@ -191,20 +186,6 @@ pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Enviro
     );
     env.insert("PATH".into(), path);
     env
-}
-
-/// The home of a workload, inside its own environment. Every Linux backend mounts
-/// it at the same path; Windows gives each conversation its real directory.
-#[cfg(unix)]
-pub fn workload_home() -> Result<PathBuf> {
-    Ok(crate::microvm::plan::HOME.into())
-}
-
-#[cfg(windows)]
-pub fn workload_home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::bad("This command is started by the node service."))
 }
 
 /// Links the image's shared toolchains into `home` and returns an environment using them.
@@ -281,7 +262,7 @@ async fn check_mise(mise: &str, env: &Environment, checks: MiseChecks) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn a_failed_shim_rebuild_does_not_prevent_a_saved_session_from_starting() {
