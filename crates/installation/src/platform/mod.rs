@@ -55,6 +55,25 @@ pub(crate) mod fs {
         tokio::fs::symlink(target, link).await
     }
 
+    /// Copies a link itself, not what it points to.
+    pub(crate) async fn copy_link(link: &Path, copy: &Path) -> io::Result<()> {
+        tokio::fs::symlink(tokio::fs::read_link(link).await?, copy).await
+    }
+
+    /// Spelling of a link target in archives and on the wire.
+    pub(crate) fn portable_target(target: std::path::PathBuf) -> std::path::PathBuf {
+        target
+    }
+
+    /// Unix links do not depend on what they point to.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "Windows may have to create links again"
+    )]
+    pub(crate) fn settle_links(_links: Vec<std::path::PathBuf>) -> io::Result<()> {
+        Ok(())
+    }
+
     pub(crate) fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
 

@@ -263,6 +263,11 @@ pub(crate) fn verify(directory: &Path, release: &Release) -> Result<()> {
     Ok(())
 }
 
+fn is_candidate(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(CANDIDATE))
+}
+
 /// Installed releases below one directory, and the one the service runs.
 pub(crate) struct Store {
     root: PathBuf,
@@ -289,7 +294,12 @@ impl Store {
         std::fs::write(candidate.join(RELEASE), serde_json::to_vec_pretty(release)?)?;
         crate::platform::fs::sync_tree(candidate)?;
         let destination = self.destination(release);
+        #[cfg(windows)]
+        crate::platform::fs::rename_directory(candidate, &destination)?;
+
+        #[cfg(not(windows))]
         std::fs::rename(candidate, &destination)?;
+
         crate::platform::fs::sync_directory(self.versions())?;
         Ok(destination)
     }
@@ -310,6 +320,17 @@ impl Store {
         crate::skills::atomic_write(&self.root.join("current"), name.as_bytes()).await
     }
 
+    /// Removes what interrupted or failed installations left.
+    pub(crate) fn remove_candidates(&self) -> Result<()> {
+        for entry in std::fs::read_dir(self.versions())? {
+            let path = entry?.path();
+            if is_candidate(&path) {
+                crate::platform::fs::remove_tree(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Removes every release except the given ones. No environment outlives the
     /// service on Windows, so older conversations never need their old release.
     pub(crate) fn collect(&self, keep: &[&Path]) -> Result<()> {
@@ -318,11 +339,8 @@ impl Store {
             if keep.contains(&path.as_path()) {
                 continue;
             }
-            let candidate = path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(CANDIDATE));
             // Leave anything that this service did not install.
-            if candidate || Release::read(&path).is_ok() {
+            if is_candidate(&path) || Release::read(&path).is_ok() {
                 crate::platform::fs::remove_tree(&path)?;
             }
         }
@@ -487,16 +505,20 @@ mod tests {
             verify(&directory, &release).unwrap();
             directories.push(directory);
         }
-        for name in [".candidate-interrupted", "unrelated"] {
-            std::fs::create_dir(store.versions().join(name)).unwrap();
-        }
+        let interrupted = store.versions().join(".candidate-interrupted");
+        std::fs::create_dir(store.versions().join("unrelated")).unwrap();
+        std::fs::create_dir(&interrupted).unwrap();
+        store.remove_candidates().unwrap();
+        assert!(!interrupted.exists());
+        assert!(directories.iter().all(|directory| directory.is_dir()));
 
+        std::fs::create_dir(&interrupted).unwrap();
         store.select(&directories[2]).await.unwrap();
         assert_eq!(store.current().unwrap(), directories[2]);
         store.collect(&[&directories[2], &directories[1]]).unwrap();
         let kept = directories.iter().map(|d| d.is_dir()).collect::<Vec<_>>();
         assert_eq!(kept, [false, true, true]);
-        assert!(!store.versions().join(".candidate-interrupted").exists());
+        assert!(!interrupted.exists());
         assert!(store.versions().join("unrelated").exists());
 
         std::fs::write(directories[2].join("tools/bin/node.exe"), "changed").unwrap();

@@ -12,12 +12,18 @@ const MAX_AGE: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub(super) struct Usage {
     sampled: Instant,
+    took: Duration,
     captured_at: i64,
     total: u64,
     runs: HashMap<String, u64>,
 }
 
 impl Usage {
+    /// The next walk may take as long as this one, or longer when the disk is busy.
+    fn max_age(&self) -> Duration {
+        MAX_AGE.max(self.took * 4)
+    }
+
     /// Applies a deletion before the next walk.
     pub fn forget(&mut self, run: &str) {
         if let Some(bytes) = self.runs.remove(run) {
@@ -51,6 +57,7 @@ fn measure(data: &Path, state: &Path) -> Result<Usage> {
     disk::record_usage(state, total);
     Ok(Usage {
         sampled,
+        took: sampled.elapsed(),
         captured_at,
         total,
         runs,
@@ -88,8 +95,11 @@ impl Controller {
             }),
             None => json!({}),
         };
+        let fresh = usage
+            .as_ref()
+            .is_some_and(|usage| usage.sampled.elapsed() <= usage.max_age());
         let age = usage.map(|usage| usage.sampled.elapsed());
-        let ready = value["capabilities"].is_object() && age.is_some_and(|age| age <= MAX_AGE);
+        let ready = value["capabilities"].is_object() && fresh;
         value["status"] = if ready { "ok" } else { "degraded" }.into();
         value["backend"] = "native".into();
         value["runtimeId"] = crate::nodes::component_runtime().into();

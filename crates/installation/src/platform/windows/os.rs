@@ -179,12 +179,15 @@ pub(crate) mod unix {
         }
 
         /// Directory links need another flag than file links. A dangling target
-        /// becomes a file link, as `ln -s` does in Git for Windows.
+        /// becomes a file link, as `ln -s` does in Git for Windows; see
+        /// `fs::settle_links` for targets that appear later.
         pub(crate) fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
-            let (target, link) = (target.as_ref(), link.as_ref());
+            // Windows does not resolve a stored target that holds `/`.
+            let target = target.as_ref().to_string_lossy().replace('/', "\\");
+            let (target, link) = (Path::new(&target), link.as_ref());
             let resolved = link
                 .parent()
-                .map_or_else(|| target.into(), |parent| parent.join(target));
+                .map_or_else(|| target.to_owned(), |parent| parent.join(target));
             if resolved.is_dir() {
                 std::os::windows::fs::symlink_dir(target, link)
             } else {

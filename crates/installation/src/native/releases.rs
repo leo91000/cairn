@@ -55,16 +55,18 @@ static BROWSER: Artifact = Artifact::new("/opt/cairn-native-browser.zip", BROWSE
 static WINDOWS_BINARY: Artifact = Artifact::new("/opt/cairn-windows/cairn.exe", BINARY_SIZE);
 static WINDOWS_TOOLS: Artifact = Artifact::new("/opt/cairn-windows/tools.zip", TOOLS_SIZE);
 
-// Nodes can still have this update error saved when the manager upgrades.
-const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
+// Nodes can still have one of these update errors saved when the manager upgrades.
+const PREVIOUS_SUPERVISOR_MESSAGES: [&str; 2] = [
+    "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.",
+    "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.",
+];
 
-pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager. On Linux, then restart cairn-native-node when the node is idle.";
 
 pub(crate) fn supervisor_outdated(error: Option<&str>) -> bool {
-    matches!(
-        error,
-        Some(OUTDATED_SUPERVISOR | PREVIOUS_SUPERVISOR_MESSAGE)
-    )
+    error.is_some_and(|error| {
+        error == OUTDATED_SUPERVISOR || PREVIOUS_SUPERVISOR_MESSAGES.contains(&error)
+    })
 }
 
 /// Reserve 422 on release and heartbeat for this refusal. Older connectors

@@ -1,6 +1,11 @@
 //! Directories, volumes and trees.
 use super::{check, wide};
-use std::{fs::File, io, os::windows::fs::OpenOptionsExt, path::Path};
+use std::{
+    fs::File,
+    io,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, GetDiskFreeSpaceExW, GetDiskFreeSpaceW},
@@ -167,6 +172,70 @@ pub(crate) fn allocation_unit(path: &Path) -> io::Result<u64> {
     Ok(u64::from(sectors) * u64::from(bytes))
 }
 
+/// Copies a link itself, not what it points to. The copy keeps the kind of the
+/// original, whose target can exist before the target of the copy.
+pub(crate) async fn copy_link(link: &Path, copy: &Path) -> io::Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+
+    let target = tokio::fs::read_link(link).await?;
+    let kind = tokio::fs::symlink_metadata(link).await?.file_type();
+    if kind.is_symlink_dir() {
+        tokio::fs::symlink_dir(target, copy).await
+    } else {
+        tokio::fs::symlink_file(target, copy).await
+    }
+}
+
+/// Spelling of a link target in archives and on the wire, as Git stores it.
+pub(crate) fn portable_target(target: PathBuf) -> PathBuf {
+    target.to_string_lossy().replace('\\', "/").into()
+}
+
+/// Windows cannot enter a directory through a file link. A link that was created
+/// before its target directory is created again, also when it leads there
+/// through other links.
+pub(crate) fn settle_links(mut links: Vec<PathBuf>) -> io::Result<()> {
+    loop {
+        let before = links.len();
+        let mut pending = Vec::new();
+        for link in links {
+            let target = std::fs::read_link(&link)?;
+            let parent = link.parent().unwrap_or(Path::new(""));
+            if !parent.join(&target).is_dir() {
+                pending.push(link);
+                continue;
+            }
+            if !std::os::windows::fs::FileTypeExt::is_symlink_dir(
+                &std::fs::symlink_metadata(&link)?.file_type(),
+            ) {
+                std::fs::remove_file(&link)?;
+                std::os::windows::fs::symlink_dir(target, &link)?;
+            }
+        }
+        if pending.is_empty() || pending.len() == before {
+            return Ok(());
+        }
+        links = pending;
+    }
+}
+
+/// Security software can hold a file that was just written. Windows then refuses
+/// to rename its directory for a moment.
+pub(crate) fn rename_directory(from: &Path, to: &Path) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Removes a tree whose files may be read-only, as Git makes its objects.
 pub(crate) fn remove_tree(root: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(root) {
@@ -228,6 +297,30 @@ mod tests {
         assert!(!tree.exists());
         remove_tree(&tree).unwrap();
         sync_directory(root.path()).unwrap();
+    }
+
+    #[test]
+    fn links_created_before_their_directory_lead_to_it() {
+        use crate::platform::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let (chain, link) = (root.path().join("chain"), root.path().join("link"));
+        let dangling = root.path().join("dangling");
+        symlink("link", &chain).unwrap();
+        symlink("outer/inner", &link).unwrap();
+        symlink("missing", &dangling).unwrap();
+        std::fs::create_dir_all(root.path().join("outer/inner")).unwrap();
+        std::fs::write(root.path().join("outer/inner/file"), b"content").unwrap();
+
+        settle_links(vec![chain.clone(), link.clone(), dangling.clone()]).unwrap();
+        for path in [&chain, &link] {
+            assert_eq!(std::fs::read(path.join("file")).unwrap(), b"content");
+        }
+        assert_eq!(
+            portable_target(std::fs::read_link(&link).unwrap()),
+            Path::new("outer/inner")
+        );
+        assert!(std::fs::symlink_metadata(dangling).unwrap().is_symlink());
     }
 
     #[test]

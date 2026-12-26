@@ -544,6 +544,22 @@ async fn terminate(id: &str, job: &Job) {
     }
 }
 
+/// Ends as soon as either side closes. A pipe has no half-close that could tell
+/// the server about a request which its client gave up, and HTTP clients keep
+/// their side open while they wait for a response.
+async fn relay(client: &mut tokio::net::TcpStream, server: &mut UnixStream) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut requests, mut responses) = client.split();
+    let (mut source, mut sink) = tokio::io::split(server);
+    tokio::select! {
+        _ = tokio::io::copy(&mut requests, &mut sink) => {}
+        _ = tokio::io::copy(&mut source, &mut responses) => {
+            let _ = responses.shutdown().await;
+        }
+    }
+}
+
 /// Engines connect to a loopback port that this service relays to the run's own
 /// MCP channel.
 async fn serve_mcp(plan: &mut Value, channel: PathBuf, stop: CancellationToken) -> Result<()> {
@@ -565,7 +581,7 @@ async fn serve_mcp(plan: &mut Value, channel: PathBuf, stop: CancellationToken) 
                 let channel = channel.clone();
                 async move {
                     if let Ok(mut server) = UnixStream::connect(channel).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        relay(&mut client, &mut server).await;
                     }
                 }
             },
@@ -584,4 +600,47 @@ async fn wait_for(sockets: [&Path; 2]) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncWriteExt as _, net::TcpStream};
+
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_request_and_others_get_whole_responses() {
+        let root = tempfile::tempdir().unwrap();
+        let channel = root.path().join("mcp.sock");
+        let manager = UnixListener::bind(&channel).unwrap();
+        let stop = CancellationToken::new();
+        let _stopping = stop.clone().drop_guard();
+        let mut plan = json!({});
+        serve_mcp(&mut plan, channel, stop).await.unwrap();
+        let origin = plan["mcpEnv"][crate::plugins::cli::ORIGIN_ENV]
+            .as_str()
+            .unwrap();
+        let address = origin.strip_prefix("http://").unwrap();
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"request").await.unwrap();
+        let (mut request, ()) = manager.accept().await.unwrap();
+        let mut bytes = [0; 7];
+        request.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"request");
+        drop(client);
+        let ended = tokio::time::timeout(Duration::from_secs(5), request.read(&mut bytes)).await;
+        assert_eq!(ended.unwrap().unwrap(), 0);
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"request").await.unwrap();
+        let (mut request, ()) = manager.accept().await.unwrap();
+        request.read_exact(&mut bytes).await.unwrap();
+        let response = vec![7; 300_000];
+        request.write_all(&response).await.unwrap();
+        request.shutdown().await.unwrap();
+        drop(request);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert!(received == response);
+    }
 }

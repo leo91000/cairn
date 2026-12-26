@@ -193,7 +193,6 @@ pub(crate) fn toolchain_environment(home: &Path, mut env: Environment) -> Enviro
     env
 }
 
-/// Links the image's shared toolchains into `home` and returns an environment using them.
 /// The home of a workload, inside its own environment. Every Linux backend mounts
 /// it at the same path; Windows gives each conversation its real directory.
 #[cfg(unix)]
@@ -208,6 +207,7 @@ pub fn workload_home() -> Result<PathBuf> {
         .ok_or_else(|| Error::bad("This command is started by the node service."))
 }
 
+/// Links the image's shared toolchains into `home` and returns an environment using them.
 pub async fn environment(home: &Path, env: Environment) -> Result<Environment> {
     prepare_environment(home, env, MiseChecks::Required).await
 }

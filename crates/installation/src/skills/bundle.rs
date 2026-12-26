@@ -414,8 +414,7 @@ pub async fn copy_dir(source: &Path, target: &Path) -> Result<()> {
         } else if kind.is_file() {
             fs::copy(item.path(), destination).await?;
         } else if kind.is_symlink() {
-            crate::platform::fs::symlink_async(fs::read_link(item.path()).await?, destination)
-                .await?;
+            crate::platform::fs::copy_link(&item.path(), &destination).await?;
         } else {
             return Err(Error::bad(
                 "Skills can contain only regular files and folders.",

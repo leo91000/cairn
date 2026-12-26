@@ -60,14 +60,15 @@ param(
         Remove-Item -LiteralPath $download
         throw 'The node gateway has another checksum. Copy a fresh command from Cairn and retry.'
     }
-    # The service runs the gateway of an installed node.
-    if (Get-Service -Name CairnNode -ErrorAction SilentlyContinue) { Stop-Service -Name CairnNode }
-    Move-Item -LiteralPath $download -Destination $program -Force
-
     $previous = $env:CAIRN_GATEWAY_ROOT
     $env:CAIRN_GATEWAY_ROOT = $directory
     $running = $null
+    # The service runs the gateway of an installed node.
+    $service = Get-Service -Name CairnNode -ErrorAction SilentlyContinue
+    $active = $service -and $service.Status -eq 'Running'
     try {
+        if ($service) { Stop-Service -Name CairnNode }
+        Move-Item -LiteralPath $download -Destination $program -Force
         Invoke-Native $program @('configure', $beacon, $Installation, $Pin) | Out-Null
         $running = Start-Process -FilePath $program -ArgumentList 'run' -WindowStyle Hidden -PassThru
 
@@ -88,5 +89,7 @@ param(
         $env:CAIRN_GATEWAY_ROOT = $previous
         # The service retries its own gateway until this one frees the port.
         if ($running -and -not $running.HasExited) { Stop-Process -Id $running.Id -Force }
+        # A repair that failed must not leave a working node stopped.
+        if ($active) { Start-Service -Name CairnNode -ErrorAction Continue }
     }
 } -Installation $Installation -Pin $Pin

@@ -214,9 +214,12 @@ impl<'a> Request<'a> {
         {
             return false;
         }
-        // The Windows tool bundle has no Antigravity engine.
+        // Windows nodes have no Antigravity engine and cannot protect a
+        // read-only workspace.
+        let agent = &run["snapshot"]["agent"];
         if node["capabilities"]["os"] == "windows"
-            && self.run["snapshot"]["agent"]["provider"] == "antigravity"
+            && (agent["provider"] == "antigravity"
+                || crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"]))
         {
             return false;
         }
@@ -3079,13 +3082,15 @@ mod tests {
     use crate::node_fixture::DbNodeFixture;
 
     #[test]
-    fn antigravity_never_goes_to_a_windows_node() {
-        let access = json!({ "backend": "native", "nodes": null });
-        for (os, provider, expected) in [
-            ("windows", "antigravity", false),
-            ("windows", "claude", true),
-            ("linux", "antigravity", true),
+    fn windows_nodes_only_receive_runs_they_support() {
+        for (os, provider, sandbox, expected) in [
+            ("windows", "antigravity", "yolo", false),
+            ("windows", "claude", "yolo", true),
+            ("windows", "claude", "read-only", false),
+            ("linux", "antigravity", "yolo", true),
+            ("linux", "claude", "read-only", true),
         ] {
+            let access = json!({ "backend": "native", "nodes": null, "sandbox": sandbox });
             let run = json!({
                 "isolated": true,
                 "snapshot": { "agent": { "provider": provider, "access": access } },
@@ -3095,7 +3100,7 @@ mod tests {
             assert_eq!(
                 request.allowed_destination(&node, true),
                 expected,
-                "{os} {provider}"
+                "{os} {provider} {sandbox}"
             );
         }
     }

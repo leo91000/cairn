@@ -336,6 +336,8 @@ impl Host {
                 }
             }
         }
+        let store = Store::new(&self.root);
+        blocking(move || store.remove_candidates()).await?;
         let candidate = tempfile::Builder::new()
             .prefix(CANDIDATE)
             .tempdir_in(self.store.versions())?;
@@ -355,7 +357,10 @@ impl Host {
         blocking(move || {
             host_release::unpack(&archive, &candidate.path().join("tools"))?;
             std::fs::remove_file(archive)?;
-            store.publish(&candidate.keep(), &release)
+            // A failure drops the candidate directory, and removes it.
+            let destination = store.publish(candidate.path(), &release)?;
+            let _ = candidate.keep();
+            Ok(destination)
         })
         .await
     }
@@ -419,10 +424,11 @@ impl Host {
         };
         let deadline = tokio::time::Instant::now() + NODE_START;
         while tokio::time::Instant::now() < deadline && !stop.is_cancelled() && !node.exited() {
+            // The controller answers before it has measured every retained file,
+            // which can take minutes. The manager waits for that; a restart here
+            // would only begin the measurement again.
             if self.health().await.is_ok_and(|health| {
-                health["status"] == "ok"
-                    && health["backend"] == "native"
-                    && health["runtimeId"] == release.runtime_id
+                health["backend"] == "native" && health["runtimeId"] == release.runtime_id
             }) {
                 return true;
             }

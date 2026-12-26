@@ -90,11 +90,18 @@ param([Parameter(Mandatory = $true)][string]$Manager)
     }
 
     $existing = Get-Service -Name $service -ErrorAction SilentlyContinue
-    if ($existing) { Stop-Service -Name $service }
-    Move-Item -LiteralPath $download -Destination $binary -Force
+    $active = $existing -and $existing.Status -eq 'Running'
+    try {
+        if ($existing) { Stop-Service -Name $service }
+        Move-Item -LiteralPath $download -Destination $binary -Force
 
-    $code | & $binary node-service install $Manager $root
-    if ($LASTEXITCODE -ne 0) { throw 'Cairn was not installed. Correct the problem above, then run the command again.' }
+        $code | & $binary node-service install $Manager $root
+        if ($LASTEXITCODE -ne 0) { throw 'Cairn was not installed. Correct the problem above, then run the command again.' }
+    } catch {
+        # A repair that failed must not leave a working node stopped.
+        if ($active) { Start-Service -Name $service -ErrorAction Continue }
+        throw
+    }
 
     # Projects and their dependencies often exceed the historical path limit.
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -Type DWord

@@ -151,6 +151,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway \
     && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn-node-gateway \
+    && ! x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/cairn-node-gateway.exe | grep -i 'DLL Name: lib' \
     && cp target/release/cairn-beacon /usr/local/bin/cairn-beacon \
     && install -D -m 0755 target/x86_64-unknown-linux-musl/release/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway \
     && install -D -m 0644 target/x86_64-pc-windows-gnu/release/cairn-node-gateway.exe /usr/local/lib/cairn/cairn-node-gateway.exe

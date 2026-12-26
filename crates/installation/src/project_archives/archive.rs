@@ -184,7 +184,7 @@ fn write_archive(
                 if relative == Path::new(".agents") {
                     continue;
                 }
-                let target = std::fs::read_link(&path)?;
+                let target = crate::platform::fs::portable_target(std::fs::read_link(&path)?);
                 let target = target
                     .to_str()
                     .ok_or_else(|| Error::bad("Invalid project symlink."))?;
@@ -596,6 +596,12 @@ pub(super) fn extract_checked(file: &File, target: &Path, limits: &Extraction<'_
 
     // Threads start only here: they inherit the quota boundary and the priority
     // that the caller chose for its own thread.
+    let links = layout
+        .leaves
+        .iter()
+        .filter(|leaf| leaf.mode & libc::S_IFMT == libc::S_IFLNK)
+        .map(|leaf| leaf.destination.clone())
+        .collect();
     let batches = batches(layout.leaves);
     crate::parallel::for_each(
         batches.len(),
@@ -605,6 +611,7 @@ pub(super) fn extract_checked(file: &File, target: &Path, limits: &Extraction<'_
             write_batch(archive, &batches[index], entry_allocation, buffer, limits)
         },
     )?;
+    crate::platform::fs::settle_links(links)?;
     for (directory, mode) in layout.directories.into_iter().rev() {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))?;
     }

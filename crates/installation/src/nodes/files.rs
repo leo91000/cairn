@@ -39,7 +39,7 @@ fn seed_path(relative: &Path) -> Result<Option<&str>> {
 }
 
 fn seed_link(target: PathBuf) -> Result<String> {
-    target
+    crate::platform::fs::portable_target(target)
         .into_os_string()
         .into_string()
         .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
@@ -426,8 +426,12 @@ where
     let mut entries = 0u64;
     // Directory modes apply last so a read-only directory can still receive its entries.
     let mut modes = Vec::new();
+    let mut links = Vec::new();
     while let Some(entry) = wire::read(reader).await? {
         if entry["complete"] == true {
+            tokio::task::spawn_blocking(move || crate::platform::fs::settle_links(links))
+                .await
+                .map_err(Error::internal)??;
             for (path, mode) in modes.into_iter().rev() {
                 tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
             }
@@ -445,7 +449,8 @@ where
                 modes.push((target, mode));
             }
             "link" => {
-                crate::platform::fs::symlink_async(text(&entry, "target"), target).await?;
+                crate::platform::fs::symlink_async(text(&entry, "target"), &target).await?;
+                links.push(target);
             }
             "file" => {
                 let size = entry["size"]
