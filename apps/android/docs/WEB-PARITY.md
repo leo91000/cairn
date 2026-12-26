@@ -2236,8 +2236,10 @@ manager's text.
 ## Expiring conversation links
 
 Owners can create, inspect, replace and revoke an unlisted live conversation link from
-conversation options on web and Android. Expiration is selectable from 1 to 720 hours,
-24 hours by default. Android uses the native share sheet; web copies the link.
+conversation options on web and Android. Expiration is one of 1 hour, 1 day (the
+default), 7 days or 30 days, or any other whole number of hours from 1 to 720. Web
+offers it in a dialog and copies the link; Android offers it in a bottom sheet and uses
+the native share sheet.
 Recipients need no account. The public read-only page includes messages and every
 published artifact version, and disables indexing and caching. Expiration, revocation
 and conversation deletion deny both history and files. The same management operations
