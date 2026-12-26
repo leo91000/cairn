@@ -929,8 +929,9 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
-    assert_eq!(tool_names(&listing).len(), 16);
+    assert_eq!(tool_names(&listing).len(), 17);
     assert!(tool_names(&listing).contains(&"start_job".to_owned()));
+    assert!(tool_names(&listing).contains(&"keep_environment".to_owned()));
 }
 
 #[tokio::test]
