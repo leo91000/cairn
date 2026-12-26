@@ -9,6 +9,7 @@ use cairn_contracts::EventKind;
 use cairn_installation::{
     config::MAIN_AGENT_ID, rules::engine, run_status::RunStatus, runs::RunChanges, validation::text,
 };
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use crate::fixture;
@@ -116,6 +117,64 @@ async fn remember_hook(f: &Fixture, hook: &str, id: &str, name: &str, expression
     .await
 }
 
+async fn capped_progress_rule(f: &Fixture) -> String {
+    rule_on(
+        f,
+        OWNER,
+        cairn("progress"),
+        json!([remember("step", "step", "step")]),
+        json!({ "triggeringsPerHour": 1, "conversationsPerHour": 1 }),
+    )
+    .await
+}
+
+async fn blue_answer_rule(f: &Fixture) -> String {
+    rule_on(
+        f,
+        OWNER,
+        cairn("questionAsked"),
+        json!([action(
+            "answer",
+            &json!({
+                "type": "answerQuestion",
+                "key": { "type": "formula", "expression": "key" },
+                "answer": { "type": "literal", "value": "Blue" },
+            })
+        )]),
+        limits(),
+    )
+    .await
+}
+
+async fn looping_reply_rule(f: &Fixture) -> String {
+    rule_on(
+        f,
+        OWNER,
+        cairn("replyReady"),
+        json!([steer(
+            "again",
+            &json!({ "type": "formula", "expression": "key" }),
+            &json!({ "type": "literal", "value": "again" })
+        )]),
+        json!({ "triggeringsPerHour": 600, "conversationsPerHour": 100 }),
+    )
+    .await
+}
+
+async fn remember_end_and_origin(f: &Fixture) -> String {
+    rule_on(
+        f,
+        OWNER,
+        cairn("ended"),
+        json!([
+            remember("outcome", "outcome", "outcome"),
+            remember("origin", "origin", "origin.kind"),
+        ]),
+        limits(),
+    )
+    .await
+}
+
 async fn start_alice_chat(f: &Fixture, external: &str) -> String {
     emit(f, external, message("alice", "hello")).await;
     engine::tick(&f.s).await.unwrap();
@@ -163,7 +222,7 @@ async fn bound(f: &Fixture, creator: &str, key: &str) -> Option<String> {
                     [creator, key],
                     |row| row.get::<_, String>(0),
                 )
-                .ok())
+                .optional()?)
         })
         .await
         .unwrap()
@@ -254,6 +313,14 @@ fn age_progress(
     Ok(())
 }
 
+async fn age_chat_progress(f: &Fixture, chat: &str) {
+    let chat = chat.to_owned();
+    f.s.store
+        .transaction(move |db| age_progress(db, &chat))
+        .await
+        .unwrap();
+}
+
 fn remember(id: &str, name: &str, expression: &str) -> Value {
     action(
         id,
@@ -282,9 +349,23 @@ async fn depth_of(f: &Fixture, rule: &str) -> Vec<u64> {
                 .query_map([rule], |row| row.get::<_, String>(0))?
                 .map(|event| {
                     let event: Value = serde_json::from_str(&event.unwrap()).unwrap();
-                    event["cairn"]["depth"].as_u64().unwrap_or(0)
+                    event["cairn"]["depth"].as_u64().expect("numeric Cairn hook depth")
                 })
                 .collect())
+        })
+        .await
+        .unwrap()
+}
+
+async fn message_depth(f: &Fixture, message: &str) -> u32 {
+    let message = message.to_owned();
+    f.s.store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
+                [message],
+                |row| row.get(0),
+            )?)
         })
         .await
         .unwrap()
@@ -447,14 +528,7 @@ async fn cairn_hooks_report_the_reply_question_progress_and_end_of_keyed_turns()
     .await;
     let ended = remember_hook(&f, "ended", "outcome", "outcome", "outcome").await;
     let asked = remember_hook(&f, "questionAsked", "question", "question", "title").await;
-    let progress = rule_on(
-        &f,
-        OWNER,
-        cairn("progress"),
-        json!([remember("step", "step", "step")]),
-        json!({ "triggeringsPerHour": 1, "conversationsPerHour": 1 }),
-    )
-    .await;
+    let progress = capped_progress_rule(&f).await;
 
     emit(&f, "first", message("alice", "hello")).await;
     engine::tick(&f.s).await.unwrap();
@@ -488,13 +562,7 @@ async fn cairn_hooks_report_the_reply_question_progress_and_end_of_keyed_turns()
     .unwrap();
     engine::tick(&f.s).await.unwrap();
     // Progress comes about every eight seconds of a working turn.
-    f.s.store
-        .transaction({
-            let chat = chat.clone();
-            move |db| age_progress(db, &chat)
-        })
-        .await
-        .unwrap();
+    age_chat_progress(&f, &chat).await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(values(&f, &asked).await["question"], "Which color?");
     assert_eq!(values(&f, &progress).await["step"], "Thinking");
@@ -523,26 +591,13 @@ async fn cairn_hooks_report_the_reply_question_progress_and_end_of_keyed_turns()
 async fn progress_does_not_count_against_the_triggering_cap() {
     let f = granted().await;
     rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
-    let progress = rule_on(
-        &f,
-        OWNER,
-        cairn("progress"),
-        json!([remember("step", "step", "step")]),
-        json!({ "triggeringsPerHour": 1, "conversationsPerHour": 1 }),
-    )
-    .await;
+    let progress = capped_progress_rule(&f).await;
     let chat = start_alice_chat(&f, "first").await;
     let run = launched(&f, &chat).await;
     event(&f, &run, "turn.started", "", None).await;
     engine::tick(&f.s).await.unwrap();
     for _ in 0..3 {
-        f.s.store
-            .transaction({
-                let chat = chat.clone();
-                move |db| age_progress(db, &chat)
-            })
-            .await
-            .unwrap();
+        age_chat_progress(&f, &chat).await;
         engine::tick(&f.s).await.unwrap();
     }
     let history = triggerings(&f, &progress).await;
@@ -573,13 +628,7 @@ async fn one_progress_waits_at_a_time_per_conversation() {
     event(&f, &run, "turn.started", "", None).await;
     engine::tick(&f.s).await.unwrap();
     for _ in 0..3 {
-        f.s.store
-            .transaction({
-                let chat = chat.clone();
-                move |db| age_progress(db, &chat)
-            })
-            .await
-            .unwrap();
+        age_chat_progress(&f, &chat).await;
         engine::tick(&f.s).await.unwrap();
     }
     assert_eq!(triggerings(&f, &progress).await.len(), 1);
@@ -602,24 +651,10 @@ async fn chains_followed_by_cairn_stop_at_their_documented_depth() {
         .expect("started at depth 0");
 
     // Every reply steers the conversation again: a loop only the depth stops.
-    let looping = rule_on(
-        &f,
-        OWNER,
-        cairn("replyReady"),
-        json!([steer(
-            "again",
-            &json!({ "type": "formula", "expression": "key" }),
-            &json!({ "type": "literal", "value": "again" })
-        )]),
-        json!({ "triggeringsPerHour": 600, "conversationsPerHour": 100 }),
-    )
-    .await;
+    let looping = looping_reply_rule(&f).await;
     let run = launched(&f, &chat).await;
     for turn in 0..MAX_CHAIN_DEPTH {
-        let message = {
-            let detail = f.s.chat_detail(&chat).await.unwrap();
-            text(detail["messages"].as_array().unwrap().last().unwrap(), "id").to_owned()
-        };
+        let message = last_message(&f, &chat).await;
         replied(&f, &run, &message, &format!("turn {turn}")).await;
         engine::tick(&f.s).await.unwrap();
     }
@@ -745,10 +780,7 @@ async fn conversation_values_are_shared_by_key_and_reach_cairn_hooks() {
     .await;
     let chat = start_alice_chat(&f, "first").await;
     let run = launched(&f, &chat).await;
-    let message = {
-        let detail = f.s.chat_detail(&chat).await.unwrap();
-        text(&detail["messages"][0], "id").to_owned()
-    };
+    let message = first_message(&f, &chat).await;
     replied(&f, &run, &message, "done").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(values(&f, &reply).await["thread"], "support");
@@ -783,36 +815,26 @@ async fn conversation_values_are_shared_by_key_and_reach_cairn_hooks() {
 #[tokio::test]
 async fn a_paused_conversation_refuses_steering_and_answers_until_a_person_resumes_it() {
     let f = granted().await;
-    rule_on(&f, OWNER, plugin(&f), start_or_steer(), limits()).await;
-    let answering = rule_on(
-        &f,
-        OWNER,
-        cairn("questionAsked"),
-        json!([action(
-            "answer",
-            &json!({
-                "type": "answerQuestion",
-                "key": { "type": "formula", "expression": "key" },
-                "answer": { "type": "literal", "value": "Blue" },
-            })
-        )]),
-        limits(),
-    )
-    .await;
+    let steering = rule_on(&f, OWNER, plugin(&f), start_or_steer(), limits()).await;
+    let answering = blue_answer_rule(&f).await;
     let chat = start_alice_chat(&f, "first").await;
     let run = launched(&f, &chat).await;
     event(&f, &run, "turn.started", "", None).await;
-    let question = "e".repeat(64);
-    f.s.question_receive(
-        &run,
-        json!({
-            "id": question,
-            "blocking": true,
-            "fields": [{ "id": "color", "title": "Which color?", "options": [] }],
-        }),
-    )
-    .await
-    .unwrap();
+    let ask = async |id: &str| {
+        f.s.question_receive(
+            &run,
+            json!({
+                "id": id,
+                "blocking": true,
+                "fields": [{ "id": "color", "title": "Which color?", "options": [] }],
+            }),
+        )
+        .await
+        .unwrap();
+    };
+
+    let question = "a".repeat(64);
+    ask(&question).await;
     engine::tick(&f.s).await.unwrap();
     let answered = &triggerings(&f, &answering).await[0];
     assert_eq!(answered["status"], "completed", "{answered}");
@@ -827,18 +849,57 @@ async fn a_paused_conversation_refuses_steering_and_answers_until_a_person_resum
         "{detail}"
     );
 
+    let pending = "b".repeat(64);
+    ask(&pending).await;
     event(&f, &run, "turn.completed", "", None).await;
     f.s.chat_pause(&chat, true).await.unwrap();
     emit(&f, "second", message("alice", "are you there?")).await;
     engine::tick(&f.s).await.unwrap();
+    for rule in [&steering, &answering] {
+        let history = triggerings(&f, rule).await;
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!(
+            history.iter().any(|entry| entry["status"] == "failed"
+                && text(entry, "error").contains("paused")),
+            "{history:?}"
+        );
+    }
+
     let detail = f.s.chat_detail(&chat).await.unwrap();
+    let messages = detail["messages"].as_array().unwrap();
     assert!(
-        !detail["messages"]
-            .as_array()
-            .unwrap()
+        !messages
+            .iter()
+            .any(|message| message["questionId"] == pending.as_str()),
+        "{detail}"
+    );
+    assert!(
+        !messages
             .iter()
             .any(|message| message["text"] == "are you there?"),
         "A person's pause holds rules back."
+    );
+
+    // Another question triggers the rule, which answers the oldest pending one.
+    f.s.chat_pause(&chat, false).await.unwrap();
+    event(&f, &run, "turn.started", "", None).await;
+    ask(&"c".repeat(64)).await;
+    engine::tick(&f.s).await.unwrap();
+    let history = triggerings(&f, &answering).await;
+    assert_eq!(history.len(), 3, "{history:?}");
+    assert!(
+        history.iter().any(|entry| entry["status"] == "completed"
+            && entry["steps"][0]["result"]["questionId"] == pending),
+        "{history:?}"
+    );
+    let resumed = f.s.chat_detail(&chat).await.unwrap();
+    assert!(
+        resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["questionId"] == pending.as_str()),
+        "{resumed}"
     );
 }
 
@@ -994,10 +1055,7 @@ async fn cancelling_a_retry_keeps_the_cancelling_hooks_chain_depth() {
         )
         .await
         .unwrap();
-    f.s.store
-        .transaction(move |db| age_progress(db, &chat))
-        .await
-        .unwrap();
+    age_chat_progress(&f, &chat).await;
     engine::tick(&f.s).await.unwrap();
     engine::tick(&f.s).await.unwrap();
     assert_eq!(triggerings(&f, &canceller).await[0]["status"], "completed");
@@ -1016,26 +1074,11 @@ async fn losing_access_or_merging_the_agent_detaches_the_creators_keys() {
             .unwrap();
     let other = text(&other, "id").to_owned();
     common::relay_fixture::allow_member(&f.s, MEMBER, &other).await;
-    let start_helper = action(
-        "start",
-        &json!({
-            "type": "startAgent",
-            "agentId": other,
-            "prompt": { "type": "formula", "expression": "large" },
-            "key": key(),
-        }),
-    );
-    let rule = rule_on(
+    rule_on(
         &f,
         MEMBER,
         plugin(&f),
-        json!([{
-            "type": "if",
-            "id": "bound",
-            "condition": { "type": "conversationExists", "key": key() },
-            "then": [steer("steer", &key(), &json!({ "type": "formula", "expression": "large" }))],
-            "otherwise": [start_helper],
-        }]),
+        start_or_steer_agent(&other),
         limits(),
     )
     .await;
@@ -1057,7 +1100,6 @@ async fn losing_access_or_merging_the_agent_detaches_the_creators_keys() {
     assert!(bound(&f, MEMBER, "chat:alice").await.is_none());
     let moved = f.s.chat_detail(&chat).await.unwrap();
     assert_eq!(moved["agentId"], MAIN_AGENT_ID);
-    let _ = rule;
 }
 
 #[tokio::test]
@@ -1163,21 +1205,7 @@ async fn claude_and_codex_turns_report_their_reply_end_and_origin() {
 async fn a_question_asked_by_a_turn_that_ends_in_the_same_pass_is_answered() {
     let f = granted().await;
     rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
-    let answering = rule_on(
-        &f,
-        OWNER,
-        cairn("questionAsked"),
-        json!([action(
-            "answer",
-            &json!({
-                "type": "answerQuestion",
-                "key": { "type": "formula", "expression": "key" },
-                "answer": { "type": "literal", "value": "Blue" },
-            })
-        )]),
-        limits(),
-    )
-    .await;
+    let answering = blue_answer_rule(&f).await;
     let chat = start_alice_chat(&f, "first").await;
     let run = launched(&f, &chat).await;
     let delivered = json!({ "messageId": first_message(&f, &chat).await });
@@ -1675,6 +1703,24 @@ async fn a_progress_triggering_does_not_act_once_its_rule_is_exhausted() {
         .await
         .unwrap();
     engine::tick(&f.s).await.unwrap();
+    let checked = progress.clone();
+    let exhausted_at: Option<i64> =
+        f.s.store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT budget_exhausted_at FROM hook_rules WHERE id=?",
+                    [checked],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        exhausted_at,
+        Some(1),
+        "progress admission must fire the trigger"
+    );
+
     // Refused before its first action, it leaves no history and remembers nothing.
     let history = triggerings(&f, &progress).await;
     assert!(
@@ -1727,13 +1773,7 @@ async fn cairn_hooks_keep_their_cadence_during_a_continuous_flow_of_completions(
         .await
         .unwrap();
     // The turn is due a progress report, then completes, while the flow continues.
-    f.s.store
-        .transaction({
-            let chat = chat.clone();
-            move |db| age_progress(db, &chat)
-        })
-        .await
-        .unwrap();
+    age_chat_progress(&f, &chat).await;
     let mut completed = false;
     let mut released = 0;
     while released < flow {
@@ -1898,13 +1938,7 @@ async fn a_turn_whose_run_stops_without_reporting_it_ends_as_its_run() {
     assert_eq!(values(&f, &ended).await["outcome"], "cancelled");
     // A run that no longer works reports no progress.
     for _ in 0..2 {
-        f.s.store
-            .transaction({
-                let chat = chat.clone();
-                move |db| age_progress(db, &chat)
-            })
-            .await
-            .unwrap();
+        age_chat_progress(&f, &chat).await;
         engine::tick(&f.s).await.unwrap();
     }
     assert!(triggerings(&f, &progress).await.is_empty());
@@ -2196,18 +2230,7 @@ async fn queued_agent_input_cannot_lower_an_unobserved_rules_chain() {
     let chat = start_alice_chat(&f, "first").await;
     let run = launched(&f, &chat).await;
     fixture::running_conversation(&f.s, &chat).await;
-    let looping = rule_on(
-        &f,
-        OWNER,
-        cairn("replyReady"),
-        json!([steer(
-            "again",
-            &json!({ "type": "formula", "expression": "key" }),
-            &json!({ "type": "literal", "value": "again" }),
-        )]),
-        json!({ "triggeringsPerHour": 600, "conversationsPerHour": 100 }),
-    )
-    .await;
+    let looping = looping_reply_rule(&f).await;
     for turn in 1..MAX_CHAIN_DEPTH {
         replied(
             &f,
@@ -2238,19 +2261,7 @@ async fn queued_agent_input_cannot_lower_an_unobserved_rules_chain() {
         )
         .await;
     assert_ne!(sent["result"]["isError"], true, "{sent}");
-    let checked = next.clone();
-    let depth: u32 =
-        f.s.store
-            .read(move |db| {
-                Ok(db.0.query_row(
-                    "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                    [checked],
-                    |row| row.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(u64::from(depth), MAX_CHAIN_DEPTH);
+    assert_eq!(u64::from(message_depth(&f, &next).await), MAX_CHAIN_DEPTH);
     // The same ceiling crosses an installation-created conversation with no
     // rule key and hence no hook watcher of its own.
     let created = f
@@ -2282,19 +2293,10 @@ async fn queued_agent_input_cannot_lower_an_unobserved_rules_chain() {
         )
         .await;
     assert_ne!(sent["result"]["isError"], true, "{sent}");
-    let checked = continued;
-    f.s.store
-        .read(move |db| {
-            let depth: u32 = db.0.query_row(
-                "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                [checked],
-                |row| row.get(0),
-            )?;
-            assert_eq!(u64::from(depth), MAX_CHAIN_DEPTH);
-            Ok(())
-        })
-        .await
-        .unwrap();
+    assert_eq!(
+        u64::from(message_depth(&f, &continued).await),
+        MAX_CHAIN_DEPTH
+    );
     replied(&f, &run, &next, "Another turn").await;
     engine::tick(&f.s).await.unwrap();
     let history = triggerings(&f, &looping).await;
@@ -2314,18 +2316,7 @@ async fn a_public_members_message_resets_the_chain() {
         Ok(())
     }).await.unwrap();
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
-    let token = common::relay_fixture::grant(&f.s, &["read", "write", "run", "manage"]).await;
-    f.s.store
-        .set(
-            &format!("test-relay:{}", cairn_installation::auth::digest(&token)),
-            json!({
-                "account": MEMBER,
-                "scopes": ["read", "write", "run", "manage"],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = hooks::relay_grant(&f, MEMBER, &["read", "write", "run", "manage"]).await;
     let message = uuid::Uuid::new_v4().to_string();
     let sent = f
         .mcp(
@@ -2455,14 +2446,23 @@ async fn more_than_one_page_of_pending_questions_is_reported_once_across_restart
             .unwrap();
     assert_eq!(count, 101);
     let checked = asked.clone();
-    f.s.store.read(move |db| {
-        let wrong: u32 = db.0.query_row(
-            "SELECT count(*) FROM hook_rule_triggerings WHERE rule_id=? AND (json_extract(event,'$.cairn.depth')!=1 OR json_extract(event,'$.payload.origin.kind')!='rule')",
-            [checked], |row| row.get(0),
-        )?;
-        assert_eq!(wrong, 0);
-        Ok(())
-    }).await.unwrap();
+    let (total, matching): (u32, u32) =
+        f.s.store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT count(*), count(*) FILTER (
+                        WHERE json_type(event,'$.cairn.depth')='integer'
+                          AND json_extract(event,'$.cairn.depth')=1
+                          AND json_extract(event,'$.payload.origin.kind')='rule')
+                     FROM hook_rule_triggerings WHERE rule_id=?",
+                    [checked],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(total, 101);
+    assert_eq!(matching, total);
     let restarted = cairn_installation::service::Service::new(cairn_installation::config::Config {
         runner_url: "http://runner:4311".into(),
         ..common::config(f._root.path())
@@ -2583,17 +2583,7 @@ async fn explicit_resume_reports_each_startup_failure_and_stop_without_delivery(
 
     let f = granted().await;
     rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
-    let ended = rule_on(
-        &f,
-        OWNER,
-        cairn("ended"),
-        json!([
-            remember("outcome", "outcome", "outcome"),
-            remember("origin", "origin", "origin.kind"),
-        ]),
-        limits(),
-    )
-    .await;
+    let ended = remember_end_and_origin(&f).await;
     let chat = start_alice_chat(&f, "start").await;
     let run = launched(&f, &chat).await;
     f.s.store.change_run_fixture(&run, json!({
@@ -2720,21 +2710,14 @@ async fn an_admitted_turn_reports_progress_only_after_its_worker_starts() {
     let run = launched(&f, &chat).await;
     assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "queued");
     engine::tick(&f.s).await.unwrap();
-    let checked = chat.clone();
-    f.s.store
-        .transaction(move |db| age_progress(db, &checked))
-        .await
-        .unwrap();
+    age_chat_progress(&f, &chat).await;
     engine::tick(&f.s).await.unwrap();
     assert!(triggerings(&f, &progress).await.is_empty());
 
     fixture::running_conversation(&f.s, &chat).await;
     engine::tick(&f.s).await.unwrap();
     assert!(triggerings(&f, &progress).await.is_empty());
-    f.s.store
-        .transaction(move |db| age_progress(db, &chat))
-        .await
-        .unwrap();
+    age_chat_progress(&f, &chat).await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(triggerings(&f, &progress).await.len(), 1);
     assert_eq!(values(&f, &progress).await["step"], "Thinking");
@@ -2747,17 +2730,7 @@ async fn a_first_turn_ending_before_delivery_reports_its_admitted_cause_once() {
     for outcome in ["failed", "cancelled"] {
         let f = granted().await;
         rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
-        let ended = rule_on(
-            &f,
-            OWNER,
-            cairn("ended"),
-            json!([
-                remember("outcome", "outcome", "outcome"),
-                remember("origin", "origin", "origin.kind"),
-            ]),
-            limits(),
-        )
-        .await;
+        let ended = remember_end_and_origin(&f).await;
         let chat = start_alice_chat(&f, "start").await;
         let run = launched(&f, &chat).await;
         let checked = run.clone();
@@ -3032,6 +3005,32 @@ async fn cancelling_an_inactive_turn_also_stops_its_pending_engine_switch() {
     assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "cancelled");
 }
 
+async fn cancel_and_store_rules(f: &Fixture) -> Vec<String> {
+    let mut actions = Vec::new();
+    for operation in [
+        json!({ "type": "cancelConversation", "key": key() }),
+        json!({
+            "type": "storeValue",
+            "scope": "conversation",
+            "key": key(),
+            "name": "seen",
+            "value": { "type": "literal", "value": true },
+        }),
+    ] {
+        actions.push(
+            rule_on(
+                f,
+                OWNER,
+                plugin(f),
+                json!([action("operate", &operation)]),
+                limits(),
+            )
+            .await,
+        );
+    }
+    actions
+}
+
 #[tokio::test]
 async fn native_conversation_actions_require_authority_on_the_runs_actual_node() {
     use common::run_fixture::RunFixture;
@@ -3064,22 +3063,7 @@ async fn native_conversation_actions_require_authority_on_the_runs_actual_node()
         .await
         .unwrap();
 
-    let mut actions = Vec::new();
-    for operation in [
-        json!({ "type": "cancelConversation", "key": key() }),
-        json!({ "type": "storeValue", "scope": "conversation", "key": key(), "name": "seen", "value": { "type": "literal", "value": true } }),
-    ] {
-        actions.push(
-            rule_on(
-                &f,
-                OWNER,
-                plugin(&f),
-                json!([action("operate", &operation)]),
-                limits(),
-            )
-            .await,
-        );
-    }
+    let actions = cancel_and_store_rules(&f).await;
     first["nativeAccounts"] = json!([]);
     f.s.store.put_node_fixture(first.clone()).await.unwrap();
     emit(
@@ -3138,22 +3122,7 @@ async fn changing_the_profile_backend_does_not_remove_a_native_conversations_aut
         "name": "Originally native", "access": { "backend": "native", "nodes": [node["id"]] },
     }), None).await.unwrap();
     let agent = text(&agent, "id").to_owned();
-    let mut unprivileged = Vec::new();
-    for operation in [
-        json!({ "type": "cancelConversation", "key": key() }),
-        json!({ "type": "storeValue", "scope": "conversation", "key": key(), "name": "seen", "value": { "type": "literal", "value": true } }),
-    ] {
-        unprivileged.push(
-            rule_on(
-                &f,
-                OWNER,
-                plugin(&f),
-                json!([action("operate", &operation)]),
-                limits(),
-            )
-            .await,
-        );
-    }
+    let unprivileged = cancel_and_store_rules(&f).await;
     node["nativeAccounts"] = json!([OWNER]);
     f.s.store.put_node_fixture(node).await.unwrap();
     rule_on(
@@ -3221,18 +3190,7 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
         )
         .await
         .unwrap();
-    rule_on(
-        &f,
-        OWNER,
-        cairn("replyReady"),
-        json!([steer(
-            "again",
-            &json!({"type":"formula","expression":"key"}),
-            &json!({"type":"literal","value":"again"})
-        )]),
-        json!({"triggeringsPerHour":600,"conversationsPerHour":100}),
-    )
-    .await;
+    looping_reply_rule(&f).await;
     for turn in 1..MAX_CHAIN_DEPTH {
         replied(
             &f,
@@ -3283,18 +3241,7 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
         "chatId":fresh,"message":{"id":ordinary_message,"text":"The ordinary turn still acts"},
     })).await;
     assert_ne!(sent["result"]["isError"], true, "{sent}");
-    let depth: u32 =
-        f.s.store
-            .read(move |db| {
-                Ok(db.0.query_row(
-                    "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                    [ordinary_message],
-                    |row| row.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-    assert_eq!(depth, 1);
+    assert_eq!(message_depth(&f, &ordinary_message).await, 1);
     for ((chat, token), target) in [(source.clone(), token), (unkeyed, unkeyed_token)]
         .into_iter()
         .zip(targets)
@@ -3312,18 +3259,10 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
             )
             .await;
         assert_ne!(sent["result"]["isError"], true, "{sent}");
-        f.s.store
-            .read(move |db| {
-                let depth: u32 = db.0.query_row(
-                    "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                    [message],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(u64::from(depth), MAX_CHAIN_DEPTH);
-                Ok(())
-            })
-            .await
-            .unwrap();
+        assert_eq!(
+            u64::from(message_depth(&f, &message).await),
+            MAX_CHAIN_DEPTH
+        );
     }
     event(&f, &run, "turn.completed", "", None).await;
     set_status(&f, &run, cairn_contracts::RunStatus::Succeeded).await;
@@ -3340,21 +3279,11 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
         )
         .await;
     assert_ne!(sent["result"]["isError"], true, "{sent}");
-    f.s.store
-        .read(move |db| {
-            let depth: u32 = db.0.query_row(
-                "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                [message],
-                |row| row.get(0),
-            )?;
-            assert_eq!(
-                depth, 1,
-                "the old observer must not override the new active frame"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    assert_eq!(
+        message_depth(&f, &message).await,
+        1,
+        "the old observer must not override the new active frame"
+    );
 }
 
 #[tokio::test]

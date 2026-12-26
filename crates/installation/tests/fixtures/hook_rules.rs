@@ -1,13 +1,15 @@
 //! HTTP requests and plugin events shared by hook-rule integration tests.
-// Each integration binary uses a different subset of this fixture.
-#![allow(dead_code)]
 
 use crate::{
     common,
-    fixture::{Fixture, contribution, support},
+    fixture::{self, Fixture, contribution, support},
 };
 use axum::{body::Body, http::StatusCode};
-use cairn_installation::auth::{InstallationIdentity, InstallationRole};
+use cairn_installation::{
+    auth::{InstallationIdentity, InstallationRole},
+    config::MAIN_AGENT_ID,
+    validation::text,
+};
 use serde_json::{Value, json};
 
 pub(crate) const OWNER: &str = "fixture-owner";
@@ -63,6 +65,39 @@ pub(crate) async fn granted() -> Fixture {
     ]))
     .await;
     f
+}
+
+/// A conversation the person creates and writes from the app, whose turn their message
+/// launched. Returns the conversation and its installation bearer.
+pub(crate) async fn person_conversation(f: &Fixture, account: &str) -> (String, String) {
+    let (status, chat) = f
+        .post(account, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id").to_owned();
+    let (status, sent) = f
+        .post(
+            account,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": cairn_installation::config::id(), "text": "Write my support rule." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let bearer = fixture::running_conversation(&f.s, &chat).await;
+    (chat, bearer)
+}
+
+pub(crate) async fn relay_grant(f: &Fixture, account: &str, scopes: &[&str]) -> String {
+    let token = common::relay_fixture::grant(&f.s, scopes).await;
+    f.s.store
+        .set(
+            &format!("test-relay:{}", cairn_installation::auth::digest(&token)),
+            json!({ "account": account, "scopes": scopes }),
+            None,
+        )
+        .await
+        .unwrap();
+    token
 }
 
 /// Queue without waking the engine. Conversation tests tick it explicitly.

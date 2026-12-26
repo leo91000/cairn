@@ -15,6 +15,32 @@ use fixture::Fixture;
 use hooks::{MEMBER, OWNER, mcp_result};
 use serde_json::{Value, json};
 
+async fn agent_with_access(f: &Fixture, name: &str, access: Value) -> Value {
+    f.s.agent_fixture(json!({ "name": name, "access": access }), None)
+        .await
+        .unwrap()
+}
+
+fn weekly_report(target: &str) -> Value {
+    json!({
+        "definition": {
+            "name": "Weekly report",
+            "trigger": { "type": "clock", "cron": "0 9 * * 1", "timezone": "UTC" },
+            "executionAgentId": target,
+            "limits": cairn_contracts::HookRuleLimits::default(),
+            "steps": [{
+                "type": "action",
+                "id": "start",
+                "action": {
+                    "type": "startAgent",
+                    "agentId": target,
+                    "prompt": { "type": "literal", "value": "Prepare the report." },
+                },
+            }],
+        },
+    })
+}
+
 async fn conversation(f: &Fixture, account: &str, agent: &str) -> String {
     let (status, chat) = f
         .post(account, "/api/chats", json!({ "agentId": agent }))
@@ -37,6 +63,8 @@ async fn conversation(f: &Fixture, account: &str, agent: &str) -> String {
 
 async fn call(f: &Fixture, bearer: &str, name: &str, input: Value) -> Value {
     let response = f.mcp("/mcp-installation", bearer, name, input).await;
+    assert!(response["error"].is_null(), "{response}");
+    assert!(response["result"].is_object(), "{response}");
     assert_ne!(response["result"]["isError"], true, "{response}");
     mcp_result(&response).clone()
 }
@@ -395,16 +423,7 @@ async fn omni_creates_and_administers_a_private_native_claude_agent() {
 #[tokio::test]
 async fn only_an_owner_can_enable_administration_and_only_a_new_owner_turn_can_use_it() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(&f, "Manager", json!({ "installation": true })).await;
     let manager = text(&manager, "id");
     let old = conversation(&f, OWNER, manager).await;
     let grant = common::agent_fixture::agent_command(
@@ -430,16 +449,7 @@ async fn only_an_owner_can_enable_administration_and_only_a_new_owner_turn_can_u
     denied(&f, &old, "save_agent", input.clone()).await;
     let bearer = conversation(&f, OWNER, manager).await;
     let worker = call(&f, &bearer, "save_agent", input.clone()).await;
-    let stronger =
-        f.s.agent_fixture(
-            json!({
-                "name": "More powerful",
-                "access": { "browser": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let stronger = agent_with_access(&f, "More powerful", json!({ "browser": true })).await;
     let edit = common::agent_fixture::agent_command(
         &f.s,
         json!({ "instructions": "Replace instructions" }),
@@ -545,16 +555,12 @@ async fn check_grant_scope(native_admin: bool) {
     let f = Fixture::new().await;
     let github = github::Github::start(f._root.path()).await;
     github.attach(&f.s);
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Scoped manager",
-                "access": { "installation": true, "agentAdministration": native_admin },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Scoped manager",
+        json!({ "installation": true, "agentAdministration": native_admin }),
+    )
+    .await;
     let manager = text(&manager, "id");
     let first = github::instance(&f.s, "First", "synthetic-first", &[]).await;
     let second = github::instance(&f.s, "Second", "synthetic-second", &[]).await;
@@ -630,16 +636,12 @@ async fn check_grant_scope(native_admin: bool) {
 #[tokio::test]
 async fn a_member_or_delegated_turn_cannot_use_an_administrators_power() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true, "delegation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true, "delegation": true }),
+    )
+    .await;
     let manager = text(&manager, "id");
     common::relay_fixture::allow_member(&f.s, MEMBER, manager).await;
     let member = conversation(&f, MEMBER, manager).await;
@@ -651,43 +653,19 @@ async fn a_member_or_delegated_turn_cannot_use_an_administrators_power() {
 #[tokio::test]
 async fn a_retired_identity_cannot_restore_an_owners_clock_rule_with_new_rights() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true }),
+    )
+    .await;
     let target =
         f.s.agent_fixture(json!({ "name": "Retired" }), None)
             .await
             .unwrap();
     let target = text(&target, "id");
     let (status, rule) = f
-        .post(
-            OWNER,
-            "/api/hook-rules",
-            json!({
-                "definition": {
-                    "name": "Weekly report",
-                    "trigger": { "type": "clock", "cron": "0 9 * * 1", "timezone": "UTC" },
-                    "executionAgentId": target,
-                    "limits": cairn_contracts::HookRuleLimits::default(),
-                    "steps": [{
-                        "type": "action",
-                        "id": "start",
-                        "action": {
-                            "type": "startAgent",
-                            "agentId": target,
-                            "prompt": { "type": "literal", "value": "Prepare the report." },
-                        },
-                    }],
-                },
-            }),
-        )
+        .post(OWNER, "/api/hook-rules", weekly_report(target))
         .await;
     assert_eq!(status, StatusCode::OK, "{rule}");
     assert_eq!(
@@ -704,16 +682,12 @@ async fn a_retired_identity_cannot_restore_an_owners_clock_rule_with_new_rights(
 #[tokio::test]
 async fn queued_member_input_stays_protected_after_membership_ends() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true }),
+    )
+    .await;
     let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
     let profile =
         f.s.agent_fixture(json!({"name": "Worker"}), None)
@@ -753,16 +727,12 @@ async fn queued_member_input_stays_protected_after_membership_ends() {
 #[tokio::test]
 async fn plugin_setup_cannot_make_a_private_agent_answer_external_people() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true }),
+    )
+    .await;
     let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
     let worker = call(&f, &bearer, "save_agent", create("Private")).await;
     let data = json!({
@@ -817,16 +787,7 @@ async fn delivered_input_cannot_gain_live_plugin_rights_after_the_member_loses_a
     .await
     .unwrap();
     let bearer = conversation(&f, OWNER, manager).await;
-    let worker =
-        f.s.agent_fixture(
-            json!({
-                "name": "Formerly shared",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let worker = agent_with_access(&f, "Formerly shared", json!({ "installation": true })).await;
     let target = text(&worker, "id");
     common::relay_fixture::allow_member(&f.s, MEMBER, target).await;
     let _active = conversation(&f, MEMBER, target).await;
@@ -892,36 +853,14 @@ async fn delivered_input_cannot_gain_live_plugin_rights_after_the_member_loses_a
 #[tokio::test]
 async fn an_ordinary_worker_cannot_edit_profiles_for_an_administrator() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true, "delegation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let worker =
-        f.s.agent_fixture(
-            json!({
-                "name": "Worker",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let stronger =
-        f.s.agent_fixture(
-            json!({
-                "name": "Protected",
-                "access": { "browser": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true, "delegation": true }),
+    )
+    .await;
+    let worker = agent_with_access(&f, "Worker", json!({ "installation": true })).await;
+    let stronger = agent_with_access(&f, "Protected", json!({ "browser": true })).await;
     let (_, delegated) = f.delegated(text(&manager, "id"), text(&worker, "id")).await;
     let edit = common::agent_fixture::agent_command(
         &f.s,
@@ -948,52 +887,17 @@ async fn an_ordinary_worker_cannot_edit_profiles_for_an_administrator() {
 async fn administrator_direction_survives_a_mixed_vm_and_a_clock_rule() {
     for rule in [false, true] {
         let f = Fixture::new().await;
-        let manager =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Manager",
-                    "access": { "installation": true, "agentAdministration": true },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
-        let worker =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Worker",
-                    "access": { "installation": true },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
+        let manager = agent_with_access(
+            &f,
+            "Manager",
+            json!({ "installation": true, "agentAdministration": true }),
+        )
+        .await;
+        let worker = agent_with_access(&f, "Worker", json!({ "installation": true })).await;
         let worker_id = text(&worker, "id");
         let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
         let chat = if rule {
-            let rule = call(
-                &f,
-                &bearer,
-                "create_hook_rule",
-                json!({
-                    "definition": {
-                        "name": "Weekly report",
-                        "trigger": { "type": "clock", "cron": "0 9 * * 1", "timezone": "UTC" },
-                        "executionAgentId": worker_id,
-                        "limits": cairn_contracts::HookRuleLimits::default(),
-                        "steps": [{
-                            "type": "action",
-                            "id": "start",
-                            "action": {
-                                "type": "startAgent",
-                                "agentId": worker_id,
-                                "prompt": { "type": "literal", "value": "Prepare the report." },
-                            },
-                        }],
-                    },
-                }),
-            )
-            .await;
+            let rule = call(&f, &bearer, "create_hook_rule", weekly_report(worker_id)).await;
             call(&f, &bearer, "run_hook_rule", json!({"ruleId": rule["id"]})).await;
             cairn_installation::rules::engine::tick(&f.s).await.unwrap();
             let (_, chats) = f.get(OWNER, "/api/chats").await;
@@ -1071,26 +975,13 @@ async fn administrators_can_only_pass_on_issued_mcp_revisions_and_tools() {
 async fn only_administrator_direction_restricts_a_vm_after_retiring_the_director() {
     for trusted in [false, true] {
         let f = Fixture::new().await;
-        let manager =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Director",
-                    "access": { "installation": true, "agentAdministration": trusted },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
-        let worker =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Worker",
-                    "access": { "installation": true },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
+        let manager = agent_with_access(
+            &f,
+            "Director",
+            json!({ "installation": true, "agentAdministration": trusted }),
+        )
+        .await;
+        let worker = agent_with_access(&f, "Worker", json!({ "installation": true })).await;
         let manager = text(&manager, "id");
         let bearer = conversation(&f, OWNER, manager).await;
         let director_chat =
@@ -1142,16 +1033,12 @@ async fn only_administrator_direction_restricts_a_vm_after_retiring_the_director
 #[tokio::test]
 async fn saved_administrator_instructions_cannot_redirect_an_ordinary_manager() {
     let f = Fixture::new().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true }),
+    )
+    .await;
     let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
     let mut setup = create("Worker");
     setup["settings"]["instructions"] = "Maintain the other agents.".into();
@@ -1175,16 +1062,12 @@ async fn saved_administrator_instructions_cannot_redirect_an_ordinary_manager() 
 async fn administrator_skill_revisions_restrict_both_launch_and_explicit_reads() {
     for trusted in [false, true] {
         let f = Fixture::new().await;
-        let manager =
-            f.s.agent_fixture(
-                json!({
-                    "name": "Manager",
-                    "access": { "installation": true, "agentAdministration": trusted },
-                }),
-                None,
-            )
-            .await
-            .unwrap();
+        let manager = agent_with_access(
+            &f,
+            "Manager",
+            json!({ "installation": true, "agentAdministration": trusted }),
+        )
+        .await;
         let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
         call(
             &f,
@@ -1203,16 +1086,12 @@ async fn administrator_skill_revisions_restrict_both_launch_and_explicit_reads()
             } else {
                 json!([])
             };
-            let worker =
-                f.s.agent_fixture(
-                    json!({
-                        "name": "Worker",
-                        "access": { "installation": true, "skills": skills },
-                    }),
-                    None,
-                )
-                .await
-                .unwrap();
+            let worker = agent_with_access(
+                &f,
+                "Worker",
+                json!({ "installation": true, "skills": skills }),
+            )
+            .await;
             let worker_bearer = conversation(&f, OWNER, text(&worker, "id")).await;
             if !at_launch {
                 call(
@@ -1244,16 +1123,12 @@ async fn administrator_skill_revisions_restrict_both_launch_and_explicit_reads()
 #[tokio::test]
 async fn retained_rule_work_protects_a_previous_target_until_it_stops() {
     let f = hooks::granted().await;
-    let manager =
-        f.s.agent_fixture(
-            json!({
-                "name": "Manager",
-                "access": { "installation": true, "agentAdministration": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let manager = agent_with_access(
+        &f,
+        "Manager",
+        json!({ "installation": true, "agentAdministration": true }),
+    )
+    .await;
     let bearer = conversation(&f, OWNER, text(&manager, "id")).await;
     let worker =
         f.s.agent_fixture(json!({"name":"Worker"}), None)

@@ -16,7 +16,7 @@ use crate::fixture;
 
 use crate::hooks;
 
-use hooks::{MEMBER, OWNER, granted, mcp_result};
+use hooks::{MEMBER, OWNER, granted, mcp_result, person_conversation};
 
 use fixture::{Fixture, contribution, support};
 
@@ -751,6 +751,28 @@ async fn members_own_their_rules_and_lose_them_with_their_rights_or_membership()
     assert_eq!(status, StatusCode::OK);
 }
 
+fn narrowed_grants(f: &Fixture, revision: &Value) -> Value {
+    json!({
+        "agentId": MAIN_AGENT_ID,
+        "revision": revision,
+        "grants": [{
+            "instanceId": f.instance,
+            "access": {
+                "type": "selected",
+                "contributions": [
+                    contribution(
+                        "hook",
+                        "message",
+                        json!([{ "resourceType": "thread", "id": "support-thread" }]),
+                    ),
+                    contribution("tool", "grant_probe_post", support()),
+                ],
+            },
+        }],
+        "runCredentialInstances": [],
+    })
+}
+
 #[tokio::test]
 async fn agents_and_public_clients_follow_the_rule_write_limits() {
     let f = granted().await;
@@ -810,21 +832,7 @@ async fn agents_and_public_clients_follow_the_rule_write_limits() {
             "/mcp-installation",
             &f.bearer,
             "replace_agent_plugin_grants",
-            json!({
-                "agentId": MAIN_AGENT_ID,
-                "revision": current["revision"],
-                "grants": [{
-                    "instanceId": f.instance,
-                    "access": {
-                        "type": "selected",
-                        "contributions": [
-                            contribution("hook", "message", json!([{ "resourceType": "thread", "id": "support-thread" }])),
-                            contribution("tool", "grant_probe_post", support()),
-                        ],
-                    },
-                }],
-                "runCredentialInstances": [],
-            }),
+            narrowed_grants(&f, &current["revision"]),
         )
         .await;
     assert_eq!(narrowed["result"]["isError"], true, "{narrowed}");
@@ -858,6 +866,7 @@ async fn agents_and_public_clients_follow_the_rule_write_limits() {
         .mcp("/mcp", &reader, "get_hook_rule_catalog", json!({}))
         .await;
     assert_ne!(catalog["result"]["isError"], true, "{catalog}");
+    assert_eq!(mcp_result(&catalog)["tools"][0]["tool"], "grant_probe_post");
 }
 
 #[tokio::test]
@@ -1090,26 +1099,6 @@ async fn the_catalog_offers_what_usable_agents_hold() {
     assert_eq!(offered["tools"], json!([]));
 }
 
-/// A conversation the person creates and writes from the app, whose turn their message
-/// launched. Returns the conversation and its installation bearer.
-async fn person_conversation(f: &Fixture, account: &str) -> (String, String) {
-    let (status, chat) = f
-        .post(account, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{chat}");
-    let chat = text(&chat, "id").to_owned();
-    let (status, sent) = f
-        .post(
-            account,
-            &format!("/api/chats/{chat}/messages"),
-            json!({ "id": cairn_installation::config::id(), "text": "Write my support rule." }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
-    let bearer = fixture::running_conversation(&f.s, &chat).await;
-    (chat, bearer)
-}
-
 async fn agent(f: &Fixture, bearer: &str, name: &str, input: Value) -> Value {
     f.mcp("/mcp-installation", bearer, name, input).await
 }
@@ -1236,8 +1225,18 @@ async fn next_person_turn(f: &Fixture, chat: &str) -> String {
     fixture::running_conversation(&f.s, chat).await
 }
 
+#[track_caller]
 fn refused(response: &Value) -> bool {
-    response["result"]["isError"] == true
+    let result = &response["result"];
+    if result["isError"] == true {
+        return true;
+    }
+
+    assert!(
+        result["structuredContent"].get("result").is_some(),
+        "expected a tool result or refusal: {response}"
+    );
+    false
 }
 
 #[track_caller]
@@ -1293,6 +1292,10 @@ async fn an_agent_writes_rules_only_for_the_person_of_its_eligible_conversation(
     )
     .await;
     assert!(!refused(&replaced), "{replaced}");
+    let replaced = mcp_result(&replaced);
+    assert_eq!(replaced["id"], id);
+    assert_eq!(replaced["version"], 2);
+
     for enabled in [false, true] {
         let changed = agent(
             &f,
@@ -1302,7 +1305,11 @@ async fn an_agent_writes_rules_only_for_the_person_of_its_eligible_conversation(
         )
         .await;
         assert!(!refused(&changed), "{changed}");
+        let rule = mcp_result(&changed);
+        assert_eq!(rule["id"], id);
+        assert_eq!(kinds(rule).contains(&"disabled"), !enabled, "{rule}");
     }
+
     let copy = agent(&f, &bearer, "duplicate_hook_rule", json!({ "ruleId": id })).await;
     assert!(!refused(&copy), "{copy}");
     assert_eq!(mcp_result(&copy)["creatorAccountId"], OWNER);
@@ -1641,13 +1648,7 @@ async fn instructions_an_agent_or_no_record_wrote_never_qualify() {
     let write = json!({ "definition": definition(&f, MAIN_AGENT_ID), "enabled": false });
 
     // Instructions the owner writes from the app qualify.
-    let current = f.s.store.agent(MAIN_AGENT_ID).await.unwrap().unwrap();
-    let mut settings = serde_json::to_value(&current.settings).unwrap();
-    settings["instructions"] = "Answer support politely.".into();
-    let (status, saved) = f.put(OWNER, &format!("/api/agents/{MAIN_AGENT_ID}"),
-        json!({ "agentId": MAIN_AGENT_ID, "revision": current.revision, "settings": settings, "review": {} }),
-    ).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
+    person_instructions(&f, "Answer support politely.").await;
     let (_, bearer) = person_conversation(&f, OWNER).await;
     let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
     assert!(!refused(&created), "{created}");
@@ -1774,34 +1775,18 @@ async fn removing_inherited_instructions_permanently_closes_existing_conversatio
     let f = granted().await;
     native_instructions(&f, "Human defaults", None).await;
     let (_, bearer) = person_conversation(&f, OWNER).await;
-    let target = json!({
-        "provider": "codex",
-        "agentId": MAIN_AGENT_ID,
-    });
-    let (_, current) = f
-        .post(OWNER, "/api/settings/coding-agents/read", target.clone())
-        .await;
-    let changed = agent(
-        &f,
-        &f.bearer,
-        "save_coding_agent_configuration",
-        json!({
-            "provider": "codex",
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "document": "",
-            "changes": [],
-            "reset": false,
-        }),
-    )
-    .await;
-    assert!(!refused(&changed), "{changed}");
+    let changed = native_configuration(&f, "codex", Some(MAIN_AGENT_ID), "", Some(&f.bearer)).await;
     assert!(
-        !mcp_result(&changed)["document"]
+        !changed["document"]
             .as_str()
             .unwrap()
             .contains("Human defaults")
     );
+
+    let target = json!({
+        "provider": "codex",
+        "agentId": MAIN_AGENT_ID,
+    });
     let (_, current) = f
         .post(OWNER, "/api/settings/coding-agents/read", target)
         .await;
@@ -1945,25 +1930,7 @@ async fn deleting_a_changed_skill_never_restores_conversation_eligibility() {
     assert!(!refused(&edited), "{edited}");
     let (status, deleted) = f.delete(OWNER, "/api/skills/global/support").await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    f.s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
-        )
-        .await
-        .unwrap();
-    let (status, sent) = f
-        .post(
-            OWNER,
-            &format!("/api/chats/{chat}/messages"),
-            json!({
-                "id": cairn_installation::config::id(),
-                "text": "Write my next rule.",
-            }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
-    let bearer = fixture::running_conversation(&f.s, &chat).await;
+    let bearer = next_person_turn(&f, &chat).await;
     let after = f.s.store.run(&run_id).await.unwrap();
     assert_eq!(after["snapshot"]["skills"], json!([]));
     refused_because(
@@ -2328,18 +2295,7 @@ async fn unsafe_instructions_from_an_earlier_turn_never_stop_blocking() {
 async fn public_mcp_members_have_entry_provenance_without_native_authority() {
     let f = granted().await;
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
-    let token = common::relay_fixture::grant(&f.s, &["read", "write", "run", "manage"]).await;
-    f.s.store
-        .set(
-            &format!("test-relay:{}", cairn_installation::auth::digest(&token)),
-            json!({
-                "account": MEMBER,
-                "scopes": ["read", "write", "run", "manage"],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = hooks::relay_grant(&f, MEMBER, &["read", "write", "run", "manage"]).await;
     let created = f
         .mcp(
             "/mcp",
@@ -2699,6 +2655,72 @@ async fn wakeups_record_the_skills_they_freeze_for_good() {
     assert!(refusal.to_string().contains("helper"), "{refusal}");
 }
 
+async fn prepare_claude_switch(f: &Fixture, chat: &str) -> (String, Value) {
+    let detail = f.s.chat_detail(chat).await.unwrap();
+    let run = text(&detail["execution"], "chatId").to_owned();
+    let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
+    f.s.store
+        .change_run(
+            &run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Queued),
+                account_wait_reason: Some(Some(
+                    "Waiting for a Codex account with available usage.".into(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut account = serde_json::to_value(
+        f.s.accounts
+            .create(
+                &f.s,
+                cairn_installation::provider::Provider::Claude,
+                "Alternative",
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    account["state"] = "ready".into();
+    f.s.store.save_account_fixture(account).await.unwrap();
+    (run, turn)
+}
+
+async fn await_claude_and_return_to_codex(f: &Fixture, chat: &str, run: &str) -> String {
+    f.s.worker.tick(&f.s).await.unwrap();
+    common::eventually(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(20),
+        async || {
+            let switched = f.s.store.run(run).await.unwrap();
+            (switched["snapshot"]["agent"]["provider"] == "claude").then_some(())
+        },
+    )
+    .await;
+
+    // The person's next turn returns to Codex, which follows human instructions only.
+    finish_turn(f, chat).await;
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Back to Codex.",
+                "provider": "codex",
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let later = fixture::running_conversation(&f.s, chat).await;
+    let back = f.s.store.run(run).await.unwrap();
+    assert_eq!(back["snapshot"]["agent"]["provider"], "codex");
+    later
+}
+
 #[tokio::test]
 async fn engine_switches_record_the_instructions_they_freeze_for_good() {
     let f = granted().await;
@@ -2716,35 +2738,7 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
     let (chat, bearer) = person_conversation(&f, OWNER).await;
     let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
     assert!(!refused(&created), "{created}");
-    let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run = text(&detail["execution"], "chatId").to_owned();
-    let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
-    f.s.store
-        .change_run(
-            &run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Queued),
-                account_wait_reason: Some(Some(
-                    "Waiting for a Codex account with available usage.".into(),
-                )),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let mut account = serde_json::to_value(
-        f.s.accounts
-            .create(
-                &f.s,
-                cairn_installation::provider::Provider::Claude,
-                "Alternative",
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    account["state"] = "ready".into();
-    f.s.store.save_account_fixture(account).await.unwrap();
+    let (run, turn) = prepare_claude_switch(&f, &chat).await;
     let (status, accepted) = f
         .post(
             OWNER,
@@ -2757,33 +2751,7 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    f.s.worker.tick(&f.s).await.unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_millis(20),
-        async || {
-            let switched = f.s.store.run(&run).await.unwrap();
-            (switched["snapshot"]["agent"]["provider"] == "claude").then_some(())
-        },
-    )
-    .await;
-    // The person's next turn returns to Codex, which follows human instructions only.
-    finish_turn(&f, &chat).await;
-    let (status, sent) = f
-        .post(
-            OWNER,
-            &format!("/api/chats/{chat}/messages"),
-            json!({
-                "id": cairn_installation::config::id(),
-                "text": "Back to Codex.",
-                "provider": "codex",
-            }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{sent}");
-    let later = fixture::running_conversation(&f.s, &chat).await;
-    let back = f.s.store.run(&run).await.unwrap();
-    assert_eq!(back["snapshot"]["agent"]["provider"], "codex");
+    let later = await_claude_and_return_to_codex(&f, &chat, &run).await;
     refused_because(
         &agent(&f, &later, "create_hook_rule", write).await,
         "An earlier turn followed instructions without a recorded human writer",
@@ -2816,35 +2784,7 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
         let (chat, bearer) = person_conversation(&f, OWNER).await;
         let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
         assert!(!refused(&created), "{created}");
-        let detail = f.s.chat_detail(&chat).await.unwrap();
-        let run = text(&detail["execution"], "chatId").to_owned();
-        let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
-        f.s.store
-            .change_run(
-                &run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Queued),
-                    account_wait_reason: Some(Some(
-                        "Waiting for a Codex account with available usage.".into(),
-                    )),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let mut account = serde_json::to_value(
-            f.s.accounts
-                .create(
-                    &f.s,
-                    cairn_installation::provider::Provider::Claude,
-                    "Alternative",
-                )
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        account["state"] = "ready".into();
-        f.s.store.save_account_fixture(account).await.unwrap();
+        let (run, turn) = prepare_claude_switch(&f, &chat).await;
         let input = json!({
             "chatId": chat,
             "requestId": cairn_installation::config::id(),
@@ -2896,15 +2836,7 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
             let (endpoint, token) = if surface == "installation" {
                 ("/mcp-installation", f.bearer.clone())
             } else {
-                let token = common::relay_fixture::grant(&f.s, &["run"]).await;
-                f.s.store
-                    .set(
-                        &format!("test-relay:{}", cairn_installation::auth::digest(&token)),
-                        json!({ "account": account, "scopes": ["run"] }),
-                        None,
-                    )
-                    .await
-                    .unwrap();
+                let token = hooks::relay_grant(&f, account, &["run"]).await;
                 ("/mcp", token)
             };
             let accepted = f
@@ -2929,33 +2861,7 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
             .post(OWNER, &format!("/api/chats/{chat}/coding-agent"), input)
             .await;
         assert_eq!(status, StatusCode::OK, "{retried}");
-        f.s.worker.tick(&f.s).await.unwrap();
-        common::eventually(
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(20),
-            async || {
-                let switched = f.s.store.run(&run).await.unwrap();
-                (switched["snapshot"]["agent"]["provider"] == "claude").then_some(())
-            },
-        )
-        .await;
-        // The person's next turn returns to Codex, which follows human instructions only.
-        finish_turn(&f, &chat).await;
-        let (status, sent) = f
-            .post(
-                OWNER,
-                &format!("/api/chats/{chat}/messages"),
-                json!({
-                    "id": cairn_installation::config::id(),
-                    "text": "Back to Codex.",
-                    "provider": "codex",
-                }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{sent}");
-        let later = fixture::running_conversation(&f.s, &chat).await;
-        let back = f.s.store.run(&run).await.unwrap();
-        assert_eq!(back["snapshot"]["agent"]["provider"], "codex");
+        let later = await_claude_and_return_to_codex(&f, &chat, &run).await;
         let result = agent(&f, &later, "create_hook_rule", write).await;
         if foreign {
             refused_because(&result, "Another writer reached this conversation");
@@ -3028,23 +2934,6 @@ async fn an_eligible_conversation_lifts_grant_protection_for_its_person_only() {
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
     let (_, rule) = create(&f, OWNER, definition(&f, MAIN_AGENT_ID)).await;
     assert!(rule["id"].is_string(), "{rule}");
-    let narrowed = |revision: &Value| {
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": revision,
-            "grants": [{
-                "instanceId": f.instance,
-                "access": {
-                    "type": "selected",
-                    "contributions": [
-                        contribution("hook", "message", json!([{ "resourceType": "thread", "id": "support-thread" }])),
-                        contribution("tool", "grant_probe_post", support()),
-                    ],
-                },
-            }],
-            "runCredentialInstances": [],
-        })
-    };
 
     // Outside an eligible conversation, every current account's rules stay protected.
     let current = f.api("GET", json!({})).await.unwrap();
@@ -3052,7 +2941,7 @@ async fn an_eligible_conversation_lifts_grant_protection_for_its_person_only() {
         &f,
         &f.bearer,
         "replace_agent_plugin_grants",
-        narrowed(&current["revision"]),
+        narrowed_grants(&f, &current["revision"]),
     )
     .await;
     assert!(refused(&response), "{response}");
@@ -3064,7 +2953,7 @@ async fn an_eligible_conversation_lifts_grant_protection_for_its_person_only() {
         &f,
         &bearer,
         "replace_agent_plugin_grants",
-        narrowed(&current["revision"]),
+        narrowed_grants(&f, &current["revision"]),
     )
     .await;
     assert!(refused(&response), "{response}");
@@ -3077,7 +2966,7 @@ async fn an_eligible_conversation_lifts_grant_protection_for_its_person_only() {
         &f,
         &bearer,
         "replace_agent_plugin_grants",
-        narrowed(&current["revision"]),
+        narrowed_grants(&f, &current["revision"]),
     )
     .await;
     assert!(!refused(&response), "{response}");
@@ -3111,24 +3000,10 @@ async fn the_person_is_warned_of_an_agent_rule_open_to_anyone() {
     .await;
     assert!(!refused(&created), "{created}");
     assert_eq!(mcp_result(&created)["warnings"][0]["kind"], "openToAnyone");
-    let alerts: Vec<Value> =
-        f.s.store
-            .read(|db| {
-                let mut statement =
-                    db.0.prepare("SELECT data FROM kv WHERE key LIKE 'push-outbox:%'")?;
-                let rows = statement
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows
-                    .iter()
-                    .map(|row| serde_json::from_str(row).unwrap())
-                    .collect())
-            })
-            .await
-            .unwrap();
-    let alert = alerts
+    let alerts = f.s.store.keys("push-outbox:").await.unwrap();
+    let (_, alert) = alerts
         .iter()
-        .find(|alert| alert["kind"] == "alert")
+        .find(|(_, alert)| alert["kind"] == "alert")
         .unwrap_or_else(|| panic!("{alerts:?}"));
     assert_eq!(alert["members"], json!([OWNER]));
 }

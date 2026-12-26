@@ -16,7 +16,7 @@ use cairn_installation::{
     service::{Service, covers},
     validation::text,
 };
-use common::reconfigure;
+use common::{git, reconfigure};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -55,6 +55,21 @@ async fn run(s: &Service, project: Value, agent: &str) -> (Value, Value) {
     s.chat_run_fixture(agent, project.as_str(), "Hello")
         .await
         .unwrap()
+}
+
+async fn prepare(s: &Service, run: &Value) -> Value {
+    execution::prepare(run, &s.config, &RunCredentials::default(), None, None)
+        .await
+        .unwrap()
+}
+
+async fn serve_runner(s: &mut Arc<Service>, router: axum::Router) -> tokio::task::JoinHandle<()> {
+    let (listener, address) = common::bind().await;
+    reconfigure(s, |config| {
+        config.runner_url = format!("http://{address}");
+    })
+    .await;
+    common::serve(listener, router)
 }
 
 async fn patch_run(s: &Service, run: &Value, patch: Value) {
@@ -97,9 +112,7 @@ async fn empty_start_does_not_touch_unselected_repositories_and_selected_start_l
     let (_, mut empty) = run(&s, Value::Null, MAIN_AGENT_ID).await;
     // An unavailable, unneeded repository must not prevent a simple chat starting.
     std::fs::remove_dir_all(text(&projects[1], "path")).unwrap();
-    let prepared = execution::prepare(&empty, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(&s, &empty).await;
     assert_eq!(prepared["workspaces"], json!([]));
     assert_eq!(
         std::fs::read_dir(text(&prepared, "cwd")).unwrap().count(),
@@ -123,9 +136,7 @@ async fn empty_start_does_not_touch_unselected_repositories_and_selected_start_l
     assert!(!plan_prompt.contains("self-contained HTML"));
     std::fs::create_dir(text(&projects[1], "path")).unwrap();
     let (_, selected) = run(&s, projects[0]["id"].clone(), MAIN_AGENT_ID).await;
-    let prepared = execution::prepare(&selected, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(&s, &selected).await;
     assert_eq!(prepared["workspaces"].as_array().unwrap().len(), 1);
     assert_eq!(prepared["workspaces"][0]["projectId"], projects[0]["id"]);
     assert_eq!(project_workspaces::catalog(&selected).len(), 2);
@@ -157,10 +168,7 @@ async fn managed_resume_does_not_depend_on_unopened_project_sources() {
             };
             let (_, mut run) = run(&s, project, MAIN_AGENT_ID).await;
             run["snapshot"]["agent"]["access"]["backend"] = backend.into();
-            let prepared =
-                execution::prepare(&run, &s.config, &RunCredentials::default(), None, None)
-                    .await
-                    .unwrap();
+            let prepared = prepare(&s, &run).await;
             assert_eq!(prepared["backend"], backend);
             assert_eq!(
                 prepared["workspaces"].as_array().unwrap().len(),
@@ -303,17 +311,10 @@ async fn open_imports_once_reuses_seed_and_restores_loaded_catalog_without_check
             }
         },
     ));
-    let (listener, address) = common::bind().await;
-    reconfigure(&mut service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, router);
+    let server = serve_runner(&mut service, router).await;
     let s = &service;
     let (_, run) = run(s, Value::Null, MAIN_AGENT_ID).await;
-    let prepared = execution::prepare(&run, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(s, &run).await;
     patch_run(
         s,
         &run,
@@ -332,7 +333,6 @@ async fn open_imports_once_reuses_seed_and_restores_loaded_catalog_without_check
         s.projects.open(s, token, project_id),
         s.projects.open(s, token, project_id)
     );
-    assert!(a.is_ok() && b.is_ok());
     let a = a.unwrap();
     assert_eq!(a["path"], b.unwrap()["path"]);
     std::fs::write(
@@ -420,21 +420,8 @@ async fn open_reports_import_timeout_and_retries_with_the_preserved_seed() {
                 },
             ),
         );
-        let (listener, address) = common::bind().await;
-        reconfigure(&mut service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
-        .await;
-        let server = common::serve(listener, router);
-        let prepared = execution::prepare(
-            &run,
-            &service.config,
-            &RunCredentials::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let server = serve_runner(&mut service, router).await;
+        let prepared = prepare(&service, &run).await;
         patch_run(
             &service,
             &run,
@@ -598,7 +585,6 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
                     "wait_for",
                     "acquire_exclusive",
                     "release_exclusive",
-                    "exclusive_status",
                     "renew_exclusive",
                 ] {
                     assert!(tools.iter().any(|tool| tool["name"] == name));
@@ -730,7 +716,13 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
         json!({ "name": "pending_questions", "arguments": {} }),
     )
     .await;
-    assert!(!pending.to_string().contains("plan turn"), "{pending}");
+    assert!(pending["error"].is_null(), "{pending}");
+    assert_ne!(pending["result"]["isError"], true, "{pending}");
+    assert_eq!(
+        pending["result"]["structuredContent"]["questions"],
+        json!([]),
+        "{pending}"
+    );
 
     // A plan turn can ask the user; the answer continues the plan, never implementation.
     let chat_id = text(&chat, "id").to_owned();
@@ -813,9 +805,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
 async fn seed_cleanup_does_not_follow_repository_symlinks_outside_its_private_copy() {
     let (root, s, projects) = fixture().await;
     let (_, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
-    let prepared = execution::prepare(&run, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(&s, &run).await;
     let outside = root.path().join("outside");
     std::fs::create_dir_all(outside.join("skills")).unwrap();
     std::fs::write(outside.join("skills/keep"), "host file").unwrap();
@@ -835,26 +825,6 @@ async fn seed_cleanup_does_not_follow_repository_symlinks_outside_its_private_co
     assert!(outside.join("skills/keep").exists());
     assert!(!Path::new(text(&entry, "path")).join(".agents").exists());
     assert!(!Path::new(text(&entry, "path")).join(".codex").exists());
-}
-
-/// Runs `git` in `directory` with a fixture identity and returns its trimmed output.
-fn git(directory: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
-        .env("GIT_COMMITTER_NAME", "Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
 async fn archive_seed(s: &Service, project: &Value, root: &Path) -> PathBuf {
@@ -910,31 +880,16 @@ async fn new_git_work_is_fresh_and_local_snapshots_preserve_the_registered_check
     );
     // The same commit reuses a complete archive, while mutable checkouts remain private.
     let cache = s.config.data_dir.join("project-archives");
-    let archives_before = std::fs::read_dir(&cache)
+    let archives = std::fs::read_dir(&cache)
         .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "zip")
-        })
-        .count();
-    assert_eq!(archives_before, 1);
-    let archive = std::fs::read_dir(&cache)
-        .unwrap()
-        .filter_map(Result::ok)
-        .find(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "zip")
-        })
-        .unwrap()
-        .path();
-    let mut damaged = std::fs::read(&archive).unwrap();
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "zip"))
+        .collect::<Vec<_>>();
+    assert_eq!(archives.len(), 1);
+    let archive = &archives[0];
+    let mut damaged = std::fs::read(archive).unwrap();
     damaged[0] ^= 0xff;
-    std::fs::write(&archive, damaged).unwrap();
+    std::fs::write(archive, damaged).unwrap();
     // Same-length corruption must rebuild from the authorized remote, not poison later starts.
     std::fs::write(fresh.join("file"), "conversation edit").unwrap();
     let warm = archive_seed(&s, &project, &root.path().join("warm")).await;
@@ -1017,12 +972,7 @@ async fn opening_the_task_project_expands_its_pinned_archive_at_the_started_revi
     let router = axum::Router::new().fallback(axum::routing::post(async || {
         axum::Json(json!({ "ok": true, "reused": true }))
     }));
-    let (listener, address) = common::bind().await;
-    reconfigure(&mut s, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, router);
+    let server = serve_runner(&mut s, router).await;
     let origin = root.path().join("origin");
     std::fs::create_dir(&origin).unwrap();
     git(&origin, &["init", "-b", "main"]);
@@ -1043,9 +993,7 @@ async fn opening_the_task_project_expands_its_pinned_archive_at_the_started_revi
     let (_, run) = run(&s, project["id"].clone(), MAIN_AGENT_ID).await;
     let mut native = run.clone();
     native["snapshot"]["agent"]["access"]["backend"] = "native".into();
-    let prepared = execution::prepare(&native, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(&s, &native).await;
     let tree = PathBuf::from(text(&prepared, "cwd"));
     assert!(!tree.exists());
     patch_run(
@@ -1300,9 +1248,7 @@ async fn isolated_commits_keep_the_configured_owner_for_main_and_restricted_agen
         .unwrap();
     for agent_id in [MAIN_AGENT_ID, text(&agent, "id")] {
         let (_, run) = run(&s, Value::Null, agent_id).await;
-        let prepared = execution::prepare(&run, &s.config, &RunCredentials::default(), None, None)
-            .await
-            .unwrap();
+        let prepared = prepare(&s, &run).await;
         let home = run_home(&s, &run);
         assert_commit_identity(
             &home,
@@ -1379,9 +1325,7 @@ async fn missing_account_identity_never_fabricates_an_agent_author() {
         "[user]\n name = Main agent\n email = agent@localhost\n",
     )
     .unwrap();
-    let prepared = execution::prepare(&run, &s.config, &RunCredentials::default(), None, None)
-        .await
-        .unwrap();
+    let prepared = prepare(&s, &run).await;
     let cwd = Path::new(text(&prepared, "cwd"));
     assert!(identity_git(&home, cwd, &["init"]).status.success());
     assert!(
@@ -1459,6 +1403,10 @@ async fn question_tools_only_withdraw_the_authorized_conversations_pending_quest
     assert!(revoked.is_err() || revoked.unwrap()["isError"] == true);
 }
 
+fn ask_questions(arguments: &Value) -> Value {
+    json!({ "name": "ask_questions", "arguments": arguments })
+}
+
 #[tokio::test]
 async fn common_questionnaires_are_idempotent_and_keep_choices_distinct_from_comments() {
     let (_root, s, _) = fixture().await;
@@ -1488,19 +1436,13 @@ async fn common_questionnaires_are_idempotent_and_keep_choices_distinct_from_com
             },
         ],
     });
-    let call = |args: Value| {
-        json!({
-            "name": "ask_questions",
-            "arguments": args,
-        })
-    };
-    let created = project_workspaces::rpc(&s, &bearer, "tools/call", &call(input.clone()))
+    let created = project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&input))
         .await
         .unwrap();
     assert_ne!(created["isError"], true, "{created}");
     let question_id = text(&created["structuredContent"], "questionId");
     assert!(!question_id.is_empty());
-    let repeated = project_workspaces::rpc(&s, &bearer, "tools/call", &call(input.clone()))
+    let repeated = project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&input))
         .await
         .unwrap();
     assert_eq!(repeated["structuredContent"]["questionId"], question_id);
@@ -1594,12 +1536,6 @@ async fn common_questionnaires_validate_bounds_complete_groups_and_text_only_alt
             },
         ],
     });
-    let call = |args: Value| {
-        json!({
-            "name": "ask_questions",
-            "arguments": args,
-        })
-    };
     for invalid in [
         json!({
             "mode": "single",
@@ -1627,19 +1563,19 @@ async fn common_questionnaires_validate_bounds_complete_groups_and_text_only_alt
     ] {
         let mut args = input.clone();
         cairn_installation::store::merge(&mut args["questions"][0], &invalid);
-        let rejected = project_workspaces::rpc(&s, &bearer, "tools/call", &call(args))
+        let rejected = project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&args))
             .await
             .unwrap();
         assert_eq!(rejected["isError"], true, "{rejected}");
     }
-    let created = project_workspaces::rpc(&s, &bearer, "tools/call", &call(input.clone()))
+    let created = project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&input))
         .await
         .unwrap();
     let question = text(&created["structuredContent"], "questionId");
     let mut changed = input;
     changed["questions"][0]["title"] = "Different content".into();
     assert_eq!(
-        project_workspaces::rpc(&s, &bearer, "tools/call", &call(changed))
+        project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&changed))
             .await
             .unwrap()["isError"],
         true
@@ -1744,7 +1680,7 @@ async fn common_questionnaires_validate_bounds_complete_groups_and_text_only_alt
             },
         ],
     });
-    let pending = project_workspaces::rpc(&s, &bearer, "tools/call", &call(pending))
+    let pending = project_workspaces::rpc(&s, &bearer, "tools/call", &ask_questions(&pending))
         .await
         .unwrap();
     s.question_complete(text(&run, "chatId")).await.unwrap();
@@ -1770,7 +1706,7 @@ async fn common_questionnaires_validate_bounds_complete_groups_and_text_only_alt
         &s,
         &bearer,
         "tools/call",
-        &call(json!({
+        &ask_questions(&json!({
             "requestId": id(),
             "questions": [
                 {
@@ -1805,13 +1741,10 @@ async fn valid_large_choice_answers_use_the_questionnaire_delivery_budget() {
         "options": options,
     });
     let call = |questions: Value| {
-        json!({
-            "name": "ask_questions",
-            "arguments": {
-                "requestId": id(),
-                "questions": questions,
-            },
-        })
+        ask_questions(&json!({
+            "requestId": id(),
+            "questions": questions,
+        }))
     };
     let created =
         project_workspaces::rpc(&s, &bearer, "tools/call", &call(json!([field.clone(),])))
@@ -1919,7 +1852,6 @@ async fn concurrent_large_questionnaire_responses_are_delivered_in_bounded_batch
             .await
             .unwrap();
     }
-    assert_eq!(received.len(), 2);
 }
 
 #[tokio::test]

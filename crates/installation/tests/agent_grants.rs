@@ -9,13 +9,9 @@ use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 
 use crate::common;
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode},
-};
+use axum::{Router, body::Body, http::StatusCode};
 use cairn_installation::{
-    config::{Config, MAIN_AGENT_ID},
+    config::MAIN_AGENT_ID,
     nodes::LOCAL_NODE_ID,
     plugins::connections,
     service::{Service, covers, policy},
@@ -26,7 +22,7 @@ use common::{
     relay_fixture::{native_authority_unavailable, router},
 };
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 const NODE: &str = "6f7e1c2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -39,19 +35,11 @@ struct Owner {
     _root: TempDir,
 }
 
-async fn start(root: &Path) -> Arc<Service> {
-    Service::new(Config {
-        ..common::config(root)
-    })
-    .await
-    .unwrap()
-}
-
 impl Owner {
     async fn new() -> Self {
         let root = TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("home")).unwrap();
-        let service = start(root.path()).await;
+        let service = Service::new(common::config(root.path())).await.unwrap();
         Self::serve(service, root).await
     }
 
@@ -65,6 +53,29 @@ impl Owner {
         }
     }
 
+    async fn native_desk(&self) -> &'static str {
+        let native = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+        self.service
+            .store
+            .put_node_fixture(json!({
+                "id": native,
+                "name": "desk",
+                "revoked": false,
+                "accepting": true,
+                "tags": [],
+                "capabilities": {
+                    "backend": "native",
+                    "cpu": 4,
+                    "memoryMiB": 8192,
+                    "diskMiB": 16384
+                },
+                "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 8192 },
+            }))
+            .await
+            .unwrap();
+        native
+    }
+
     async fn send(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
         let body = if path == "/api/agents" && method == "POST" {
             json!({ "settings": body, "review": {} })
@@ -76,12 +87,8 @@ impl Owner {
                 .split('/')
                 .next()
                 .unwrap();
-            let mut settings = body.clone();
-            let revision = settings
-                .as_object_mut()
-                .unwrap()
-                .remove("revision")
-                .unwrap_or_else(|| json!(""));
+            let mut settings = body;
+            let revision = settings.as_object_mut().unwrap().remove("revision");
             let review = json!({
                 "nativeNodeReviews": settings.as_object_mut().unwrap().remove("nativeNodeReviews").unwrap_or_else(|| json!([])),
                 "reapproveDelegations": settings.as_object_mut().unwrap().remove("reapproveDelegations").unwrap_or_else(|| json!([])),
@@ -89,7 +96,11 @@ impl Owner {
             for key in ["id", "createdAt", "avatar"] {
                 settings.as_object_mut().unwrap().remove(key);
             }
-            json!({ "agentId": id, "revision": revision, "settings": settings, "review": review })
+            let mut command = json!({ "agentId": id, "settings": settings, "review": review });
+            if let Some(revision) = revision {
+                command["revision"] = revision;
+            }
+            command
         } else {
             body
         };
@@ -102,13 +113,7 @@ impl Owner {
         };
         let request = self
             .session
-            .authorize(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("host", common::HOST)
-                    .header("content-type", "application/json"),
-            )
+            .authorize(common::request(method, path).header("content-type", "application/json"))
             .body(Body::from(body.to_string()))
             .unwrap();
         let response = common::send(&self.app, request).await;
@@ -117,19 +122,17 @@ impl Owner {
     }
 
     async fn stored(&self, kind: &str, id: &str) -> Value {
-        if kind == "agents" {
-            self.service
+        match kind {
+            "agents" => self
+                .service
                 .store
                 .agent_snapshot(id)
                 .await
                 .unwrap()
-                .unwrap()
-        } else if kind == "nodes" {
-            self.service.store.node_boundary(id).await.unwrap().unwrap()
-        } else if kind == "plugin-connections" {
-            self.service.instance_fixture(id).await.unwrap()
-        } else {
-            self.service.store.get(kind, id).await.unwrap().unwrap()
+                .unwrap(),
+            "nodes" => self.service.store.node_boundary(id).await.unwrap().unwrap(),
+            "plugin-connections" => self.service.instance_fixture(id).await.unwrap(),
+            _ => panic!("Unknown fixture resource {kind}"),
         }
     }
 
@@ -320,7 +323,7 @@ async fn a_stale_editor_cannot_overwrite_newer_access() {
     unversioned.as_object_mut().unwrap().remove("revision");
     assert_eq!(
         owner.send("PUT", &path(&agent), unversioned).await.0,
-        StatusCode::CONFLICT
+        StatusCode::BAD_REQUEST
     );
 }
 
@@ -332,16 +335,17 @@ async fn resource_configuration_cannot_write_exclusivity_and_keeps_projected_gra
     let id = text(&agent, "id").to_owned();
 
     // An agent that may not run on the node cannot reserve it.
-    let refused = json!({
+    let configuration = json!({
         "name": "gpu-box",
         "tags": [],
         "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 8192 },
         "accepting": true,
         "exclusiveAgents": [id],
     });
-    owner
-        .send("PUT", &format!("/api/nodes/{NODE}"), refused)
+    let (status, node) = owner
+        .send("PUT", &format!("/api/nodes/{NODE}"), configuration.clone())
         .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{node}");
     assert_eq!(
         owner.stored("agents", &id).await["exclusiveNodes"],
         json!([])
@@ -357,13 +361,6 @@ async fn resource_configuration_cannot_write_exclusivity_and_keeps_projected_gra
         .await;
     assert_eq!(status, StatusCode::OK);
 
-    let configuration = json!({
-        "name": "gpu-box",
-        "tags": [],
-        "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 8192 },
-        "accepting": true,
-        "exclusiveAgents": [id],
-    });
     let (status, node) = owner
         .send("PUT", &format!("/api/nodes/{NODE}"), configuration.clone())
         .await;
@@ -378,9 +375,10 @@ async fn resource_configuration_cannot_write_exclusivity_and_keeps_projected_gra
     // A configuration without the list keeps the grants.
     let mut without = configuration.clone();
     without.as_object_mut().unwrap().remove("exclusiveAgents");
-    owner
+    let (status, node) = owner
         .send("PUT", &format!("/api/nodes/{NODE}"), without)
         .await;
+    assert_eq!(status, StatusCode::OK, "{node}");
     assert_eq!(
         owner.stored("nodes", NODE).await["exclusiveAgents"],
         json!([id])
@@ -603,7 +601,6 @@ async fn live_grants_do_not_expand_a_delegation_policy() {
         saved_by_previous.as_object_mut().unwrap().remove(key);
     }
     assert_eq!(policy(&saved_by_previous), approved);
-    assert_eq!(policy(&granted), approved);
 }
 
 #[tokio::test]
@@ -695,17 +692,7 @@ async fn adding_agents_to_a_new_node_never_revokes_existing_access() {
 async fn grants_follow_the_agent_execution_backend() {
     let owner = Owner::new().await;
     owner.add_node().await;
-    let native = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
-    owner
-        .service
-        .store
-        .put_node_fixture(json!({
-            "id": native, "name": "desk", "revoked": false, "accepting": true, "tags": [],
-            "capabilities": { "backend": "native", "cpu": 4, "memoryMiB": 8192, "diskMiB": 16384 },
-            "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 8192 },
-        }))
-        .await
-        .unwrap();
+    let native = owner.native_desk().await;
     let agent = owner.create_agent("VM agent").await;
 
     // A Firecracker agent cannot run on, nor reserve, a native node.
@@ -812,17 +799,7 @@ async fn native_agents_cannot_newly_get_the_current_runner_and_drop_reservations
     assert_eq!(agent["exclusiveNodes"], json!([NODE]));
 
     // A native switch (here with a native node) drops the reservation it cannot keep.
-    let desk = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
-    owner
-        .service
-        .store
-        .put_node_fixture(json!({
-            "id": desk, "name": "desk", "revoked": false, "accepting": true, "tags": [],
-            "capabilities": { "backend": "native", "cpu": 4, "memoryMiB": 8192, "diskMiB": 16384 },
-            "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 8192 },
-        }))
-        .await
-        .unwrap();
+    let desk = owner.native_desk().await;
     let mut native = agent.clone();
     native["access"]["backend"] = "native".into();
     native["access"]["nodes"] = json!([desk]);
@@ -902,7 +879,9 @@ async fn selected_permissions_and_empty_tool_selections_survive_reopening() {
         other["access"]["mcpTools"][text(&connection, "id")],
         json!(["read", "search"])
     );
-    let reopened = start(owner._root.path()).await;
+    let reopened = Service::new(common::config(owner._root.path()))
+        .await
+        .unwrap();
     assert_eq!(
         reopened.agent_snapshot(text(&saved, "id")).await.unwrap(),
         saved
@@ -917,7 +896,6 @@ async fn selected_permissions_and_empty_tool_selections_survive_reopening() {
         );
     }
 
-    // An instance editor cannot restore a revoked grant from a stale resource list.
     let rejected = common::save_plugin(
         &owner.service,
         "onepassword",

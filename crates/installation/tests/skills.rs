@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::ProjectFixture;
+use common::{ProjectFixture, mode};
 
 use axum::{Router, body::Body, http::StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,7 +14,6 @@ use cairn_installation::{
 use common::{RelayContext, github::Github, relay_fixture};
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -98,25 +97,9 @@ async fn skill_usage_is_bounded_counts_delivered_mentions_once_and_is_shared_wit
     );
 
     let token = relay_fixture::grant(&api.service, &["read"]).await;
-    let request = common::request("POST", "/mcp")
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": common::mcp_arguments("list_skills", &json!({})),
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let response = common::send(&api.router, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = common::read_json(response).await;
+    let result = api.mcp(&token, "list_skills", json!({})).await;
     assert_eq!(
-        counts(&response["result"]["structuredContent"]["result"]),
+        counts(&result["structuredContent"]["result"]),
         counts(&listed)
     );
 }
@@ -288,6 +271,39 @@ impl Api {
         value
     }
 
+    async fn mcp(&self, token: &str, name: &str, arguments: Value) -> Value {
+        let request = common::request("POST", "/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": common::mcp_arguments(name, &arguments),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = common::send(&self.router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = common::read_json(response).await;
+        assert!(response["error"].is_null(), "{response}");
+        response["result"].clone()
+    }
+
+    async fn prepare(&self, run: &Value) -> cairn_installation::error::Result<Value> {
+        cairn_installation::execution::prepare(
+            run,
+            &self.service.config,
+            &RunCredentials::default(),
+            None,
+            None,
+        )
+        .await
+    }
+
     fn skill_dir(&self, name: &str) -> PathBuf {
         self.service.config.home.join(".agents/skills").join(name)
     }
@@ -311,42 +327,6 @@ impl Api {
     }
 }
 
-async fn source_route(
-    s: &Arc<Service>,
-    path: &str,
-    body: Value,
-) -> cairn_installation::error::Result<Value> {
-    common::owner_api_route(s, "POST", path, body).await
-}
-
-async fn update_source(
-    s: &Arc<Service>,
-    scope: &str,
-    skill: &str,
-    body: &Value,
-    _project: Option<&Path>,
-) -> cairn_installation::error::Result<Value> {
-    source_route(
-        s,
-        &format!("/api/skills/{scope}/{skill}/source/update"),
-        body.clone(),
-    )
-    .await
-}
-
-async fn import_source(
-    s: &Arc<Service>,
-    scope: &str,
-    body: &Value,
-    _project: Option<&Path>,
-) -> cairn_installation::error::Result<Value> {
-    source_route(s, &format!("/api/skills/{scope}/import"), body.clone()).await
-}
-
-fn mode(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
 fn paths(bundle: &Value) -> Vec<&str> {
     bundle["files"]
         .as_array()
@@ -359,6 +339,8 @@ fn paths(bundle: &Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freezing_during_batch_saves_never_combines_versions() {
     use cairn_installation::skills::bundle::{self, Change};
+    const SUPPORTING_FILES: usize = 64;
+
     let api = Api::new().await;
     let changes = |version: usize| {
         let mut changes = vec![Change::Write {
@@ -366,7 +348,7 @@ async fn freezing_during_batch_saves_never_combines_versions() {
             bytes: SKILL.as_bytes().to_vec(),
             executable: None,
         }];
-        for index in 0..64 {
+        for index in 0..SUPPORTING_FILES {
             changes.push(Change::Write {
                 path: format!("files/{index:03}.txt"),
                 bytes: format!("version {version}\n").repeat(100).into_bytes(),
@@ -403,16 +385,16 @@ async fn freezing_during_batch_saves_never_combines_versions() {
             .unwrap();
         let frozen = cairn_installation::skills::frozen(&api.service.config, &revision).unwrap();
         let (_, files) = bundle::read_all(&frozen).await.unwrap();
-        let supporting = files
-            .iter()
-            .filter(|(entry, _)| entry.path != "SKILL.md")
-            .collect::<Vec<_>>();
-        assert!(
-            supporting
-                .iter()
-                .all(|(_, bytes)| bytes == &supporting[0].1),
-            "Frozen files came from different saves"
-        );
+        let ((manifest, _), supporting) = files.split_first().unwrap();
+        assert_eq!(manifest.path, "SKILL.md");
+        assert_eq!(supporting.len(), SUPPORTING_FILES);
+        for (index, (entry, bytes)) in supporting.iter().enumerate() {
+            assert_eq!(entry.path, format!("files/{index:03}.txt"));
+            assert_eq!(
+                bytes, &supporting[0].1,
+                "Frozen files came from different saves"
+            );
+        }
         reads += 1;
     }
     writer.await.unwrap();
@@ -459,19 +441,6 @@ async fn skill_bundle_storage_measurements() {
     use cairn_installation::skills::bundle::{self, Change};
     use std::{os::fd::AsRawFd, time::Instant};
 
-    fn cpu_ms() -> f64 {
-        let mut clock = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: clock points to a valid timespec and the clock ID is supported on Linux.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut clock) },
-            0
-        );
-        clock.tv_sec as f64 * 1000.0 + clock.tv_nsec as f64 / 1_000_000.0
-    }
-
     async fn reads(directory: &Path, names: &[String], bundled: bool, cold: bool) -> Value {
         let (mut wall, mut cpu) = (0.0, 0.0);
         for _ in 0..100 {
@@ -487,7 +456,7 @@ async fn skill_bundle_storage_measurements() {
                     );
                 }
             }
-            let started_cpu = cpu_ms();
+            let started_cpu = common::process_cpu_ms();
             let started = Instant::now();
             if bundled {
                 std::hint::black_box(bundle::read_all(directory).await.unwrap());
@@ -497,7 +466,7 @@ async fn skill_bundle_storage_measurements() {
                 }
             }
             wall += started.elapsed().as_secs_f64() * 1000.0;
-            cpu += cpu_ms() - started_cpu;
+            cpu += common::process_cpu_ms() - started_cpu;
         }
         json!({
             "wallMs": wall / 100.0,
@@ -550,7 +519,7 @@ async fn skill_bundle_storage_measurements() {
             bundle::write_file(&directory.join("data/000.bin"), &input, true)
                 .await
                 .unwrap();
-            let started_cpu = cpu_ms();
+            let started_cpu = common::process_cpu_ms();
             let started = Instant::now();
             if bundled {
                 api.service
@@ -567,7 +536,7 @@ async fn skill_bundle_storage_measurements() {
                 .unwrap();
             }
             wall += started.elapsed().as_secs_f64() * 1000.0;
-            cpu += cpu_ms() - started_cpu;
+            cpu += common::process_cpu_ms() - started_cpu;
         }
         results[if bundled {
             "freezeWrite"
@@ -583,24 +552,15 @@ async fn skill_bundle_storage_measurements() {
         "name": "Storage measurement",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Measure skill delivery",
-        "worktree": false,
     });
     let run = api.service.snapshot(task).await.unwrap();
     let (mut wall, mut cpu) = (0.0, 0.0);
     for _ in 0..20 {
-        let started_cpu = cpu_ms();
+        let started_cpu = common::process_cpu_ms();
         let started = Instant::now();
-        let prepared = cairn_installation::execution::prepare(
-            &run,
-            &api.service.config,
-            &RunCredentials::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let prepared = api.prepare(&run).await.unwrap();
         wall += started.elapsed().as_secs_f64() * 1000.0;
-        cpu += cpu_ms() - started_cpu;
+        cpu += common::process_cpu_ms() - started_cpu;
         let installed = Path::new(text(&prepared["skills"][0], "path"))
             .parent()
             .unwrap();
@@ -745,6 +705,7 @@ async fn batches_save_every_file_at_once_with_modes_and_revisions() {
     }
     let current = api.ok("GET", "/skills/global/review/bundle", None).await;
     assert_eq!(current["revision"], edited["revision"]);
+    assert_eq!(paths(&current), paths(&edited));
     let root = api.service.config.home.join(".agents/skills");
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
 
@@ -753,17 +714,6 @@ async fn batches_save_every_file_at_once_with_modes_and_revisions() {
     assert_eq!(listed[0]["files"], 4);
     assert_eq!(listed[0]["executables"], 1);
     assert!(listed[0]["source"].is_null());
-    assert_eq!(
-        json!(paths(
-            &api.ok("GET", "/skills/global/review/bundle", None).await
-        )),
-        json!([
-            "SKILL.md",
-            "docs/notes.md",
-            "scripts/check.sh",
-            "scripts/run.py"
-        ])
-    );
 }
 
 #[tokio::test]
@@ -1169,7 +1119,6 @@ async fn snapshots_keep_selected_skills_in_order_across_cold_and_warm_batches() 
         "name": "Review",
         "agentId": agent["id"],
         "prompt": "Review",
-        "worktree": false,
     });
     // Two conversations can select the same unpublished revisions.
     let mut other = task.clone();
@@ -1216,7 +1165,6 @@ async fn global_and_project_skills_can_share_a_new_frozen_revision() {
             "name": "Review",
             "agentId": MAIN_AGENT_ID,
             "prompt": "Review",
-            "worktree": false,
         }))
         .await
         .unwrap();
@@ -1250,7 +1198,6 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
         "name": "Review",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Review",
-        "worktree": false,
     });
     let run = s.snapshot(task.clone()).await.unwrap();
     let selected = &run["snapshot"]["skills"][0];
@@ -1285,15 +1232,7 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
     assert!(cairn_installation::skills::frozen(&s.config, "../escape").is_none());
 
     // Shared runs get their own writable copy; scripts cannot mutate the canonical revision.
-    let prepared = cairn_installation::execution::prepare(
-        &next,
-        &s.config,
-        &RunCredentials::default(),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let prepared = api.prepare(&next).await.unwrap();
     assert_eq!(prepared["isolated"], false);
     let installed = Path::new(text(&prepared["skills"][0], "path"));
     assert_eq!(
@@ -1318,15 +1257,7 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
     let mut another_run = next.clone();
     another_run["chatId"] = cairn_installation::config::id().into();
     for run in [&another_run, &next] {
-        let restarted = cairn_installation::execution::prepare(
-            run,
-            &s.config,
-            &RunCredentials::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let restarted = api.prepare(run).await.unwrap();
         let path = Path::new(text(&restarted["skills"][0], "path"));
         assert_eq!(
             std::fs::read_to_string(path.with_file_name("scripts/check.sh")).unwrap(),
@@ -1337,35 +1268,10 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
 
     let mut malformed = next.clone();
     malformed["snapshot"]["skills"][0]["bundle"] = "../invalid".into();
-    assert!(
-        cairn_installation::execution::prepare(
-            &malformed,
-            &s.config,
-            &RunCredentials::default(),
-            None,
-            None
-        )
-        .await
-        .is_err()
-    );
+    assert!(api.prepare(&malformed).await.is_err());
 
-    let missing = cairn_installation::skills::frozen(
-        &s.config,
-        text(&next["snapshot"]["skills"][0], "bundle"),
-    )
-    .unwrap();
-    std::fs::remove_dir_all(missing).unwrap();
-    assert!(
-        cairn_installation::execution::prepare(
-            &next,
-            &s.config,
-            &RunCredentials::default(),
-            None,
-            None
-        )
-        .await
-        .is_err()
-    );
+    std::fs::remove_dir_all(canonical).unwrap();
+    assert!(api.prepare(&next).await.is_err());
 
     // Missing revisions cannot silently read a live skill folder.
     let mut legacy = next;
@@ -1373,17 +1279,7 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
         .as_object_mut()
         .unwrap()
         .remove("bundle");
-    assert!(
-        cairn_installation::execution::prepare(
-            &legacy,
-            &s.config,
-            &RunCredentials::default(),
-            None,
-            None,
-        )
-        .await
-        .is_err()
-    );
+    assert!(api.prepare(&legacy).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1448,7 +1344,6 @@ async fn snapshots_describe_the_manifest_version_that_was_frozen() {
         "name": "Review",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Review",
-        "worktree": false,
     });
     let project = api._root.path().join("project");
     let gate = project.join(".agents/skills/listing-gate/SKILL.md");
@@ -2002,15 +1897,11 @@ async fn pending_github_updates_cannot_restore_detached_or_reimported_sources() 
         let service = api.service.clone();
         let base = imported["imported"]["revision"].clone();
         let updater = tokio::spawn(async move {
-            update_source(
+            common::owner_api_route(
                 &service,
-                "global",
-                "review",
-                &json!({
-                    "base": base,
-                    "version": second,
-                }),
-                None,
+                "POST",
+                "/api/skills/global/review/source/update",
+                json!({ "base": base, "version": second }),
             )
             .await
         });
@@ -2074,14 +1965,14 @@ async fn github_updates_record_the_upstream_revision_before_a_queued_local_edit(
             .map(|name| (name.as_str(), "100644", upstream_blob.as_str())),
     );
     commit(&github, &second, '4', &files);
-    let imported = import_source(
+    let imported = common::owner_api_route(
         &api.service,
-        "global",
-        &import(
+        "POST",
+        "/api/skills/global/import",
+        import(
             &json!({ "repository": "fixture/skills", "ref": first }),
             Some("skills/review"),
         ),
-        None,
     )
     .await
     .unwrap();
@@ -2100,15 +1991,11 @@ async fn github_updates_record_the_upstream_revision_before_a_queued_local_edit(
     let service = api.service.clone();
     let base = imported["imported"]["revision"].clone();
     let updater = tokio::spawn(async move {
-        update_source(
+        common::owner_api_route(
             &service,
-            "global",
-            "review",
-            &json!({
-                "base": base,
-                "version": second,
-            }),
-            None,
+            "POST",
+            "/api/skills/global/review/source/update",
+            json!({ "base": base, "version": second }),
         )
         .await
         .unwrap()
@@ -2169,43 +2056,30 @@ async fn github_updates_record_the_upstream_revision_before_a_queued_local_edit(
 async fn owner_mcp_clients_read_and_edit_multi_file_skills() {
     let api = Api::new().await;
     let token = relay_fixture::grant(&api.service, &["read", "manage"]).await;
-    let mcp = |name: &str, arguments: Value| {
-        let request = common::request("POST", "/mcp")
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": common::mcp_arguments(name, &arguments),
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let router = api.router.clone();
-        async move {
-            let response = common::send(&router, request).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let response = common::read_json(response).await;
-            assert!(response["error"].is_null(), "{response}");
-            response["result"].clone()
-        }
-    };
 
-    let created = mcp(
-        "edit_skill_files",
-        json!({
-            "name": "release",
-            "base": null,
-            "changes": [
-                { "op": "write", "path": "SKILL.md", "content": SKILL.replace("name: review", "name: release") },
-                { "op": "write", "path": "scripts/release.sh", "content": "#!/bin/sh\necho release\n", "executable": true },
-            ],
-        }),
-    )
-    .await;
+    let created = api
+        .mcp(
+            &token,
+            "edit_skill_files",
+            json!({
+                "name": "release",
+                "base": null,
+                "changes": [
+                    {
+                        "op": "write",
+                        "path": "SKILL.md",
+                        "content": SKILL.replace("name: review", "name: release"),
+                    },
+                    {
+                        "op": "write",
+                        "path": "scripts/release.sh",
+                        "content": "#!/bin/sh\necho release\n",
+                        "executable": true,
+                    },
+                ],
+            }),
+        )
+        .await;
     let created = &created["structuredContent"]["result"];
     assert_eq!(created["files"][1]["executable"], true, "{created}");
     assert_eq!(
@@ -2213,25 +2087,35 @@ async fn owner_mcp_clients_read_and_edit_multi_file_skills() {
         0o700
     );
 
-    let listed = mcp("read_skill", json!({ "name": "release" })).await;
+    let listed = api
+        .mcp(&token, "read_skill", json!({ "name": "release" }))
+        .await;
     assert_eq!(
         listed["structuredContent"]["result"]["revision"], created["revision"],
         "{listed}"
     );
-    let script = mcp(
-        "read_skill",
-        json!({ "name": "release", "path": "scripts/release.sh" }),
-    )
-    .await;
+    let script = api
+        .mcp(
+            &token,
+            "read_skill",
+            json!({ "name": "release", "path": "scripts/release.sh" }),
+        )
+        .await;
     assert_eq!(
         script["structuredContent"]["result"]["content"], "#!/bin/sh\necho release\n",
         "{script}"
     );
-    let stale = mcp(
-        "edit_skill_files",
-        json!({ "name": "release", "base": "0".repeat(64), "changes": [{ "op": "delete", "path": "scripts/release.sh" }] }),
-    )
-    .await;
+    let stale = api
+        .mcp(
+            &token,
+            "edit_skill_files",
+            json!({
+                "name": "release",
+                "base": "0".repeat(64),
+                "changes": [{ "op": "delete", "path": "scripts/release.sh" }],
+            }),
+        )
+        .await;
     assert_eq!(stale["isError"], true);
 }
 
@@ -2327,15 +2211,7 @@ async fn manual_skills_stay_in_the_catalog_and_out_of_agent_discovery() {
         .join("runs")
         .join(text(&run, "chatId"));
     std::fs::write(dir.join("notes"), "edited").unwrap();
-    let prepared = cairn_installation::execution::prepare(
-        &run,
-        &service.config,
-        &RunCredentials::default(),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let prepared = api.prepare(&run).await.unwrap();
 
     // A native $review lookup must not inject a different, visible, same-name skill.
     let mut shadowed = prepared.clone();
@@ -2469,8 +2345,15 @@ async fn tracking_activation_fences_an_in_flight_plugin_import() {
     );
     let service = api.service.clone();
     let scope = id.clone();
-    let pending =
-        tokio::spawn(async move { import_source(&service, &scope, &request, None).await });
+    let pending = tokio::spawn(async move {
+        common::owner_api_route(
+            &service,
+            "POST",
+            &format!("/api/skills/{scope}/import"),
+            request,
+        )
+        .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while !started.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

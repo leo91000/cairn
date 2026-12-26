@@ -50,20 +50,16 @@ async fn plan_turns_only_read_the_installation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, _) = active_run(&s, &main).await;
-    let ordinary_client = RunClient::new(&s, &run).await;
+    let (run, ordinary_client) = active_run(&s, &main).await;
+    // These reads require the manage scope and are unavailable during Plan.
+    let manage_reads = [
+        "list_source_projects",
+        "get_skill_source_status",
+        "preview_agent",
+        "get_plugin_operation",
+    ];
     let ordinary = ordinary_client
-        .call(
-            "search",
-            json!({
-                "names": [
-                    "list_source_projects",
-                    "get_skill_source_status",
-                    "preview_agent",
-                    "get_plugin_operation",
-                ],
-            }),
-        )
+        .call("search", json!({ "names": manage_reads }))
         .await;
     let ordinary_names = result(&ordinary)["operations"]
         .as_array()
@@ -71,20 +67,6 @@ async fn plan_turns_only_read_the_installation() {
         .iter()
         .map(|operation| operation["name"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(
-        ordinary_names
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>(),
-        [
-            "list_source_projects",
-            "get_skill_source_status",
-            "preview_agent",
-            "get_plugin_operation",
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>()
-    );
     // Search filters membership but retains catalogue order, not input order.
     assert_eq!(
         ordinary_names,
@@ -105,34 +87,22 @@ async fn plan_turns_only_read_the_installation() {
         .await
         .unwrap();
     let client = RunClient::new(&s, &run).await;
-    let names = [
-        "list_agents",
-        "get_chat",
+    let mutations = [
         "create_chat",
         "send_chat_message",
         "create_hook_rule",
-        "update_agent",
-        // These operations are read-only in effect, but require the `manage`
-        // scope and must not enter the installation surface during Plan.
-        "list_source_projects",
-        "get_skill_source_status",
-        "preview_agent",
-        "get_plugin_operation",
+        "replace_agent",
     ];
+    let names = ["list_agents", "get_chat"]
+        .into_iter()
+        .chain(mutations)
+        .chain(manage_reads)
+        .collect::<Vec<_>>();
     let summary = client.call("search", json!({ "names": names })).await;
     let operations = result(&summary)["operations"].as_array().unwrap();
     assert!(operations.iter().any(|op| op["name"] == "list_agents"));
     assert!(operations.iter().any(|op| op["name"] == "get_chat"));
-    for changing in [
-        "create_chat",
-        "send_chat_message",
-        "create_hook_rule",
-        "update_agent",
-        "list_source_projects",
-        "get_skill_source_status",
-        "preview_agent",
-        "get_plugin_operation",
-    ] {
+    for changing in mutations.into_iter().chain(manage_reads) {
         assert!(
             !operations.iter().any(|op| op["name"] == changing),
             "{changing}"
@@ -140,20 +110,12 @@ async fn plan_turns_only_read_the_installation() {
     }
 
     let read = client.call("list_agents", json!({})).await;
-    assert!(
-        result(&read)["agents"].is_array() || result(&read).is_array(),
-        "{read}"
-    );
+    assert!(result(&read)["agents"].is_array(), "{read}");
     let denied = client.call("create_chat", json!({})).await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(denied.to_string().contains("plan turn"), "{denied}");
 
-    for manage_scoped in [
-        "list_source_projects",
-        "get_skill_source_status",
-        "preview_agent",
-        "get_plugin_operation",
-    ] {
+    for manage_scoped in manage_reads {
         let denied = client
             .call(
                 "execute",
@@ -185,7 +147,7 @@ async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, client) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
     let denied = public_call(
         &s,
         &["read", "manage"],
@@ -208,8 +170,16 @@ async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_
             .contains("run")
     );
     let listed = public_call(&s, &["read"], "list_chats", json!({})).await;
-    let chat_id = &result(&listed)["chats"][0]["id"];
+    let chats = result(&listed)["chats"].as_array().unwrap();
+    assert_eq!(chats.len(), 2);
+    assert!(chats.iter().any(|chat| chat["id"] == run["chatId"]));
+    let created = chats
+        .iter()
+        .find(|chat| chat["id"] != run["chatId"])
+        .unwrap();
+    let chat_id = created["id"].as_str().unwrap();
     let detail = public_call(&s, &["read"], "get_chat", json!({ "chatId": chat_id })).await;
+    assert_eq!(result(&detail)["chat"]["id"], chat_id);
     assert_eq!(result(&detail)["messages"], json!([]));
 
     let mut access = main["access"].clone();
@@ -257,13 +227,6 @@ async fn code_mode_truncates_one_completed_result_without_repeating_its_effect()
         before + 1,
         "The oversized-result operation must have executed exactly once",
     );
-    if response["result"]["isError"] == true {
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            "Code result exceeds 1 MiB. Filter results or read bounded pages.",
-            "Only the known result-budget failure qualifies the reference RED",
-        );
-    }
     assert_ne!(
         response["result"]["isError"], true,
         "A completed operation must not become a tool error because its result is large",
@@ -515,7 +478,7 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
         current["environmentExpired"] = expired.into();
         s.store.save_conversation_boundary(current).await.unwrap();
         s.store
-            .update_run_boundary_fixture(&run, json!({ "environmentExpired": expired }))
+            .change_run_fixture(&run, json!({ "environmentExpired": expired }))
             .await
             .unwrap();
         if expired {
@@ -704,26 +667,19 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
         json!({ "id": agent["id"], "agent": { "nativeNodeReviews": [nodes[0]] } }),
     )
     .await;
-    let (_, denied) = McpEndpoint::installation(&app, agent_token)
-        .call("replace_agent", args.clone())
-        .await;
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert!(
-        s.node_boundary(&nodes[0]).await.unwrap()["nativeReviewedAgents"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    let (_, response) = McpEndpoint::public(&app, &owner_token)
-        .call("replace_agent", args)
-        .await;
-    assert_eq!(response["result"]["isError"], true, "{response}");
-    assert!(
-        s.node_boundary(&nodes[0]).await.unwrap()["nativeReviewedAgents"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token)
+        .into_iter()
+        .rev()
+    {
+        let (_, denied) = rpc.call("replace_agent", args.clone()).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            s.node_boundary(&nodes[0]).await.unwrap()["nativeReviewedAgents"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[tokio::test]
@@ -735,9 +691,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
         (true, "antigravity"),
     ] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, client) = active_run(&s, &main).await;
+        let (s, client) = main_client(&root).await;
         let agent = s
             .agent_fixture(json!({ "name": "Compaction", "provider": provider }), None)
             .await
@@ -846,10 +800,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
 async fn goals_match_public_mcp_and_installation_tools() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, client) = active_run(&s, &main).await;
-        let (target, _) = active_run(&s, &main).await;
+        let (s, client, target) = main_client_with_target(&root).await;
         let chat_id = text(&target, "chatId").to_owned();
         let invoke = client.caller(internal, &["read", "run"]);
         let update = |action: &'static str| {
@@ -911,7 +862,6 @@ async fn goals_match_public_mcp_and_installation_tools() {
         let resumed = update("resume").await;
         assert_eq!(result(&resumed)["paused"], false, "{resumed}");
         let cleared = update("clear").await;
-        assert_ne!(cleared["result"]["isError"], true, "{cleared}");
         assert!(result(&cleared)["goal"].is_null(), "{cleared}");
     }
 }
@@ -920,10 +870,7 @@ async fn goals_match_public_mcp_and_installation_tools() {
 async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, client) = active_run(&s, &main).await;
-        let (target, _) = active_run(&s, &main).await;
+        let (s, client, target) = main_client_with_target(&root).await;
         let run_id = text(&target, "chatId").to_owned();
         let chat_id = run_id.clone();
         // A wait that was due long ago, while its turn still runs without any progress.
@@ -1183,8 +1130,6 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     assert_eq!(status, StatusCode::OK, "{denied}");
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     let after = s.store.run(&target_id).await.unwrap();
-    assert_eq!(after["snapshot"], before["snapshot"]);
-    assert_eq!(after["status"], before["status"]);
     assert_eq!(after, before);
     assert!(std::fs::read_to_string(discovery_log).unwrap().is_empty());
     assert!(s.store.kv("codex-models:").await.unwrap().is_none());
@@ -1371,26 +1316,24 @@ async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
             review: cairn_contracts::AgentReview::default(),
         };
         // Creation starts avatar work independently. Settle it before observing preview writes.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
+        common::eventually(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(5),
+            async || {
                 let profile = s
                     .store
                     .agent(&created.id.to_string())
                     .await
                     .unwrap()
                     .unwrap();
-                if profile
+                profile
                     .avatar
                     .as_ref()
                     .is_none_or(|avatar| avatar.status != "generating")
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+                    .then_some(())
+            },
+        )
+        .await;
         let before = s.store.revision();
         let preview = invoke("preview_agent", serde_json::to_value(&replacing).unwrap()).await;
         let preview: cairn_contracts::AgentPreview =
@@ -1528,22 +1471,13 @@ async fn automatic_agent_priorities_round_trip_through_both_management_tools() {
             review: cairn_contracts::AgentReview::default(),
         })
         .unwrap();
-        let response = if internal {
-            client.call("replace_agent", input).await
-        } else {
-            public_call(&s, &["manage"], "replace_agent", input).await
-        };
-        assert_ne!(response["result"]["isError"], true, "{response}");
+        let manage = client.caller(internal, &["manage"]);
+        let fetch = client.caller(internal, &["read"]);
+        let response = manage("replace_agent", input).await;
         let saved: cairn_contracts::Agent =
             serde_json::from_value(result(&response).clone()).unwrap();
         assert_eq!(saved.settings, profile.settings);
-        let read = if internal {
-            client
-                .call("get_agent", json!({ "agentId": saved.id }))
-                .await
-        } else {
-            public_call(&s, &["read"], "get_agent", json!({ "agentId": saved.id })).await
-        };
+        let read = fetch("get_agent", json!({ "agentId": saved.id })).await;
         let read: cairn_contracts::Agent = serde_json::from_value(result(&read).clone()).unwrap();
         assert_eq!(read.settings.access.backend, "auto");
         assert_eq!(

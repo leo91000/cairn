@@ -123,7 +123,7 @@ impl StorageEntity for Reservation {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE exclusive_members; DROP TABLE exclusive_paused_runs; DROP TABLE exclusive_reservations; DROP TABLE exclusive_sequence;").unwrap();
+        db.execute_batch("DROP TABLE exclusive_members; DROP TABLE exclusive_paused_chats; DROP TABLE exclusive_reservations; DROP TABLE exclusive_sequence;").unwrap();
         records_schema(db);
     }
 }
@@ -197,7 +197,7 @@ impl PlacementRun {
 
 impl StorageEntity for PlacementRun {
     const KIND: &'static str = "run-placement";
-    const TABLE: &'static str = "runs";
+    const TABLE: &'static str = "conversation_executions";
     const SAVE: &'static str = "placement.saved";
 
     fn id(&self) -> String {
@@ -274,6 +274,13 @@ impl StorageEntity for PlacementRun {
         } else {
             db.0.prepare_cached("INSERT INTO runs(id,task_id,status,created_at,finished_at,summary,recovery_pending,resume_available,resume_count,boundary) VALUES(?,?,'succeeded',1700000000000,1700000010000,'',0,0,0,?)").unwrap().execute(params![self.id(),self.0["chatId"].as_str().unwrap(),self.boundary().to_string()]).unwrap();
         }
+    }
+
+    fn delete_candidate(db: &Db<'_>, id: &str) {
+        db.0.prepare_cached("DELETE FROM conversation_executions WHERE chat_id=?")
+            .unwrap()
+            .execute([id])
+            .unwrap();
     }
 
     fn reference_delete(db: &Db<'_>, id: &str) {

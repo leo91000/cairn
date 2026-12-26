@@ -4,8 +4,6 @@ use super::*;
 async fn native_mode_confirmation_covers_targets_and_reservations() {
     let f = Fixture::new().await;
     let node_id = text(&f.node, "id");
-    let node = f.node.clone();
-    f.service.store.put_node_fixture(node).await.unwrap();
     let source = id();
     let mut incoming = Vec::new();
     for selection in ["target", "reservation", "later"] {
@@ -38,7 +36,7 @@ async fn native_mode_confirmation_covers_targets_and_reservations() {
     }
     f.service
         .store
-        .update_run_boundary_fixture(
+        .change_run_fixture(
             text(&incoming[2], "chatId"),
             json!({
                 "targetNodeId": node_id,
@@ -485,15 +483,20 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
             axum::Json(json!({TRUSTED: {"email":"trusted@example.test","accessId":"one"}}))
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (origin, server) = common::serve_locally(app).await;
     let directory = f.service.config.data_dir.join("installation-relay");
     std::fs::create_dir_all(&directory).unwrap();
     let identity = directory.join("identity.json");
-    std::fs::write(&identity,json!({"origin":format!("http://{address}"),"installationId":id(),"token":"synthetic-authority-token"}).to_string()).unwrap();
+    std::fs::write(
+        &identity,
+        json!({
+            "origin": origin,
+            "installationId": id(),
+            "token": "synthetic-authority-token",
+        })
+        .to_string(),
+    )
+    .unwrap();
     std::fs::set_permissions(identity, std::fs::Permissions::from_mode(0o600)).unwrap();
     f.service
         .store
@@ -504,16 +507,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         )
         .await
         .unwrap();
-    let token = auth::token();
-    f.service
-        .store
-        .set(
-            &format!("node-token:{}", auth::digest(&token)),
-            f.node["id"].clone(),
-            None,
-        )
-        .await
-        .unwrap();
+    let token = f.node_token(&f.node["id"]).await;
     let mut run = f.run();
     run["status"] = "running".into();
     common::add_run(&f.service.store, &run).await;
@@ -532,17 +526,10 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .await
         .unwrap();
     let started = now();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/internal/nodes/heartbeat")
-        .header("host", common::HOST)
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"runtimeId":"development","executionReady":false}).to_string(),
-        ))
-        .unwrap();
-    let response = common::send(&f.router, request).await;
+    let heartbeat = json!({ "runtimeId": "development", "executionReady": false });
+    let response = f
+        .node_post(&token, "/internal/nodes/heartbeat", &heartbeat)
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let reply = read_json(response).await;
     assert_eq!(
@@ -567,17 +554,10 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
     let mut changed = observed;
     changed["nativeModeRequest"] = json!({"mode":"protected","generation":id()});
     f.service.store.put_node_fixture(changed).await.unwrap();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/internal/nodes/heartbeat")
-        .header("host", common::HOST)
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"runtimeId":"development","executionReady":false}).to_string(),
-        ))
-        .unwrap();
-    let reply = read_json(common::send(&f.router, request).await).await;
+    let response = f
+        .node_post(&token, "/internal/nodes/heartbeat", &heartbeat)
+        .await;
+    let reply = read_json(response).await;
     assert!(
         reply["leases"].as_array().unwrap().is_empty(),
         "a changed desired generation must still stop old grants"
@@ -981,36 +961,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         assert_eq!(reserved["targetNodeId"], replacement["id"]);
         assert_eq!(reserved["environmentExpired"], true);
         assert!(reserved["pinnedNodeId"].is_null());
-        placement::materialize(&f.service, &attempt).await.unwrap();
-        let (run_id, attempt_id) = (rid.clone(), attempt.clone());
-        f.service
-            .store
-            .transaction(move |db| {
-                let current = db.run(&run_id)?.unwrap();
-                let held = db.attempt(&attempt_id)?.unwrap();
-                let mut checkpoint = db
-                    .checkpoint_boundary(&run_id)?
-                    .unwrap_or_else(|| json!({}));
-                checkpoint["runnerId"] = attempt_id.clone().into();
-                checkpoint["nodeId"] = held.node_id.into();
-                db.save_checkpoint_boundary(&run_id, &checkpoint)?;
-                db.change_run(
-                    &run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Running),
-                        cancel_requested_at: Some(None),
-                        ..Default::default()
-                    },
-                )?;
-                placement::publish_admission(
-                    db,
-                    &run_id,
-                    &attempt_id,
-                    &current["environmentAdmissionRevision"],
-                )
-            })
-            .await
-            .unwrap();
+        publish_admission_fixture(&f.service, &rid, &attempt, AdmissionStatus::KeepRunning).await;
         let admitted = f.service.store.run(&rid).await.unwrap();
         assert!(admitted["targetNodeId"].is_null());
         assert!(admitted["pinnedNodeId"].is_null());

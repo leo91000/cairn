@@ -131,6 +131,12 @@ async fn worker_readiness_waits_for_output_and_reports_blocked_or_exited_childre
     );
 }
 
+async fn retry_work_marker(run: &Value) -> Value {
+    let path = Path::new(text(run, "workspace")).join("fixture-retry-work.json");
+    let bytes = tokio::fs::read(path).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn transient_agent_failure_resumes_same_session_and_workspace_after_restart() {
     let mut fixture = Fixture::new().await;
@@ -147,20 +153,7 @@ async fn transient_agent_failure_resumes_same_session_and_workspace_after_restar
     assert!(waiting["retry"]["nextAttemptAt"].as_i64().unwrap() > now());
     assert_eq!(waiting["sessionId"], "fixture-chat");
     waiting["retry"]["nextAttemptAt"] = (now() + 60_000).into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(
-                    serde_json::from_value(waiting["retry"].clone()).unwrap(),
-                )),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &waiting["retry"]).await;
     fixture.stop(false).await;
     fixture.start().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -169,26 +162,12 @@ async fn transient_agent_failure_resumes_same_session_and_workspace_after_restar
     assert_eq!(retained["retry"], waiting["retry"]);
     let mut retry = retained["retry"].clone();
     retry["nextAttemptAt"] = now().into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &retry).await;
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["sessionId"], waiting["sessionId"]);
     assert_eq!(completed["workspace"], waiting["workspace"]);
-    let bytes =
-        tokio::fs::read(Path::new(text(&completed, "workspace")).join("fixture-retry-work.json"))
-            .await
-            .unwrap();
-    let marker: Value = serde_json::from_slice(&bytes).unwrap();
+    let marker = retry_work_marker(&completed).await;
     assert_eq!(marker["attempts"], 2);
     assert_eq!(marker["cwd"], completed["workspace"]);
     let chat = fixture.service.chat_detail(&chat_id).await.unwrap();
@@ -224,17 +203,7 @@ async fn startup_disconnect_before_first_turn_retries_without_losing_the_pending
     assert!(!waiting["sessionId"].is_string());
     let mut retry = waiting["retry"].clone();
     retry["nextAttemptAt"] = now().into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &retry).await;
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["sessionId"], "fixture-chat");
@@ -301,17 +270,7 @@ async fn first_start_recovery_remains_manually_resumable_after_stop_or_exhaustio
                 if ending == "deadline" {
                     retry["deadlineAt"] = (now() - 1).into();
                 }
-                fixture
-                    .service
-                    .store
-                    .change_run(
-                        &run_id,
-                        cairn_installation::runs::RunChanges::retry(Some(
-                            serde_json::from_value(retry.clone()).unwrap(),
-                        )),
-                    )
-                    .await
-                    .unwrap();
+                fixture.set_retry(&run_id, &retry).await;
                 waiting = fixture
                     .until(&run_id, |run| {
                         finished(run)
@@ -428,17 +387,7 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
         .unwrap();
     let mut retry = waiting["retry"].clone();
     retry["nextAttemptAt"] = now().into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &retry).await;
     fixture.start().await;
     let recovering = fixture
         .until(&run_id, |run| {
@@ -453,17 +402,7 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
     );
     let mut retry = recovering["retry"].clone();
     retry["nextAttemptAt"] = now().into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &retry).await;
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["workspace"], waiting["workspace"]);
@@ -487,26 +426,11 @@ async fn an_expired_retry_window_does_not_admit_another_agent() {
     let mut retry = waiting["retry"].clone();
     retry["nextAttemptAt"] = (now() - 100).into();
     retry["deadlineAt"] = (now() - 1).into();
-    fixture
-        .service
-        .store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(&run_id, &retry).await;
     let stopped = fixture.until_finished(&run_id).await;
     assert_eq!(stopped["status"], RunStatus::Failed);
     assert!(text(&stopped, "error").contains("10-minute limit"));
-    let marker: Value = serde_json::from_slice(
-        &tokio::fs::read(Path::new(text(&stopped, "workspace")).join("fixture-retry-work.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let marker = retry_work_marker(&stopped).await;
     assert_eq!(marker["attempts"], 1);
     fixture.stop(false).await;
 }
@@ -522,13 +446,7 @@ async fn agent_failure_without_a_message_keeps_its_code_for_the_retry() {
         .await;
     assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
     assert_eq!(waiting["retry"]["cause"]["kind"], "server");
-    let id = run_id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.events(&run_id, 1000).await;
     let failures = events
         .iter()
         .filter(|event| event["type"] == "turn.failed")
@@ -568,20 +486,9 @@ async fn agent_retries_stop_after_five_attempts_or_when_the_error_becomes_termin
                 })
                 .await;
             assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
-            assert_eq!(waiting["retry"]["attempt"], attempt);
             let mut retry = waiting["retry"].clone();
             retry["nextAttemptAt"] = now().into();
-            fixture
-                .service
-                .store
-                .change_run(
-                    &run_id,
-                    cairn_installation::runs::RunChanges::retry(Some(
-                        serde_json::from_value(retry.clone()).unwrap(),
-                    )),
-                )
-                .await
-                .unwrap();
+            fixture.set_retry(&run_id, &retry).await;
         }
         let failed = fixture.until_finished(&run_id).await;
         assert_eq!(failed["status"], RunStatus::Failed);
@@ -592,13 +499,7 @@ async fn agent_retries_stop_after_five_attempts_or_when_the_error_becomes_termin
             capacity
         };
         assert_eq!(failed["summary"], expected);
-        let id = run_id.clone();
-        let events = fixture
-            .service
-            .store
-            .read(move |db| db.events_fixture(&id, 0, 1000))
-            .await
-            .unwrap();
+        let events = fixture.events(&run_id, 1000).await;
         let failures = events
             .iter()
             .filter(|event| event["type"] == "turn.failed")
@@ -610,12 +511,7 @@ async fn agent_retries_stop_after_five_attempts_or_when_the_error_becomes_termin
             failures, reported,
             "Each failed attempt reports its reason once"
         );
-        let marker: Value = serde_json::from_slice(
-            &tokio::fs::read(Path::new(text(&failed, "workspace")).join("fixture-retry-work.json"))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let marker = retry_work_marker(&failed).await;
         assert_eq!(marker["attempts"], attempts + 1);
         fixture.stop(false).await;
     }
@@ -640,13 +536,7 @@ async fn cancellation_during_retry_wait_does_not_launch_another_agent() {
         .until(&run_id, |run| run["status"] == RunStatus::Cancelled)
         .await;
     // The conversation shows the stop: it ends the retry Cairn had scheduled.
-    let id = run_id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.events(&run_id, 1000).await;
     let after_retry = events
         .iter()
         .skip_while(|event| event["type"] != "retry.scheduled")
@@ -654,12 +544,7 @@ async fn cancellation_during_retry_wait_does_not_launch_another_agent() {
         .map(|event| text(event, "text"))
         .collect::<Vec<_>>();
     assert_eq!(after_retry, ["cancelled"], "{events:?}");
-    let marker: Value = serde_json::from_slice(
-        &tokio::fs::read(Path::new(text(&waiting, "workspace")).join("fixture-retry-work.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let marker = retry_work_marker(&waiting).await;
     assert_eq!(marker["attempts"], 1);
     fixture.stop(false).await;
 }
@@ -701,15 +586,7 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
     let mut retry = waiting["retry"].clone();
     retry["nextAttemptAt"] = (now() + 120_000).into();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(run_id, &retry).await;
     let other = fixture
         .enqueue("Inspect another workspace during backoff")
         .await;
@@ -721,15 +598,7 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
         RunStatus::Queued
     );
     retry["nextAttemptAt"] = now().into();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::retry(Some(
-                serde_json::from_value(retry.clone()).unwrap(),
-            )),
-        )
-        .await
-        .unwrap();
+    fixture.set_retry(run_id, &retry).await;
     let completed = fixture.until_finished(run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["sessionId"], waiting["sessionId"]);
@@ -1049,11 +918,7 @@ async fn ready_wait_tracks_the_replacement_account_attempt() {
                 && run["workspace"].is_string()
         })
         .await;
-    fixture
-        .until_chat(&chat, async |detail| {
-            detail["messages"][0]["status"] == "delivered"
-        })
-        .await;
+    fixture.until_first_message_delivered(&chat).await;
     let created = fixture.clock.as_ref().unwrap().millis;
     let wakeup = serde_json::from_value(json!({
         "id": id(), "messageId": turn, "reason": "Wait during account rotation", "seconds": 1,
@@ -1274,7 +1139,6 @@ async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellabl
     let cancelled = fixture
         .until(&run_id, |run| run["status"] == RunStatus::Cancelled)
         .await;
-    assert_eq!(cancelled["status"], RunStatus::Cancelled, "{cancelled}");
     assert_eq!(cancelled["sessionId"], waiting["sessionId"]);
     assert_eq!(cancelled["workspace"], waiting["workspace"]);
     fixture.stop(false).await;

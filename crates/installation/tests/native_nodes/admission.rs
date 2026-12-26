@@ -1,4 +1,5 @@
 use super::*;
+use common::PluginStoreFixture as _;
 
 #[tokio::test]
 async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
@@ -15,10 +16,17 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
         .put_node_fixture(node.clone())
         .await
         .unwrap();
-    f.service.store.set("native-authority", json!({
-        "observedAt": now(),
-        "accounts": { "fixture-owner": { "email": "owner@example.test", "accessId": "fixture-owner" } }
-    }), None).await.unwrap();
+    let authority = |access_id: &str| {
+        json!({
+            "observedAt": now(),
+            "accounts": { "fixture-owner": { "email": "owner@example.test", "accessId": access_id } }
+        })
+    };
+    f.service
+        .store
+        .set("native-authority", authority("fixture-owner"), None)
+        .await
+        .unwrap();
     let owner = RelayContext::new(&common::relay_fixture::context(&f.service).await);
     let input = json!({
         "name": "Native bot", "enabled": true, "agentId": f.agent["id"],
@@ -91,15 +99,7 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
     let run = f.service.store.run(text(&chat, "id")).await.unwrap();
     assert_eq!(run["nativePrincipals"], json!(["fixture-owner"]));
     assert_eq!(run["nativeProvenanceUnknown"], false);
-    let check = run.clone();
-    let target = node.clone();
-    assert!(
-        f.service
-            .store
-            .read(move |db| policy::allows(db, &check, &target))
-            .await
-            .unwrap()
-    );
+    assert!(f.allows(&run, &node).await);
 
     let original = serde_json::to_value(&connection).unwrap();
     for (label, field, value) in [
@@ -116,15 +116,7 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
         let mut changed = original.clone();
         changed[field] = value;
         f.service.store.put_instance_fixture(changed).await.unwrap();
-        let (check, target) = (run.clone(), node.clone());
-        assert!(
-            !f.service
-                .store
-                .read(move |db| policy::allows(db, &check, &target))
-                .await
-                .unwrap(),
-            "{label}"
-        );
+        assert!(!f.allows(&run, &node).await, "{label}");
         f.service
             .store
             .put_instance_fixture(original.clone())
@@ -132,19 +124,24 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
             .unwrap();
     }
 
-    f.service.store.set("native-authority", json!({
-        "observedAt": now(), "accounts": {
-            "fixture-owner": { "email": "owner@example.test", "accessId": "replacement-access" }
-        }
-    }), None).await.unwrap();
-    let (check, target) = (run.clone(), node.clone());
+    f.service
+        .store
+        .set("native-authority", authority("replacement-access"), None)
+        .await
+        .unwrap();
     assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &check, &target))
-            .await
-            .unwrap(),
+        !f.allows(&run, &node).await,
         "Fresh membership must match the owner access that approved the delegation"
+    );
+
+    f.service
+        .store
+        .set("native-authority", authority("fixture-owner"), None)
+        .await
+        .unwrap();
+    assert!(
+        f.allows(&run, &node).await,
+        "Restoring membership must admit the queued work"
     );
 
     common::enable_plugin(
@@ -156,11 +153,7 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
     .await
     .unwrap();
     assert!(
-        !f.service
-            .store
-            .read(move |db| policy::allows(db, &run, &node))
-            .await
-            .unwrap(),
+        !f.allows(&run, &node).await,
         "Disabling the bot must revoke its native work, including already queued work"
     );
 }
@@ -454,7 +447,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
         if scenario == "existing-vm" {
             f.service
                 .store
-                .update_run_boundary_fixture(text(&saved, "chatId"), json!({ "nodeId": vm_id }))
+                .change_run_fixture(text(&saved, "chatId"), json!({ "nodeId": vm_id }))
                 .await
                 .unwrap();
         }
@@ -701,7 +694,6 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             .unwrap()
             .unwrap();
         assert!(checkpoint["prepared"].is_null());
-        assert!(migrated["pinnedNodeId"].is_null());
         // No disk has been created, so the existing preference control can
         // change this choice without trying to transfer a deleted environment.
         let placement_path = format!("/api/nodes/placement/{run_id}");

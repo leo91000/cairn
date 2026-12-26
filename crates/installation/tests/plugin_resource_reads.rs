@@ -24,7 +24,13 @@ const MEMBER: &str = "member-account";
 const DENIED: &str =
     "You don't have access to this agent. Ask the installation owner to give you access.";
 
-async fn call(f: &Fixture, account: Option<&str>, method: &str, path: &str) -> (StatusCode, Value) {
+async fn call(
+    f: &Fixture,
+    account: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
     let identity = match account {
         Some(account) => InstallationIdentity::trusted(InstallationRole::Member, account),
@@ -33,14 +39,14 @@ async fn call(f: &Fixture, account: Option<&str>, method: &str, path: &str) -> (
     let request = common::request(method, path)
         .extension(identity)
         .header("content-type", "application/json")
-        .body(Body::from(if method == "PUT" { "{}" } else { "" }))
+        .body(Body::from(body))
         .unwrap();
     let response = common::send(&app, request).await;
     (response.status(), common::read_json(response).await)
 }
 
 async fn get(f: &Fixture, account: Option<&str>, path: &str) -> (StatusCode, Value) {
-    call(f, account, "GET", path).await
+    call(f, account, "GET", path, Vec::new()).await
 }
 
 fn list_path(f: &Fixture, agent: Option<&str>) -> String {
@@ -94,6 +100,23 @@ async fn poll(f: &Fixture, account: Option<&str>, operation: &str) -> (StatusCod
         &format!("/api/plugins/packages/operations/{operation}"),
     )
     .await
+}
+
+async fn wait_for_listing(f: &Fixture) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), f.entered.notified())
+        .await
+        .expect("the listing reaches its first service call");
+}
+
+async fn assert_polling_forbidden(f: &Fixture, operation: &str) {
+    for path in [
+        format!("/api/plugins/packages/operations/{operation}"),
+        format!("/api/plugins/resources/operations/{operation}"),
+    ] {
+        let (status, refused) = get(f, Some(MEMBER), &path).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert!(refused.get("result").is_none(), "{refused}");
+    }
 }
 
 /// An agent holding only the `message` hook on the probe instance, usable by the member.
@@ -198,6 +221,7 @@ async fn a_member_reads_through_an_agent_they_may_use_and_polls_only_their_reads
         Some(MEMBER),
         "DELETE",
         &format!("/api/plugins/packages/operations/{operation}"),
+        Vec::new(),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -206,7 +230,7 @@ async fn a_member_reads_through_an_agent_they_may_use_and_polls_only_their_reads
 #[tokio::test]
 async fn a_member_needs_an_agent_they_may_use_with_a_grant_on_the_instance() {
     let f = Fixture::new().await;
-    reviewer(&f).await;
+    let agent = reviewer(&f).await;
     let posts = f.posts.load(Ordering::SeqCst);
 
     // Without an agent, reads stay the owner's.
@@ -247,7 +271,6 @@ async fn a_member_needs_an_agent_they_may_use_with_a_grant_on_the_instance() {
     }
 
     // A former member's entries never admit a read.
-    let agent = reviewer(&f).await;
     relay_fixture::remove_member(&f.s, MEMBER).await;
     let (status, refused) = get(&f, Some(MEMBER), &resolve_path(&f, Some(&agent))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
@@ -262,12 +285,13 @@ async fn revoking_access_during_a_read_stops_its_plugin_calls_and_result() {
     // Listing calls the service twice; the first call waits while access is revoked.
     f.pause.store(true, Ordering::SeqCst);
     let operation = start(&f, Some(MEMBER), &list_path(&f, Some(&agent))).await;
-    f.entered.notified().await;
+    wait_for_listing(&f).await;
     let (status, revoked) = call(
         &f,
         None,
         "DELETE",
         &format!("/api/agents/{agent}/accounts/{MEMBER}"),
+        Vec::new(),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
@@ -284,14 +308,7 @@ async fn revoking_access_during_a_read_stops_its_plugin_calls_and_result() {
     let operation = start(&f, Some(MEMBER), &resolve_path(&f, Some(&agent))).await;
     assert_eq!(finished(&f, &operation).await["state"], "completed");
     f.remove_for(&agent).await;
-    for path in [
-        format!("/api/plugins/packages/operations/{operation}"),
-        format!("/api/plugins/resources/operations/{operation}"),
-    ] {
-        let (status, refused) = get(&f, Some(MEMBER), &path).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-        assert!(refused.get("result").is_none(), "{refused}");
-    }
+    assert_polling_forbidden(&f, &operation).await;
 
     // Nor once the member loses access to the agent.
     f.set_for(&agent, json!([contribution("hook", "message", support())]))
@@ -303,6 +320,7 @@ async fn revoking_access_during_a_read_stops_its_plugin_calls_and_result() {
         None,
         "DELETE",
         &format!("/api/agents/{agent}/accounts/{MEMBER}"),
+        Vec::new(),
     )
     .await;
     let (status, refused) = poll(&f, Some(MEMBER), &operation).await;
@@ -389,24 +407,20 @@ async fn revoking_the_named_agents_grant_during_pre_send_policy_prevents_the_htt
         let grants_path = format!("/api/agents/{agent}/plugin-grants");
         let (status, grants) = get(&f, None, &grants_path).await;
         assert_eq!(status, StatusCode::OK, "{grants}");
-        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
         let revoked_grants = json!({
             "agentId": agent,
             "revision": grants["revision"],
             "grants": [],
             "runCredentialInstances": [],
         });
-        let request = common::request("PUT", &grants_path)
-            .extension(InstallationIdentity::trusted(
-                InstallationRole::Owner,
-                "fixture-owner",
-            ))
-            .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_vec(&revoked_grants).unwrap()))
-            .unwrap();
-        let response = common::send(&app, request).await;
-        let status = response.status();
-        let revoked = common::read_json(response).await;
+        let (status, revoked) = call(
+            &f,
+            None,
+            "PUT",
+            &grants_path,
+            serde_json::to_vec(&revoked_grants).unwrap(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{revoked}");
         release.notify_one();
 
@@ -418,14 +432,7 @@ async fn revoking_the_named_agents_grant_during_pre_send_policy_prevents_the_htt
             0,
             "revocation must prevent the external request, not only refuse its result (resolve={resolve})"
         );
-        for path in [
-            format!("/api/plugins/packages/operations/{operation}"),
-            format!("/api/plugins/resources/operations/{operation}"),
-        ] {
-            let (status, refused) = get(&f, Some(MEMBER), &path).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-            assert!(refused.get("result").is_none(), "{refused}");
-        }
+        assert_polling_forbidden(&f, &operation).await;
         server.abort();
     }
 }
@@ -438,7 +445,7 @@ async fn a_new_membership_of_the_same_account_never_inherits_a_read() {
     // Re-invited while the plugin call is in flight.
     f.pause.store(true, Ordering::SeqCst);
     let operation = start(&f, Some(MEMBER), &list_path(&f, Some(&agent))).await;
-    f.entered.notified().await;
+    wait_for_listing(&f).await;
     relay_fixture::add_member(&f.s, MEMBER, "membership-2").await;
     f.release.notify_one();
     assert_eq!(finished(&f, &operation).await["state"], "failed");
@@ -462,6 +469,7 @@ async fn a_new_membership_of_the_same_account_never_inherits_a_read() {
         None,
         "PUT",
         &format!("/api/agents/{agent}/accounts/{MEMBER}"),
+        b"{}".to_vec(),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -502,20 +510,23 @@ fn resolve_input(f: &Fixture, agent: Option<&str>) -> Value {
     input
 }
 
+async fn resolve(f: &Fixture, endpoint: &str, token: &str, agent: Option<&str>) -> Value {
+    f.mcp(
+        endpoint,
+        token,
+        "resolve_plugin_resource",
+        resolve_input(f, agent),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn the_public_mcp_reads_through_an_agent_within_its_scope_and_grants() {
     let f = Fixture::new().await;
     let agent = reviewer(&f).await;
     let read = relay_fixture::grant(&f.s, &["read"]).await;
 
-    let started = f
-        .mcp(
-            "/mcp",
-            &read,
-            "resolve_plugin_resource",
-            resolve_input(&f, Some(&agent)),
-        )
-        .await;
+    let started = resolve(&f, "/mcp", &read, Some(&agent)).await;
     let polled = settle(&f, "/mcp", &read, &started).await;
     assert_ne!(polled["result"]["isError"], true, "{polled}");
     assert_eq!(
@@ -524,14 +535,7 @@ async fn the_public_mcp_reads_through_an_agent_within_its_scope_and_grants() {
     );
 
     // The agent's grants still bound the read.
-    let refused = f
-        .mcp(
-            "/mcp",
-            &read,
-            "resolve_plugin_resource",
-            resolve_input(&f, Some(MAIN_AGENT_ID)),
-        )
-        .await;
+    let refused = resolve(&f, "/mcp", &read, Some(MAIN_AGENT_ID)).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
         refused
@@ -542,14 +546,7 @@ async fn the_public_mcp_reads_through_an_agent_within_its_scope_and_grants() {
 
     // Without the read scope, nothing is read through any agent.
     let run = relay_fixture::grant(&f.s, &["run"]).await;
-    let refused = f
-        .mcp(
-            "/mcp",
-            &run,
-            "resolve_plugin_resource",
-            resolve_input(&f, Some(&agent)),
-        )
-        .await;
+    let refused = resolve(&f, "/mcp", &run, Some(&agent)).await;
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
         refused.to_string().contains("The read scope is required."),
@@ -561,32 +558,19 @@ async fn the_public_mcp_reads_through_an_agent_within_its_scope_and_grants() {
 async fn an_installation_agent_reads_only_through_its_own_grants() {
     let f = Fixture::new().await;
     let agent = reviewer(&f).await;
+    f.marker("live-parent").await;
     let posts = f.posts.load(Ordering::SeqCst);
 
     // The calling agent holds no grant: naming an agent that does widens nothing.
-    for input in [resolve_input(&f, Some(&agent)), resolve_input(&f, None)] {
-        let refused = f
-            .mcp(
-                "/mcp-installation",
-                &f.bearer,
-                "resolve_plugin_resource",
-                input,
-            )
-            .await;
+    for through in [Some(agent.as_str()), None] {
+        let refused = resolve(&f, "/mcp-installation", &f.bearer, through).await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
     }
 
     // Once granted, it still reads only as itself.
     f.set(json!([contribution("hook", "message", support())]))
         .await;
-    let refused = f
-        .mcp(
-            "/mcp-installation",
-            &f.bearer,
-            "resolve_plugin_resource",
-            resolve_input(&f, Some(&agent)),
-        )
-        .await;
+    let refused = resolve(&f, "/mcp-installation", &f.bearer, Some(&agent)).await;
     assert!(
         refused
             .to_string()
@@ -594,23 +578,18 @@ async fn an_installation_agent_reads_only_through_its_own_grants() {
         "{refused}"
     );
     assert_eq!(f.posts.load(Ordering::SeqCst), posts);
-    for input in [
-        resolve_input(&f, Some(MAIN_AGENT_ID)),
-        resolve_input(&f, None),
-    ] {
-        let started = f
-            .mcp(
-                "/mcp-installation",
-                &f.bearer,
-                "resolve_plugin_resource",
-                input,
-            )
-            .await;
+    for through in [Some(MAIN_AGENT_ID), None] {
+        let before = f.posts.load(Ordering::SeqCst);
+        let started = resolve(&f, "/mcp-installation", &f.bearer, through).await;
         let polled = settle(&f, "/mcp-installation", &f.bearer, &started).await;
         assert_ne!(polled["result"]["isError"], true, "{polled}");
         assert_eq!(
             resolution(&polled["result"]["structuredContent"]["result"]),
             expected_resolution()
+        );
+        assert!(
+            f.posts.load(Ordering::SeqCst) > before,
+            "the live resolver must call the service"
         );
     }
 }

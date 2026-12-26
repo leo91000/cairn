@@ -5,10 +5,7 @@ use cairn_installation::{
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
@@ -75,25 +72,25 @@ fn reserve(reserve_mi_b: u64) -> Policy {
 /// acknowledges the first transition whose acknowledgement the scenario loses.
 fn spawn_firecracker_api(
     controller: UnixListener,
-    paused: Arc<AtomicBool>,
+    commands: Arc<Mutex<Vec<String>>>,
     case: ControlScenario,
 ) -> JoinHandle<()> {
-    let lost = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
         loop {
             let (socket, _) = controller.accept().await.unwrap();
-            let paused = paused.clone();
-            let lost = lost.clone();
+            let commands = commands.clone();
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
                 let body = read_http_body(&mut socket).await;
                 let value: Value = serde_json::from_slice(&body).unwrap();
-                let pause = value["state"] == "Paused";
-                paused.store(pause, Ordering::SeqCst);
-                if case.lose_ack()
-                    && pause != case.resume_ack()
-                    && !lost.swap(true, Ordering::SeqCst)
-                {
+                let state = value["state"].as_str().unwrap();
+                let first = {
+                    let mut commands = commands.lock().unwrap();
+                    commands.push(state.to_owned());
+                    commands.len() == 1
+                };
+
+                if case.lose_ack() && first {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     return;
                 }
@@ -111,7 +108,11 @@ async fn read_http_body(socket: &mut BufReader<UnixStream>) -> Vec<u8> {
     let mut size = 0;
     loop {
         line.clear();
-        socket.read_line(&mut line).await.unwrap();
+        assert_ne!(
+            socket.read_line(&mut line).await.unwrap(),
+            0,
+            "unexpected EOF in Firecracker request headers"
+        );
         if line == "\r\n" {
             break;
         }
@@ -130,7 +131,7 @@ async fn check_monitor(
     root: &Path,
     disk: &Path,
     attempt: &str,
-    paused: &AtomicBool,
+    commands: &Mutex<Vec<String>>,
 ) {
     let stop = CancellationToken::new();
     if matches!(case, ControlScenario::Starting) {
@@ -146,25 +147,30 @@ async fn check_monitor(
         ControlScenario::Starting => {
             result.unwrap();
             assert!(!stop.is_cancelled());
-            assert!(!paused.load(Ordering::SeqCst));
+            assert!(commands.lock().unwrap().is_empty());
         }
         ControlScenario::Healthy => {
             result.unwrap();
-            assert!(paused.load(Ordering::SeqCst));
+            assert_eq!(commands.lock().unwrap().as_slice(), ["Paused"]);
             std::fs::write(
                 root.join("storage-policy.json"),
                 serde_json::to_vec(&reserve(64)).unwrap(),
             )
             .unwrap();
             image::enforce_limits(root, attempt, &stop).await.unwrap();
-            assert!(!paused.load(Ordering::SeqCst));
+            assert_eq!(commands.lock().unwrap().as_slice(), ["Paused", "Resumed"]);
             assert!(!stop.is_cancelled());
         }
         _ => {
             assert_eq!(result.unwrap_err().status, 408);
+            let expected = if case.resume_ack() {
+                "Resumed"
+            } else {
+                "Paused"
+            };
             assert_eq!(
-                paused.load(Ordering::SeqCst),
-                !case.resume_ack(),
+                commands.lock().unwrap().as_slice(),
+                [expected],
                 "the VM applied the command even though its acknowledgement was lost"
             );
             assert!(
@@ -172,6 +178,7 @@ async fn check_monitor(
                 "a lost reply must not restart the attempt"
             );
             image::enforce_limits(root, attempt, &stop).await.unwrap();
+            assert_eq!(commands.lock().unwrap().as_slice(), [expected, expected]);
             assert!(!stop.is_cancelled());
         }
     }
@@ -220,12 +227,12 @@ async fn exercise_vm_control(case: ControlScenario) {
         json!({ "attempt": attempt }).to_string(),
     )
     .unwrap();
-    let paused = Arc::new(AtomicBool::new(case.resume_ack()));
+    let commands = Arc::new(Mutex::new(Vec::new()));
     let controller_task = spawn_firecracker_api(
         UnixListener::bind(api.join("api.sock")).unwrap(),
-        paused.clone(),
+        commands.clone(),
         case,
     );
-    check_monitor(case, root.path(), &disk, &attempt, &paused).await;
+    check_monitor(case, root.path(), &disk, &attempt, &commands).await;
     controller_task.abort();
 }

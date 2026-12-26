@@ -21,43 +21,29 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 
-pub async fn context(service: &Service) -> Value {
+async fn register_context(service: &Service, context: Value) -> String {
     let value = token();
     service
         .store
-        .set(&format!("test-relay:{}", digest(&value)), json!({}), None)
+        .set(&format!("test-relay:{}", digest(&value)), context, None)
         .await
         .unwrap();
+    value
+}
+
+pub async fn context(service: &Service) -> Value {
+    let value = register_context(service, json!({})).await;
     json!({ "value": value })
 }
 
 /// A relay context for another Cairn account, as a member of the installation.
 pub async fn member_context(service: &Service, account: &str) -> Value {
-    let value = token();
-    service
-        .store
-        .set(
-            &format!("test-relay:{}", digest(&value)),
-            json!({ "account": account }),
-            None,
-        )
-        .await
-        .unwrap();
+    let value = register_context(service, json!({ "account": account })).await;
     json!({ "value": value })
 }
 
 pub async fn grant(service: &Service, scopes: &[&str]) -> String {
-    let value = token();
-    service
-        .store
-        .set(
-            &format!("test-relay:{}", digest(&value)),
-            json!({ "scopes": scopes }),
-            None,
-        )
-        .await
-        .unwrap();
-    value
+    register_context(service, json!({ "scopes": scopes })).await
 }
 
 pub async fn native_authority_unavailable(service: &Service) {
@@ -250,10 +236,7 @@ async fn fixture_live(
     Ok(Json(response).into_response())
 }
 
-async fn fixture_task_authors(
-    State(service): State<Arc<Service>>,
-    headers: HeaderMap,
-) -> Result<Json<TaskAuthorPolicy>> {
+fn check_installation_token(headers: &HeaderMap) -> Result<()> {
     if headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -261,6 +244,14 @@ async fn fixture_task_authors(
     {
         return Err(Error::unauthorized("Incorrect fixture installation token."));
     }
+    Ok(())
+}
+
+async fn fixture_task_authors(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Json<TaskAuthorPolicy>> {
+    check_installation_token(&headers)?;
 
     if service.store.kv(AUTHORITY_DOWN).await?.is_some() {
         return Err(Error::unavailable("Synthetic membership outage."));
@@ -287,13 +278,7 @@ async fn fixture_native_authority(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    if headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        != Some("Bearer fixture-only")
-    {
-        return Err(Error::unauthorized("Incorrect fixture installation token."));
-    }
+    check_installation_token(&headers)?;
 
     if service
         .store
@@ -323,13 +308,7 @@ async fn fixture_plugin_authorization(
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> Result<Json<bool>> {
-    if headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        != Some("Bearer fixture-only")
-    {
-        return Err(Error::unauthorized("Incorrect fixture installation token."));
-    }
+    check_installation_token(&headers)?;
     let context = service
         .store
         .kv(&format!("test-relay:{}", text(&input, "credentialDigest")))

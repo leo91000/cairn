@@ -4,6 +4,8 @@ mod common;
 mod fixture;
 #[path = "fixtures/hook_rules.rs"]
 mod hooks;
+#[path = "fixtures/relay_app.rs"]
+mod relay_app;
 
 mod accounts;
 mod agent_access;

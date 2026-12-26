@@ -261,30 +261,25 @@ async fn measure_failed_paused_scheduler() {
     for status in ["failed", "cancelled"] {
         let root = tempfile::TempDir::new().unwrap();
         let service = Service::new(common::config(root.path())).await.unwrap();
-        let chat = json!({
-            "id": "chat",
-            "runId": "run",
-            "paused": true,
-            "wakeup": null,
-        });
-        service
+        let mut chat = service
             .store
-            .write(move |db| {
+            .transaction(move |db| {
+                let chat = db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "paused": true,
+                    "wakeup": null,
+                }))?;
                 db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": status,
                     "createdAt": 0,
-                }))
+                }))?;
+                assert_eq!(db.run_state("chat")?.unwrap().status.as_str(), status);
+                Ok(chat)
             })
             .await
             .unwrap();
 
-        let mut chat = service
-            .store
-            .save_conversation_boundary(chat)
-            .await
-            .unwrap();
         let before_cpu = cpu_seconds();
         let mut warm = Vec::new();
         let mut cold = Vec::new();

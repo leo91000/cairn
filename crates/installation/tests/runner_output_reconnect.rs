@@ -1,4 +1,5 @@
 //! Exercise the shipped client, including stdout, across a truncated response.
+use crate::common;
 use axum::{
     Json, Router,
     extract::Query,
@@ -61,11 +62,7 @@ async fn check_reconnect(report_admission: bool) {
             let drained = drained.clone();
             async move { drained.cancelled().await; Json(json!({"StatusCode":0})) }
         }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let (runner_url, server) = common::serve_locally(app).await;
     let root = tempfile::tempdir().unwrap();
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
     command.env_clear();
@@ -76,7 +73,7 @@ async fn check_reconnect(report_admission: bool) {
         .args(["runner-client", "00000000-0000-4000-8000-000000000123"])
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", root.path())
-        .env("RUNNER_URL", format!("http://{address}"))
+        .env("RUNNER_URL", runner_url)
         .env("RUNNER_TOKEN", "synthetic-controller-credential")
         .kill_on_drop(true)
         .output();
@@ -156,15 +153,13 @@ async fn managed_disk_wait_needs_a_confirmed_turn_cursor() {
                     )
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (runner_url, server) = common::serve_locally(app).await;
         let root = tempfile::tempdir().unwrap();
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
             .args(["runner-client", &attempt])
             .env_clear()
             .env("HOME", root.path())
-            .env("RUNNER_URL", format!("http://{address}"))
+            .env("RUNNER_URL", runner_url)
             .env("RUNNER_TOKEN", "synthetic-controller-credential")
             .env("CAIRN_PROVIDER_TURN", turn)
             .env("CAIRN_REPORT_DISK_ADMISSION", "1")

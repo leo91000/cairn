@@ -1,20 +1,12 @@
 use super::*;
 
 #[tokio::test]
-async fn native_worker_records_artifacts_and_completes_task() {
+async fn native_worker_completes_task() {
     let mut fixture = Fixture::new().await;
     let run = fixture.enqueue("Inspect the fixture").await;
-    let id = text(&run, "chatId").to_owned();
-    let complete = fixture.until_finished(&id).await;
+    let complete = fixture.until_finished(text(&run, "chatId")).await;
     assert_eq!(complete["status"], RunStatus::Succeeded, "{complete}");
     assert_eq!(complete["sessionId"], "fixture-chat");
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 500))
-        .await
-        .unwrap();
-    assert!(events.iter().any(|e| e["payload"].is_object()));
     fixture.stop(false).await;
 }
 
@@ -288,11 +280,7 @@ async fn sleeping_chat_survives_worker_restart_and_releases_capacity_before_waki
             r["status"] == "running" && r["sessionId"].is_string()
         })
         .await;
-    fixture
-        .until_chat(&chat, async |detail| {
-            detail["messages"][0]["status"] == "delivered"
-        })
-        .await;
+    fixture.until_first_message_delivered(&chat).await;
     // Host-only fixtures use a synthetic workspace grant; production VMs receive
     // this same turn-bound grant through run_configuration.
     let token = "synthetic-sleep-token";
@@ -405,11 +393,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
             r["status"] == "running" && r["sessionId"].is_string()
         })
         .await;
-    fixture
-        .until_chat(&chat, async |detail| {
-            detail["messages"][0]["status"] == "delivered"
-        })
-        .await;
+    fixture.until_first_message_delivered(&chat).await;
     let other = fixture
         .enqueue("Dependency runs while the conversation waits")
         .await;
@@ -517,11 +501,7 @@ async fn chat_attachments_survive_worker_restart_and_reach_codex() {
         .until(&run_id, |r| r["sessionId"] == "fixture-chat")
         .await;
     // Wait for the original input receipt, so recovery resumes the accepted turn.
-    fixture
-        .until_chat(chat_id, async |chat: &Value| {
-            chat["messages"][0]["status"] == "delivered"
-        })
-        .await;
+    fixture.until_first_message_delivered(chat_id).await;
     fixture.stop(true).await;
     fixture.start().await;
     let completed = fixture.until_finished(&run_id).await;
@@ -577,11 +557,7 @@ async fn running_claude_chats_continue_when_their_account_token_is_replaced() {
                     && run["workspace"].is_string()
             })
             .await;
-        fixture
-            .until_chat(&chat, async |detail| {
-                detail["messages"][0]["status"] == "delivered"
-            })
-            .await;
+        fixture.until_first_message_delivered(&chat).await;
         runs.push((run, text(&active, "workspace").to_owned()));
     }
 

@@ -8,8 +8,8 @@ use cairn_installation::{
     service::Service,
 };
 use common::{
-    AgentFixture, ChatRunFixture, node_fixture::StoreNodeFixture, relay_fixture,
-    run_fixture::DbRunFixture,
+    AgentFixture, ChatRunFixture, installation_token, mcp_tool as tool,
+    node_fixture::StoreNodeFixture, relay_fixture, run_fixture::DbRunFixture,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -187,10 +187,7 @@ async fn only_the_owner_gives_access_and_members_use_only_their_agents() {
     let (status, _) = member(&s, "POST", &pause, json!({ "paused": false })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let stop = format!("/api/chats/{chat}/stop");
-    assert_ne!(
-        member(&s, "POST", &stop, json!({})).await.0,
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(member(&s, "POST", &stop, json!({})).await.0, StatusCode::OK);
     let (status, _) = member(&s, "DELETE", &detail, json!({ "confirm": true })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, deleted) = owner(&s, "DELETE", &detail, json!({ "confirm": true })).await;
@@ -565,50 +562,6 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-}
-
-async fn tool(app: &axum::Router, endpoint: &str, bearer: &str, name: &str, input: Value) -> Value {
-    let request = common::request("POST", endpoint)
-        .header("authorization", format!("Bearer {bearer}"))
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": common::mcp_arguments(name, &input),
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    common::read_json(common::send(app, request).await).await
-}
-
-async fn installation_token(s: &Arc<Service>) -> String {
-    let manager = s
-        .agent_fixture(
-            json!({ "name": "Manager", "access": { "installation": true } }),
-            None,
-        )
-        .await
-        .unwrap();
-    let (_chat, run) = s
-        .chat_run_fixture(manager["id"].as_str().unwrap(), None, "Manage")
-        .await
-        .unwrap();
-    s.store
-        .change_run(
-            run["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let run = s.store.run(run["chatId"].as_str().unwrap()).await.unwrap();
-    let config = s.mcps.run_configuration(s, &run).await.unwrap();
-    config["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap()
-        .to_owned()
 }
 
 #[tokio::test]

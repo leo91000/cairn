@@ -18,31 +18,11 @@ use cairn_installation::{
     service::Service,
     validation::text,
 };
-use common::github::{self, Github};
+use common::git;
+use common::github::{self, Fixture, fixture};
 use serde_json::{Value, json};
-use std::{io::Write, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{io::Write, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tempfile::TempDir;
-
-struct Fixture {
-    root: TempDir,
-    s: Arc<Service>,
-    github: Github,
-}
-
-async fn fixture() -> Fixture {
-    let root = TempDir::new().unwrap();
-    common::managed_codex_home(&root.path().join("home"));
-    let github = Github::start(root.path()).await;
-    let s = Service::new(cairn_installation::config::Config {
-        runner_url: "http://runner:4311".into(),
-        ..common::config(root.path())
-    })
-    .await
-    .unwrap();
-    github.attach(&s);
-    common::relay_fixture::claimed(&s).await.unwrap();
-    Fixture { root, s, github }
-}
 
 fn restricted(name: &str) -> Value {
     json!({ "name": name, "access": { "projects": [], "skills": [], "mcps": [] } })
@@ -51,6 +31,21 @@ fn restricted(name: &str) -> Value {
 async fn run(s: &Service, agent: &str) -> Value {
     let (_chat, run) = s.chat_run_fixture(agent, None, "Hello").await.unwrap();
     run
+}
+
+async fn running_agent_token(s: &Service, agent_id: &str) -> String {
+    let run = run(s, agent_id).await;
+    let run_id = text(&run, "chatId");
+    s.store
+        .change_run(
+            run_id,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let run = s.store.run(run_id).await.unwrap();
+    let config = s.mcps.run_configuration(s, &run).await.unwrap();
+    text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned()
 }
 
 fn run_directory(s: &Service, run: &Value) -> std::path::PathBuf {
@@ -393,24 +388,13 @@ async fn scheduled_pull_tools_use_one_connection_for_reads_and_cooldown() {
     let agent_id = text(&agent, "id");
     github::instance(&f.s, "First", "fixture-first", &[agent_id]).await;
     github::instance(&f.s, "Second", "fixture-second", &[agent_id]).await;
-    let run = run(&f.s, agent_id).await;
-    let run_id = text(&run, "chatId");
-    f.s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
-        )
-        .await
-        .unwrap();
-    let run = f.s.store.run(run_id).await.unwrap();
-    let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
-    let bearer = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
+    let bearer = running_agent_token(&f.s, agent_id).await;
 
     f.github.state(&json!({ "graphqlPrimaryLimited": true }));
     f.github.clear_calls();
     let input = json!({ "owners": ["mona-cat_octo"] });
     for _ in 0..2 {
-        let output = agents::call_tool(&f.s, bearer, "github_my_pull_request_conflicts", &input)
+        let output = agents::call_tool(&f.s, &bearer, "github_my_pull_request_conflicts", &input)
             .await
             .unwrap()
             .unwrap();
@@ -430,18 +414,8 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
             .unwrap();
     let agent_id = text(&agent, "id").to_owned();
     let instance = github::instance(&f.s, "GitHub", "fixture-token", &[&agent_id]).await;
-    let run = run(&f.s, &agent_id).await;
-    let run =
-        f.s.store
-            .change_run(
-                text(&run, "chatId"),
-                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
-            )
-            .await
-            .unwrap();
-    let run = f.s.store.run(&run.chat_id).await.unwrap();
-    let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
-    let bearer = text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned();
+    let bearer = running_agent_token(&f.s, &agent_id).await;
+
     let types = |listing: &Value| {
         listing["tools"]
             .as_array()
@@ -478,24 +452,6 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
         types(&listing),
         [json!("delay"), json!("at"), json!("job_finished")]
     );
-}
-
-fn git(directory: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(directory)
-        .env("GIT_AUTHOR_NAME", "Fixture")
-        .env("GIT_AUTHOR_EMAIL", "fixture@example.test")
-        .env("GIT_COMMITTER_NAME", "Fixture")
-        .env("GIT_COMMITTER_EMAIL", "fixture@example.test")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
 #[tokio::test]
@@ -767,14 +723,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
     ] {
         common::listen(&f.s.store, &connection.id, hook).await;
     }
-    let package = registry::active(&f.s, "github").await.unwrap();
-    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-    let mut session =
-        f.s.plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
+    let (package, mut session) = common::start_plugin_session(&f.s, "github").await;
     for _ in 0..2 {
         cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
             .await
@@ -846,12 +795,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
     tick(&f, &connection, &mut session).await;
     tick(&f, &connection, &mut session).await;
     let queued = common::queued_hooks(&f.s.store, &connection.id).await;
-    let hook = |id: &str| {
-        queued
-            .iter()
-            .find(|event| event["id"] == id)
-            .unwrap_or_else(|| panic!("{id} in {queued:?}"))
-    };
+    let hook = |id: &str| common::queued_hook(&queued, id);
     assert_eq!(queued.len(), 7, "queued hooks: {queued:?}");
     assert_eq!(hook("review-submitted")["payload"]["state"], "approved");
     assert_eq!(
@@ -1087,18 +1031,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
 
     // Repositories and people resolve only under GitHub's own spelling, the one hooks
     // carry: another would be stored in a grant and never match.
-    let resolve = |resource_type: &str, id: &str| {
-        let input = serde_json::from_value(json!({
-            "pluginId": "github", "instanceId": connection.id, "resourceType": resource_type, "id": id,
-        }))
-        .unwrap();
-        let s = f.s.clone();
-        async move {
-            cairn_installation::plugins::resources::resolve(&s, input, None)
-                .await
-                .map(|resolved| serde_json::to_value(resolved).unwrap())
-        }
-    };
+    let resolve = common::resource_resolver(&f.s, "github", &connection.id);
     for path in ["repos/octo/app", "repos/Octo/App"] {
         f.github.respond(path, &json!({ "full_name": "Octo/App" }));
     }

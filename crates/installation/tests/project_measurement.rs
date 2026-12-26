@@ -74,6 +74,17 @@ fn connection(path: &Path) -> Connection {
     db
 }
 
+fn restore_records_schema(db: &Connection) {
+    db.execute_batch(
+        "DROP TABLE records;
+         CREATE TABLE records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
+         CREATE INDEX records_kind ON records(kind,updated_at DESC);
+         CREATE INDEX records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
+         CREATE UNIQUE INDEX records_chat_slug ON records(json_extract(data,'$.slug')) WHERE kind='chats';",
+    )
+    .unwrap();
+}
+
 // The A1 workload stays shared: each converted domain supplies only its typed SQL
 // mapping. This is a local layout comparison, not a capability/transport benchmark.
 trait StorageEntity:
@@ -89,10 +100,6 @@ trait StorageEntity:
             .unwrap()
             .execute([id])
             .unwrap();
-    }
-
-    fn deadlines(_db: &Db<'_>, _reference: bool) -> Option<usize> {
-        None
     }
 
     const SAVE: &'static str;
@@ -116,11 +123,9 @@ trait StorageEntity:
     fn write(&self, db: &Db<'_>, replacement: bool);
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch(&format!("DROP TABLE {}; DROP TABLE records;
-CREATE TABLE records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
-CREATE INDEX records_kind ON records(kind,updated_at DESC);
-CREATE INDEX records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
-CREATE UNIQUE INDEX records_chat_slug ON records(json_extract(data,'$.slug')) WHERE kind='chats';", Self::TABLE)).unwrap();
+        db.execute_batch(&format!("DROP TABLE {};", Self::TABLE))
+            .unwrap();
+        restore_records_schema(db);
     }
 
     fn reference_read(db: &Db<'_>, id: &str) -> Self {
@@ -327,12 +332,9 @@ impl StorageEntity for PluginInstance {
     // Frozen A3 layout at 6653951f: grant authority is already relational; only
     // connection documents, delegated people and policy envelopes move in A12.
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE instance_grants; DROP TABLE instance_people; DROP TABLE external_delegations; DROP TABLE plugin_instances; DROP TABLE records;
-CREATE TABLE records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
-CREATE INDEX records_kind ON records(kind,updated_at DESC);
-CREATE INDEX records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
-CREATE UNIQUE INDEX records_chat_slug ON records(json_extract(data,'$.slug')) WHERE kind='chats';
-CREATE TABLE agent_plugins(agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,instance_id TEXT NOT NULL CHECK(length(instance_id)=36),position INTEGER NOT NULL CHECK(position>=0),PRIMARY KEY(agent_id,instance_id),UNIQUE(agent_id,position)) WITHOUT ROWID;
+        db.execute_batch("DROP TABLE instance_grants; DROP TABLE instance_people; DROP TABLE external_delegations; DROP TABLE plugin_instances;").unwrap();
+        restore_records_schema(db);
+        db.execute_batch("CREATE TABLE agent_plugins(agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,instance_id TEXT NOT NULL CHECK(length(instance_id)=36),position INTEGER NOT NULL CHECK(position>=0),PRIMARY KEY(agent_id,instance_id),UNIQUE(agent_id,position)) WITHOUT ROWID;
 CREATE INDEX agent_plugins_resource ON agent_plugins(instance_id,agent_id);").unwrap();
     }
 
@@ -648,15 +650,6 @@ fn measure<E: StorageEntity>(entities: &[E]) {
                 assert_eq!(count, entities.len());
             }
             let list_cpu = cpu() - cpu_start;
-            let mut due = Vec::new();
-            let cpu_start = cpu();
-            if E::deadlines(&Db(&db), reference).is_some() {
-                for _ in 0..50 {
-                    let count = measured(&mut due, || E::deadlines(&Db(&db), reference).unwrap());
-                    assert_eq!(count, 500);
-                }
-            }
-            let due_cpu = cpu() - cpu_start;
             let mut replace = Vec::new();
             let cpu_start = cpu();
             for p in entities {
@@ -731,7 +724,7 @@ fn measure<E: StorageEntity>(entities: &[E]) {
                     "admissionRead": if admission.is_empty() { None } else { Some(distribution(&admission)) },
                     "connectionColdRead": distribution(&cold),
                     "list1000": distribution(&list),
-                    "due500": if due.is_empty(){None}else{Some(distribution(&due))},
+                    "due500": null,
                     "delete": distribution(&delete),
                     "cpuUs": {
                         "insert": insert_cpu,
@@ -740,7 +733,7 @@ fn measure<E: StorageEntity>(entities: &[E]) {
                         "admissionRead": admission_cpu,
                         "coldReadIncludingOpen": cold_cpu,
                         "list": list_cpu,
-                        "due": due_cpu,
+                        "due": 0,
                         "delete": delete_cpu,
                     },
                 })
@@ -804,11 +797,7 @@ impl StorageEntity for cairn_contracts::McpServer {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE records;
-CREATE TABLE records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
-CREATE INDEX records_kind ON records(kind,updated_at DESC);
-CREATE INDEX records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
-CREATE UNIQUE INDEX records_chat_slug ON records(json_extract(data,'$.slug')) WHERE kind='chats';").unwrap();
+        restore_records_schema(db);
     }
 }
 
@@ -849,7 +838,28 @@ impl StorageEntity for MeasuredRun {
     const SAVE: &'static str = "run.saved";
 
     fn encoded_bytes(db: &Db<'_>) -> Option<i64> {
-        Some(db.0.query_row("SELECT sum(payload) FROM dbstat WHERE name='conversation_executions' OR name LIKE 'conversation_executions_%' OR name LIKE 'sqlite_autoindex_conversation_executions_%'", [], |row| row.get(0)).unwrap())
+        // Only one layout is present. Count its tables and all their indexes.
+        Some(
+            db.0.query_row(
+                "SELECT sum(payload) FROM dbstat WHERE name IN (
+                    SELECT name FROM sqlite_schema
+                    WHERE tbl_name IN ('runs','conversation_executions','conversation_snapshots')
+                )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn delete_candidate(db: &Db<'_>, id: &str) {
+        for sql in [
+            "DELETE FROM conversation_snapshots WHERE chat_id=?",
+            "DELETE FROM conversation_executions WHERE chat_id=?",
+        ] {
+            let removed = db.0.prepare_cached(sql).unwrap().execute([id]).unwrap();
+            assert_eq!(removed, 1);
+        }
     }
 
     fn admission_state(db: &Db<'_>, id: &str, reference: bool) -> Option<String> {
@@ -912,7 +922,7 @@ impl StorageEntity for MeasuredRun {
 
     fn reference_schema(db: &Connection) {
         // Exact pre-A5 seven-column runs layout and indexes at 7fecc082.
-        db.execute_batch("DROP VIEW run_views; DROP TABLE runs;
+        db.execute_batch("DROP TABLE conversation_snapshots; DROP TABLE conversation_executions;
 CREATE TABLE runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,project_id TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,data TEXT NOT NULL,dedupe TEXT UNIQUE);
 CREATE INDEX runs_status ON runs(status,created_at);
 CREATE INDEX runs_task ON runs(task_id,created_at DESC);
@@ -951,7 +961,19 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
                 .execute(params![self.0["status"].as_str(), current.to_string(), id])
                 .unwrap();
         } else {
-            db.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,created_at,data,dedupe) VALUES(?,?,?,?,?,?,NULL)").unwrap().execute(params![id,self.0["taskId"].as_str(),self.0["projectId"].as_str().unwrap_or_default(),self.0["status"].as_str(),self.0["createdAt"].as_i64(),self.0.to_string()]).unwrap();
+            db.0.prepare_cached(
+                "INSERT INTO runs(id,task_id,project_id,status,created_at,data,dedupe) VALUES(?,?,?,?,?,?,NULL)",
+            )
+            .unwrap()
+            .execute(params![
+                id,
+                self.0["snapshot"]["task"]["id"].as_str().unwrap(),
+                self.0["projectId"].as_str().unwrap_or_default(),
+                self.0["status"].as_str(),
+                self.0["createdAt"].as_i64(),
+                self.0.to_string(),
+            ])
+            .unwrap();
             // The original add_run returned the caller's full document clone.
             std::hint::black_box(self.0.clone());
         }
@@ -970,7 +992,7 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
 async fn run_storage_layouts() {
     let corpus: Vec<_> = (0..1000).map(|n| {
         let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
-        let state: cairn_contracts::ExecutionState = serde_json::from_value(json!({
+        let mut state: cairn_contracts::ExecutionState = serde_json::from_value(json!({
             "chatId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
             "projectId": "00000000-0000-4000-8000-000000000005",
             "createdAt": 1700000000000_i64 + n as i64, "startedAt": 1700000000001_i64 + n as i64,
@@ -983,6 +1005,7 @@ async fn run_storage_layouts() {
             "agent": {"id":"00000000-0000-4000-8000-000000000001", "name":"Agent", "revision":"fixture", "createdAt":0, "instructions":"Inspect callers and validate behavior. ".repeat(20),"access":cairn_contracts::AccessPolicy::default(),"exclusiveNodes":[],"plugins":[]},
             "project":null, "skills":[{"name":"review","path":"global/review","content":"Review changes independently. ".repeat(30)}],
         })).unwrap();
+        state.provider = Some(snapshot.agent.settings.provider);
         let mut document = serde_json::to_value(state).unwrap();
         document["snapshot"] = serde_json::to_value(snapshot).unwrap();
         document["isolated"] = true.into();

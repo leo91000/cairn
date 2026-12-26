@@ -221,7 +221,11 @@ impl StorageEntity for PackageApproval {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE plugin_approvals;DROP TABLE plugin_versions;DROP TABLE plugin_packages;DROP TABLE records;CREATE TABLE records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);CREATE INDEX records_kind ON records(kind,updated_at DESC);CREATE INDEX records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';CREATE UNIQUE INDEX records_chat_slug ON records(json_extract(data,'$.slug')) WHERE kind='chats';").unwrap();
+        db.execute_batch(
+            "DROP TABLE plugin_approvals;DROP TABLE plugin_versions;DROP TABLE plugin_packages;",
+        )
+        .unwrap();
+        restore_records_schema(db);
     }
 
     fn id(&self) -> String {

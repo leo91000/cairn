@@ -28,10 +28,29 @@ while not (root / 'done').exists():
         raise AssertionError('read-only project was writable during publication')
     if (target / 'sentinel').exists():
         assert (target / 'sentinel').read_text() == 'complete data'
-        seen = True
+        if not seen:
+            print('seen', flush=True)
+            seen = True
     time.sleep(0.001)
 assert seen, 'published data never became readable'
 ";
+
+fn create_private_directory(path: &Path) {
+    std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+async fn bind_mount(source: &Path, target: &Path) {
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .arg(source)
+            .arg(target)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
 
 async fn unmount(target: &Path) {
     assert!(
@@ -108,10 +127,7 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         ".cairn-import-{}",
         cairn_installation::auth::hex_digest(&target.to_string_lossy())
     ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&private)
-        .unwrap();
+    create_private_directory(&private);
     let source = private.join("content");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("sentinel"), "complete data").unwrap();
@@ -131,12 +147,17 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    output.read_line(&mut line).await.unwrap();
-    assert_eq!(line.trim(), "ready");
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut expect_signal = async |expected: &str| {
+        let signal = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+            .await
+            .expect("timed out waiting for the publication observer")
+            .unwrap();
+        assert_eq!(signal.as_deref(), Some(expected));
+    };
+    expect_signal("ready").await;
     projects::publish(&source, &target, true).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    expect_signal("seen").await;
     std::fs::write(path.join("done"), "1").unwrap();
     let result = child.wait_with_output().await.unwrap();
     assert!(
@@ -200,10 +221,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     let overlay = root.path().join("overlay");
     let path = overlay.as_path();
     let private = path.join("private");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&private)
-        .unwrap();
+    create_private_directory(&private);
     let source = private.join("content");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("sentinel"), "complete data").unwrap();
@@ -374,16 +392,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     std::fs::create_dir(&foreign).unwrap();
     let nested = target.join("nested");
     std::fs::create_dir(&nested).unwrap();
-    assert!(
-        Command::new("mount")
-            .arg("--bind")
-            .arg(&foreign)
-            .arg(&nested)
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
+    bind_mount(&foreign, &nested).await;
     let error = projects::reopen(&target, true).await.unwrap_err();
     assert!(error.message.contains("nested project mount"));
     std::fs::write(nested.join("kept-writable"), "foreign data").unwrap();
@@ -392,16 +401,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     // A foreign mount must never be remounted writable, even if the record
     // names a project that was previously published at this same pathname.
     unmount(&target).await;
-    assert!(
-        Command::new("mount")
-            .arg("--bind")
-            .arg(&foreign)
-            .arg(&target)
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
+    bind_mount(&foreign, &target).await;
     assert!(
         projects::restore_for_plan(&[(target.as_path(), true)], true)
             .await
@@ -473,16 +473,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     assert_read_only(&legacy_target);
     unmount(&legacy_workspace).await;
 
-    assert!(
-        Command::new("mount")
-            .arg("--bind")
-            .arg(&foreign)
-            .arg(&legacy_target)
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
+    bind_mount(&foreign, &legacy_target).await;
     assert!(projects::reopen(&legacy_target, false).await.is_err());
     unmount(&legacy_target).await;
     std::fs::rename(&legacy_target, &moved).unwrap();
@@ -500,10 +491,7 @@ async fn policy_persistence_restrictive_retry_requires_durability() {
     assert_private_namespace();
     let root = tempfile::tempdir().unwrap();
     let private = root.path().join("private");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&private)
-        .unwrap();
+    create_private_directory(&private);
     let source = private.join("content");
     std::fs::create_dir(&source).unwrap();
     let target = root.path().join("project");
@@ -547,10 +535,7 @@ async fn policy_persistence_failed_initial_commit_keeps_staged_data_recoverable(
     assert_private_namespace();
     let root = tempfile::tempdir().unwrap();
     let private = root.path().join("private");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&private)
-        .unwrap();
+    create_private_directory(&private);
     let records = Path::new(RECORDS);
     std::fs::create_dir_all(records).unwrap();
 

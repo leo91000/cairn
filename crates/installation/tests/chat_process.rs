@@ -106,20 +106,8 @@ async fn replaying_a_turn_start_does_not_open_a_new_activity_boundary() {
     let home = prepare(&root);
     let config = config(&root);
     let turn = plan(&root, "fixture:replayed-turn-start");
-    let (tx, mut rx) = mpsc::channel(64);
-    let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await
-    });
-    let events = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    })
-    .await
-    .unwrap();
-    task.await.unwrap().unwrap();
+    let (events, result) = collect(&config, &home, turn, 64, Timeout::Drain(30)).await;
+    result.unwrap();
     let activity: Vec<_> = events
         .iter()
         .filter(|event| {
@@ -529,24 +517,30 @@ async fn native_reconnect_notices_are_scoped_to_the_active_turn_without_failing_
     );
 }
 
+fn mcp_turns(root: &TempDir) -> impl Iterator<Item = (usize, Value, Value)> {
+    [Some("first-lease"), Some("second-lease"), None]
+        .into_iter()
+        .enumerate()
+        .map(move |(index, token)| {
+            let mut turn = plan(root, &format!("message {index}"));
+            turn["execution"]["messageId"] = format!("message-{index}").into();
+            let servers = token.map_or_else(|| json!({}), |token| json!({
+                "fixture": { "url": "http://fixture", "http_headers": { "Authorization": token } }
+            }));
+            turn["codexConfig"] = json!({ "mcp_servers": servers });
+            if index > 0 {
+                turn["sessionId"] = "fixture-chat".into();
+            }
+            (index, turn, servers)
+        })
+}
+
 #[tokio::test]
 async fn cold_chats_refresh_and_remove_thread_mcp_configuration() {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let config = config(&root);
-    for (index, token) in [Some("first-lease"), Some("second-lease"), None]
-        .into_iter()
-        .enumerate()
-    {
-        let mut plan = plan(&root, &format!("message {index}"));
-        plan["execution"]["messageId"] = format!("message-{index}").into();
-        let servers = token.map_or_else(|| json!({}), |token| json!({
-            "fixture": { "url": "http://fixture", "http_headers": { "Authorization": token } }
-        }));
-        plan["codexConfig"] = json!({ "mcp_servers": servers });
-        if index > 0 {
-            plan["sessionId"] = "fixture-chat".into();
-        }
+    for (_, plan, servers) in mcp_turns(&root) {
         run_quietly(&config, &home, plan).await;
         assert_eq!(conversation(&home)["fixtureConfig"]["mcp_servers"], servers);
     }
@@ -606,18 +600,8 @@ async fn resident_reuses_native_process_and_reloads_each_attempts_permissions() 
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let service = Resident::start(config(&root), home.clone(), &root).await;
-    for (index, token) in [Some("first-lease"), Some("second-lease"), None]
-        .into_iter()
-        .enumerate()
-    {
-        let mut plan = plan(&root, &format!("message {index}"));
-        plan["execution"]["messageId"] = format!("message-{index}").into();
-        let servers = token.map_or_else(|| json!({}), |token| json!({
-            "fixture": { "url": "http://fixture", "http_headers": { "Authorization": token } }
-        }));
-        plan["codexConfig"] = json!({ "mcp_servers": servers });
+    for (index, mut plan, servers) in mcp_turns(&root) {
         if index > 0 {
-            plan["sessionId"] = "fixture-chat".into();
             plan["sandbox"] = "workspace-write".into();
         }
         service.run(plan).await;
@@ -648,20 +632,32 @@ async fn resident_reuses_native_process_and_reloads_each_attempts_permissions() 
     );
 }
 
-#[tokio::test]
-async fn lost_resident_client_retires_native_instead_of_keeping_unknown_turn() {
-    let root = TempDir::new().unwrap();
-    let home = prepare(&root);
-    let service = Resident::start(config(&root), home.clone(), &root).await;
-    let mut plan = plan(&root, "fixture:chat-hang");
+struct HangingResident {
+    home: PathBuf,
+    service: Resident,
+    plan: Value,
+    client: tokio::task::JoinHandle<cairn_installation::error::Result<()>>,
+    // Keep the output open until the test aborts the client.
+    _events: mpsc::Receiver<Value>,
+}
+
+async fn hanging_resident(root: &TempDir) -> HangingResident {
+    let home = prepare(root);
+    let service = Resident::start(config(root), home.clone(), root).await;
+    let mut plan = plan(root, "fixture:chat-hang");
     plan["codexConfig"] = json!({ "mcp_servers": {} });
     let (events, mut received) = mpsc::channel(32);
     let endpoint = service.socket.clone();
+    let first_plan = plan.clone();
     let client = tokio::spawn(async move {
-        chat_process::resident::run(&endpoint, plan, events, CancellationToken::new()).await
+        chat_process::resident::run(&endpoint, first_plan, events, CancellationToken::new()).await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = received.recv().await {
+        loop {
+            let event = received
+                .recv()
+                .await
+                .expect("resident stopped before turn.started");
             if event["type"] == "turn.started" {
                 break;
             }
@@ -669,6 +665,22 @@ async fn lost_resident_client_retires_native_instead_of_keeping_unknown_turn() {
     })
     .await
     .unwrap();
+
+    HangingResident {
+        home,
+        service,
+        plan,
+        client,
+        _events: received,
+    }
+}
+
+#[tokio::test]
+async fn lost_resident_client_retires_native_instead_of_keeping_unknown_turn() {
+    let root = TempDir::new().unwrap();
+    let resident = hanging_resident(&root).await;
+    let service = resident.service;
+    let client = resident.client;
     client.abort();
     let _ = client.await;
     assert!(
@@ -678,7 +690,7 @@ async fn lost_resident_client_retires_native_instead_of_keeping_unknown_turn() {
             .unwrap()
             .is_err()
     );
-    let log = lifecycle(&home);
+    let log = lifecycle(&resident.home);
     let pid = log[0]["pid"].as_i64().unwrap() as i32;
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert!(!service.socket.exists());
@@ -687,25 +699,10 @@ async fn lost_resident_client_retires_native_instead_of_keeping_unknown_turn() {
 #[tokio::test]
 async fn resident_rejects_a_concurrent_attempt_without_queuing_it() {
     let root = TempDir::new().unwrap();
-    let home = prepare(&root);
-    let service = Resident::start(config(&root), home.clone(), &root).await;
-    let mut plan = plan(&root, "fixture:chat-hang");
-    plan["codexConfig"] = json!({ "mcp_servers": {} });
-    let (events, mut received) = mpsc::channel(32);
-    let endpoint = service.socket.clone();
-    let first_plan = plan.clone();
-    let client = tokio::spawn(async move {
-        chat_process::resident::run(&endpoint, first_plan, events, CancellationToken::new()).await
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = received.recv().await {
-            if event["type"] == "turn.started" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let resident = hanging_resident(&root).await;
+    let service = resident.service;
+    let client = resident.client;
+    let plan = resident.plan;
     let (events, _) = mpsc::channel(32);
     let error = tokio::time::timeout(
         Duration::from_secs(1),
@@ -718,7 +715,7 @@ async fn resident_rejects_a_concurrent_attempt_without_queuing_it() {
     client.abort();
     let _ = client.await;
     assert!(service.task.await.unwrap().is_err());
-    let log = lifecycle(&home);
+    let log = lifecycle(&resident.home);
     assert_eq!(
         log.iter()
             .filter(|entry| entry["method"] == "turn/start")
@@ -935,18 +932,8 @@ async fn only_a_cairn_plan_turn_shows_a_codex_plan_as_a_proposed_plan() {
             turn["planning"] = true.into();
             turn["sandbox"] = "read-only".into();
         }
-        let (tx, mut rx) = mpsc::channel::<Value>(64);
-        let events = tokio::spawn(async move {
-            let mut events = Vec::new();
-            while let Some(event) = rx.recv().await {
-                events.push(event);
-            }
-            events
-        });
-        chat_process::run(&config, &home, turn, tx, CancellationToken::new())
-            .await
-            .unwrap();
-        let events = events.await.unwrap();
+        let (events, result) = collect(&config, &home, turn, 64, Timeout::Unbounded).await;
+        result.unwrap();
         let shown = |kind: &str| {
             events.iter().any(|event| {
                 event["item"]["type"] == kind
@@ -979,18 +966,8 @@ async fn plan_turns_override_the_thread_sandbox_and_the_next_turn_restores_it() 
     planning["writableRoots"] = roots.clone();
     planning["sessionId"] = "fixture-chat".into();
     planning["execution"]["messageId"] = "message-1".into();
-    let (tx, mut rx) = mpsc::channel(64);
-    let events = tokio::spawn(async move {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    });
-    chat_process::run(&config, &home, planning, tx, CancellationToken::new())
-        .await
-        .unwrap();
-    let events = events.await.unwrap();
+    let (events, result) = collect(&config, &home, planning, 64, Timeout::Unbounded).await;
+    result.unwrap();
     let proposed = events
         .iter()
         .find(|event| event["item"]["type"] == "proposed_plan")
@@ -1306,15 +1283,8 @@ async fn subagent_threads_show_as_steps_of_their_subagent() {
     let home = prepare(&root);
     let config = config(&root);
     let plan = plan(&root, "fixture:subagents");
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, plan, tx, CancellationToken::new()).await
-    });
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
+    let (events, result) = collect(&config, &home, plan, 256, Timeout::Unbounded).await;
+    result.unwrap();
 
     let subagent: Vec<_> = events
         .iter()
@@ -1461,15 +1431,8 @@ async fn codex_plan_updates_show_as_one_plan_per_turn() {
     let home = prepare(&root);
     let config = config(&root);
     let plan = plan(&root, "fixture:plan");
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, plan, tx, CancellationToken::new()).await
-    });
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
+    let (events, result) = collect(&config, &home, plan, 256, Timeout::Unbounded).await;
+    result.unwrap();
 
     let plans: Vec<_> = events
         .iter()
@@ -1541,22 +1504,9 @@ async fn subagent_lifecycle_handles_early_activity_nested_spawns_and_interruptio
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let config = config(&root);
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(
-            &config,
-            &home,
-            plan(&root, "fixture:subagents-lifecycle"),
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-    });
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
+    let turn = plan(&root, "fixture:subagents-lifecycle");
+    let (events, result) = collect(&config, &home, turn, 256, Timeout::Unbounded).await;
+    result.unwrap();
     let spawn = events
         .iter()
         .find(|event| event["item"]["replaces_id"] == "early-activity")
@@ -1596,22 +1546,9 @@ async fn failed_subagents_keep_their_failure_after_completion_activity_and_close
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let config = config(&root);
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(
-            &config,
-            &home,
-            plan(&root, "fixture:subagents-errored"),
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-    });
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
+    let turn = plan(&root, "fixture:subagents-errored");
+    let (events, result) = collect(&config, &home, turn, 256, Timeout::Unbounded).await;
+    result.unwrap();
     let states: Vec<_> = events
         .iter()
         .filter(|event| event["item"]["type"] == "subagent")
@@ -1628,22 +1565,9 @@ async fn subagent_followups_clear_the_previous_report() {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let config = config(&root);
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(
-            &config,
-            &home,
-            plan(&root, "fixture:subagents-followup"),
-            tx,
-            CancellationToken::new(),
-        )
-        .await
-    });
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
+    let turn = plan(&root, "fixture:subagents-followup");
+    let (events, result) = collect(&config, &home, turn, 256, Timeout::Unbounded).await;
+    result.unwrap();
     let last = events
         .iter()
         .rfind(|event| event["item"]["type"] == "subagent")
@@ -1658,20 +1582,8 @@ async fn replayed_child_boundaries_do_not_reopen_or_settle_a_different_turn() {
     let home = prepare(&root);
     let config = config(&root);
     let turn = plan(&root, "fixture:subagents-followup-replay");
-    let (tx, mut rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await
-    });
-    let events = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    })
-    .await
-    .unwrap();
-    task.await.unwrap().unwrap();
+    let (events, result) = collect(&config, &home, turn, 256, Timeout::Drain(30)).await;
+    result.unwrap();
     let boundary = events
         .iter()
         .position(|event| event["item"]["id"] == "between-child-turns")
@@ -1726,46 +1638,19 @@ async fn replay_of_completed_turn_does_not_submit_the_instruction_again() {
     assert_eq!(conversation(&home)["turns"].as_array().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn plan_presets_keep_the_model_codex_runs_the_thread_with() {
+async fn plan_preset_turns(reports_model: bool) -> Value {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
     let config = config(&root);
-    // No model chosen: Codex runs its configured model, not the catalog's default.
+    // Leave the model unset so Codex uses its own configured model.
     std::fs::write(home.join("fixture-config-model"), "fixture-deep").unwrap();
+    if !reports_model {
+        std::fs::write(home.join("fixture-unknown-thread-model"), "").unwrap();
+    }
+
     let mut first = plan(&root, "Start the work");
     first["execution"]["messageId"] = "message-0".into();
     run_quietly(&config, &home, first).await;
-    for (index, mark) in [(1, "planning"), (2, "afterPlan")] {
-        let mut turn = plan(&root, "Continue");
-        turn[mark] = true.into();
-        turn["sessionId"] = "fixture-chat".into();
-        turn["execution"]["messageId"] = format!("message-{index}").into();
-        run_quietly(&config, &home, turn).await;
-    }
-    let turns = conversation(&home)["turns"].clone();
-    assert_eq!(turns[1]["collaborationMode"]["mode"], "plan");
-    assert_eq!(turns[2]["collaborationMode"]["mode"], "default");
-    for index in [1, 2] {
-        assert_eq!(
-            turns[index]["collaborationMode"]["settings"]["model"], "fixture-deep",
-            "turn {index}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn plan_presets_omit_a_model_when_codex_does_not_report_its_configured_model() {
-    let root = TempDir::new().unwrap();
-    let home = prepare(&root);
-    let config = config(&root);
-    std::fs::write(home.join("fixture-config-model"), "fixture-deep").unwrap();
-    std::fs::write(home.join("fixture-unknown-thread-model"), "").unwrap();
-
-    let mut initial = plan(&root, "Start the work");
-    initial["execution"]["messageId"] = "message-0".into();
-    run_quietly(&config, &home, initial).await;
-
     for (index, mark) in [(1, "planning"), (2, "afterPlan")] {
         let mut turn = plan(&root, "Continue");
         turn[mark] = true.into();
@@ -1777,6 +1662,25 @@ async fn plan_presets_omit_a_model_when_codex_does_not_report_its_configured_mod
     let turns = conversation(&home)["turns"].clone();
     for (index, mode) in [(1, "plan"), (2, "default")] {
         assert_eq!(turns[index]["collaborationMode"]["mode"], mode);
+    }
+    turns
+}
+
+#[tokio::test]
+async fn plan_presets_keep_the_model_codex_runs_the_thread_with() {
+    let turns = plan_preset_turns(true).await;
+    for index in [1, 2] {
+        assert_eq!(
+            turns[index]["collaborationMode"]["settings"]["model"], "fixture-deep",
+            "turn {index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_presets_omit_a_model_when_codex_does_not_report_its_configured_model() {
+    let turns = plan_preset_turns(false).await;
+    for index in [1, 2] {
         assert!(
             turns[index]["collaborationMode"]["settings"]
                 .get("model")
@@ -1805,12 +1709,19 @@ async fn recovery_replays_a_completed_plan_only_turn_without_starting_another() 
         items.retain(|item| item["type"] == "userMessage" || item["type"] == "plan");
         assert_eq!(items.len(), 2);
         if steering {
-            items.push(json!({ "id": "clarification", "type": "userMessage", "clientId": "later-clarification", "content": [{ "type": "inputText", "text": "Clarify the approach" }] }));
-        }
-        if steering {
-            thread["turns"].as_array_mut().unwrap().insert(0, json!({ "id": "older-turn", "status": "completed", "items": [
-                { "id": "older-user", "type": "userMessage", "clientId": "older-request", "content": [] }
-            ] }));
+            items.push(json!({
+                "id": "clarification",
+                "type": "userMessage",
+                "clientId": "later-clarification",
+                "content": [{ "type": "inputText", "text": "Clarify the approach" }],
+            }));
+            thread["turns"].as_array_mut().unwrap().insert(0, json!({
+                "id": "older-turn",
+                "status": "completed",
+                "items": [
+                    { "id": "older-user", "type": "userMessage", "clientId": "older-request", "content": [] }
+                ],
+            }));
         }
         std::fs::write(&file, thread.to_string()).unwrap();
 
@@ -1822,18 +1733,8 @@ async fn recovery_replays_a_completed_plan_only_turn_without_starting_another() 
             .to_string_lossy()
             .into_owned()
             .into();
-        let (tx, mut rx) = mpsc::channel::<Value>(64);
-        let events = tokio::spawn(async move {
-            let mut events = Vec::new();
-            while let Some(event) = rx.recv().await {
-                events.push(event);
-            }
-            events
-        });
-        chat_process::run(&config, &home, planning, tx, CancellationToken::new())
-            .await
-            .unwrap();
-        let events = events.await.unwrap();
+        let (events, result) = collect(&config, &home, planning, 64, Timeout::Unbounded).await;
+        result.unwrap();
 
         let proposal = "1. Read the composer.\n2. Add the toggle.";
         assert!(
@@ -1855,10 +1756,6 @@ async fn recovery_replays_a_completed_plan_only_turn_without_starting_another() 
             recovered["item"]["request_id"], "original-message",
             "{events:?}"
         );
-        if steering {
-            assert!(events.iter().any(|event| event["type"] == "chat.delivered"
-                && event["messageId"] == "later-clarification"));
-        }
         let deliveries: Vec<_> = events
             .iter()
             .filter(|event| event["type"] == "chat.delivered")
@@ -2009,27 +1906,47 @@ async fn images_and_files_reach_start_and_steer_as_readable_inputs() {
     );
 }
 
-/// Runs one execution and returns its events with its result.
+enum Timeout {
+    Unbounded,
+    Run(u64),
+    Drain(u64),
+}
+
+/// Run one execution and drain its events concurrently, including events on failure.
 async fn collect(
     config: &Config,
     home: &Path,
     plan: Value,
+    capacity: usize,
+    timeout: Timeout,
 ) -> (Vec<Value>, cairn_installation::error::Result<()>) {
-    let (tx, mut rx) = mpsc::channel(256);
-    let output = tokio::spawn(async move {
+    let (tx, mut rx) = mpsc::channel(capacity);
+    let run = Box::pin(chat_process::run(
+        config,
+        home,
+        plan,
+        tx,
+        CancellationToken::new(),
+    ));
+    let drain = async move {
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
         }
         events
-    });
-    let result = tokio::time::timeout(
-        Duration::from_secs(20),
-        chat_process::run(config, home, plan, tx, CancellationToken::new()),
-    )
-    .await
-    .unwrap();
-    (output.await.unwrap(), result)
+    };
+
+    async fn within<T>(seconds: u64, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(seconds), future)
+            .await
+            .unwrap()
+    }
+
+    match timeout {
+        Timeout::Unbounded => tokio::join!(drain, run),
+        Timeout::Run(seconds) => tokio::join!(drain, within(seconds, run)),
+        Timeout::Drain(seconds) => tokio::join!(within(seconds, drain), run),
+    }
 }
 
 fn compaction_plan(root: &TempDir) -> Value {
@@ -2049,7 +1966,14 @@ fn compaction_plan(root: &TempDir) -> Value {
 async fn context_usage_is_the_latest_request_against_the_model_window() {
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
-    let (events, result) = collect(&config(&root), &home, plan(&root, "Inspect usage")).await;
+    let (events, result) = collect(
+        &config(&root),
+        &home,
+        plan(&root, "Inspect usage"),
+        256,
+        Timeout::Run(20),
+    )
+    .await;
     result.unwrap();
 
     let usage = events
@@ -2082,7 +2006,14 @@ async fn compaction_runs_natively_without_a_user_turn_or_steering() {
         &json!([{ "id": "later", "text": "Next request", "attachments": [] }]),
     )
     .await;
-    let (events, result) = collect(&config, &home, compaction_plan(&root)).await;
+    let (events, result) = collect(
+        &config,
+        &home,
+        compaction_plan(&root),
+        256,
+        Timeout::Run(20),
+    )
+    .await;
     result.unwrap();
 
     let saved = conversation(&home);
@@ -2140,7 +2071,7 @@ async fn failed_or_sessionless_compactions_fail_without_completing() {
     let config = config(&root);
     let mut sessionless = compaction_plan(&root);
     sessionless.as_object_mut().unwrap().remove("sessionId");
-    let (events, result) = collect(&config, &home, sessionless).await;
+    let (events, result) = collect(&config, &home, sessionless, 256, Timeout::Run(20)).await;
     assert!(
         result
             .unwrap_err()
@@ -2151,7 +2082,14 @@ async fn failed_or_sessionless_compactions_fail_without_completing() {
 
     run_quietly(&config, &home, plan(&root, "First request")).await;
     std::fs::write(home.join("fixture-compaction-fails"), "").unwrap();
-    let (events, result) = collect(&config, &home, compaction_plan(&root)).await;
+    let (events, result) = collect(
+        &config,
+        &home,
+        compaction_plan(&root),
+        256,
+        Timeout::Run(20),
+    )
+    .await;
     assert_eq!(result.unwrap_err().message, "Fixture compaction failed");
     assert!(!events.iter().any(|event| event["type"] == "turn.completed"));
     assert!(events.iter().any(|event| event["type"] == "turn.failed"));
@@ -2184,8 +2122,13 @@ fn side_question(id: &str, text: &str) -> Value {
 
 /// The `thread/sample` requests and cancellations the Codex fixture received.
 fn fixture_lines(home: &Path, name: &str) -> Vec<Value> {
-    std::fs::read_to_string(home.join(name))
-        .unwrap_or_default()
+    let path = home.join(name);
+    let lines = match std::fs::read_to_string(&path) {
+        Ok(lines) => lines,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    };
+    lines
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
@@ -2297,34 +2240,39 @@ async fn side_questions_are_sampled_from_the_running_turn_without_joining_it() {
     }
 }
 
-#[tokio::test]
-async fn a_finished_turn_withdraws_the_side_questions_codex_is_still_answering() {
-    const HELD: &str = "a1b2c3d4-0000-4000-8000-000000000004";
-    let root = TempDir::new().unwrap();
-    let home = prepare(&root);
-    let observed = home.clone();
-    let config = config(&root);
-    let input = plan(&root, "fixture:chat-hang");
+async fn finish_with_side_question(root: &TempDir, home: &Path, question: Value) -> Vec<Value> {
+    let run_home = home.to_owned();
+    let config = config(root);
+    let input = plan(root, "fixture:chat-hang");
     let (tx, mut rx) = mpsc::channel(64);
     let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, input, tx, CancellationToken::new()).await
+        chat_process::run(&config, &run_home, input, tx, CancellationToken::new()).await
     });
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(event) = rx.recv().await {
-            events.push(event.clone());
             if event["type"] == "chat.side.available" {
-                let held = side_question(HELD, "fixture:side-hold");
-                deliver(&root, &json!([held])).await;
-                until(|| !fixture_lines(&observed, "fixture-samples.jsonl").is_empty()).await;
+                deliver(root, &json!([question])).await;
+                until(|| !fixture_lines(home, "fixture-samples.jsonl").is_empty()).await;
                 let finish = json!({ "id": "finish", "text": "finish now" });
-                deliver(&root, &json!([held, finish])).await;
+                deliver(root, &json!([question, finish])).await;
             }
+            events.push(event);
         }
     })
     .await
     .unwrap();
     task.await.unwrap().unwrap();
+    events
+}
+
+#[tokio::test]
+async fn a_finished_turn_withdraws_the_side_questions_codex_is_still_answering() {
+    const HELD: &str = "a1b2c3d4-0000-4000-8000-000000000004";
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let events =
+        finish_with_side_question(&root, &home, side_question(HELD, "fixture:side-hold")).await;
 
     let failed = position(&events, "chat.side.failed");
     assert_eq!(events[failed]["sideQuestionId"], HELD);
@@ -2332,7 +2280,7 @@ async fn a_finished_turn_withdraws_the_side_questions_codex_is_still_answering()
     assert!(position(&events, "chat.side.closed") < failed);
     assert!(failed < position(&events, "turn.completed"));
     assert_eq!(
-        fixture_lines(&observed, "fixture-sample-cancels.jsonl").len(),
+        fixture_lines(&home, "fixture-sample-cancels.jsonl").len(),
         1
     );
 }
@@ -2342,31 +2290,9 @@ async fn an_answer_codex_sent_as_the_turn_ends_is_recorded_before_admission_clos
     const LAST: &str = "a1b2c3d4-0000-4000-8000-000000000006";
     let root = TempDir::new().unwrap();
     let home = prepare(&root);
-    let observed = home.clone();
-    let config = config(&root);
-    let input = plan(&root, "fixture:chat-hang");
-    let (tx, mut rx) = mpsc::channel(64);
-    let task = tokio::spawn(async move {
-        chat_process::run(&config, &home, input, tx, CancellationToken::new()).await
-    });
-    let mut events = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while let Some(event) = rx.recv().await {
-            events.push(event.clone());
-            if event["type"] == "chat.side.available" {
-                // Codex answers it while the adapter steers the turn to its end, and
-                // completes the turn before refusing that steer.
-                let question = side_question(LAST, "fixture:side-finish");
-                deliver(&root, &json!([question])).await;
-                until(|| !fixture_lines(&observed, "fixture-samples.jsonl").is_empty()).await;
-                let finish = json!({ "id": "finish", "text": "finish now" });
-                deliver(&root, &json!([question, finish])).await;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    task.await.unwrap().unwrap();
+    // Codex answers during steering, then completes the turn before refusing the steer.
+    let events =
+        finish_with_side_question(&root, &home, side_question(LAST, "fixture:side-finish")).await;
 
     // The worker expires the questions still open once admission closes, so the answer
     // must come first.
@@ -2484,22 +2410,9 @@ fn position(events: &[Value], kind: &str) -> usize {
 }
 
 async fn receipt_turn(root: &TempDir, home: &Path, plan: Value) -> Vec<Value> {
-    let (tx, mut rx) = mpsc::channel(64);
-    let events = tokio::spawn(async move {
-        let mut events = Vec::new();
-        while let Some(event) = rx.recv().await {
-            events.push(event);
-        }
-        events
-    });
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        chat_process::run(&config(root), home, plan, tx, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    events.await.unwrap()
+    let (events, result) = collect(&config(root), home, plan, 64, Timeout::Run(15)).await;
+    result.unwrap();
+    events
 }
 
 #[tokio::test]

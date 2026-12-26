@@ -5,20 +5,73 @@ use std::{
 };
 
 use cairn_installation::{
-    background_jobs::{Outcome, Registry},
+    background_jobs::{
+        Outcome, Registry, boot_ms,
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    },
     process::Environment,
 };
 
 fn deadline() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time) },
-        0
-    );
-    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000 + 5000
+    boot_ms().unwrap() + 5000
+}
+
+fn registry(directory: &Path) -> Registry {
+    Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory,
+        Environment::new(),
+        deadline(),
+    )
+}
+
+async fn wait_pid(path: &Path) -> u32 {
+    crate::common::eventually(
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        async || std::fs::read_to_string(path).ok()?.trim().parse().ok(),
+    )
+    .await
+}
+
+type Serving = tokio::task::JoinHandle<cairn_installation::error::Result<()>>;
+
+type Preparation = std::pin::Pin<
+    Box<dyn Future<Output = cairn_installation::error::Result<environment::Launch>> + Send>,
+>;
+
+async fn environment_channel(
+    plan: &serde_json::Value,
+    jobs: Registry,
+    prepare: impl Fn(&serde_json::Value) -> Preparation + Send + Sync + 'static,
+) -> (Channel, tokio::sync::mpsc::Receiver<Event>, Serving) {
+    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+    let initial = plan.clone();
+    let serving = tokio::spawn(async move {
+        environment::serve(
+            workload,
+            initial,
+            jobs,
+            tokio_util::sync::CancellationToken::new(),
+            prepare,
+        )
+        .await
+    });
+    let (channel, mut events) = Channel::attach(controller);
+    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    (channel, events, serving)
+}
+
+async fn close(channel: &Channel, serving: Serving) {
+    channel
+        .request(Request::Close {
+            request_id: "close".into(),
+        })
+        .await
+        .unwrap();
+    serving.await.unwrap().unwrap();
 }
 
 async fn finished(jobs: &Registry, id: &str) -> cairn_installation::background_jobs::Receipt {
@@ -36,12 +89,7 @@ async fn finished(jobs: &Registry, id: &str) -> cairn_installation::background_j
 #[tokio::test]
 async fn repeated_call_runs_once_in_original_working_directory() {
     let directory = tempfile::tempdir().unwrap();
-    let mut jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
+    let mut jobs = registry(directory.path());
     let command = "printf 'one\\n' >> executions; printf output; exit 7";
     let id = jobs
         .start("request-1", "measurement", command)
@@ -81,55 +129,28 @@ async fn repeated_call_runs_once_in_original_working_directory() {
 #[tokio::test]
 async fn stopping_registry_reaps_command_and_reports_cancellation() {
     let directory = tempfile::tempdir().unwrap();
-    let mut jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
+    let mut jobs = registry(directory.path());
     let id = jobs
         .start("request-1", "measurement", "echo $$ > pid; exec sleep 30")
         .await
         .unwrap();
-    let started = Instant::now();
-    while !directory.path().join("pid").exists() {
-        assert!(started.elapsed() < Duration::from_secs(3));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pid = std::fs::read_to_string(directory.path().join("pid")).unwrap();
+    let pid = wait_pid(&directory.path().join("pid")).await;
     jobs.stop();
     let receipt = finished(&jobs, &id).await;
     assert!(receipt.stopped);
-    assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
     assert!(!jobs.active());
 }
 
 #[tokio::test]
 async fn planning_environment_refuses_background_commands() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({"id":"attempt","runId":"run","sandbox":"workspace-write","chat":{"planning":true,"sandbox":"read-only"}});
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let worker_stop = stop.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(workload, plan, jobs, worker_stop, |_| {
-            Box::pin(async { panic!("No provider requested") })
-        })
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let jobs = registry(directory.path());
+    let (channel, _events, serving) = environment_channel(&plan, jobs, |_| {
+        Box::pin(async { panic!("No provider requested") })
+    })
+    .await;
     let reply = channel
         .request(Request::StartJob {
             request_id: "call".into(),
@@ -140,22 +161,11 @@ async fn planning_environment_refuses_background_commands() {
         .unwrap();
     assert!(matches!(reply, Event::Refused { .. }));
     assert!(!directory.path().join("bypass").exists());
-    channel
-        .request(Request::Close {
-            request_id: "close".into(),
-        })
-        .await
-        .unwrap();
-    serving.await.unwrap().unwrap();
+    close(&channel, serving).await;
 }
 
 #[tokio::test]
 async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -178,31 +188,19 @@ async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
         Environment::new(),
         deadline() + 10_000,
     );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            |plan| {
-                let cwd = plan["cwd"].as_str().unwrap().into();
-                Box::pin(async move {
-                    Ok(environment::Launch {
-                        program: "/bin/touch".into(),
-                        args: vec!["provider-started".into()],
-                        cwd,
-                        environment: Environment::new(),
-                        prompt: String::new(),
-                    })
-                })
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().into();
+        Box::pin(async move {
+            Ok(environment::Launch {
+                program: "/bin/touch".into(),
+                args: vec!["provider-started".into()],
+                cwd,
+                environment: Environment::new(),
+                prompt: String::new(),
+            })
+        })
+    })
+    .await;
     let cutoff = deadline() - 3_000;
     let mut resume = plan;
     resume["resumeBeforeBootMs"] = cutoff.into();
@@ -231,13 +229,7 @@ async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
         Some(Event::TurnFinished {turn_id, provider_never_started: true, ..}) if turn_id == "turn"
     ));
     assert!(!directory.path().join("provider-started").exists());
-    channel
-        .request(Request::Close {
-            request_id: "close".into(),
-        })
-        .await
-        .unwrap();
-    serving.await.unwrap().unwrap();
+    close(&channel, serving).await;
 }
 
 #[tokio::test]
@@ -259,11 +251,6 @@ async fn new_background_job_drops_the_previous_turns_cache_policy() {
 }
 
 async fn check_cache_refresh(backend: &str, mode: &str, cache: serde_json::Value) {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     let directory = tempfile::tempdir().unwrap();
     let mut plan = serde_json::json!({
         "id": "attempt", "runId": "run", "cwd": directory.path(),
@@ -279,31 +266,19 @@ async fn check_cache_refresh(backend: &str, mode: &str, cache: serde_json::Value
         env,
         deadline(),
     );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            |plan| {
-                let cwd = plan["cwd"].as_str().unwrap().into();
-                Box::pin(async move {
-                    Ok(environment::Launch {
-                        program: "/bin/true".into(),
-                        args: vec![],
-                        cwd,
-                        environment: Environment::new(),
-                        prompt: String::new(),
-                    })
-                })
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().into();
+        Box::pin(async move {
+            Ok(environment::Launch {
+                program: "/bin/true".into(),
+                args: vec![],
+                cwd,
+                environment: Environment::new(),
+                prompt: String::new(),
+            })
+        })
+    })
+    .await;
     plan["buildCache"] = serde_json::Value::Null;
     let resume = channel
         .request(Request::ResumeTurn {
@@ -338,56 +313,35 @@ async fn check_cache_refresh(backend: &str, mode: &str, cache: serde_json::Value
             break;
         }
     }
-    channel
-        .request(Request::Close {
-            request_id: "close".into(),
-        })
-        .await
-        .unwrap();
-    serving.await.unwrap().unwrap();
+    close(&channel, serving).await;
 }
 
 #[tokio::test]
 async fn a_job_survives_two_provider_turns_in_the_same_environment() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     let directory = tempfile::tempdir().unwrap();
     let credentials = directory.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
     let plan = serde_json::json!({"id": "attempt", "runId": "run", "cwd": directory.path(),"chat":{"claudeManagedAuth":true,"claudeCredentialsDirectory":credentials}});
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let stop = tokio_util::sync::CancellationToken::new();
-    let worker_stop = stop.clone();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(workload, initial, jobs, worker_stop, |plan| {
-            let cwd = plan["cwd"].as_str().unwrap().to_owned();
-            Box::pin(async move {
-                Ok(environment::Launch {
-                    program: "/bin/sh".into(),
-                    args: vec!["-c".into(), "printf synthetic-token > credentials/.credentials.json; setsid sh -c 'echo $$ > provider-child; exec sleep 30' >/dev/null 2>&1 & sleep 0.1; test -z \"${HOME+x}\" || exit 91; printf provider-output".into()],
-                    cwd: cwd.into(), environment: Environment::new(), prompt: String::new(),
-                })
+    let jobs = registry(directory.path());
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().to_owned();
+        Box::pin(async move {
+            let script = "printf synthetic-token > credentials/.credentials.json; setsid sh -c 'echo $$ > provider-child; exec sleep 30' >/dev/null 2>&1 & sleep 0.1; test -z \"${HOME+x}\" || exit 91; printf provider-output";
+            Ok(environment::Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: cwd.into(),
+                environment: Environment::new(),
+                prompt: String::new(),
             })
         })
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    })
+    .await;
     let start = channel
         .request(Request::StartJob {
             request_id: "job-start".into(),
             name: "measurement".into(),
-            command: "sleep 1; printf job-finished".into(),
+            command: "while [ ! -f finish-job ]; do sleep 0.02; done; printf job-finished".into(),
         })
         .await
         .unwrap();
@@ -487,6 +441,7 @@ async fn a_job_survives_two_provider_turns_in_the_same_environment() {
             ..
         }
     ));
+    std::fs::write(directory.path().join("finish-job"), b"").unwrap();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
             .await
@@ -522,12 +477,7 @@ async fn a_job_survives_two_provider_turns_in_the_same_environment() {
 #[tokio::test]
 async fn close_waits_for_job_termination_receipt() {
     let directory = tempfile::tempdir().unwrap();
-    let mut jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
+    let mut jobs = registry(directory.path());
     let id = jobs
         .start(
             "request",
@@ -536,14 +486,9 @@ async fn close_waits_for_job_termination_receipt() {
         )
         .await
         .unwrap();
-    let started = Instant::now();
-    while !directory.path().join("pid").exists() {
-        assert!(started.elapsed() < Duration::from_secs(3));
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pid = std::fs::read_to_string(directory.path().join("pid")).unwrap();
+    let pid = wait_pid(&directory.path().join("pid")).await;
     jobs.close().await.unwrap();
-    assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
     assert!(matches!(
         jobs.status(&id).unwrap(),
         Outcome::Finished { .. }
@@ -553,11 +498,6 @@ async fn close_waits_for_job_termination_receipt() {
 #[tokio::test]
 async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail() {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
 
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({
@@ -566,21 +506,8 @@ async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail(
         "cwd": directory.path(),
         "chat": { "provider": "antigravity" },
     });
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            |plan| {
+    let jobs = registry(directory.path());
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
                 let cwd = plan["cwd"].as_str().unwrap().to_owned();
                 Box::pin(async move {
                     let wrapper = r#"
@@ -598,12 +525,7 @@ async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail(
                         prompt: String::new(),
                     })
                 })
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+            }).await;
     assert!(matches!(
         channel
             .request(Request::ResumeTurn {
@@ -656,55 +578,27 @@ async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail(
     })
     .await
     .unwrap();
-    channel
-        .request(Request::Close {
-            request_id: "close".into(),
-        })
-        .await
-        .unwrap();
-    serving.await.unwrap().unwrap();
+    close(&channel, serving).await;
 }
 
 #[tokio::test]
 async fn lost_provider_supervisor_requires_environment_fencing() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({"id": "attempt", "runId": "run", "cwd": directory.path()});
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            |plan| {
-                let cwd = plan["cwd"].as_str().unwrap().to_owned();
-                Box::pin(async move {
-                    Ok(environment::Launch {
-                        program: "/bin/sh".into(),
-                        args: vec!["-c".into(), "kill -KILL $PPID; exit 0".into()],
-                        cwd: cwd.into(),
-                        environment: Environment::new(),
-                        prompt: String::new(),
-                    })
-                })
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let jobs = registry(directory.path());
+    let (channel, _events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().to_owned();
+        Box::pin(async move {
+            Ok(environment::Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "kill -KILL $PPID; exit 0".into()],
+                cwd: cwd.into(),
+                environment: Environment::new(),
+                prompt: String::new(),
+            })
+        })
+    })
+    .await;
     assert!(matches!(
         channel
             .request(Request::ResumeTurn {
@@ -737,12 +631,7 @@ async fn lost_provider_supervisor_requires_environment_fencing() {
 #[tokio::test]
 async fn unknown_job_stops_new_admission_and_requires_fencing() {
     let directory = tempfile::tempdir().unwrap();
-    let mut jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
+    let mut jobs = registry(directory.path());
     let id = jobs
         .start("lost", "lost", "kill -KILL $PPID; exit 0")
         .await
@@ -810,44 +699,24 @@ __attribute__((constructor)) static void probe(void) {
 
 #[tokio::test]
 async fn unknown_job_interrupts_provider_preparation_before_launch() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({"id": "attempt", "runId": "run", "cwd": directory.path()});
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
+    let jobs = registry(directory.path());
     let preparing = Arc::new(tokio::sync::Notify::new());
     let entered = preparing.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            move |_| {
-                entered.notify_one();
-                Box::pin(std::future::pending())
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let (channel, _events, serving) = environment_channel(&plan, jobs, move |_| {
+        entered.notify_one();
+        Box::pin(std::future::pending())
+    })
+    .await;
     channel
         .request(Request::StartJob {
             request_id: "job".into(),
             name: "job".into(),
-            command: "sleep 0.3; kill -KILL $PPID; exit 0".into(),
+            command:
+                "while [ ! -f preparation-started ]; do sleep 0.02; done; kill -KILL $PPID; exit 0"
+                    .into(),
         })
         .await
         .unwrap();
@@ -863,6 +732,7 @@ async fn unknown_job_interrupts_provider_preparation_before_launch() {
     tokio::time::timeout(Duration::from_secs(2), preparing.notified())
         .await
         .unwrap();
+    std::fs::write(directory.path().join("preparation-started"), b"").unwrap();
     let error = tokio::time::timeout(Duration::from_secs(3), serving)
         .await
         .unwrap()
@@ -874,19 +744,11 @@ async fn unknown_job_interrupts_provider_preparation_before_launch() {
 
 #[tokio::test]
 async fn controller_disconnect_interrupts_preparation() {
-    use cairn_installation::{
-        background_jobs::{environment, protocol::Request},
-        microvm::wire,
-    };
+    use cairn_installation::microvm::wire;
     use std::sync::Arc;
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({"id": "attempt", "runId": "run"});
-    let jobs = Registry::new(
-        Path::new(env!("CARGO_BIN_EXE_cairn")),
-        directory.path(),
-        Environment::new(),
-        deadline(),
-    );
+    let jobs = registry(directory.path());
     let (mut controller, workload) = tokio::net::UnixStream::pair().unwrap();
     let preparing = Arc::new(tokio::sync::Notify::new());
     let entered = preparing.clone();
@@ -932,11 +794,6 @@ async fn controller_disconnect_interrupts_preparation() {
 #[tokio::test]
 async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
     use base64::engine::general_purpose::STANDARD;
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     use serde_json::json;
 
     for (provider, text, expected_code) in [
@@ -969,43 +826,31 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
             Environment::new(),
             deadline() + 15_000,
         );
-        let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-        let initial = plan.clone();
-        let serving = tokio::spawn(async move {
-            environment::serve(
-                workload,
-                initial,
-                jobs,
-                tokio_util::sync::CancellationToken::new(),
-                move |plan| {
-                    let cwd = Path::new(plan["cwd"].as_str().unwrap()).to_owned();
-                    let prompt = plan["chat"].to_string();
-                    let cli = format!(
-                        "{}/../../tests/fixtures/{provider}.mjs",
-                        env!("CARGO_MANIFEST_DIR")
-                    );
-                    Box::pin(async move {
-                        Ok(environment::Launch {
-                            program: binary.into(),
-                            args: vec!["chat".into(), cli],
-                            environment: Environment::from([
-                                ("HOME".into(), cwd.to_string_lossy().into_owned()),
-                                (
-                                    "CODEX_HOME".into(),
-                                    cwd.join(".codex").to_string_lossy().into_owned(),
-                                ),
-                                ("PATH".into(), std::env::var("PATH").unwrap()),
-                            ]),
-                            cwd,
-                            prompt,
-                        })
-                    })
-                },
-            )
-            .await
-        });
-        let (channel, mut events) = Channel::attach(controller);
-        assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+        let (channel, mut events, serving) = environment_channel(&plan, jobs, move |plan| {
+            let cwd = Path::new(plan["cwd"].as_str().unwrap()).to_owned();
+            let prompt = plan["chat"].to_string();
+            let cli = format!(
+                "{}/../../tests/fixtures/{provider}.mjs",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            Box::pin(async move {
+                Ok(environment::Launch {
+                    program: binary.into(),
+                    args: vec!["chat".into(), cli],
+                    environment: Environment::from([
+                        ("HOME".into(), cwd.to_string_lossy().into_owned()),
+                        (
+                            "CODEX_HOME".into(),
+                            cwd.join(".codex").to_string_lossy().into_owned(),
+                        ),
+                        ("PATH".into(), std::env::var("PATH").unwrap()),
+                    ]),
+                    cwd,
+                    prompt,
+                })
+            })
+        })
+        .await;
         let reply = channel
             .request(Request::ResumeTurn {
                 request_id: "start".into(),
@@ -1069,13 +914,7 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
                 String::from_utf8_lossy(&output)
             )
         });
-        channel
-            .request(Request::Close {
-                request_id: "close".into(),
-            })
-            .await
-            .unwrap();
-        serving.await.unwrap().unwrap();
+        close(&channel, serving).await;
     }
 }
 
@@ -1105,11 +944,6 @@ async fn privileged_daemon_is_reaped_before_job_receipt() {
 #[tokio::test]
 #[ignore = "requires an ordinary workload user with passwordless sudo"]
 async fn privileged_daemon_does_not_interrupt_watched_jobs() {
-    use cairn_installation::background_jobs::{
-        channel::Channel,
-        environment,
-        protocol::{Event, Request},
-    };
     use std::os::unix::fs::MetadataExt;
     assert_ne!(unsafe { libc::geteuid() }, 0);
     let directory = tempfile::tempdir().unwrap();
@@ -1125,31 +959,24 @@ async fn privileged_daemon_does_not_interrupt_watched_jobs() {
         Environment::new(),
         deadline() + 10_000,
     );
-    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
-    let initial = plan.clone();
-    let serving = tokio::spawn(async move {
-        environment::serve(
-            workload,
-            initial,
-            jobs,
-            tokio_util::sync::CancellationToken::new(),
-            |plan| {
-                let cwd = plan["cwd"].as_str().unwrap().into();
-                Box::pin(async move {
-                    Ok(environment::Launch {
-                        program: "/bin/sh".into(),
-                        args: vec!["-c".into(), format!("{DETACH_ROOT} > daemon && while ! test -f end-turn; do sleep .05; done")],
-                        cwd,
-                        environment: Environment::new(),
-                        prompt: String::new(),
-                    })
-                })
-            },
-        )
-        .await
-    });
-    let (channel, mut events) = Channel::attach(controller);
-    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().into();
+        Box::pin(async move {
+            Ok(environment::Launch {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "{DETACH_ROOT} > daemon && while ! test -f end-turn; do sleep .05; done"
+                    ),
+                ],
+                cwd,
+                environment: Environment::new(),
+                prompt: String::new(),
+            })
+        })
+    })
+    .await;
     let reply = channel
         .request(Request::ResumeTurn {
             request_id: "resume".into(),
@@ -1164,18 +991,7 @@ async fn privileged_daemon_does_not_interrupt_watched_jobs() {
         Some(Event::TurnStarted { .. })
     ));
 
-    let pid = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(value) = std::fs::read_to_string(directory.path().join("daemon"))
-                && let Ok(pid) = value.trim().parse::<u32>()
-            {
-                break pid;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let pid = wait_pid(&directory.path().join("daemon")).await;
     let process = format!("/proc/{pid}");
     assert_eq!(std::fs::metadata(&process).unwrap().uid(), 0);
 
@@ -1220,11 +1036,5 @@ async fn privileged_daemon_does_not_interrupt_watched_jobs() {
         assert_eq!(receipt.exit_code, Some(0));
         assert_eq!(receipt.log_tail, "done");
     }
-    channel
-        .request(Request::Close {
-            request_id: "close".into(),
-        })
-        .await
-        .unwrap();
-    serving.await.unwrap().unwrap();
+    close(&channel, serving).await;
 }

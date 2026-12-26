@@ -2,9 +2,6 @@ use super::*;
 
 #[tokio::test]
 async fn plugin_preparation_cannot_publish_after_instance_or_agent_revocation() {
-    use axum::{Json, Router, routing::get};
-    use tokio::sync::Notify;
-
     for operation in ["form", "test", "save"] {
         for revoke_grant in [false, true] {
             let root = TempDir::new().unwrap();
@@ -13,26 +10,7 @@ async fn plugin_preparation_cannot_publish_after_instance_or_agent_revocation() 
                 .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
             let main = enabled_main(&s).await;
             let (_, client) = active_run(&s, &main).await;
-            let started = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
-            let app = Router::new().route(
-                "/check",
-                get({
-                    let started = started.clone();
-                    let release = release.clone();
-                    move || {
-                        let started = started.clone();
-                        let release = release.clone();
-                        async move {
-                            started.notify_one();
-                            release.notified().await;
-                            Json(json!({}))
-                        }
-                    }
-                }),
-            );
-            let (origin, server) = common::serve_locally(app).await;
-            s.plugins.route_http_to(Some(origin));
+            let (started, release, server) = common::plugin_check_barrier(&s).await;
             let installed = common::package_install(&s,&json!({
                 "manifest": {
                     "id": "fenced", "name": "Fenced", "version": "1", "apiVersion": 2,
@@ -119,11 +97,9 @@ async fn package_and_program_capabilities_share_discovery_scopes_and_owner_refus
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     for internal in [false, true] {
-        let catalog = if internal {
-            client.call("list_plugins", json!({})).await
-        } else {
-            public_call(&s, &["read"], "list_plugins", json!({})).await
-        };
+        let read = client.caller(internal, &["read"]);
+        let manage = client.caller(internal, &["manage"]);
+        let catalog = read("list_plugins", json!({})).await;
         let mut ids = result(&catalog)["packages"]
             .as_array()
             .unwrap()
@@ -132,19 +108,7 @@ async fn package_and_program_capabilities_share_discovery_scopes_and_owner_refus
             .collect::<Vec<_>>();
         ids.sort_unstable();
         assert_eq!(ids, vec!["discord", "github", "gmail", "onepassword"]);
-        let programs = if internal {
-            client
-                .call("list_plugin_programs", json!({"pluginId":"onepassword"}))
-                .await
-        } else {
-            public_call(
-                &s,
-                &["read"],
-                "list_plugin_programs",
-                json!({"pluginId":"onepassword"}),
-            )
-            .await
-        };
+        let programs = read("list_plugin_programs", json!({ "pluginId": "onepassword" })).await;
         assert_eq!(result(&programs)["programs"][0]["name"], "op");
         for (name, input) in [
             (
@@ -156,11 +120,7 @@ async fn package_and_program_capabilities_share_discovery_scopes_and_owner_refus
                 json!({"kind":"install","pluginId":"onepassword","program":"op","digest":"a".repeat(64)}),
             ),
         ] {
-            let refused = if internal {
-                client.call(name, input).await
-            } else {
-                public_call(&s, &["manage"], name, input).await
-            };
+            let refused = manage(name, input).await;
             assert_eq!(refused["result"]["isError"], true, "{refused}");
             assert!(refused.to_string().contains("owner"), "{refused}");
         }
@@ -354,7 +314,13 @@ async fn typed_account_management_has_tool_parity_without_human_sign_in_authorit
     let mut account = Account::new(Provider::Codex, "Private", AccountState::Ready);
     account.identity = Some("synthetic-private-fingerprint".into());
     s.store.save_coding_account(&account).await.unwrap();
-    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+    for (rpc, (name, enabled, limit)) in McpEndpoint::both(&app, &owner_token, agent_token)
+        .into_iter()
+        .zip([
+            ("Managed publicly", false, 2),
+            ("Managed internally", true, 3),
+        ])
+    {
         let (status, response) = rpc.call("list_coding_agent_accounts", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{response}");
         let listed = result(&response);
@@ -375,16 +341,26 @@ async fn typed_account_management_has_tool_parity_without_human_sign_in_authorit
         );
         assert!(listed["signIn"].is_null());
         let current = s.accounts.account(&s, &account.id).await.unwrap();
-        let (_,response)=rpc.call("replace_coding_agent_account",json!({"accountId":account.id,"revision":current.revision,"settings":{"name":"Managed","enabled":false,"maxConcurrentRuns":2}})).await;
-        assert_eq!(result(&response)["name"], "Managed");
-        let unchanged = s.accounts.account(&s, &account.id).await.unwrap();
+        let (status, response) = rpc
+            .call(
+                "replace_coding_agent_account",
+                json!({
+                    "accountId": account.id,
+                    "revision": current.revision,
+                    "settings": { "name": name, "enabled": enabled, "maxConcurrentRuns": limit },
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(result(&response)["name"], name);
+        let saved = s.accounts.account(&s, &account.id).await.unwrap();
+        assert_eq!(saved.name, name);
+        assert_eq!(saved.enabled, enabled);
+        assert_eq!(saved.max_concurrent_runs, Some(limit));
         let (_, refused) = rpc.call("refresh_coding_agent_accounts", json!({})).await;
         assert_eq!(result(&refused)["kind"], "humanRequired");
         assert_eq!(result(&refused)["path"], "/connections");
-        assert_eq!(
-            s.accounts.account(&s, &account.id).await.unwrap(),
-            unchanged
-        );
+        assert_eq!(s.accounts.account(&s, &account.id).await.unwrap(), saved);
         assert_eq!(
             s.accounts.account(&s, &google.id).await.unwrap().usage,
             google.usage,
@@ -818,20 +794,17 @@ async fn agents_follow_owner_sign_in_without_challenge_or_mutation_authority() {
     .await;
     assert_eq!(status, StatusCode::OK, "{started}");
     let id = text(&started["signIn"], "accountId");
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if s.accounts
+    common::eventually(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(20),
+        async || {
+            s.accounts
                 .sign_in()
                 .await
-                .is_some_and(|sign_in| sign_in.accepts_code)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+                .filter(|sign_in| sign_in.accepts_code)
+        },
+    )
+    .await;
     let before = s.accounts.account(&s, id).await.unwrap();
     for rpc in McpEndpoint::both(&app, &public, agent_token) {
         let (_, progress) = rpc
@@ -880,20 +853,17 @@ async fn agents_follow_owner_sign_in_without_challenge_or_mutation_authority() {
     )
     .await;
     assert_eq!(submitted["kind"], "completed");
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if s.accounts
+    common::eventually(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(20),
+        async || {
+            s.accounts
                 .sign_in()
                 .await
-                .is_some_and(|sign_in| sign_in.state == cairn_contracts::SignInState::Complete)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+                .filter(|sign_in| sign_in.state == cairn_contracts::SignInState::Complete)
+        },
+    )
+    .await;
     let (status, catalog) =
         account_http(&app, &owner, "GET", "/api/claude/models", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{catalog}");
@@ -933,18 +903,22 @@ async fn agents_follow_owner_sign_in_without_challenge_or_mutation_authority() {
     assert!(s.store.coding_account(id).await.unwrap().is_none());
 }
 
-#[tokio::test]
-async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
-    let root = TempDir::new().unwrap();
-    let (s, client) = main_client(&root).await;
+async fn active_side_question_chat(s: &Arc<Service>) -> String {
     let claude = s
         .agent_fixture(json!({ "name": "Claude", "provider": "claude" }), None)
         .await
         .unwrap();
-    let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["chatId"].as_str().unwrap();
-    let chat_id = run_id.to_owned();
-    s.side_questions_available(run_id, true).await.unwrap();
+    let (run, _) = active_run(s, &claude).await;
+    let chat_id = run["chatId"].as_str().unwrap();
+    s.side_questions_available(chat_id, true).await.unwrap();
+    chat_id.to_owned()
+}
+
+#[tokio::test]
+async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let chat_id = active_side_question_chat(&s).await;
     let item = |text: &str| {
         json!({
             "item": {
@@ -956,7 +930,7 @@ async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
     };
     s.store
         .event(
-            run_id,
+            &chat_id,
             &EventKind::ItemCompleted,
             "First",
             Some(item("First")),
@@ -978,12 +952,12 @@ async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
         "{asked}"
     );
     s.store
-        .event(run_id, &EventKind::TurnCompleted, "", None)
+        .event(&chat_id, &EventKind::TurnCompleted, "", None)
         .await
         .unwrap();
     s.store
         .event(
-            run_id,
+            &chat_id,
             &EventKind::ItemCompleted,
             "Second",
             Some(item("Second")),
@@ -1003,17 +977,10 @@ async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
 async fn oversized_numeric_reply_identities_are_refused_on_http_and_both_tools() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
-    let claude = s
-        .agent_fixture(json!({ "name": "Claude", "provider": "claude" }), None)
-        .await
-        .unwrap();
-    let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["chatId"].as_str().unwrap();
-    let chat_id = run_id.to_owned();
-    s.side_questions_available(run_id, true).await.unwrap();
+    let chat_id = active_side_question_chat(&s).await;
     s.store
         .event(
-            run_id,
+            &chat_id,
             &EventKind::ItemCompleted,
             "First",
             Some(json!({
@@ -1110,14 +1077,7 @@ async fn oversized_numeric_reply_identities_are_refused_on_http_and_both_tools()
 async fn pruned_side_question_ids_cannot_be_replayed_or_reused() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
-    let claude = s
-        .agent_fixture(json!({ "name": "Claude", "provider": "claude" }), None)
-        .await
-        .unwrap();
-    let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["chatId"].as_str().unwrap();
-    let chat_id = run_id.to_owned();
-    s.side_questions_available(run_id, true).await.unwrap();
+    let chat_id = active_side_question_chat(&s).await;
     let old_id = uuid::Uuid::new_v4().to_string();
     for index in 0..31 {
         let question_id = if index == 0 {
@@ -1166,20 +1126,13 @@ async fn pruned_side_question_ids_cannot_be_replayed_or_reused() {
 async fn automatic_compaction_closes_side_questions_on_http_and_both_mcp_surfaces() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;
-    let claude = s
-        .agent_fixture(json!({ "name": "Claude", "provider": "claude" }), None)
-        .await
-        .unwrap();
-    let (target, _) = active_run(&s, &claude).await;
-    let run_id = target["chatId"].as_str().unwrap();
-    let chat_id = run_id.to_owned();
-    s.side_questions_available(run_id, true).await.unwrap();
+    let chat_id = active_side_question_chat(&s).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
 
     for compacting in [true, false] {
         s.store
-            .update_run_boundary(run_id, json!({ "sideQuestionsCompacting": compacting }))
+            .update_run_boundary(&chat_id, json!({ "sideQuestionsCompacting": compacting }))
             .await
             .unwrap();
         let read = owner
@@ -1530,23 +1483,24 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     assert_eq!(earlier["status"], "failed", "{earlier}");
 
     // Asking and withdrawing again cannot grow a reply's side questions without bound.
-    let mut refused = Value::Null;
-    for index in 0..12 {
+    for index in 0..10 {
         let asked = client
             .call("ask_chat_side_question", ask(&format!("Again {index}?")))
             .await;
-        if asked["result"]["isError"] == true {
-            refused = asked;
-            break;
-        }
-        let id = result(&asked)["id"].clone();
-        client
+        let id = result(&asked)["id"].as_str().unwrap();
+        let withdrawn = client
             .call(
                 "cancel_chat_side_question",
                 json!({ "chatId": chat_id, "sideQuestionId": id }),
             )
             .await;
+        assert_eq!(result(&withdrawn)["id"], id);
+        assert_eq!(result(&withdrawn)["status"], "cancelled", "{withdrawn}");
     }
+    let refused = client
+        .call("ask_chat_side_question", ask("One more?"))
+        .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(
         refused.to_string().contains("as many open side questions"),
         "{refused}"
@@ -1750,13 +1704,7 @@ async fn installation_settings_and_audit_match_and_s3_settings_are_removed_on_ev
     );
     let public = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let http = async |who: &common::RelayContext, method: &str, path: &str, body: Value| {
-        let request = who
-            .authorize(common::request(method, path))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let response = common::send(&app, request).await;
-        (response.status(), common::read_json(response).await)
+        account_http(&app, who, method, path, body).await
     };
     let public_call = async |name: &str, args: Value| {
         let request = common::request("POST", "/mcp")

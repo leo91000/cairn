@@ -1,11 +1,7 @@
 //! Plugin API v2 end to end, through the built-in 1Password package: an ordinary
 //! package with a secret setting, agent grants, commands, a tool, instructions, a
 //! declared program, a view, actions and a test.
-#[allow(unused_imports)]
-use common::{PluginServiceFixture as _, PluginStoreFixture as _};
-
-use common::AgentFixture;
-use common::ChatRunFixture;
+use common::{AgentFixture, PluginServiceFixture as _};
 
 use crate::common;
 
@@ -21,15 +17,26 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
 
-const OP: &str = "#!/bin/sh\n\
-[ \"$OP_SERVICE_ACCOUNT_TOKEN\" = ops_fixture ] || exit 1\n\
-[ -z \"$OP_CONNECT_TOKEN\" ] || exit 2\n\
-[ \"$OP_CACHE\" = true ] || exit 3\n\
-case \"$1\" in\n\
-read) printf 'secret-with-no-newline' ;;\n\
-item) [ \"$2\" = get ] && printf '{\"fields\":[{\"id\":\"password\",\"label\":\"password\",\"value\":\"hidden-secret\",\"reference\":\"op://vault/item/password\"}],\"args\":\"%s\"}' \"$*\" || printf '[{\"id\":\"vault\"}]' ;;\n\
-*) printf '[{\"id\":\"vault\",\"name\":\"Production\"}]' ;;\n\
-esac\n";
+const OP: &str = r#"#!/bin/sh
+[ "$OP_SERVICE_ACCOUNT_TOKEN" = ops_fixture ] || exit 1
+[ -z "$OP_CONNECT_TOKEN" ] || exit 2
+[ "$OP_CACHE" = true ] || exit 3
+case "$1" in
+read) printf 'secret-with-no-newline' ;;
+vault)
+    [ "$#" = 3 ] && [ "$2" = list ] && [ "$3" = --format=json ] || exit 4
+    printf '[{"id":"vault","name":"Production"}]' ;;
+item)
+    case "$2" in
+    get) printf '{"fields":[{"id":"password","label":"password","value":"hidden-secret","reference":"op://vault/item/password"}],"args":"%s"}' "$*" ;;
+    list)
+        [ "$#" = 4 ] && [ "$3" = --vault=vault ] && [ "$4" = --format=json ] || exit 5
+        printf '[{"id":"item"}]' ;;
+    *) exit 6 ;;
+    esac ;;
+*) exit 7 ;;
+esac
+"#;
 
 struct Fixture {
     root: TempDir,
@@ -49,31 +56,13 @@ async fn fixture() -> Fixture {
     let program = root.path().join("op");
     write_program(&program, OP);
     s.plugins.use_program("onepassword", "op", program.clone());
-    let bearer = bearer_for_agent(&s, MAIN_AGENT_ID).await;
+    let bearer = common::bearer_for_agent(&s, MAIN_AGENT_ID, "Hello").await;
     Fixture {
         root,
         s,
         bearer,
         program,
     }
-}
-
-async fn bearer_for_agent(s: &Service, agent: &str) -> String {
-    let (_, run) = s.chat_run_fixture(agent, None, "Hello").await.unwrap();
-    s.store
-        .change_run(
-            text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                boundary: Some(serde_json::json!({"isolated": true})),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let run = s.store.run(text(&run, "chatId")).await.unwrap();
-    let config = s.mcps.run_configuration(s, &run).await.unwrap();
-    text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned()
 }
 
 fn write_program(path: &PathBuf, script: &str) {
@@ -102,10 +91,43 @@ while True:
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn slow_read(f: &Fixture) -> PathBuf {
+    let started = f.root.path().join("read-started");
+    write_program(
+        &f.program,
+        &format!(
+            "#!/bin/sh\n/usr/bin/touch '{}'\n/bin/sleep 2\nprintf 'never-release-this-secret'\n",
+            started.display()
+        ),
+    );
+    started
+}
+
+async fn wait_for_start(started: &std::path::Path, timeout: Duration) {
+    common::eventually(timeout, Duration::from_millis(10), async || {
+        started.exists().then_some(())
+    })
+    .await;
+}
+
 async fn save(s: &Service, input: Value, existing: Option<&str>) -> Value {
     common::save_plugin(s, "onepassword", &input, existing)
         .await
         .unwrap()
+}
+
+async fn production_account(s: &Service) -> Value {
+    save(
+        s,
+        json!({
+            "name": "Production",
+            "enabled": true,
+            "secrets": { "token": "ops_fixture" },
+            "agentIds": [MAIN_AGENT_ID],
+        }),
+        None,
+    )
+    .await
 }
 
 fn command(name: &str, args: &[&str]) -> Value {
@@ -146,7 +168,7 @@ async fn caches_are_shared_by_authorized_agents_and_isolated_between_connections
         None,
     )
     .await;
-    let other_bearer = bearer_for_agent(&f.s, text(&other, "id")).await;
+    let other_bearer = common::bearer_for_agent(&f.s, text(&other, "id"), "Hello").await;
     write_program(
         &f.program,
         "#!/bin/sh\nprintf '{\"home\":\"%s\",\"socket\":\"%s\"}' \"$HOME\" \"$OP_SOCK\"\n",
@@ -213,15 +235,7 @@ async fn caches_are_shared_by_authorized_agents_and_isolated_between_connections
 #[tokio::test]
 async fn rotating_disabling_and_removing_connections_destroy_their_cache_homes() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(&f.s).await;
     let account = text(&saved, "id");
     let read = command("read", &["--account", account, "op://vault/item/password"]);
     assert!(run(&f, read.clone()).await.is_ok());
@@ -287,33 +301,12 @@ async fn rotating_disabling_and_removing_connections_destroy_their_cache_homes()
 #[tokio::test]
 async fn disabling_a_connection_interrupts_cached_reads_without_delivering_the_secret() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(&f.s).await;
     let account = text(&saved, "id");
-    let started = f.root.path().join("read-started");
-    write_program(
-        &f.program,
-        &format!(
-            "#!/bin/sh\n/usr/bin/touch '{}'\n/bin/sleep 2\nprintf 'never-release-this-secret'\n",
-            started.display()
-        ),
-    );
+    let started = slow_read(&f);
     let read = command("read", &["--account", account, "op://vault/item/password"]);
     let disable = async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_start(&started, Duration::from_secs(3)).await;
         connections::set_enabled(
             &f.s,
             "onepassword",
@@ -334,35 +327,14 @@ async fn disabling_a_connection_interrupts_cached_reads_without_delivering_the_s
 #[tokio::test]
 async fn manager_shutdown_interrupts_reads_and_refuses_later_commands() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
-    let started = f.root.path().join("read-started");
-    write_program(
-        &f.program,
-        &format!(
-            "#!/bin/sh\n/usr/bin/touch '{}'\n/bin/sleep 2\nprintf 'never-release-this-secret'\n",
-            started.display()
-        ),
-    );
+    let saved = production_account(&f.s).await;
+    let started = slow_read(&f);
     let read = command(
         "read",
         &["--account", text(&saved, "id"), "op://vault/item/password"],
     );
     let shutdown = async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_start(&started, Duration::from_secs(3)).await;
         f.s.shutdown.cancel();
     };
     let (result, ()) = tokio::join!(f.s.plugins.command(&f.s, &f.bearer, &read), shutdown);
@@ -377,14 +349,7 @@ async fn manager_shutdown_interrupts_reads_and_refuses_later_commands() {
 async fn package_activation_interrupts_a_read_from_the_previous_approved_version() {
     for enabled in [true, false] {
         let f = fixture().await;
-        let started = f.root.path().join("package-read-started");
-        write_program(
-            &f.program,
-            &format!(
-                "#!/bin/sh\n/usr/bin/touch '{}'\n/bin/sleep 2\nprintf 'never-release-this-secret'\n",
-                started.display()
-            ),
-        );
+        let started = slow_read(&f);
         let source = r#"
     local function read(instance)
         return cairn.exec.run { program = "op", instance = instance }.stdout
@@ -434,13 +399,7 @@ async fn package_activation_interrupts_a_read_from_the_previous_approved_version
         .await
         .unwrap();
         let activate = async {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while !started.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_start(&started, Duration::from_secs(3)).await;
             registry::approve(&f.s, "cacheprobe", "1.0.1", &next_digest)
                 .await
                 .unwrap();
@@ -477,15 +436,7 @@ async fn package_activation_interrupts_a_read_from_the_previous_approved_version
 #[tokio::test]
 async fn quota_failures_explain_the_account_limit_without_echoing_program_output() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(&f.s).await;
     let account = text(&saved, "id");
     write_program(
         &f.program,
@@ -516,22 +467,24 @@ exit 1
     assert_eq!(limits["value"]["limits"][0]["remaining"], 0);
     assert!(!limits.to_string().contains("ops_fixture"));
 
-    let metadata = mcp(
-        &f,
-        "tools/call",
-        json!({ "name": "onepassword", "arguments": { "operation": "limits", "accountId": account } }),
-    )
-    .await;
+    let metadata =
+        onepassword_tool(&f, &json!({ "operation": "limits", "accountId": account })).await;
     assert_eq!(
         metadata["result"]["structuredContent"]["limits"][0]["remaining"],
         0
     );
     assert!(!metadata.to_string().contains("ops_fixture"));
 
-    let result = mcp(
-        &f, "tools/call",
-        json!({ "name": "onepassword", "arguments": { "operation": "fields", "accountId": account, "vault": "vault", "item": "item" } }),
-    ).await;
+    let result = onepassword_tool(
+        &f,
+        &json!({
+            "operation": "fields",
+            "accountId": account,
+            "vault": "vault",
+            "item": "item",
+        }),
+    )
+    .await;
     assert_eq!(result["result"]["isError"], true);
     assert!(
         result["result"]["content"][0]["text"]
@@ -545,11 +498,7 @@ exit 1
 #[tokio::test]
 async fn rate_limit_diagnostics_fall_back_safely_and_choose_the_longest_exhausted_limit() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({ "name": "Production", "enabled": true, "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID] }),
-        None,
-    ).await;
+    let saved = production_account(&f.s).await;
     let read = command(
         "read",
         &["--account", text(&saved, "id"), "op://vault/item/password"],
@@ -620,11 +569,7 @@ exit 1
 #[tokio::test]
 async fn selected_secret_fields_share_one_item_read_and_never_enter_metadata() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({ "name": "Production", "enabled": true, "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID] }),
-        None,
-    ).await;
+    let saved = production_account(&f.s).await;
     let calls = f.root.path().join("calls");
     write_program(
         &f.program,
@@ -688,7 +633,11 @@ printf '{{"fields":[{{"id":"username","label":"username","value":"alice"}},{{"id
             .unwrap_err();
     assert!(!missing.message.contains("hidden-token"));
     assert!(!missing.message.contains("unrequested-secret"));
-    let metadata = mcp(&f, "tools/call", json!({ "name": "onepassword", "arguments": { "operation": "read-fields", "accountId": account } })).await;
+    let metadata = onepassword_tool(
+        &f,
+        &json!({ "operation": "read-fields", "accountId": account }),
+    )
+    .await;
     assert_eq!(metadata["result"]["isError"], true);
     assert!(!metadata.to_string().contains("hidden-token"));
     write_program(
@@ -727,11 +676,7 @@ printf '{"fields":[{"id":"username","value":"alice"},{"id":"other","label":"user
 #[tokio::test]
 async fn writes_need_the_owner_switch_send_values_through_stdin_and_return_references() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({ "name": "Production", "enabled": true, "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID] }),
-        None,
-    ).await;
+    let saved = production_account(&f.s).await;
     let account = text(&saved, "id").to_owned();
     let calls = f.root.path().join("calls");
     let input = f.root.path().join("stdin");
@@ -742,7 +687,13 @@ async fn writes_need_the_owner_switch_send_values_through_stdin_and_return_refer
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{calls}'
 case "$2" in
-template) printf '{{"title":"","category":"API_CREDENTIAL","fields":[{{"id":"credential","label":"credential","type":"CONCEALED","value":""}}]}}' ;;
+template)
+    [ "$1" = item ] && [ "$3" = get ] && [ "$4" = -- ] && [ "$#" = 5 ] || exit 1
+    case "$5" in
+    "API Credential") printf '{{"title":"","category":"API_CREDENTIAL","fields":[{{"id":"credential","label":"credential","type":"CONCEALED","value":""}}]}}' ;;
+    "Secure Note") printf '{{"title":"","category":"SECURE_NOTE","fields":[{{"id":"notesPlain","label":"notesPlain","type":"STRING","value":""}}]}}' ;;
+    *) exit 1 ;;
+    esac ;;
 create|edit) /usr/bin/tee '{input}' ;;
 get) printf '{{"id":"item-id","title":"Deploy","category":"API_CREDENTIAL","vault":{{"id":"vault-id"}},"fields":[{{"id":"credential","label":"credential","type":"CONCEALED","value":"old-secret","reference":"op://vault/Deploy/credential"}}]}}' ;;
 *) exit 1 ;;
@@ -770,19 +721,22 @@ esac
             "https://example.com",
         ],
     );
-    let set = command(
-        "set-fields",
-        &[
-            "--account",
-            &account,
-            "--vault",
-            "vault",
-            "--item",
-            "Deploy",
-            "--fields",
-            fields,
-        ],
-    );
+    let set_fields = |fields: &str| {
+        command(
+            "set-fields",
+            &[
+                "--account",
+                &account,
+                "--vault",
+                "vault",
+                "--item",
+                "Deploy",
+                "--fields",
+                fields,
+            ],
+        )
+    };
+    let set = set_fields(fields);
 
     // Writing is off until the owner allows it on the service account.
     for write in [&create, &set] {
@@ -883,10 +837,12 @@ esac
     );
     assert_eq!(
         run(&f, bare).await.unwrap()["value"]["fields"][0]["id"],
-        "credential"
+        "notesPlain"
     );
     let template: Value = serde_json::from_str(&std::fs::read_to_string(&input).unwrap()).unwrap();
     assert_eq!(template["title"], "Notes");
+    assert_eq!(template["category"], "SECURE_NOTE");
+    assert_eq!(template["fields"][0]["id"], "notesPlain");
     assert_eq!(template["fields"][0]["value"], "");
 
     // A JSON rewrite would drop passkeys and may damage attachments, documents or SSH
@@ -924,19 +880,7 @@ esac
         r#"{"id":"item-id","category":"PASSWORD","fields":[{"id":"password","label":"password","type":"CONCEALED","value":"old-secret"}]}"#,
     )
     .unwrap();
-    let reveal = command(
-        "set-fields",
-        &[
-            "--account",
-            &account,
-            "--vault",
-            "vault",
-            "--item",
-            "Deploy",
-            "--fields",
-            r#"[{"field":"password","value":"new-secret","type":"STRING"}]"#,
-        ],
-    );
+    let reveal = set_fields(r#"[{"field":"password","value":"new-secret","type":"STRING"}]"#);
     let error =
         f.s.plugins
             .command(&f.s, &f.bearer, &reveal)
@@ -950,19 +894,7 @@ esac
         r#"{"id":"item-id","category":"PASSWORD","fields":[{"id":"a","label":"duplicate"},{"id":"b","label":"duplicate"}]}"#,
     )
     .unwrap();
-    let ambiguous = command(
-        "set-fields",
-        &[
-            "--account",
-            &account,
-            "--vault",
-            "vault",
-            "--item",
-            "Deploy",
-            "--fields",
-            r#"[{"field":"duplicate","value":"new-secret"}]"#,
-        ],
-    );
+    let ambiguous = set_fields(r#"[{"field":"duplicate","value":"new-secret"}]"#);
     let error =
         f.s.plugins
             .command(&f.s, &f.bearer, &ambiguous)
@@ -1050,12 +982,8 @@ exit 1
 
     // The metadata tool never writes.
     for operation in ["create-item", "set-fields"] {
-        let tool = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": { "operation": operation, "accountId": account } }),
-        )
-        .await;
+        let tool =
+            onepassword_tool(&f, &json!({ "operation": operation, "accountId": account })).await;
         assert_eq!(tool["result"]["isError"], true, "{tool}");
     }
 }
@@ -1088,9 +1016,7 @@ async fn cli_help_discovers_live_commands_without_running_plugins_or_reading_sec
         f.root.path().join("program-must-not-start"),
     );
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (origin, server) = common::serve_locally(app).await;
     for (args, expected) in [
         (vec!["plugin", "--list"], "onepassword"),
         (
@@ -1202,16 +1128,17 @@ async fn service_accounts_are_instances_with_encrypted_tokens_and_live_grants() 
         run(&f, read.clone()).await.unwrap(),
         json!({ "output": "secret", "value": "secret-with-no-newline" })
     );
-    for (name, args) in [
-        ("vaults", vec!["--account", account.as_str()]),
+    for (name, args, expected_id) in [
+        ("vaults", vec!["--account", account.as_str()], "vault"),
         (
             "items",
             vec!["--account", account.as_str(), "--vault", "vault"],
+            "item",
         ),
     ] {
         assert_eq!(
             run(&f, command(name, &args)).await.unwrap()["value"]["items"][0]["id"],
-            "vault"
+            expected_id
         );
     }
     // Field references never include values, and items cannot become options.
@@ -1280,19 +1207,11 @@ async fn service_accounts_are_instances_with_encrypted_tokens_and_live_grants() 
     .unwrap();
     update.as_object_mut().unwrap().remove("secrets");
     save(s, update.clone(), Some(&account)).await;
-    cairn_installation::api::dispatch(
+    common::owner_api_route(
         s,
-        &cairn_installation::http::Input {
-            method: "DELETE".into(),
-            path: format!("/api/agents/{}", text(&temporary, "id")),
-            query: std::collections::HashMap::default(),
-            headers: axum::http::HeaderMap::default(),
-            body: Value::Null,
-            identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-                cairn_installation::auth::InstallationRole::Owner,
-                "fixture-owner",
-            )),
-        },
+        "DELETE",
+        &format!("/api/agents/{}", text(&temporary, "id")),
+        Value::Null,
     )
     .await
     .unwrap();
@@ -1334,15 +1253,7 @@ async fn errors_never_echo_secrets_and_revocation_beats_slow_programs() {
     )
     .await;
     assert!(unknown_agent.is_err());
-    let saved = save(
-        s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(s).await;
     let account = text(&saved, "id").to_owned();
     let read = command("read", &["--account", &account, "op://vault/item/password"]);
 
@@ -1376,13 +1287,7 @@ async fn errors_never_echo_secrets_and_revocation_beats_slow_programs() {
         ),
     );
     let revoke = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_start(&started, Duration::from_secs(10)).await;
         connections::remove(s, "onepassword", &account)
             .await
             .unwrap();
@@ -1418,6 +1323,15 @@ async fn mcp(f: &Fixture, method: &str, params: Value) -> Value {
     common::read_json(response).await
 }
 
+async fn onepassword_tool(f: &Fixture, arguments: &Value) -> Value {
+    mcp(
+        f,
+        "tools/call",
+        json!({ "name": "onepassword", "arguments": arguments }),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn granted_agents_get_tools_and_instructions_others_do_not() {
     let f = fixture().await;
@@ -1438,15 +1352,7 @@ async fn granted_agents_get_tools_and_instructions_others_do_not() {
     let instructions = agents::instructions(s, &run).await.unwrap();
     assert!(instructions.is_empty());
 
-    let saved = save(
-        s,
-        json!({
-            "name": "Production", "enabled": true,
-            "secrets": { "token": "ops_fixture" }, "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(s).await;
     let listing = mcp(&f, "tools/list", json!({})).await;
     assert!(names(&listing).contains(&"onepassword".to_owned()));
     // Package tools never replace Cairn's own.
@@ -1457,10 +1363,9 @@ async fn granted_agents_get_tools_and_instructions_others_do_not() {
             .count(),
         1
     );
-    let result = mcp(
+    let result = onepassword_tool(
         &f,
-        "tools/call",
-        json!({ "name": "onepassword", "arguments": { "operation": "vaults", "accountId": saved["id"] } }),
+        &json!({ "operation": "vaults", "accountId": saved["id"] }),
     )
     .await;
     assert_eq!(
@@ -1471,12 +1376,7 @@ async fn granted_agents_get_tools_and_instructions_others_do_not() {
         json!({ "operation": "read", "accountId": saved["id"] }),
         json!({ "operation": "vaults", "accountId": saved["id"], "extra": true }),
     ] {
-        let result = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": arguments }),
-        )
-        .await;
+        let result = onepassword_tool(&f, &arguments).await;
         assert_eq!(result["result"]["isError"], true, "{result}");
         assert!(result["result"]["structuredContent"].is_null());
     }
@@ -1491,17 +1391,7 @@ async fn granted_agents_get_tools_and_instructions_others_do_not() {
 #[tokio::test]
 async fn metadata_tool_explains_how_to_recover_from_a_missing_account() {
     let f = fixture().await;
-    let saved = save(
-        &f.s,
-        json!({
-            "name": "Production",
-            "enabled": true,
-            "secrets": { "token": "ops_fixture" },
-            "agentIds": [MAIN_AGENT_ID],
-        }),
-        None,
-    )
-    .await;
+    let saved = production_account(&f.s).await;
 
     for operation in ["vaults", "items", "fields"] {
         let mut arguments = json!({
@@ -1509,12 +1399,7 @@ async fn metadata_tool_explains_how_to_recover_from_a_missing_account() {
             "vault": "vault",
             "item": "item",
         });
-        let result = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": arguments }),
-        )
-        .await;
+        let result = onepassword_tool(&f, &arguments).await;
         assert_eq!(result["result"]["isError"], true, "{result}");
         assert_eq!(
             result["result"]["content"][0]["text"],
@@ -1524,32 +1409,17 @@ async fn metadata_tool_explains_how_to_recover_from_a_missing_account() {
             "{result}"
         );
 
-        let accounts = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": { "operation": "accounts" } }),
-        )
-        .await;
+        let accounts = onepassword_tool(&f, &json!({ "operation": "accounts" })).await;
         let account = &accounts["result"]["structuredContent"]["accounts"][0]["id"];
         assert_eq!(account, &saved["id"], "{accounts}");
 
         arguments["accountId"] = account.clone();
-        let retry = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": arguments }),
-        )
-        .await;
+        let retry = onepassword_tool(&f, &arguments).await;
         assert_ne!(retry["result"]["isError"], true, "{retry}");
         assert!(retry["result"]["structuredContent"].is_object(), "{retry}");
 
         arguments["accountId"] = json!("not-authorized");
-        let denied = mcp(
-            &f,
-            "tools/call",
-            json!({ "name": "onepassword", "arguments": arguments }),
-        )
-        .await;
+        let denied = onepassword_tool(&f, &arguments).await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
         assert_eq!(
             denied["result"]["content"][0]["text"], "This 1Password account is not authorized.",
@@ -1599,7 +1469,6 @@ async fn owners_see_the_package_view_run_its_actions_and_test_it() {
 
 #[tokio::test]
 async fn manifest_constraints_are_checked_before_install_and_defaults_can_be_saved() {
-    use cairn_installation::plugins::registry;
     let f = fixture().await;
     let s = &f.s;
     let mut package = status_board();
@@ -1825,10 +1694,8 @@ async fn third_party_packages_contribute_forms_commands_tools_and_views() {
             }
         }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    s.plugins
-        .route_http_to(Some(format!("http://{}", listener.local_addr().unwrap())));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (origin, server) = common::serve_locally(app).await;
+    s.plugins.route_http_to(Some(origin));
 
     registry_install_and_approve(s, status_board()).await;
     let invalid = common::save_plugin(

@@ -56,11 +56,7 @@ async fn failed_provider_startup_can_retry_without_replaying_an_uncertain_launch
         let server = fixture.serve_runner(app).await;
         let s = fixture.service.clone();
         claude_account(&s, 4).await;
-        let home = s.config.home.join(".codex");
-        tokio::fs::create_dir_all(&home).await.unwrap();
-        tokio::fs::write(home.join("auth.json"), "{}")
-            .await
-            .unwrap();
+        fixture.seed_codex_home().await;
         fixture.start().await;
 
         let original = message("Keep the existing workspace and decisions.");
@@ -88,12 +84,7 @@ async fn failed_provider_startup_can_retry_without_replaying_an_uncertain_launch
         assert_eq!(failed["workspace"], first["workspace"]);
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "completed work");
         if rejected {
-            let id = run_id.clone();
-            let events = s
-                .store
-                .read(move |db| db.events_fixture(&id, 0, 500))
-                .await
-                .unwrap();
+            let events = fixture.events(&run_id, 500).await;
             assert!(events.iter().any(|event| {
                 text(event, "text").contains("HTTP 503")
                     && text(event, "text").contains("Temporary admission failure")
@@ -210,6 +201,11 @@ async fn controller_interruptions_resume_saved_threads_and_stop_after_three_reco
     }
 }
 
+fn turn_receipt_path(path: &str) -> Option<(&str, &str)> {
+    let (attempt, turn) = path.strip_prefix("/runs/")?.split_once("/turn/")?;
+    (!turn.ends_with("/start")).then_some((attempt, turn))
+}
+
 /// Exercises the real manager -> runner client -> disposable HTTP controller.
 /// Even at the replay ceiling a read of the same attempt is permitted.
 #[tokio::test]
@@ -233,13 +229,7 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
                 move |state: State<Arc<Controller>>, request: Request| {
                     let count = count.clone();
                     async move {
-                        if let Some((attempt, turn)) = request
-                            .uri()
-                            .path()
-                            .strip_prefix("/runs/")
-                            .and_then(|path| path.split_once("/turn/"))
-                            && !turn.ends_with("/start")
-                        {
+                        if let Some((attempt, turn)) = turn_receipt_path(request.uri().path()) {
                             return fixture_turn_receipt(attempt, turn, 75, 1);
                         }
                         if request.uri().path().ends_with("/wait") {
@@ -262,20 +252,12 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
             .enqueue("Reconcile only this disposable controller attempt")
             .await;
         let run_id = text(&run, "chatId");
-        fixture
-            .service
-            .store
-            .transaction({
-                let run_id = run_id.to_owned();
-                move |db| {
-                    db.save_checkpoint_boundary(
-                        &run_id,
-                        &json!({ "controllerRecoveries": 3, "remainingMs": null }),
-                    )
-                }
-            })
-            .await
-            .unwrap();
+        common::set_checkpoint(
+            &fixture.service.store,
+            run_id,
+            json!({ "controllerRecoveries": 3, "remainingMs": null }),
+        )
+        .await;
         fixture.start().await;
         let result = fixture.until_finished(run_id).await;
         assert_eq!(result["status"], expected, "{result}");
@@ -294,6 +276,15 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
         }
         fixture.stop(false).await;
         server.abort();
+    }
+}
+
+#[test]
+fn controller_log_fixture_distinguishes_initial_and_reconnected_cursors() {
+    for offset in [0, 1] {
+        let path = format!("/runs/attempt/logs?cursor=1&offset={offset}");
+        let request = common::request("GET", &path).body(Body::empty()).unwrap();
+        assert_eq!(fixture_log_offset(&request), offset);
     }
 }
 
@@ -331,13 +322,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                     let wait_returned = wait_returned.clone();
                     let delivery = delivery.clone();
                     async move {
-                        if let Some((attempt, turn)) = request
-                            .uri()
-                            .path()
-                            .strip_prefix("/runs/")
-                            .and_then(|path| path.split_once("/turn/"))
-                            && !turn.ends_with("/start")
-                        {
+                        if let Some((attempt, turn)) = turn_receipt_path(request.uri().path()) {
                             wait_returned.store(true, Ordering::SeqCst);
                             return fixture_turn_receipt(
                                 attempt,
@@ -373,11 +358,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                                 ));
                             }
                             let frame = format!("{}\n", fixture_log_packet(output));
-                            let offset = request
-                                .uri()
-                                .query()
-                                .and_then(|query| query.strip_prefix("offset="));
-                            let stage = u8::from(offset == Some("1"));
+                            let stage = u8::from(fixture_log_offset(&request) == 1);
                             let stream = futures_util::stream::unfold(
                                 (stage, store, id, wait_returned, frame),
                                 move |(stage, store, id, wait_returned, frame)| async move {
@@ -450,13 +431,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
             assert_eq!(saved["completed"], completed);
         }
         if completed && !clean_eof {
-            let id = run_id.clone();
-            let events = fixture
-                .service
-                .store
-                .read(move |db| db.events_fixture(&id, 0, 1000))
-                .await
-                .unwrap();
+            let events = fixture.events(&run_id, 1000).await;
             let notices = events
                 .iter()
                 .filter(|event| text(event, "text").contains("Execution output was interrupted"))
@@ -510,13 +485,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
                 let held = held.clone();
                 let store = store.clone();
                 async move {
-                    if let Some((attempt, turn)) = request
-                        .uri()
-                        .path()
-                        .strip_prefix("/runs/")
-                        .and_then(|path| path.split_once("/turn/"))
-                        && !turn.ends_with("/start")
-                    {
+                    if let Some((attempt, turn)) = turn_receipt_path(request.uri().path()) {
                         return fixture_turn_receipt(attempt, turn, 75, 1);
                     }
                     if request.uri().path().ends_with("/wait") {
@@ -568,12 +537,12 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
         .enqueue("Test expiry during controller result persistence")
         .await;
     let run_id = text(&run, "chatId").to_owned();
-    fixture
-        .service
-        .store
-        .save_checkpoint_boundary(&run_id, json!({ "remainingMs": 15000 }))
-        .await
-        .unwrap();
+    common::set_checkpoint(
+        &fixture.service.store,
+        &run_id,
+        json!({ "remainingMs": 15000 }),
+    )
+    .await;
     fixture.start().await;
     tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, response_sent.notified())
         .await
@@ -657,23 +626,15 @@ async fn manager_shutdown_between_turn_completion_and_wait_preserves_same_attemp
             .enqueue("Stop only this disposable manager after turn.completed")
             .await;
         let run_id = text(&run, "chatId");
-        fixture
-            .service
-            .store
-            .transaction({
-                let run_id = run_id.to_owned();
-                move |db| {
-                    db.save_checkpoint_boundary(
-                        &run_id,
-                        &json!({
-                            "controllerRecoveries": 3,
-                            "remainingMs": if interruption == "timeout" { json!(4000) } else { Value::Null },
-                        }),
-                    )
-                }
-            })
-            .await
-            .unwrap();
+        common::set_checkpoint(
+            &fixture.service.store,
+            run_id,
+            json!({
+                "controllerRecoveries": 3,
+                "remainingMs": if interruption == "timeout" { json!(4000) } else { Value::Null },
+            }),
+        )
+        .await;
         fixture.start().await;
         eventually(
             WORKER_FIXTURE_TIMEOUT,
@@ -767,7 +728,7 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
             ..Controller::new(&fixture)
         });
         let app = Router::new().fallback(any(move |state: State<Arc<Controller>>, request: Request| async move {
-            let path = request.uri().path().to_owned();
+            let path = request.uri().path();
             if path.ends_with("/logs") {
                 let attempt = path.split('/').nth(2).unwrap();
                 let index = state.attempt_index(attempt).await;
@@ -780,9 +741,7 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
                                      json!({ "type": "turn.failed", "error": error }));
                 return fixture_log_response(Body::from(format!("{}\n", fixture_log_packet(output))));
             }
-            if let Some((attempt, turn)) = path.strip_prefix("/runs/").and_then(|path| path.split_once("/turn/"))
-                && !turn.ends_with("/start")
-            {
+            if let Some((attempt, turn)) = turn_receipt_path(path) {
                 return fixture_turn_receipt(attempt, turn, 1, 1);
             }
             if path.ends_with("/wait") {
@@ -820,25 +779,14 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
                     .cancel(&fixture.service, &run_id)
                     .await
                     .unwrap();
-                let stopped = fixture
+                fixture
                     .until(&run_id, |run| run["status"] == RunStatus::Cancelled)
                     .await;
-                assert_eq!(stopped["status"], RunStatus::Cancelled);
                 break;
             }
             let mut retry = waiting["retry"].clone();
             retry["nextAttemptAt"] = now().into();
-            fixture
-                .service
-                .store
-                .change_run(
-                    &run_id,
-                    cairn_installation::runs::RunChanges::retry(Some(
-                        serde_json::from_value(retry).unwrap(),
-                    )),
-                )
-                .await
-                .unwrap();
+            fixture.set_retry(&run_id, &retry).await;
         }
         if ending != "cancel" {
             let failed = fixture.until_finished(&run_id).await;
@@ -877,11 +825,7 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
         .fallback(any(
             |state: State<Arc<Controller>>, request: Request| async move {
                 let path = request.uri().path();
-                if let Some((attempt, turn)) = path
-                    .strip_prefix("/runs/")
-                    .and_then(|path| path.split_once("/turn/"))
-                    && !turn.ends_with("/start")
-                {
+                if let Some((attempt, turn)) = turn_receipt_path(path) {
                     return fixture_turn_receipt(attempt, turn, 1, 2);
                 }
                 if path.ends_with("/wait") {
@@ -898,7 +842,7 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
                         }),
                     );
                     let packet = fixture_log_packet(output);
-                    if request.uri().query() == Some("offset=1") {
+                    if fixture_log_offset(&request) == 1 {
                         return fixture_log_response(Body::from("{\"type\":"));
                     }
                     return fixture_log_response(Body::from(format!("{packet}\n{{\"type\":")));
@@ -969,12 +913,7 @@ async fn native_failed_flush_after_provider_failure_never_replays_with_intact_lo
     let saved = fixture.checkpoint(&id).await;
     assert!(saved["outputInterrupted"].is_null());
     assert_eq!(saved["finalizationFailureAttempt"], saved["runnerId"]);
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.events(&id, 1000).await;
     assert_eq!(
         events
             .iter()
@@ -1118,111 +1057,57 @@ async fn claude_conversations_run_together_and_lowering_limit_does_not_cancel_th
 async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[derive(Default)]
+    struct Fence {
+        block_next: AtomicBool,
+        attempt: std::sync::Mutex<Option<String>>,
+        blocked_delete_count: AtomicUsize,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
     let controller = Arc::new(Controller {
         hold: AtomicBool::new(true),
         ..Controller::new(&fixture)
     });
-    let block_fence = Arc::new(AtomicBool::new(false));
-    let fenced_attempt = Arc::new(std::sync::Mutex::new(None::<String>));
-    let blocked_delete_count = Arc::new(AtomicUsize::new(0));
-    let fence_entered = Arc::new(tokio::sync::Notify::new());
-    let fence_release = Arc::new(tokio::sync::Notify::new());
-    let app =
-        Router::new()
-            .fallback(any({
-                let (
-                    block_fence,
-                    fenced_attempt,
-                    blocked_delete_count,
-                    fence_entered,
-                    fence_release,
-                ) = (
-                    block_fence.clone(),
-                    fenced_attempt.clone(),
-                    blocked_delete_count.clone(),
-                    fence_entered.clone(),
-                    fence_release.clone(),
-                );
-                move |state: State<Arc<Controller>>, request: Request| {
-                    let (
-                        block_fence,
-                        fenced_attempt,
-                        blocked_delete_count,
-                        fence_entered,
-                        fence_release,
-                    ) = (
-                        block_fence.clone(),
-                        fenced_attempt.clone(),
-                        blocked_delete_count.clone(),
-                        fence_entered.clone(),
-                        fence_release.clone(),
-                    );
-                    async move {
-                        let attempt_to_fence = fenced_attempt.lock().unwrap().clone();
-                        let is_target_attempt =
-                            request.uri().path().strip_prefix("/runs/").is_some_and(
-                                |request_attempt| {
-                                    attempt_to_fence.as_deref() == Some(request_attempt)
-                                },
-                            );
-                        if request.method() == axum::http::Method::DELETE
-                            && is_target_attempt
-                            && block_fence.swap(false, Ordering::SeqCst)
-                        {
-                            blocked_delete_count.fetch_add(1, Ordering::SeqCst);
-                            fence_entered.notify_one();
-                            fence_release.notified().await;
-                        }
-                        serve_controller(state, request).await
+    let fence = Arc::new(Fence::default());
+    let app = Router::new()
+        .fallback(any({
+            let fence = fence.clone();
+            move |state: State<Arc<Controller>>, request: Request| {
+                let fence = fence.clone();
+                async move {
+                    let attempt_to_fence = fence.attempt.lock().unwrap().clone();
+                    let is_target_attempt =
+                        request.uri().path().strip_prefix("/runs/").is_some_and(
+                            |request_attempt| attempt_to_fence.as_deref() == Some(request_attempt),
+                        );
+                    if request.method() == axum::http::Method::DELETE
+                        && is_target_attempt
+                        && fence.block_next.swap(false, Ordering::SeqCst)
+                    {
+                        fence.blocked_delete_count.fetch_add(1, Ordering::SeqCst);
+                        fence.entered.notify_one();
+                        fence.release.notified().await;
                     }
+                    serve_controller(state, request).await
                 }
-            }))
-            .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
+            }
+        }))
+        .with_state(controller.clone());
+    let server = fixture.serve_runner(app).await;
     let s = fixture.service.clone();
-    let server = common::serve(listener, app);
     let phase = |name: &'static str| {
         eprintln!(
             "CAIRN_RESUME_TEST_PHASE test=manual_resume_cancels_a_staged_switch_during_worker_fencing phase={name} blockedDeleteCount={}",
-            blocked_delete_count.load(Ordering::SeqCst).min(16)
+            fence.blocked_delete_count.load(Ordering::SeqCst).min(16)
         );
     };
-    let home = s.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&s).await.unwrap();
-    s.store
-        .set(
-            "codex-models:",
-            json!({
-                "checkedAt": now(),
-                "models": [
-                    {
-                        "model": "gpt-6-sol",
-                        "isDefault": true,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                    {
-                        "model": "gpt-6-luna",
-                        "isDefault": false,
-                        "supportedReasoningEfforts": [{ "reasoningEffort": "xhigh" }],
-                        "serviceTiers": [{ "id": "priority" }],
-                    },
-                ],
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    fixture.seed_codex_models(false).await;
 
     let chat = s.chat_create(json!({})).await.unwrap();
     let chat_id = text(&chat, "id").to_owned();
@@ -1269,74 +1154,18 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
         .and_then(|plan| plan["id"].as_str())
         .expect("the initial run must have a controller attempt")
         .to_owned();
-    *fenced_attempt.lock().unwrap() = Some(initial_attempt);
+    *fence.attempt.lock().unwrap() = Some(initial_attempt);
     let relay = common::relay_fixture::context(&s).await;
     let relay_token = text(&relay, "value");
     let client = reqwest::Client::new();
-    let stopped = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    stopped.error_for_status().unwrap();
+    fixture.stop_chat(&client, &chat_id, relay_token).await;
     phase("stopped_run_wait_before");
-    let terminal = fixture
-        .until(&run_id, |run| {
-            run["status"] == RunStatus::Cancelled && run["resumeAvailable"] == true
-        })
-        .await;
+    let terminal = fixture.until_resumable_cancelled(&run_id).await;
     phase("stopped_run_wait_after");
     assert_eq!(terminal["sessionId"], active["sessionId"]);
     fixture.stop(false).await;
-    s.store
-        .change_run(
-            &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                finished_at: Some(Some(now())),
-                error: Some(Some("Usage limit has been reached".into())),
-                cancel_requested_at: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let failed_quota_run = s.store.run(&run_id).await.unwrap();
-    assert_eq!(failed_quota_run["status"], RunStatus::Failed);
-    assert_eq!(failed_quota_run["cancelRequestedAt"], Value::Null);
-    assert!(
-        failed_quota_run["error"]
-            .as_str()
-            .unwrap()
-            .contains("Usage limit")
-    );
+    fixture.seed_quota_switch(&run_id).await;
 
-    let mut alternative = serde_json::to_value(
-        s.accounts
-            .create(&s, Provider::Claude, "Switch target")
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let alternative_id = text(&alternative, "id").to_owned();
-    alternative["state"] = "ready".into();
-    s.store.save_account_fixture(alternative).await.unwrap();
-    let claude_home = accounts::claude::account_home(&s.config, &alternative_id);
-    std::fs::create_dir_all(&claude_home).unwrap();
-    std::fs::write(
-        claude_home.join(".credentials.json"),
-        json!({
-            "claudeAiOauth": {
-                "accessToken": "fixture-access",
-                "expiresAt": now() + 3_600_000,
-                "scopes": ["user:inference"],
-            },
-        })
-        .to_string(),
-    )
-    .unwrap();
     let api = common::relay_fixture::router(s.clone()).await.unwrap();
     let switch_id = id();
     let switch = json!({
@@ -1352,46 +1181,23 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
     )
     .await;
     assert_eq!(stage_status, StatusCode::OK, "{stage_response}");
-    assert!(
-        s.store
-            .read({
-                let chat_id = chat_id.clone();
-                move |db| Ok(db.engine_switch(&chat_id)?.unwrap().pending)
-            })
-            .await
-            .unwrap()
-    );
+    assert!(fixture.engine_switch(&chat_id).await.pending);
 
-    block_fence.store(true, Ordering::SeqCst);
+    fence.block_next.store(true, Ordering::SeqCst);
     controller
         .hold
         .store(false, std::sync::atomic::Ordering::Relaxed);
     fixture.start().await;
     phase("first_fence_wait_before");
-    tokio::time::timeout(Duration::from_secs(10), fence_entered.notified())
+    tokio::time::timeout(Duration::from_secs(10), fence.entered.notified())
         .await
         .expect("the production switch worker should reach runner fencing");
     phase("first_fence_wait_after");
 
-    let cancelled = client
-        .post(format!("{}/api/chats/{chat_id}/stop", fixture.url))
-        .header("x-test-relay-token", relay_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    cancelled.error_for_status().unwrap();
-    assert!(
-        !s.store
-            .read({
-                let chat_id = chat_id.clone();
-                move |db| Ok(db.engine_switch(&chat_id)?.unwrap().pending)
-            })
-            .await
-            .unwrap()
-    );
+    fixture.stop_chat(&client, &chat_id, relay_token).await;
+    assert!(!fixture.engine_switch(&chat_id).await.pending);
 
-    fence_release.notify_one();
+    fence.release.notify_one();
     let resumed = client
         .post(format!("{}/api/chats/{chat_id}/resume", fixture.url))
         .header("x-test-relay-token", relay_token)
@@ -1410,7 +1216,7 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
     phase("resumed_execution_wait_before");
     let completed = fixture.until_finished(&run_id).await;
     phase("resumed_execution_wait_after");
-    assert_eq!(blocked_delete_count.load(Ordering::SeqCst), 1);
+    assert_eq!(fence.blocked_delete_count.load(Ordering::SeqCst), 1);
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["snapshot"]["agent"]["provider"], "codex");
     assert_eq!(completed["snapshot"]["agent"]["speed"], "priority");
@@ -1435,15 +1241,7 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
             || plan["chat"]["execution"]["messageId"] != turn_id
             || plan["chat"]["provider"] != "claude"
     }));
-    let receipt = s
-        .store
-        .read({
-            let chat_id = chat_id.clone();
-            move |db| db.engine_switch(&chat_id)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = fixture.engine_switch(&chat_id).await;
     assert_eq!(receipt.request_id, switch_id);
     assert!(!receipt.pending);
 

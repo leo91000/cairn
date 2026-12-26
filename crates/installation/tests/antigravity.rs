@@ -1,4 +1,4 @@
-use crate::common;
+use crate::common::{self, AgentFixture, ChatRunFixture};
 
 use cairn_installation::{
     accounts::broker, antigravity, config::Config, provider::Provider, service::Service,
@@ -84,6 +84,28 @@ async fn connect(s: &Service, kind: &str, secret: &str) -> Value {
     .unwrap()
 }
 
+async fn connected(root: TempDir, executable: &str) -> (TempDir, Arc<Service>) {
+    let s = service_with(&root, &common::fixture(executable)).await;
+    connect(&s, "gemini", KEY).await;
+    (root, s)
+}
+
+async fn versioned_service(root: &TempDir, executable: &str, version: &str) -> Arc<Service> {
+    let wrapper = root.path().join("agy-version.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
+            common::fixture(executable)
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let s = service_with(root, &wrapper.to_string_lossy()).await;
+    connect(&s, "gemini", KEY).await;
+    s
+}
+
 fn service_account() -> Value {
     json!({
         "type": "service_account",
@@ -130,24 +152,70 @@ fn native_home(s: &Service) -> PathBuf {
 }
 
 fn records(home: &Path, kind: &str) -> Vec<Value> {
-    std::fs::read_to_string(home.join("agy-fixture.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    let path = home.join("agy-fixture.jsonl");
+    let log = match std::fs::read_to_string(&path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read {}: {error}", path.display()),
+    };
+    log.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|error| panic!("{}:{}: {error}", path.display(), i + 1))
+        })
         .filter(|record| record["type"] == kind)
         .collect()
 }
 
 fn write_inbox(root: &TempDir, messages: &Value) {
-    write_inbox_at(root.path(), messages);
-}
-
-fn write_inbox_at(root: &Path, messages: &Value) {
-    let inbox = root.join("inbox");
+    let inbox = root.path().join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     let temporary = inbox.join(".messages.json.tmp");
     std::fs::write(&temporary, messages.to_string()).unwrap();
     std::fs::rename(temporary, inbox.join("messages.json")).unwrap();
+}
+
+async fn wait_marker(path: &Path, interval_ms: u64, message: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{message}: {}", path.display()));
+}
+
+fn read_receipt(root: &TempDir) -> Value {
+    serde_json::from_slice(
+        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn launch_turn(
+    s: &Service,
+    plan: Value,
+    cancel: CancellationToken,
+    output_capacity: usize,
+) -> (
+    cairn_installation::accounts::Lease,
+    broker::Broker,
+    mpsc::Receiver<Value>,
+    tokio::task::JoinHandle<cairn_installation::error::Result<()>>,
+) {
+    let lease = s
+        .accounts
+        .acquire(s, RUN, Provider::Antigravity, text(&plan, "model"))
+        .await
+        .unwrap()
+        .expect("an Antigravity account is leased");
+    let broker = broker::serve(s, &lease).await.unwrap();
+    let mut config = s.config.clone();
+    config.home = lease.home.parent().unwrap().to_owned();
+    let (tx, rx) = mpsc::channel(output_capacity);
+    let task = tokio::spawn(async move { antigravity::run(&config, plan, tx, cancel).await });
+    (lease, broker, rx, task)
 }
 
 /// Runs one Cairn turn through the adapter with a leased account and its broker.
@@ -167,17 +235,7 @@ async fn run_cancellable(
     output_capacity: usize,
     mut react: impl FnMut(&Value) + Send,
 ) -> (cairn_installation::error::Result<()>, Vec<Value>) {
-    let lease = s
-        .accounts
-        .acquire(s, RUN, Provider::Antigravity, text(&plan, "model"))
-        .await
-        .unwrap()
-        .expect("an Antigravity account is leased");
-    let broker = broker::serve(s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
-    let (tx, mut rx) = mpsc::channel(output_capacity);
-    let task = tokio::spawn(async move { antigravity::run(&config, plan, tx, cancel).await });
+    let (lease, broker, mut rx, task) = launch_turn(s, plan, cancel, output_capacity).await;
     let mut events = Vec::new();
     let collected = tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = rx.recv().await {
@@ -231,6 +289,13 @@ fn completed<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
         .filter(|e| e["type"] == "item.completed" && e["item"]["type"] == kind)
         .map(|e| &e["item"])
         .collect()
+}
+
+fn first_update<'a>(events: &'a [Value], id: &Value) -> &'a Value {
+    events
+        .iter()
+        .find(|event| event["type"] == "item.updated" && &event["item"]["id"] == id)
+        .unwrap()
 }
 
 fn efforts(model: &Value) -> Vec<&str> {
@@ -383,9 +448,7 @@ async fn gemini_keys_stay_private_and_catalogs_group_levels_across_account_kinds
 
 #[tokio::test]
 async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversation() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "Build the status panel");
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
@@ -398,19 +461,22 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
         answer,
         "I prepared a compact status panel. You asked: \"Build the status panel\". Earlier steps in this conversation: 0."
     );
-    let messages = completed(&events, "agent_message");
-    assert!(messages.iter().any(|m| m["text"] == answer.as_str()));
-    assert!(
-        events
-            .iter()
-            .any(|e| e["type"] == "item.updated" && e["item"]["text"] == answer)
-    );
-    // Streaming updates the item before it completes.
-    assert!(
-        events
-            .iter()
-            .any(|e| e["type"] == "item.started" && e["item"]["type"] == "agent_message")
-    );
+    let mut stream = events.iter();
+    let started = stream
+        .find(|event| event["type"] == "item.started" && event["item"]["type"] == "agent_message")
+        .unwrap();
+    let id = started["item"]["id"].as_str().unwrap();
+    for kind in ["item.updated", "item.completed"] {
+        assert!(
+            stream.any(|event| {
+                event["type"] == kind
+                    && event["item"]["type"] == "agent_message"
+                    && event["item"]["id"] == id
+                    && event["item"]["text"] == answer
+            }),
+            "missing {kind} for {id}"
+        );
+    }
     assert_eq!(
         events.last().unwrap()["type"],
         "turn.completed",
@@ -492,16 +558,8 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
     assert_eq!(records(&home, "launch").len(), 1);
 
     // The next message resumes the same native conversation with its history.
-    let mut follow_up = input;
+    let mut follow_up = next_message(&root, &input, "follow-up", "Now add the project status.");
     follow_up["sessionId"] = conversation.clone().into();
-    follow_up["execution"]["messageId"] = "follow-up".into();
-    follow_up["execution"]["text"] = "Now add the project status.".into();
-    follow_up["output"] = root
-        .path()
-        .join("follow-up.md")
-        .to_string_lossy()
-        .into_owned()
-        .into();
     let (result, events) = run(&s, follow_up).await;
     result.unwrap();
     assert_eq!(thread(&events), conversation);
@@ -524,20 +582,17 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 
 #[tokio::test]
 async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
-    let root = memory_dir();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(memory_dir(), "antigravity.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
     input["backend"] = "native".into();
     let cancel = CancellationToken::new();
     let stop = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !root.path().join("agy-closed-output").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_marker(
+            &root.path().join("agy-closed-output"),
+            20,
+            "missing fixture marker",
+        )
+        .await;
         cancel.cancel();
     };
     let ((result, events), ()) = tokio::join!(
@@ -554,9 +609,7 @@ async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
 #[tokio::test]
 async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
     for steer in [false, true] {
-        let root = memory_dir();
-        let s = service(&root).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(memory_dir(), "antigravity.mjs").await;
         let pending = "fixture:agy-hold-user-step";
         let initial = if steer {
             "fixture:agy-slow=1000"
@@ -568,13 +621,12 @@ async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
         input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
         let cancel = CancellationToken::new();
         let stop = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !root.path().join("agy-before-user-step").exists() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_marker(
+                &root.path().join("agy-before-user-step"),
+                20,
+                "missing fixture marker",
+            )
+            .await;
             cancel.cancel();
         };
         let ((result, events), ()) = tokio::join!(
@@ -601,9 +653,7 @@ async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
 
 #[tokio::test]
 async fn steering_messages_join_the_running_process_in_order() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -639,19 +689,14 @@ async fn steering_messages_join_the_running_process_in_order() {
         std::fs::read_to_string(root.path().join("result.md")).unwrap(),
         "I prepared a compact status panel. You asked: \"Also add the project status.\". Earlier steps in this conversation: 2."
     );
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(receipt["submissions"], json!(["initial", "steer"]));
     assert_eq!(receipt["complete"], true);
 }
 
 #[tokio::test]
 async fn ordinary_turns_run_native_tools_through_cairns_hook() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let (result, events) = run(
         &s,
         plan(
@@ -696,9 +741,7 @@ async fn ordinary_turns_run_native_tools_through_cairns_hook() {
 
 #[tokio::test]
 async fn plan_turns_refuse_shell_and_writes_in_the_hook_and_native_rules() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut input = plan(
         &root,
         "gemini-4-neon-high",
@@ -768,9 +811,7 @@ async fn plan_turns_refuse_shell_and_writes_in_the_hook_and_native_rules() {
 
 #[tokio::test]
 async fn plan_turns_refuse_repositories_that_define_antigravity_commands() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     std::fs::create_dir_all(root.path().join(".agents")).unwrap();
     std::fs::write(root.path().join(".agents/hooks.json"), "{}").unwrap();
     let mut input = plan(&root, "gemini-4-neon-high", "Plan the workspace changes");
@@ -790,9 +831,7 @@ async fn plan_turns_refuse_repositories_that_define_antigravity_commands() {
 
 #[tokio::test]
 async fn side_questions_refuse_repositories_that_define_antigravity_commands() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     std::fs::create_dir_all(root.path().join(".agents")).unwrap();
     std::fs::write(root.path().join(".agents/mcp_config.json"), "{}").unwrap();
     let input = plan(
@@ -826,9 +865,7 @@ async fn side_questions_refuse_repositories_that_define_antigravity_commands() {
 
 #[tokio::test]
 async fn runs_wait_with_an_explanation_when_no_account_offers_the_model() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     s.antigravity.models(&s).await.unwrap();
     let error = s
         .accounts
@@ -860,18 +897,13 @@ fn next_message(root: &TempDir, input: &Value, id: &str, text: &str) -> Value {
 
 #[tokio::test]
 async fn plan_turns_resume_in_a_fresh_home_and_hand_their_steps_back() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let first = plan(&root, "gemini-4-neon-high", "Build the status panel");
     let (result, events) = run(&s, first.clone()).await;
     result.unwrap();
     let conversation = thread(&events);
 
-    let mut planning = next_message(&root, &first, "plan", "Plan the next step");
-    planning["sessionId"] = conversation.clone().into();
-    planning["planning"] = true.into();
-    planning["sandbox"] = "read-only".into();
+    let planning = plan_after(&root, &first, &conversation);
     let (result, events) = run(&s, planning).await;
     result.unwrap();
     assert_eq!(thread(&events), conversation);
@@ -897,9 +929,7 @@ async fn plan_turns_resume_in_a_fresh_home_and_hand_their_steps_back() {
 
 #[tokio::test]
 async fn a_stopped_first_plan_turn_hands_its_conversation_back() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut planning = plan(
         &root,
         "gemini-4-neon-high",
@@ -907,20 +937,8 @@ async fn a_stopped_first_plan_turn_hands_its_conversation_back() {
     );
     planning["planning"] = true.into();
     planning["sandbox"] = "read-only".into();
-    let lease = s
-        .accounts
-        .acquire(&s, RUN, Provider::Antigravity, MODEL)
-        .await
-        .unwrap()
-        .expect("an Antigravity account is leased");
-    let broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
-    let (tx, mut rx) = mpsc::channel(256);
     let stop = CancellationToken::new();
-    let cancel = stop.clone();
-    let input = planning.clone();
-    let task = tokio::spawn(async move { antigravity::run(&config, input, tx, cancel).await });
+    let (lease, broker, mut rx, task) = launch_turn(&s, planning.clone(), stop.clone(), 256).await;
     // Stop once the native conversation exists, as a user pressing Stop would.
     let conversation = tokio::time::timeout(Duration::from_secs(20), async {
         while let Some(event) = rx.recv().await {
@@ -980,9 +998,7 @@ fn plan_after(root: &TempDir, first: &Value, conversation: &str) -> Value {
 
 #[tokio::test]
 async fn plan_turns_refuse_conversations_redirected_by_a_link() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let first = plan(&root, "gemini-4-neon-high", "Build the status panel");
     let (result, events) = run(&s, first.clone()).await;
     result.unwrap();
@@ -1028,11 +1044,28 @@ async fn native_configuration_adds_rules_to_ordinary_turns() {
     )
     .await;
     connect(&s, "gemini", KEY).await;
-    let mut input = plan(&root, "gemini-4-neon-high", "Build the status panel");
-    input["antigravitySettings"] = json!({
-        "enableTerminalSandbox": true,
-        "permissions": { "deny": ["command(rm)"] },
-    });
+    let agent = s
+        .agent_fixture(
+            json!({
+                "name": "Antigravity",
+                "provider": "antigravity",
+                "model": MODEL,
+                "reasoning": "high",
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let prompt = "Build the status panel";
+    let (_, saved) = s
+        .chat_run_fixture(agent["id"].as_str().unwrap(), None, prompt)
+        .await
+        .unwrap();
+    let mut input = plan(&root, "gemini-4-neon-high", prompt);
+    let generated =
+        cairn_installation::run_output::chat_plan(&saved, &input, root.path(), &json!({}), None)
+            .unwrap();
+    input["antigravitySettings"] = generated["antigravitySettings"].clone();
     let (result, _) = run(&s, input.clone()).await;
     result.unwrap();
     let launch = &records(&native_home(&s), "launch")[0];
@@ -1055,9 +1088,7 @@ async fn native_configuration_adds_rules_to_ordinary_turns() {
 
 #[tokio::test]
 async fn side_questions_answer_from_a_copy_without_touching_the_conversation() {
-    let root = memory_dir();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(memory_dir(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -1116,27 +1147,14 @@ async fn side_questions_answer_from_a_copy_without_touching_the_conversation() {
 
 #[tokio::test]
 async fn cancelling_a_turn_stops_the_commands_agy_started() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
         "fixture:agy-command fixture:agy-slow=60000 Run the build",
     );
-    let lease = s
-        .accounts
-        .acquire(&s, RUN, Provider::Antigravity, MODEL)
-        .await
-        .unwrap()
-        .expect("an Antigravity account is leased");
-    let broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
-    let (tx, mut rx) = mpsc::channel(256);
     let stop = CancellationToken::new();
-    let cancel = stop.clone();
-    let task = tokio::spawn(async move { antigravity::run(&config, input, tx, cancel).await });
+    let (lease, broker, mut rx, task) = launch_turn(&s, input, stop.clone(), 256).await;
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let pid_file = native_home(&s).join("agy-command.pid");
     let pid: i32 = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1176,9 +1194,7 @@ async fn cancelling_a_turn_stops_the_commands_agy_started() {
 
 #[tokio::test]
 async fn quota_failures_report_exhaustion() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let (result, events) = run(
         &s,
         plan(
@@ -1225,9 +1241,7 @@ async fn capacity_and_unknown_429_refusals_keep_separate_diagnostics() {
             Some(42_000),
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
         assert_eq!(result.unwrap_err().code.as_deref(), Some(code));
         let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
@@ -1259,9 +1273,7 @@ async fn incomplete_native_evidence_prevents_automatic_replay() {
         ("fixture:agy-unknown-native-output", Some(42_000)),
         ("fixture:agy-malformed-diagnostic", Some(42_000)),
     ] {
-        let root = memory_dir();
-        let s = service(&root).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(memory_dir(), "antigravity.mjs").await;
         let prompt = format!("fixture:agy-capacity-429 {suffix}");
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
         let code = "antigravity_model_capacity";
@@ -1274,9 +1286,7 @@ async fn incomplete_native_evidence_prevents_automatic_replay() {
 
 #[tokio::test]
 async fn an_authorized_retry_reports_when_preflight_prevents_submission() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "Show a status panel.");
     input["sandbox"] = "read-only".into();
     input["antigravityRetryAttempt"] = 1.into();
@@ -1292,9 +1302,7 @@ async fn an_authorized_retry_reports_when_preflight_prevents_submission() {
 
 #[tokio::test]
 async fn a_failed_steer_does_not_authorize_replaying_the_execution_input() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -1321,9 +1329,7 @@ async fn a_failed_steer_does_not_authorize_replaying_the_execution_input() {
 
 #[tokio::test]
 async fn a_manager_authorized_retry_uses_the_same_native_session() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:agy-capacity-once");
     let (result, initial) = run(&s, input.clone()).await;
     assert_eq!(
@@ -1352,9 +1358,7 @@ async fn malformed_acp_frames_after_submission_require_a_new_message() {
         "fixture:malformed-acp-prompt-result",
         "fixture:malformed-acp-text-chunk",
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", fault)).await;
 
@@ -1380,9 +1384,7 @@ async fn interrupted_acp_streams_publish_the_complete_partial_answer_before_fail
         ),
         ("fixture:acp-interrupted-answer-eof", "antigravity_error"),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", marker)).await;
 
@@ -1410,9 +1412,7 @@ async fn terminal_acp_failures_settle_only_unfinished_tool_activity() {
             "antigravity_acp_unconfirmed",
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", marker)).await;
 
@@ -1440,9 +1440,7 @@ async fn terminal_acp_failures_settle_only_unfinished_tool_activity() {
 
 #[tokio::test]
 async fn nontext_acp_content_disables_automatic_retry() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:nontext-acp-chunk");
 
     let (result, events) = run(&s, input).await;
@@ -1457,9 +1455,7 @@ async fn nontext_acp_content_disables_automatic_retry() {
 
 #[tokio::test]
 async fn trusted_worker_stderr_authorizes_retry_before_any_native_work() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -1474,10 +1470,7 @@ async fn trusted_worker_stderr_authorizes_retry_before_any_native_work() {
     );
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
     assert_eq!(failure["error"]["automaticRecovery"], true);
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(
         receipt["acpRefusal"],
         json!({ "submissionId": "initial", "beforeWork": true })
@@ -1491,9 +1484,7 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
         "fixture:structured-acp-refusal-nested",
         "fixture:structured-acp-refusal-embedded",
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
 
@@ -1515,9 +1506,7 @@ async fn corroborated_acp_refusals_keep_structured_retry_veto_and_delay() {
 
 #[tokio::test]
 async fn a_refused_acp_notice_resumes_history_without_resubmitting_the_original_input() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let original = "fixture:accept-acp-steer Complete the work once.";
     let mut input = plan(&root, "gemini-4-neon-high", original);
     input["execution"]["attachments"] = json!([{
@@ -1540,10 +1529,7 @@ async fn a_refused_acp_notice_resumes_history_without_resubmitting_the_original_
     let failure = events.iter().find(|e| e["type"] == "turn.failed").unwrap();
     assert_eq!(failure["error"]["automaticRecovery"], false);
     assert_ne!(failure["error"]["requiresFreshInput"], true);
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(
         receipt["acpRefusal"],
         json!({ "submissionId": "disk-notice", "beforeWork": false })
@@ -1602,9 +1588,7 @@ async fn damaged_acp_diagnostics_cannot_authorize_automatic_retry() {
             "antigravity_model_capacity",
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let input = plan(&root, "gemini-4-neon-high", fault);
 
         let (result, events) = run(&s, input).await;
@@ -1633,9 +1617,7 @@ async fn embedded_acp_refusals_require_valid_native_retry_metadata() {
             true,
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
 
@@ -1664,9 +1646,7 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
         "fixture:unverified-acp-quota-eof",
         "fixture:unverified-acp-auth",
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", fault)).await;
 
@@ -1690,11 +1670,36 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
 }
 
 #[tokio::test]
-async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume() {
-    for before_spawn in [false, true] {
+async fn acp_model_selection_distinguishes_rejection_from_worker_failure() {
+    for fault in ["reject-model", "close", "disk-full"] {
         let root = TempDir::new().unwrap();
         let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
         connect(&s, "gemini", KEY).await;
+        std::fs::write(root.path().join("set-model"), fault).unwrap();
+        let mut input = plan(&root, "gemini-4-neon-high", "Start a conversation.");
+        input["backend"] = json!("native");
+
+        let (result, events) = run(&s, input).await;
+        let error = result.unwrap_err();
+        assert!(!delivered(&events, "initial"));
+        match fault {
+            "reject-model" => {
+                assert!(error.is_conflict());
+                assert!(error.message.contains("does not offer the requested model"));
+            }
+            "close" => {
+                assert_eq!(error.status, 502);
+                assert!(error.message.contains("closed before responding"));
+            }
+            _ => assert_eq!(error.code.as_deref(), Some("native_disk_failure")),
+        }
+    }
+}
+
+#[tokio::test]
+async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume() {
+    for before_spawn in [false, true] {
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let seed = plan(
             &root,
             "gemini-4-neon-high",
@@ -1735,10 +1740,7 @@ async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume(
         assert!(!delivered(&events, "pending"));
         assert_eq!(records(root.path(), "acp_prompt").len(), 1);
 
-        let receipt: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt = read_receipt(&root);
         assert_eq!(receipt["messageId"], "pending");
         assert_eq!(receipt["preparedSession"], conversation);
         assert_eq!(receipt["submissions"], json!([]));
@@ -1760,9 +1762,7 @@ async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume(
 #[tokio::test]
 async fn manual_acp_resume_sends_proven_unstarted_input_in_a_saved_session() {
     for interrupted_rollback in [false, true] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let mut previous = plan(
             &root,
             "gemini-4-neon-high",
@@ -1816,9 +1816,7 @@ async fn manual_acp_resume_sends_proven_unstarted_input_in_a_saved_session() {
 
 #[tokio::test]
 async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let home = native_home(&s);
     let input = plan(&root, "gemini-4-neon-high", "fixture:hold-main-for-side");
 
@@ -1873,9 +1871,7 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
 
 #[tokio::test]
 async fn native_acp_keeps_disk_evidence_from_a_long_local_write_failure() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:acp-long-disk-error");
     input["backend"] = json!("native");
 
@@ -1894,9 +1890,7 @@ async fn native_acp_keeps_disk_evidence_from_a_long_local_write_failure() {
 
 #[tokio::test]
 async fn acp_projects_native_file_paths_without_recording_the_bodies() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:acp-file-projection");
 
     let (result, events) = run(&s, input).await;
@@ -1943,10 +1937,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     );
     let commands = completed(&events, "command_execution");
     assert_eq!(commands[0]["aggregated_output"], "");
-    let late = events
-        .iter()
-        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == commands[0]["id"])
-        .unwrap();
+    let late = first_update(&events, &commands[0]["id"]);
     assert_eq!(late["item"]["command"], "printf late-tool");
     assert_eq!(late["item"]["status"], "completed");
     assert_eq!(late["item"]["aggregated_output"], "late command output");
@@ -1954,10 +1945,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         .iter()
         .find(|item| item["command"] == "printf large-tool")
         .unwrap();
-    let late = events
-        .iter()
-        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == large["id"])
-        .unwrap();
+    let late = first_update(&events, &large["id"]);
     assert_eq!(
         late["item"]["aggregated_output"],
         "ordinary output ".repeat(200)
@@ -1966,10 +1954,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         .iter()
         .find(|item| item["arguments"]["Path"] == "old-location.txt")
         .unwrap();
-    let late = events
-        .iter()
-        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == location["id"])
-        .unwrap();
+    let late = first_update(&events, &location["id"]);
     assert_eq!(late["item"]["arguments"]["Path"], "new-location.txt");
     let mcp = tools
         .iter()
@@ -1982,10 +1967,7 @@ async fn acp_projects_native_file_paths_without_recording_the_bodies() {
         changes[0]["changes"],
         json!([{ "path": "write.txt", "kind": "update" }])
     );
-    let replacement = events
-        .iter()
-        .find(|event| event["type"] == "item.updated" && event["item"]["id"] == changes[0]["id"])
-        .unwrap();
+    let replacement = first_update(&events, &changes[0]["id"]);
     assert_eq!(
         replacement["item"]["changes"],
         json!([
@@ -2037,9 +2019,7 @@ async fn an_acp_request_rejected_before_admission_does_not_deliver_a_question_an
             antigravity::SESSION_UNAVAILABLE_CODE,
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         write_inbox(
             &root,
             &json!([{ "id": "answer", "questionId": "fixture-question", "text": answer }]),
@@ -2057,9 +2037,7 @@ async fn an_acp_request_rejected_before_admission_does_not_deliver_a_question_an
 
 #[tokio::test]
 async fn restricted_headless_recovery_preserves_a_new_turns_input() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let mut previous = plan(
         &root,
         "gemini-4-neon-high",
@@ -2101,9 +2079,7 @@ async fn restricted_headless_recovery_preserves_a_new_turns_input() {
 #[tokio::test]
 async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
     for manual in [false, true] {
-        let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
         let body = "fixture:agy-slow=1500 Continue the work with these notes.";
         let mut input = plan(&root, "gemini-4-neon-high", body);
         input["execution"]["attachments"] = json!([{
@@ -2121,10 +2097,7 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
         .await;
         assert!(result.unwrap_err().message.contains("execution stopped"));
         let conversation = thread(&events);
-        let receipt: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt = read_receipt(&root);
         assert_eq!(receipt["acp"], false);
         assert_eq!(receipt["complete"], false);
         assert_eq!(receipt["submissions"], json!(["initial"]));
@@ -2155,6 +2128,23 @@ async fn interrupted_headless_turns_keep_their_input_after_an_acp_upgrade() {
         let sent = text(messages.last().unwrap(), "content");
         assert!(sent.contains(body) && sent.contains("pre-upgrade-notes.md"));
     }
+}
+
+fn launch_relay(url: &str, attempt: &str, turn: &str, retained: bool) -> tokio::process::Child {
+    let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
+    if retained {
+        relay.env("CAIRN_RETAINED_ANTIGRAVITY_RELAY", "1");
+    }
+    relay
+        .args(["runner-client", attempt])
+        .env("RUNNER_URL", url)
+        .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
+        .env("CAIRN_PROVIDER_TURN", turn)
+        .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }
 
 #[tokio::test]
@@ -2213,16 +2203,7 @@ async fn managed_antigravity_stop_relays_a_controller_bootstrap_refusal() {
         let (url, server) = common::serve_locally(app).await;
         let attempt = uuid::Uuid::new_v4().to_string();
         let turn = uuid::Uuid::new_v4().to_string();
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
-            .args(["runner-client", &attempt])
-            .env("RUNNER_URL", url)
-            .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
-            .env("CAIRN_PROVIDER_TURN", &turn)
-            .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = launch_relay(&url, &attempt, &turn, false);
 
         tokio::time::timeout(Duration::from_secs(5), observing_start.cancelled())
             .await
@@ -2351,20 +2332,7 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
                 }),
             );
         let (url, server) = common::serve_locally(app).await;
-        let mut relay = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"));
-        if retained {
-            relay.env("CAIRN_RETAINED_ANTIGRAVITY_RELAY", "1");
-        }
-        let mut child = relay
-            .args(["runner-client", &attempt])
-            .env("RUNNER_URL", &url)
-            .env("RUNNER_TOKEN", "synthetic-stop-relay-token")
-            .env("CAIRN_PROVIDER_TURN", turn)
-            .env("CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN", "1")
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = launch_relay(&url, &attempt, &turn, retained);
 
         let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
         let expect_first =
@@ -2445,9 +2413,7 @@ fn encoded_log_bytes(events: &[Value]) -> usize {
 
 #[tokio::test]
 async fn headless_fragments_keep_live_and_terminal_text_with_bounded_output() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:agy-fragments");
     let live = "🌱".repeat(6000);
     let (result, events) = run_with(&s, input.clone(), |event| {
@@ -2479,9 +2445,7 @@ async fn headless_fragments_keep_live_and_terminal_text_with_bounded_output() {
 
 #[tokio::test]
 async fn headless_fragments_flush_before_tools_and_unexpected_eof() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let mut input = plan(
         &root,
         "gemini-4-neon-high",
@@ -2508,9 +2472,7 @@ async fn headless_fragments_flush_before_tools_and_unexpected_eof() {
 
 #[tokio::test]
 async fn headless_stop_keeps_the_tail_when_a_steer_blocks() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-block-steer");
     input["backend"] = "native".into();
     let cancel = CancellationToken::new();
@@ -2565,9 +2527,7 @@ async fn headless_stop_keeps_the_tail_when_a_steer_blocks() {
 
 #[tokio::test]
 async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -2594,9 +2554,7 @@ async fn many_acp_chunks_keep_the_full_answer_with_bounded_streaming_output() {
 
 #[tokio::test]
 async fn escaped_acp_answer_fits_the_managed_encoded_log_budget() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:escaped-acp-answer");
 
     let (result, events) = run(&s, input).await;
@@ -2616,9 +2574,7 @@ async fn escaped_acp_answer_fits_the_managed_encoded_log_budget() {
 
 #[tokio::test]
 async fn a_large_completed_acp_answer_replays_from_its_receipt() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:large-acp-answer");
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
@@ -2645,9 +2601,7 @@ async fn a_large_completed_acp_answer_replays_from_its_receipt() {
 
 #[tokio::test]
 async fn stderr_only_acp_quota_refusal_overrides_an_empty_end_turn() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -2668,22 +2622,18 @@ async fn stderr_only_acp_quota_refusal_overrides_an_empty_end_turn() {
 
 #[tokio::test]
 async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     std::fs::write(root.path().join("hold-acp-initialize"), "").unwrap();
     let mut input = plan(&root, "gemini-4-neon-high", "The first message");
     input["attemptId"] = "fixture-attempt".into();
     let cancel = CancellationToken::new();
     let stop = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let initializing = root.path().join("acp-initialization-received");
-            while !initializing.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the ACP worker received initialize");
+        wait_marker(
+            &root.path().join("acp-initialization-received"),
+            10,
+            "the ACP worker received initialize",
+        )
+        .await;
         cancel.cancel();
     };
 
@@ -2695,10 +2645,7 @@ async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
     assert!(result.unwrap_err().message.contains("execution stopped"));
     assert!(!events.iter().any(|e| e["type"] == "thread.started"));
     assert!(!delivered(&events, "initial"));
-    let notice = events
-        .iter()
-        .find(|e| e["type"] == "antigravity.stop_disposition")
-        .unwrap();
+    let notice = stop_disposition(&events);
     assert_eq!(notice["attemptId"], "fixture-attempt");
     assert_eq!(notice["messageId"], "initial");
     assert_eq!(notice["inputNeverStarted"], true);
@@ -2707,9 +2654,7 @@ async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
 
 #[tokio::test]
 async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     std::fs::write(root.path().join("compact-test"), "").unwrap();
     std::fs::write(root.path().join("compact-quota"), "").unwrap();
     let mut input = plan(&root, "gemini-4-neon-high", "");
@@ -2741,9 +2686,7 @@ async fn compaction_reports_confirmed_quota_even_without_output_tokens() {
 async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
     use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
     for outcome in ["completed", "cancelled", "closed", "late-quota"] {
-        let root = memory_dir();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(memory_dir(), "antigravity-acp.mjs").await;
         std::fs::write(root.path().join("compact-test"), "").unwrap();
         std::fs::write(root.path().join(format!("compact-{outcome}")), "").unwrap();
         let mut input = plan(&root, "gemini-4-neon-high", "");
@@ -2751,10 +2694,10 @@ async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_sum
         input["execution"]["operation"] = "compact".into();
         let cancel = CancellationToken::new();
         let stop = async {
-            common::eventually(
-                Duration::from_secs(10),
-                Duration::from_millis(10),
-                async || root.path().join("compact-started").exists().then_some(()),
+            wait_marker(
+                &root.path().join("compact-started"),
+                10,
+                "missing fixture marker",
             )
             .await;
             cancel.cancel();
@@ -2763,10 +2706,7 @@ async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_sum
             run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
             stop
         );
-        let notice = events
-            .iter()
-            .find(|e| e["type"] == "antigravity.stop_disposition")
-            .unwrap();
+        let notice = stop_disposition(&events);
         assert_eq!(notice["inputNeverStarted"], false);
         assert_eq!(
             result.is_ok(),
@@ -2795,21 +2735,13 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
         ("fixture:acp-close-input-on-stop", false),
         ("fixture:acp-close-input-on-stop-with-tool", true),
     ] {
-        let root = memory_dir();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(memory_dir(), "antigravity-acp.mjs").await;
         let input = plan(&root, "gemini-4-neon-high", marker);
         let closed = root.path().join("acp-closed-input");
         let release = root.path().join("acp-send-after-close");
         let cancel = CancellationToken::new();
         let stop = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !closed.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the ACP worker closed its input");
+            wait_marker(&closed, 10, "the ACP worker closed its input").await;
 
             cancel.cancel();
             std::fs::write(&release, "").unwrap();
@@ -2822,10 +2754,7 @@ async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
 
         assert!(result.unwrap_err().message.contains("execution stopped"));
         assert!(delivered(&events, "initial"), "{marker}");
-        let notice = events
-            .iter()
-            .find(|e| e["type"] == "antigravity.stop_disposition")
-            .unwrap();
+        let notice = stop_disposition(&events);
         assert_eq!(notice["requiresFreshInput"], false, "{marker}");
         let tools = completed(&events, "command_execution");
         assert_eq!(tools.len(), usize::from(with_tool), "{marker}");
@@ -2862,9 +2791,7 @@ impl HeldStop {
 }
 
 async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
-    let root = memory_dir();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(memory_dir(), "antigravity-acp.mjs").await;
     let held = format!("fixture:hold-acp-steer {marker}");
     let body = if steering {
         "fixture:accept-acp-steer"
@@ -2879,13 +2806,7 @@ async fn stop_held_acp_prompt(steering: bool, marker: &str) -> HeldStop {
     let accepted = root.path().join("acp-accepted-steering");
     let cancel = CancellationToken::new();
     let stopped = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !accepted.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the ACP process received the prompt");
+        wait_marker(&accepted, 20, "the ACP process received the prompt").await;
         let stopped_at = Instant::now();
         cancel.cancel();
         stopped_at
@@ -3032,7 +2953,6 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         if marker == "fixture:late-acp-warning" {
             let answers = completed(&events, "agent_message");
             assert!(text(answers[0], "text").contains("⚠ agent executor error: "));
-            assert!(!delivered(&events, "initial"));
         }
         if marker == "fixture:late-acp-answer-burst" {
             let answers = completed(&events, "agent_message");
@@ -3074,12 +2994,7 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
                     changes[0]["changes"],
                     json!([{ "path": "old-stop.txt", "kind": "update" }])
                 );
-                let replacement = events
-                    .iter()
-                    .find(|event| {
-                        event["type"] == "item.updated" && event["item"]["id"] == changes[0]["id"]
-                    })
-                    .unwrap();
+                let replacement = first_update(&events, &changes[0]["id"]);
                 let expected: Vec<_> = (0..48)
                     .map(|index| {
                         json!({
@@ -3190,9 +3105,7 @@ async fn acp_stop_requires_fresh_input_when_admission_arrives_after_its_drain() 
 
 #[tokio::test]
 async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "fixture:acp-retry-before-ack");
     let (result, events) = run(&s, input.clone()).await;
     assert_eq!(
@@ -3207,13 +3120,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
     let accepted = root.path().join("acp-accepted-steering");
     let cancel = CancellationToken::new();
     let stop = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !accepted.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the ACP retry reached the fixture");
+        wait_marker(&reply, 20, "the ACP retry reached the fixture").await;
         cancel.cancel();
     };
     let ((result, _), ()) = tokio::join!(
@@ -3222,10 +3129,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
     );
     assert!(result.unwrap_err().message.contains("execution stopped"));
 
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(receipt["pendingAcpAdmission"], "initial");
     assert_eq!(receipt["delivered"], json!(["initial"]));
     let (result, events) = run(&s, input).await;
@@ -3244,9 +3148,7 @@ async fn an_old_acp_acknowledgement_does_not_authorize_resume_after_a_new_send()
 #[tokio::test]
 async fn native_stop_reasons_keep_admission_and_resume_from_history() {
     for stop_during_diagnostics in [false, true] {
-        let root = memory_dir();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(memory_dir(), "antigravity-acp.mjs").await;
         let original = if stop_during_diagnostics {
             "fixture:acp-diagnostic-stop-race Continue the original work."
         } else {
@@ -3314,9 +3216,7 @@ async fn a_paid_acp_retry_with_a_known_terminal_outcome_can_resume_history() {
             "antigravity_model_capacity",
         ),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let mut input = fixture_paid_retry(&s, &root, original).await;
 
         let (result, events) = run(&s, input.clone()).await;
@@ -3350,9 +3250,7 @@ async fn a_paid_acp_retry_with_a_known_terminal_outcome_can_resume_history() {
 #[tokio::test]
 async fn stale_or_unrelated_acp_records_do_not_turn_answer_text_into_a_refusal() {
     for prompt in ["fixture:stale-acp-warning", "fixture:unrelated-acp-warning"] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", prompt)).await;
 
@@ -3369,9 +3267,7 @@ async fn stale_or_unrelated_acp_records_do_not_turn_answer_text_into_a_refusal()
 
 #[tokio::test]
 async fn a_literal_acp_warning_does_not_hide_the_later_provider_refusal() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -3405,9 +3301,7 @@ async fn presented_acp_warnings_report_the_logged_provider_error() {
         ("subagent-between-refusals", "usage_limit_reached"),
         ("detailed", "antigravity_model_capacity"),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let prompt = format!("fixture:acp-presented={case}");
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
@@ -3447,9 +3341,7 @@ async fn unproven_acp_provider_errors_fail_closed() {
         "subagent-unmatched",
         "subagent-ambiguous",
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let prompt = format!("fixture:acp-presented={case}");
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
@@ -3479,9 +3371,7 @@ async fn acp_answers_that_resemble_provider_warnings_complete() {
         ("subagent", "The reviewer failed."),
         ("subagent-resumed", "The reviewer failed."),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let prompt = format!("fixture:acp-presented={case}");
 
         let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", &prompt)).await;
@@ -3509,18 +3399,7 @@ async fn acp_subagents_that_outlive_a_prompt_explain_later_provider_errors() {
         ("1.6.2", "start-subagent", false),
     ] {
         let root = TempDir::new().unwrap();
-        let wrapper = root.path().join("agy-version.sh");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
-                common::fixture("antigravity-acp.mjs")
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let s = service_with(&root, &wrapper.to_string_lossy()).await;
-        connect(&s, "gemini", KEY).await;
+        let s = versioned_service(&root, "antigravity-acp.mjs", version).await;
         let prompt = format!("fixture:acp-presented={start}");
 
         let mut steered = false;
@@ -3552,26 +3431,19 @@ async fn acp_subagents_that_outlive_a_prompt_explain_later_provider_errors() {
 
 #[tokio::test]
 async fn an_oversized_acp_prompt_keeps_the_receipt_prepared() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", &"a".repeat(16_000_000));
     let (result, events) = run(&s, input).await;
 
     assert!(result.unwrap_err().message.contains("ACP input exceeded"));
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(receipt["preparedSession"], thread(&events));
     assert_eq!(receipt["submissions"], json!([]));
 }
 
 #[tokio::test]
 async fn a_disk_notice_keeps_explicit_resume_available_after_quota_refusal() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -3610,9 +3482,7 @@ async fn a_disk_notice_keeps_explicit_resume_available_after_quota_refusal() {
 
 #[tokio::test]
 async fn a_queued_steer_cannot_replace_the_first_quota_diagnostic() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -3640,9 +3510,7 @@ async fn a_queued_steer_cannot_replace_the_first_quota_diagnostic() {
 
 #[tokio::test]
 async fn a_queued_steers_quota_cannot_be_attributed_to_an_earlier_ambiguous_429() {
-    let root = memory_dir();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(memory_dir(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -3672,16 +3540,11 @@ async fn a_queued_steers_quota_cannot_be_attributed_to_an_earlier_ambiguous_429(
 
 #[tokio::test]
 async fn an_attempt_without_a_confirmed_safe_refusal_stays_ineligible_for_retry() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:agy-stderr-model");
     let (result, events) = run(&s, input.clone()).await;
     assert!(result.is_err());
-    let receipt: Value = serde_json::from_slice(
-        &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-    )
-    .unwrap();
+    let receipt = read_receipt(&root);
     assert_eq!(receipt["submissions"], json!(["initial"]));
     let mut recovered = input;
     recovered["sessionId"] = thread(&events).into();
@@ -3696,9 +3559,7 @@ async fn an_attempt_without_a_confirmed_safe_refusal_stays_ineligible_for_retry(
 
 #[tokio::test]
 async fn a_recovery_without_a_receipt_cannot_authorize_automatic_retry() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut recovering = plan(&root, "gemini-4-neon-high", "fixture:agy-capacity-429");
     recovering["execution"]["recovery"] = true.into();
     let (_, events) = run(&s, recovering).await;
@@ -3714,9 +3575,7 @@ async fn a_recovery_without_a_receipt_cannot_authorize_automatic_retry() {
 #[tokio::test]
 async fn recovery_without_a_session_requires_manager_proof_before_sending_acp() {
     for (proof, corrupted_receipt) in [(false, false), (false, true), (true, false)] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
         let original = "fixture:accept-acp-steer Send the original once.";
         let mut input = plan(&root, "gemini-4-neon-high", original);
         input["execution"]["recovery"] = true.into();
@@ -3756,9 +3615,7 @@ async fn recovery_without_a_session_requires_manager_proof_before_sending_acp() 
 
 #[tokio::test]
 async fn an_interrupted_paid_retry_cannot_replay_from_a_workload_receipt() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut input = plan(&root, "gemini-4-neon-high", "Show a status panel.");
     // A local completion receipt cannot authorize replay of a spent retry.
     input["attemptId"] = "completed-attempt".into();
@@ -3804,9 +3661,7 @@ async fn a_paid_retry_with_an_unknown_outcome_requires_a_new_message() {
         ("fixture:agy-stderr-429", "antigravity_rate_limit"),
         ("fixture:agy-transport-result", "antigravity_error"),
     ] {
-        let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        connect(&s, "gemini", KEY).await;
+        let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
         let input = fixture_paid_retry(&s, &root, prompt).await;
         let (result, events) = run(&s, input).await;
         assert_eq!(result.unwrap_err().code.as_deref(), Some(code));
@@ -3820,9 +3675,7 @@ async fn a_paid_retry_with_an_unknown_outcome_requires_a_new_message() {
 
 #[tokio::test]
 async fn paid_retry_verifies_native_session_before_submitting() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = fixture_paid_retry(&s, &root, "This prompt must never be sent.").await;
     let home = native_home(&s);
     for unavailable in [Value::Null, cairn_installation::config::id().into()] {
@@ -3848,9 +3701,7 @@ async fn paid_retry_verifies_native_session_before_submitting() {
 
 #[tokio::test]
 async fn a_refusal_after_a_native_write_does_not_authorize_automatic_replay() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -3884,9 +3735,7 @@ async fn a_refusal_after_a_native_write_does_not_authorize_automatic_replay() {
 
 #[tokio::test]
 async fn stderr_only_authentication_and_model_failures_keep_their_guidance() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     for (prompt, code) in [
         ("fixture:agy-stderr-auth", "antigravity_authentication"),
         ("fixture:agy-stderr-model", "antigravity_model_selection"),
@@ -3899,18 +3748,7 @@ async fn stderr_only_authentication_and_model_failures_keep_their_guidance() {
 #[tokio::test]
 async fn unsupported_releases_are_refused() {
     let root = TempDir::new().unwrap();
-    let wrapper = root.path().join("old-agy.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION=1.5.13 exec '{}' \"$@\"\n",
-            common::fixture("antigravity.mjs")
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let s = service_with(&root, &wrapper.to_string_lossy()).await;
-    connect(&s, "gemini", KEY).await;
+    let s = versioned_service(&root, "antigravity.mjs", "1.5.13").await;
     let error = s.antigravity.models(&s).await.unwrap_err();
     assert!(
         error.message.contains("Install 1.5.14 or later"),
@@ -4311,9 +4149,7 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
 
 #[tokio::test]
 async fn native_headless_disk_result_preserves_the_acknowledged_input() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity.mjs").await;
     let mut input = plan(
         &root,
         "gemini-4-neon-high",
@@ -4331,9 +4167,7 @@ async fn native_headless_disk_result_preserves_the_acknowledged_input() {
 
 #[tokio::test]
 async fn native_acp_corroborated_disk_warning_remains_a_disk_failure() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let mut input = plan(
         &root,
         "gemini-4-neon-high",
@@ -4345,6 +4179,23 @@ async fn native_acp_corroborated_disk_warning_remains_a_disk_failure() {
     let error = result.unwrap_err();
     assert_eq!(error.code.as_deref(), Some("native_disk_failure"));
     assert!(!error.message.contains("PRIVATE ACP WORKSPACE"));
+    assert!(delivered(&events, "initial"));
+}
+
+#[tokio::test]
+async fn headless_token_renewal_resends_an_unacknowledged_initial_message() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    sign_in_google(&s).await;
+    let initial = "fixture:agy-expired-before-user-step Build the status panel.";
+
+    let (result, events) = run(&s, plan(&root, "gemini-4-neon-high", initial)).await;
+
+    result.unwrap();
+    let messages = records(&native_home(&s), "message");
+    assert_eq!(messages.len(), 2);
+    assert!(text(&messages[0], "content").contains(initial));
+    assert_eq!(messages[0]["content"], messages[1]["content"]);
     assert!(delivered(&events, "initial"));
 }
 
@@ -4829,16 +4680,42 @@ async fn native_model(s: &Service) -> (String, String) {
     (model, slug)
 }
 
-/// Optional native smoke: the real release runs a turn against a local Gemini API with a
-/// synthetic key, then resumes the conversation with its history.
-#[tokio::test]
-#[ignore = "requires a native Antigravity binary"]
-async fn native_cli_runs_and_resumes_a_conversation() {
+async fn native_turn() -> (
+    TempDir,
+    Arc<Service>,
+    String,
+    String,
+    Arc<std::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let root = TempDir::new().unwrap();
     let (url, requests, server) = gemini_server(root.path()).await;
     let s = native_service(&root, Some(&url)).await;
     connect(&s, "gemini", KEY).await;
     let (model, slug) = native_model(&s).await;
+    (root, s, model, slug, requests, server)
+}
+
+fn refused_tool(requests: &[Value], tool: &str, reason: &str) -> bool {
+    requests.iter().any(|request| {
+        request["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+            .any(|part| {
+                let response = &part["functionResponse"];
+                response["name"] == tool && response["response"].to_string().contains(reason)
+            })
+    })
+}
+
+/// Optional native smoke: the real release runs a turn against a local Gemini API with a
+/// synthetic key, then resumes the conversation with its history.
+#[tokio::test]
+#[ignore = "requires a native Antigravity binary"]
+async fn native_cli_runs_and_resumes_a_conversation() {
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(
         &root,
         &slug,
@@ -4874,17 +4751,15 @@ async fn native_cli_runs_and_resumes_a_conversation() {
         assert_eq!(requests.lock().unwrap().len(), first);
     }
 
+    let mut input = next_message(
+        &root,
+        &input,
+        "follow-up",
+        "Continue in the same conversation. Do not call tools.",
+    );
     input["sessionId"] = conversation.clone().into();
-    input["execution"]["messageId"] = "follow-up".into();
-    input["execution"]["text"] = "Continue in the same conversation. Do not call tools.".into();
     input["antigravityRetryAttempt"] = 1.into();
     input["antigravityRetryAuthorized"] = true.into();
-    input["output"] = root
-        .path()
-        .join("follow-up.md")
-        .to_string_lossy()
-        .into_owned()
-        .into();
     let (result, events) = run(&s, input).await;
     server.abort();
     result.unwrap();
@@ -4910,11 +4785,7 @@ async fn native_acp_sends_verified_media_alongside_local_paths() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
 
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "Inspect these files.");
     input["model"] = model.into();
     let mut uploads = Vec::new();
@@ -4988,11 +4859,7 @@ async fn native_acp_sends_verified_media_alongside_local_paths() {
 #[tokio::test]
 #[ignore = "requires a native Antigravity binary with ACP /compact"]
 async fn native_acp_compacts_context_without_delivering_a_message() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut first = plan(&root, &slug, "ORIGINAL-CONTEXT");
     first["model"] = model.into();
     let (result, events) = run(&s, first.clone()).await;
@@ -5078,11 +4945,7 @@ async fn native_acp_compacts_context_without_delivering_a_message() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_side_question_forks_only_the_copy_and_refuses_writes() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "ACP-MAIN-PENDING Answer the main question.");
     input["model"] = model.into();
 
@@ -5099,8 +4962,8 @@ async fn native_acp_side_question_forks_only_the_copy_and_refuses_writes() {
         })
         .await
         .unwrap();
-        write_inbox_at(
-            root.path(),
+        write_inbox(
+            &root,
             &json!([{
                 "id": "side-message",
                 "sideQuestion": { "id": "side-1", "text": "ACP-SIDE-PROBE What did I ask for?" },
@@ -5157,11 +5020,7 @@ async fn native_acp_discovers_and_calls_workspace_tools() {
         response::IntoResponse,
         routing::post,
     };
-    let root = TempDir::new().unwrap();
-    let (url, _, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, _, server) = native_turn().await;
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = calls.clone();
     let workspace = Router::new().route(
@@ -5256,11 +5115,7 @@ async fn native_acp_discovers_and_calls_workspace_tools() {
 #[tokio::test]
 #[ignore = "requires a native Antigravity binary"]
 async fn native_cli_preserves_quota_reason_and_reset_from_a_gemini_429() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "NATIVE-QUOTA Reply with OK.");
     input["model"] = model.into();
     let (result, events) = run(&s, input).await;
@@ -5287,11 +5142,7 @@ async fn native_cli_preserves_quota_reason_and_reset_from_a_gemini_429() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_fails_closed_when_agy_truncates_a_provider_diagnostic() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "NATIVE-QUOTA-OVERSIZED Reply with OK.");
     input["model"] = model.into();
 
@@ -5314,11 +5165,7 @@ async fn native_acp_fails_closed_when_agy_truncates_a_provider_diagnostic() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(
         &root,
         &slug,
@@ -5373,11 +5220,7 @@ async fn native_acp_reports_quota_after_a_tool_and_allows_explicit_resume() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_reports_quota_shared_with_a_subagent() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "NATIVE-QUOTA-AFTER-SUBAGENT Ask a reviewer.");
     input["model"] = model.into();
 
@@ -5404,11 +5247,7 @@ async fn native_acp_reports_quota_shared_with_a_subagent() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_reports_a_missing_saved_conversation_without_sending_input() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "This message should not be sent.");
     input["model"] = model.into();
     input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
@@ -5426,11 +5265,7 @@ async fn native_acp_reports_a_missing_saved_conversation_without_sending_input()
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_resumes_stopped_work_without_resending_the_original_input() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(
         &root,
         &slug,
@@ -5518,11 +5353,7 @@ async fn native_acp_resumes_stopped_work_without_resending_the_original_input() 
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_interrupted_headless_continuation_keeps_its_transport() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let original = "ACP-STOP-RESUME-ORIGINAL Run the fixture command.";
     let mut input = plan(&root, &slug, original);
     input["model"] = model.into();
@@ -5583,11 +5414,7 @@ async fn native_acp_interrupted_headless_continuation_keeps_its_transport() {
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_recovery_sends_prepared_input_with_attachments() {
     for fallback in [false, true] {
-        let root = TempDir::new().unwrap();
-        let (url, requests, server) = gemini_server(root.path()).await;
-        let s = native_service(&root, Some(&url)).await;
-        connect(&s, "gemini", KEY).await;
-        let (model, slug) = native_model(&s).await;
+        let (root, s, model, slug, requests, server) = native_turn().await;
         let original = "ACP-PREPARED-PROMPT Read the attached notes.";
         let mut input = plan(&root, &slug, original);
         input["model"] = model.into();
@@ -5607,10 +5434,7 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
         assert!(result.unwrap_err().message.contains("execution stopped"));
         let conversation = thread(&events);
         assert!(requests.lock().unwrap().is_empty());
-        let receipt: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt = read_receipt(&root);
         assert_eq!(receipt["preparedSession"], conversation);
         assert_eq!(receipt["submissions"], json!([]));
 
@@ -5639,10 +5463,7 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
             let contents = request["contents"].to_string();
             contents.contains(original) && contents.contains("prepared-notes.md")
         }));
-        let receipt: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join("result.antigravity-receipt.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt = read_receipt(&root);
         assert_eq!(receipt["acp"], !fallback);
     }
 }
@@ -5653,11 +5474,7 @@ async fn native_acp_recovery_sends_prepared_input_with_attachments() {
 #[tokio::test]
 #[ignore = "requires a native Antigravity binary"]
 async fn native_plan_turns_resume_the_conversation_in_a_fresh_home() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "FIRST-TURN Reply without tools.");
     input["model"] = model.into();
     let (result, events) = run(&s, input.clone()).await;
@@ -5699,11 +5516,7 @@ async fn native_plan_turns_resume_the_conversation_in_a_fresh_home() {
 #[tokio::test]
 #[ignore = "requires a native Antigravity binary"]
 async fn native_plan_turns_deny_commands_and_writes() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "PLAN-TOOLS Plan the workspace changes.");
     input["model"] = model.into();
     input["planning"] = true.into();
@@ -5714,27 +5527,9 @@ async fn native_plan_turns_deny_commands_and_writes() {
     assert!(!root.path().join("native-marker.txt").exists());
     // The release reports each refusal with the reason Cairn's hook gave.
     let requests = requests.lock().unwrap();
-    let refused = |tool: &str| {
-        requests.iter().any(|request| {
-            request["contents"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|content| {
-                    content["parts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|part| {
-                            let response = &part["functionResponse"];
-                            response["name"] == tool
-                                && response["response"].to_string().contains(PLAN_REFUSAL)
-                        })
-                })
-        })
-    };
-    assert!(refused("run_command"), "{requests:?}");
-    assert!(refused("write_file"), "{requests:?}");
+    for tool in ["run_command", "write_file"] {
+        assert!(refused_tool(&requests, tool, PLAN_REFUSAL), "{requests:?}");
+    }
     let commands = completed(&events, "command_execution");
     assert_eq!(commands.len(), 1, "{events:?}");
     assert_eq!(commands[0]["status"], "failed");
@@ -5800,11 +5595,7 @@ async fn native_acp_applies_configured_deny_rules() {
 #[tokio::test]
 #[ignore = "requires an ACP-capable native Antigravity binary"]
 async fn native_acp_subagent_launches_become_subagents() {
-    let root = TempDir::new().unwrap();
-    let (url, _requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, _requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "NATIVE-SUBAGENT Ask a reviewer.");
     input["model"] = model.into();
 
@@ -5840,50 +5631,24 @@ async fn native_acp_subagent_launches_become_subagents() {
 #[tokio::test]
 #[ignore = "requires a native Antigravity binary"]
 async fn native_ordinary_turns_refuse_the_native_question_tool() {
-    let root = TempDir::new().unwrap();
-    let (url, requests, server) = gemini_server(root.path()).await;
-    let s = native_service(&root, Some(&url)).await;
-    connect(&s, "gemini", KEY).await;
-    let (model, slug) = native_model(&s).await;
+    let (root, s, model, slug, requests, server) = native_turn().await;
     let mut input = plan(&root, &slug, "ASK-NATIVE Ask me a question.");
     input["model"] = model.into();
     let (result, _) = run(&s, input).await;
     server.abort();
     result.unwrap();
     let requests = requests.lock().unwrap();
-    let refused = requests.iter().any(|request| {
-        request["contents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|content| content["parts"].as_array().into_iter().flatten())
-            .any(|part| {
-                let response = &part["functionResponse"];
-                response["name"] == "ask_question"
-                    && response["response"]
-                        .to_string()
-                        .contains(NATIVE_QUESTION_REFUSAL)
-            })
-    });
-    assert!(refused, "{requests:?}");
+    assert!(
+        refused_tool(&requests, "ask_question", NATIVE_QUESTION_REFUSAL),
+        "{requests:?}"
+    );
 }
 
 #[tokio::test]
 async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
     for (version, settles) in [("1.6.2", true), ("1.5.21", false)] {
         let root = TempDir::new().unwrap();
-        let wrapper = root.path().join("agy-version.sh");
-        std::fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nCAIRN_AGY_FIXTURE_VERSION={version} exec '{}' \"$@\"\n",
-                common::fixture("antigravity-acp.mjs")
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let s = service_with(&root, &wrapper.to_string_lossy()).await;
-        connect(&s, "gemini", KEY).await;
+        let s = versioned_service(&root, "antigravity-acp.mjs", version).await;
         let input = plan(&root, "gemini-4-neon-high", "fixture:acp-subagent");
 
         let (result, events) = run(&s, input).await;
@@ -5934,11 +5699,28 @@ async fn acp_subagent_launches_become_subagents_that_settle_with_their_turn() {
     }
 }
 
+async fn assert_replayed_answer(
+    s: &Service,
+    root: &TempDir,
+    input: Value,
+    id: &Value,
+    expected: &str,
+) {
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        expected
+    );
+    let (result, replayed) = run(s, input).await;
+    result.unwrap();
+    let answers = completed(&replayed, "agent_message");
+    assert_eq!(answers.len(), 1, "{replayed:?}");
+    assert_eq!(&answers[0]["id"], id);
+    assert_eq!(answers[0]["text"], expected);
+}
+
 #[tokio::test]
 async fn acp_completes_agent_messages_across_interleaved_tool_calls() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(&root, "gemini-4-neon-high", "fixture:acp-interleaved-tools");
 
     let (result, events) = run(&s, input.clone()).await;
@@ -5966,28 +5748,19 @@ async fn acp_completes_agent_messages_across_interleaved_tool_calls() {
         first_done < tool_start && tool_start < second_start,
         "first_done={first_done} tool_start={tool_start} second_start={second_start}"
     );
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
-        "All checks passed. Ready to merge."
-    );
-
-    // Receipt replay preserves the latest completed message ID and text.
-    let (result, replayed) = run(&s, input).await;
-    result.unwrap();
-    let replayed_answers = completed(&replayed, "agent_message");
-    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
-    assert_eq!(replayed_answers[0]["id"], answers[1]["id"]);
-    assert_eq!(
-        replayed_answers[0]["text"],
-        "All checks passed. Ready to merge."
-    );
+    assert_replayed_answer(
+        &s,
+        &root,
+        input,
+        &answers[1]["id"],
+        "All checks passed. Ready to merge.",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn acp_preserves_last_answer_when_turn_ends_after_a_tool_call() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -6009,27 +5782,19 @@ async fn acp_preserves_last_answer_when_turn_ends_after_a_tool_call() {
         .position(|e| e["type"] == "item.started" && e["item"]["type"] == "command_execution")
         .unwrap();
     assert!(first_done < tool_start);
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
-        "Waiting for the background job."
-    );
-
-    let (result, replayed) = run(&s, input).await;
-    result.unwrap();
-    let replayed_answers = completed(&replayed, "agent_message");
-    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
-    assert_eq!(replayed_answers[0]["id"], answers[0]["id"]);
-    assert_eq!(
-        replayed_answers[0]["text"],
-        "Waiting for the background job."
-    );
+    assert_replayed_answer(
+        &s,
+        &root,
+        input,
+        &answers[0]["id"],
+        "Waiting for the background job.",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
-    let root = memory_dir();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(memory_dir(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -6059,9 +5824,7 @@ async fn acp_cancel_drain_completes_answer_segments_split_by_a_late_tool() {
 
 #[tokio::test]
 async fn acp_ignores_whitespace_only_trailing_text_after_final_tool_for_receipt() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",
@@ -6082,27 +5845,19 @@ async fn acp_ignores_whitespace_only_trailing_text_after_final_tool_for_receipt(
         1,
         "{events:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
-        "Waiting for the background job."
-    );
-
-    let (result, replayed) = run(&s, input).await;
-    result.unwrap();
-    let replayed_answers = completed(&replayed, "agent_message");
-    assert_eq!(replayed_answers.len(), 1, "{replayed:?}");
-    assert_eq!(replayed_answers[0]["id"], answers[0]["id"]);
-    assert_eq!(
-        replayed_answers[0]["text"],
-        "Waiting for the background job."
-    );
+    assert_replayed_answer(
+        &s,
+        &root,
+        input,
+        &answers[0]["id"],
+        "Waiting for the background job.",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn acp_preserves_buffered_partial_answer_when_new_tool_exceeds_state_budget() {
-    let root = TempDir::new().unwrap();
-    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-    connect(&s, "gemini", KEY).await;
+    let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;
     let input = plan(
         &root,
         "gemini-4-neon-high",

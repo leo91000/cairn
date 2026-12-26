@@ -5,21 +5,13 @@ use crate::common;
 
 use axum::{Router, body::Body, http::StatusCode, routing::any};
 use cairn_installation::{
-    auth::{InstallationIdentity, InstallationRole},
-    config::MAIN_AGENT_ID,
-    error::Result,
-    http::Input,
-    service::Service,
-    validation::text,
+    config::MAIN_AGENT_ID, error::Result, service::Service, validation::text,
 };
-use common::AgentFixture;
+use common::{AgentFixture, ChatRunFixture};
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tempfile::TempDir;
 
@@ -87,10 +79,15 @@ impl Fixture {
     pub(crate) async fn delegated_manager_with_chat() -> (Self, String, String) {
         let f = Self::new().await;
         f.marker("live-parent").await;
-        f.set(json!([contribution("tool", "grant_probe_post", support())]))
-            .await;
-        let child =
-            f.s.agent_fixture(
+        let child_id = f.support_thread_child().await;
+        let (chat, bearer) = f.delegated(MAIN_AGENT_ID, &child_id).await;
+        (f, chat, bearer)
+    }
+
+    pub(crate) async fn support_thread_child(&self) -> String {
+        let child = self
+            .s
+            .agent_fixture(
                 json!({
                     "name": "Child",
                     "access": { "installation": true },
@@ -100,7 +97,9 @@ impl Fixture {
             .await
             .unwrap();
         let child_id = text(&child, "id");
-        f.set_for(
+        self.set(json!([contribution("tool", "grant_probe_post", support())]))
+            .await;
+        self.set_for(
             child_id,
             json!([contribution(
                 "tool",
@@ -109,8 +108,7 @@ impl Fixture {
             )]),
         )
         .await;
-        let (chat, bearer) = f.delegated(MAIN_AGENT_ID, child_id).await;
-        (f, chat, bearer)
+        child_id.to_owned()
     }
 
     pub(crate) async fn new() -> Self {
@@ -123,14 +121,7 @@ impl Fixture {
         .await
         .unwrap();
         common::relay_fixture::claimed(&s).await.unwrap();
-        s.plugins.use_worker(
-            option_env!("CARGO_BIN_EXE_cairn")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CAIRN_TEST_CODE_WORKER").map(PathBuf::from))
-                .unwrap_or_else(|| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/cairn")
-                }),
-        );
+        s.plugins.use_worker(common::plugin_worker());
         let posts = Arc::new(AtomicUsize::new(0));
         let count = posts.clone();
         let pause = Arc::new(AtomicBool::new(false));
@@ -285,13 +276,16 @@ impl Fixture {
                     "inputSchema": { "type": "object" },
                 },
             ],
-            "commands": [{
-                "name": "post", "description": "Post", "output": "json",
-                "arguments": [{
-                    "name": "channel", "description": "Channel",
-                    "positional": true, "resourceType": "channel",
-                }],
-            }],
+            "commands": [
+                {
+                    "name": "post", "description": "Post", "output": "json",
+                    "arguments": [{
+                        "name": "channel", "description": "Channel",
+                        "positional": true, "resourceType": "channel",
+                    }],
+                },
+                { "name": "archive", "description": "Archive", "output": "json" },
+            ],
             "hooks": [{
                 "name": "message", "description": "Message",
                 "payloadSchema": shape, "resourceFields": fields,
@@ -397,30 +391,19 @@ return {
         s.agent_fixture(json!({"access":{"installation":true}}), Some(MAIN_AGENT_ID))
             .await
             .unwrap();
-        let chat = s
-            .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+        let (_, run) = s
+            .chat_run_fixture(MAIN_AGENT_ID, None, "Probe")
             .await
             .unwrap();
-        let chat_id = text(&chat, "id").to_owned();
-        s.chat_send(
-            &chat_id,
-            json!({ "id": cairn_installation::config::id(), "text": "Probe" }),
-        )
-        .await
-        .unwrap();
-        s.chat_tick(&std::collections::HashSet::new())
-            .await
-            .unwrap();
-        let _detail = s.chat_detail(&chat_id).await.unwrap();
-        let run = s.store.run(&chat_id).await.unwrap();
+        let chat_id = text(&run, "chatId");
         s.store
             .change_run(
-                text(&run, "chatId"),
+                chat_id,
                 cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
-        let run = s.store.run(&chat_id).await.unwrap();
+        let run = s.store.run(chat_id).await.unwrap();
         let config = s.mcps.run_configuration(&s, &run).await.unwrap();
         Self {
             _root: root,
@@ -446,11 +429,17 @@ return {
 
     /// Installs and approves another version of the probe package, which becomes active.
     pub(crate) async fn publish(&self, manifest: &Value) -> Result<Value> {
-        let installed = common::package_install(
-            &self.s,
-            &json!({ "manifest": manifest, "source": self.source }),
-        )
-        .await?;
+        self.publish_with_source(manifest, self.source).await
+    }
+
+    pub(crate) async fn publish_with_source(
+        &self,
+        manifest: &Value,
+        source: &str,
+    ) -> Result<Value> {
+        let installed =
+            common::package_install(&self.s, &json!({ "manifest": manifest, "source": source }))
+                .await?;
         common::package_approve(
             &self.s,
             "grant-probe",
@@ -462,13 +451,11 @@ return {
     }
 
     pub(crate) async fn marker(&self, value: &str) {
-        let mut instance = self
-            .s
-            .store
-            .plugin_instance(&self.instance)
-            .await
-            .unwrap()
-            .unwrap();
+        self.marker_for(&self.instance, value).await;
+    }
+
+    pub(crate) async fn marker_for(&self, id: &str, value: &str) {
+        let mut instance = self.s.store.plugin_instance(id).await.unwrap().unwrap();
         instance.settings["marker"] = value.into();
         instance.revision = cairn_installation::config::id();
         self.s
@@ -491,6 +478,19 @@ return {
             )
             .await
             .unwrap();
+        let (_, chat) = self
+            .delegate_pending(requester, target, "Scoped task")
+            .await;
+        let token = running_conversation(&self.s, &chat).await;
+        (chat, token)
+    }
+
+    pub(crate) async fn delegate_pending(
+        &self,
+        requester: &str,
+        target: &str,
+        prompt: &str,
+    ) -> (String, String) {
         let parent = self
             .s
             .chat_create(json!({ "agentId": requester }))
@@ -513,35 +513,18 @@ return {
             &parent_token,
             &json!({
                 "agentId": target,
-                "task": "Scoped task",
+                "task": prompt,
             }),
         )
         .await
         .unwrap();
-        let chat = text(&task, "chatId").to_owned();
-        let token = running_conversation(&self.s, &chat).await;
-        (chat, token)
+        (parent_id.to_owned(), text(&task, "chatId").to_owned())
     }
 
     pub(crate) async fn api(&self, method: &str, body: Value) -> Result<Value> {
-        cairn_installation::api::dispatch(
-            &self.s,
-            &Input {
-                method: method.into(),
-                path: format!(
-                    "/api/agents/{}/plugin-grants",
-                    body["agentId"].as_str().unwrap_or(MAIN_AGENT_ID)
-                ),
-                query: std::collections::HashMap::default(),
-                headers: axum::http::HeaderMap::default(),
-                body,
-                identity: Some(InstallationIdentity::trusted(
-                    InstallationRole::Owner,
-                    "fixture-owner",
-                )),
-            },
-        )
-        .await
+        let agent = body["agentId"].as_str().unwrap_or(MAIN_AGENT_ID);
+        let path = format!("/api/agents/{agent}/plugin-grants");
+        common::owner_api_route(&self.s, method, &path, body).await
     }
 
     pub(crate) async fn set(&self, contributions: Value) -> Value {

@@ -128,14 +128,10 @@ fn config(root: &TempDir) -> Config {
     Config {
         codex_bin: "/nonexistent-codex".into(),
         claude_bin: common::fixture("claude.mjs"),
-        opencode_bin: "opencode".into(),
-        opencode_go_usage_url: cairn_installation::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
         ..common::config(root.path())
     }
 }
 
-/// Writes the Codex pool, runs and Claude login of versions before the unified pool.
 #[tokio::test]
 async fn each_coding_agent_has_its_own_next_account_and_paused_accounts_are_skipped() {
     let root = TempDir::new().unwrap();

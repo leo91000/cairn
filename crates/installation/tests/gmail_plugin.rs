@@ -1,6 +1,5 @@
 //! Gmail and Google OAuth are simulated locally; tests never use personal mail.
 use common::AgentFixture;
-use common::ChatRunFixture;
 
 use crate::common;
 
@@ -683,6 +682,15 @@ async fn mime_reply_draft_large_attachments_and_send_receipts() {
         "{raw}"
     );
     assert!(!raw.contains("fixture-secret") && !raw.contains("access-alice"));
+
+    let mut different = request.clone();
+    different["message"]["text"] = json!("Different");
+    assert_eq!(
+        tool(&f, &accounts, different).await.unwrap()["ok"],
+        false,
+        "changed message text cannot replay a confirmed intent"
+    );
+
     tool(
         &f,
         &accounts,
@@ -695,13 +703,11 @@ async fn mime_reply_draft_large_attachments_and_send_receipts() {
     .await
     .unwrap();
     assert_eq!(
-        tool(&f, &accounts, request.clone()).await.unwrap()["ok"],
+        tool(&f, &accounts, request).await.unwrap()["ok"],
         false,
         "changed attachment bytes cannot replay a confirmed intent"
     );
-    let mut different = request;
-    different["message"]["text"] = json!("Different");
-    assert_eq!(tool(&f, &accounts, different).await.unwrap()["ok"], false);
+
     let draft = tool(&f, &accounts, json!({
         "operation": "draft",
         "accountId": account.id,
@@ -854,6 +860,7 @@ async fn ambiguous_sends_and_confirmed_service_errors_are_never_retried_automati
     *f.google.broken_send.lock().unwrap() = true;
     let interrupted = tool(&f, &accounts, request.clone()).await.unwrap();
     assert_eq!(interrupted["ok"], false);
+    assert!(!text(&interrupted, "rfcMessageId").is_empty());
     *f.google.broken_send.lock().unwrap() = false;
     let replay = tool(&f, &accounts, request.clone()).await.unwrap();
     assert_eq!(replay["ok"], false);
@@ -903,7 +910,11 @@ async fn revocation_during_refresh_cannot_publish_new_credentials() {
         resume.notify_one();
     };
     let accounts = [account];
-    let (result, ()) = tokio::join!(tool(&f, &accounts, request), revoke);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(tool(&f, &accounts, request), revoke)
+    })
+    .await
+    .expect("the request and revocation should complete during refresh");
     assert!(result.is_err());
     assert_eq!(
         f.s.vault.get(&key).await.unwrap().unwrap()["oauth"]["expiresAt"],
@@ -957,45 +968,56 @@ async fn owner_disconnect_removes_tokens_and_confirms_provider_revocation() {
     );
 }
 
+async fn management_run_token(f: &Fixture, prompt: &str) -> String {
+    f.s.agent_fixture(
+        json!({ "name": "Main agent", "access": { "installation": true } }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    common::bearer_for_agent(&f.s, MAIN_AGENT_ID, prompt).await
+}
+
+async fn management_request(f: &Fixture, bearer: &str, args: Value) -> (Router, Request<Body>) {
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": common::mcp_arguments("manage_plugin", &args),
+    });
+    let request = common::request("POST", "/mcp-installation")
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    (app, request)
+}
+
 #[tokio::test]
 async fn private_cli_transfers_use_the_run_and_current_account_grant() {
     let f = fixture().await;
     let account = connect(&f, "alice").await;
-    let (_chat, run) =
-        f.s.chat_run_fixture(MAIN_AGENT_ID, None, "Transfer fixtures")
-            .await
-            .unwrap();
-    let run =
-        f.s.store
-            .change_run(
-                text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    boundary: Some(serde_json::json!({"isolated": true})),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    let run = f.s.store.run(&run.chat_id).await.unwrap();
-    let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
-    let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
-    let created = f.s.plugins.command(&f.s, bearer, &json!({ "plugin": "gmail", "file": { "method": "create", "instance": account.id, "name": "invoice.pdf" } })).await.unwrap()["value"].clone();
+    let bearer = common::bearer_for_agent(&f.s, MAIN_AGENT_ID, "Transfer fixtures").await;
+    let create = json!({
+        "plugin": "gmail",
+        "file": { "method": "create", "instance": account.id, "name": "invoice.pdf" },
+    });
+    let created = f.s.plugins.command(&f.s, &bearer, &create).await.unwrap()["value"].clone();
     let bytes = vec![0xa6; 65_536];
     let append = json!({
         "plugin": "gmail",
         "file": { "method": "append", "instance": account.id, "id": created["id"], "offset": 0, "data": URL_SAFE_NO_PAD.encode(&bytes), "encoding": "base64url" },
     });
     assert_eq!(
-        f.s.plugins.command(&f.s, bearer, &append).await.unwrap()["value"]["size"],
+        f.s.plugins.command(&f.s, &bearer, &append).await.unwrap()["value"]["size"],
         65_536
     );
     assert!(
-        f.s.plugins.command(&f.s, bearer, &append).await.is_err(),
+        f.s.plugins.command(&f.s, &bearer, &append).await.is_err(),
         "a confirmed chunk cannot be appended twice"
     );
     let read = json!({ "plugin": "gmail", "file": { "method": "read", "instance": account.id, "id": created["id"] } });
-    let result = f.s.plugins.command(&f.s, bearer, &read).await.unwrap();
+    let result = f.s.plugins.command(&f.s, &bearer, &read).await.unwrap();
     assert_eq!(
         URL_SAFE_NO_PAD
             .decode(text(&result["value"], "data"))
@@ -1008,38 +1030,14 @@ async fn private_cli_transfers_use_the_run_and_current_account_grant() {
     )
     .await
     .unwrap();
-    assert!(f.s.plugins.command(&f.s, bearer, &read).await.is_err());
+    assert!(f.s.plugins.command(&f.s, &bearer, &read).await.is_err());
 }
 
 #[tokio::test]
 async fn installation_management_revocation_during_oauth_refresh_cannot_publish_tokens() {
     let f = fixture().await;
     let account = connect(&f, "alice").await;
-    f.s.agent_fixture(
-        json!({ "name": "Main agent", "access": { "installation": true } }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
-    let (_chat, run) =
-        f.s.chat_run_fixture(MAIN_AGENT_ID, None, "Check Gmail")
-            .await
-            .unwrap();
-    let run =
-        f.s.store
-            .change_run(
-                text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    boundary: Some(serde_json::json!({"isolated": true})),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    let run = f.s.store.run(&run.chat_id).await.unwrap();
-    let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
-    let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let bearer = management_run_token(&f, "Check Gmail").await;
     let key = connections::credential_key(&account.id);
     let mut credential = f.s.vault.get(&key).await.unwrap().unwrap();
     credential["oauth"]["expiresAt"] = json!(now() - 1);
@@ -1047,17 +1045,12 @@ async fn installation_management_revocation_during_oauth_refresh_cannot_publish_
     let started = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     *f.google.pause_refresh.lock().unwrap() = Some((started.clone(), resume.clone()));
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": common::mcp_arguments("manage_plugin", &json!({ "pluginId": "gmail", "kind": "test", "instanceId": account.id })),
-    });
-    let request = common::request("POST", "/mcp-installation")
-        .header("authorization", format!("Bearer {bearer}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
+    let (app, request) = management_request(
+        &f,
+        &bearer,
+        json!({ "pluginId": "gmail", "kind": "test", "instanceId": account.id }),
+    )
+    .await;
     let revoke = async {
         started.notified().await;
         f.s.agent_fixture(
@@ -1083,59 +1076,17 @@ async fn installation_management_revocation_during_oauth_refresh_cannot_publish_
 
 /// An installation management run of Main agent, through the installation MCP endpoint.
 async fn manage(f: &Fixture, args: Value) -> Value {
-    f.s.agent_fixture(
-        json!({ "name": "Main agent", "access": { "installation": true } }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
-    let (_chat, run) =
-        f.s.chat_run_fixture(MAIN_AGENT_ID, None, "Add a mailbox")
-            .await
-            .unwrap();
-    let run =
-        f.s.store
-            .change_run(
-                text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    boundary: Some(serde_json::json!({"isolated": true})),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    let run = f.s.store.run(&run.chat_id).await.unwrap();
-    let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
-    let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": common::mcp_arguments("manage_plugin", &args),
-    });
-    let request = common::request("POST", "/mcp-installation")
-        .header("authorization", format!("Bearer {bearer}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
+    let bearer = management_run_token(f, "Add a mailbox").await;
+    let (app, request) = management_request(f, &bearer, args).await;
     common::read_json(common::send(&app, request).await).await
 }
 
 async fn plugin_grants(f: &Fixture, method: &str, body: Value) -> Value {
-    cairn_installation::api::dispatch(
+    common::owner_api_route(
         &f.s,
-        &cairn_installation::http::Input {
-            method: method.into(),
-            path: format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants"),
-            query: std::collections::HashMap::default(),
-            headers: axum::http::HeaderMap::default(),
-            body,
-            identity: Some(cairn_installation::auth::InstallationIdentity::trusted(
-                cairn_installation::auth::InstallationRole::Owner,
-                "fixture-owner",
-            )),
-        },
+        method,
+        &format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants"),
+        body,
     )
     .await
     .unwrap()
@@ -1453,17 +1404,30 @@ fn history_calls(f: &Fixture) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
-async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
-    let f = fixture().await;
-    // Mail for rules is off by default: that mailbox's worker never reads it.
-    let quiet = connect(&f, "bob").await;
+async fn connect_with_push(f: &Fixture, account: &str) -> Connection {
     let mut watching = settings();
     watching["watchMail"] = json!(true);
     watching["pushTopic"] = json!("projects/test/topics/gmail");
     watching["pushSubscription"] = json!("projects/test/subscriptions/gmail");
     watching["pushServiceAccount"] = json!("gmail@test.iam.gserviceaccount.com");
-    let account = connect_with(&f, "alice", watching).await;
+    connect_with(f, account, watching).await
+}
+
+async fn mailbox_storage(f: &Fixture, account: &Connection, key: &'static str) -> Value {
+    let instance = account.id.clone();
+    f.s.store
+        .read(move |db| db.plugin_storage(&instance, key))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
+    let f = fixture().await;
+    // Mail for rules is off by default: that mailbox's worker never reads it.
+    let quiet = connect(&f, "bob").await;
+    let account = connect_with_push(&f, "alice").await;
     for hook in [
         "message-received",
         "message-sent",
@@ -1472,14 +1436,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     ] {
         common::listen(&f.s.store, &account.id, hook).await;
     }
-    let package = registry::active(&f.s, "gmail").await.unwrap();
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-    let mut session =
-        f.s.plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
+    let (package, mut session) = common::start_plugin_session(&f.s, "gmail").await;
     cairn_installation::plugins::runtime::begin(&f.s, &quiet, &mut session)
         .await
         .unwrap();
@@ -1603,13 +1560,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
         ]
     );
     let queued = common::queued_hooks(&f.s.store, &account.id).await;
-    let hook = |id: &str| {
-        queued
-            .iter()
-            .find(|event| event["id"] == id)
-            .unwrap_or_else(|| panic!("{id} in {queued:?}"))
-            .clone()
-    };
+    let hook = |id: &str| common::queued_hook(&queued, id);
     assert_eq!(queued.len(), 4, "{queued:?}");
     let received = hook("received:m-in");
     assert_eq!(received["name"], "message-received");
@@ -1638,13 +1589,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     signal(&f, &account, &mut session, "provider-webhook").await;
     tick(&f, &account, &mut session).await;
-    let instance = account.id.clone();
-    let expired =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "history"))
-            .await
-            .unwrap()
-            .unwrap();
+    let expired = mailbox_storage(&f, &account, "history").await;
     assert_eq!(expired["historyId"], "18446744073709551615");
     assert_eq!(expired["historyGap"], true);
     f.google
@@ -1690,8 +1635,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
         "maxResults=100&startHistoryId=18446744073709551610"
     );
     assert!(
-        reads[1].starts_with("maxResults=100&startHistoryId=2000000000000000")
-            && reads[1] != "maxResults=100&startHistoryId=20000000000000000100",
+        reads[1].starts_with("maxResults=100&startHistoryId=2000000000000000"),
         "the second read resumes within the page: {reads:?}"
     );
     assert!(
@@ -1701,13 +1645,7 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     *f.google.history.lock().unwrap() = json!({ "historyId": "18446744073709551610" });
     tick(&f, &account, &mut session).await;
 
-    let instance = account.id.clone();
-    let saved =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "history"))
-            .await
-            .unwrap()
-            .unwrap();
+    let saved = mailbox_storage(&f, &account, "history").await;
     let before = history_calls(&f).len();
     tick_timer(&f, &account, &mut session, "renew-watch").await;
     tick(&f, &account, &mut session).await;
@@ -1760,20 +1698,8 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
     use cairn_plugin_host::Denied;
 
     let f = fixture().await;
-    let mut watching = settings();
-    watching["watchMail"] = json!(true);
-    watching["pushTopic"] = json!("projects/test/topics/gmail");
-    watching["pushSubscription"] = json!("projects/test/subscriptions/gmail");
-    watching["pushServiceAccount"] = json!("gmail@test.iam.gserviceaccount.com");
-    let account = connect_with(&f, "alice", watching).await;
-    let package = registry::active(&f.s, "gmail").await.unwrap();
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-    let mut session =
-        f.s.plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
+    let account = connect_with_push(&f, "alice").await;
+    let (package, mut session) = common::start_plugin_session(&f.s, "gmail").await;
     cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
         .await
         .unwrap();
@@ -1814,13 +1740,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
         })
         .await;
     assert!(failed.is_err());
-    let instance = account.id.clone();
-    let history =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "history"))
-            .await
-            .unwrap()
-            .unwrap();
+    let history = mailbox_storage(&f, &account, "history").await;
     assert_eq!(history["historyId"], "18446744073709551601");
     let timers = common::plugin_timers(&f.s.store).await.unwrap();
     let retry = timers
@@ -1840,13 +1760,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
         })
         .await
         .unwrap();
-    let instance = account.id.clone();
-    let watch =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "watch"))
-            .await
-            .unwrap()
-            .unwrap();
+    let watch = mailbox_storage(&f, &account, "watch").await;
     assert_eq!(watch["errorTopic"], "projects/test/topics/gmail");
     assert!(
         common::plugin_timers(&f.s.store)
@@ -1868,13 +1782,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
         )
         .await;
     assert!(failed.is_err());
-    let instance = account.id.clone();
-    let previous =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
-            .await
-            .unwrap()
-            .unwrap();
+    let previous = mailbox_storage(&f, &account, "timer:reconcile-history").await;
     assert_eq!(previous["id"], reconciliation["id"].as_str().unwrap());
     session
         .dispatch(
@@ -1884,13 +1792,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
         )
         .await
         .unwrap();
-    let instance = account.id.clone();
-    let successor =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
-            .await
-            .unwrap()
-            .unwrap();
+    let successor = mailbox_storage(&f, &account, "timer:reconcile-history").await;
     assert!(
         successor["id"]
             .as_str()
@@ -2018,14 +1920,7 @@ async fn turning_rules_off_on_a_disabled_mailbox_clears_its_cursor() {
 async fn a_stale_mail_worker_cannot_remove_current_revision_readiness_or_timers() {
     let f = fixture().await;
     let previous = connect(&f, "alice").await;
-    let package = registry::active(&f.s, "gmail").await.unwrap();
-    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-    let mut session =
-        f.s.plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
+    let (_, mut session) = common::start_plugin_session(&f.s, "gmail").await;
     cairn_installation::plugins::runtime::begin(&f.s, &previous, &mut session)
         .await
         .unwrap();

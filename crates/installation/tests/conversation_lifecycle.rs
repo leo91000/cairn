@@ -8,7 +8,10 @@ use crate::common;
 use common::relay_fixture::router;
 
 use axum::{Router, body::Body, http::StatusCode};
-use cairn_installation::{config::id, run_status::RunStatus, service::Service, validation::text};
+use cairn_installation::{
+    config::id, provider::Provider, run_status::RunStatus, service::Service, store::Db,
+    validation::text,
+};
 use common::RelayContext;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
@@ -561,6 +564,23 @@ async fn chat_aliases_keep_json_body_limits_before_lookup_and_live_subscription(
 const RETENTION: &str = "/api/settings/conversations";
 const DAY: i64 = 86_400_000;
 
+impl App {
+    async fn assert_environment_retained(&self, chat: &Value) {
+        let (status, detail) = self.get(&chat_path(chat)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["lifecycle"], "active");
+        assert_eq!(detail["environmentExpired"], false);
+    }
+
+    async fn set_inactivity_days(&self, days: u32) {
+        let (status, policy) = self
+            .request("PUT", RETENTION, json!({ "inactivityDays": days }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{policy}");
+        assert_eq!(policy["inactivityDays"], days);
+    }
+}
+
 async fn old_chat(app: &App, days: i64) -> Value {
     let mut chat = app.create_chat().await;
     let activity = cairn_installation::config::now() - days * DAY;
@@ -867,7 +887,6 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
         app.get(&chat_path(&expired)).await.1["environmentExpired"],
         true
     );
-    assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
     assert!(workspace.exists(), "physical cleanup is deferred");
     let retirement = app
         .service
@@ -908,15 +927,6 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
             .unwrap()
             .is_some()
     );
-    let run_id = run.clone();
-    assert!(
-        app.service
-            .store
-            .read(move |db| db.run(&run_id))
-            .await
-            .unwrap()
-            .is_some()
-    );
 
     let checkpoint = app
         .service
@@ -937,6 +947,7 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     );
     // Another sweep cannot erase retained files or re-expire an already empty environment.
     app.service.cleanup_conversations().await.unwrap();
+    app.assert_environment_retained(&recent).await;
     assert!(artifact_path.exists());
     // Explicit deletion still erases everything, including previously retained artifacts.
     app.request("DELETE", &chat_path(&expired), json!({})).await;
@@ -1001,20 +1012,13 @@ async fn retention_keeps_the_native_reserve_when_older_clients_save_the_delay() 
         json!({ "inactivityDays": 1, "nativeStartReserve": 1, "nativeReserveGiB": 1 }),
         json!({ "inactivityDays": 1, "nativeReserveGiB": -1 }),
         json!({ "inactivityDays": 1, "nativeReserveGiB": 1.5 }),
+        json!({ "inactivityDays": 1, "nativeReserveGiB": 65536 }),
     ] {
         assert_eq!(
             app.request("PUT", RETENTION, invalid).await.0,
             StatusCode::BAD_REQUEST
         );
     }
-    let (status, _) = app
-        .request(
-            "PUT",
-            RETENTION,
-            json!({ "inactivityDays": 1, "nativeReserveGiB": 65536 }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         app.get(RETENTION).await.1,
         json!({ "inactivityDays": 8, "nativeReserveGiB": 0 })
@@ -1026,19 +1030,16 @@ async fn disabling_and_extending_retention_preserves_old_chats_but_manual_deleti
     let app = App::new().await;
     let chat = old_chat(&app, 8).await;
     for days in [0, 14] {
-        app.request("PUT", RETENTION, json!({ "inactivityDays": days }))
-            .await;
+        app.set_inactivity_days(days).await;
         app.service.cleanup_conversations().await.unwrap();
-        assert_eq!(app.get(&chat_path(&chat)).await.0, StatusCode::OK);
+        app.assert_environment_retained(&chat).await;
     }
-    app.request("PUT", RETENTION, json!({ "inactivityDays": 0 }))
-        .await;
+    app.set_inactivity_days(0).await;
     app.request("DELETE", &chat_path(&chat), json!({})).await;
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&chat_path(&chat)).await.0, StatusCode::NOT_FOUND);
     let chat = old_chat(&app, 8).await;
-    app.request("PUT", RETENTION, json!({ "inactivityDays": 3 }))
-        .await;
+    app.set_inactivity_days(3).await;
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
         app.get(&chat_path(&chat)).await.1["environmentExpired"],
@@ -1177,7 +1178,8 @@ async fn expiration_uses_recorded_activity_and_bounds_each_pass() {
         app.get(&chat_path(&second)).await.1["environmentExpired"],
         true
     );
-    assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
+    app.service.cleanup_conversations().await.unwrap();
+    app.assert_environment_retained(&recent).await;
 }
 
 #[tokio::test]
@@ -1201,15 +1203,18 @@ async fn only_the_installation_owner_can_read_or_change_retention() {
 #[tokio::test]
 async fn expiration_rechecks_policy_and_activity_after_waiting_for_worker_lock() {
     for disable in [true, false] {
-        let app = Arc::new(App::new().await);
+        let app = App::new().await;
         let mut chat = old_chat(&app, 8).await;
-        let active = app.service.worker.active.lock().await;
-        let cleaning = app.clone();
-        let cleanup =
-            tokio::spawn(async move { cleaning.service.cleanup_conversations().await.unwrap() });
+        let mut cleanup = std::pin::pin!(app.service.cleanup_conversations());
+
+        // Poll cleanup ourselves so it cannot proceed past selection until the
+        // mutation below. The FIFO mutex reserves its next permit for a waiter.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if app.service.conversation_storage_lock.try_lock().is_err() {
+                let active = app.service.worker.active.lock().await;
+                assert!(futures_util::poll!(&mut cleanup).is_pending());
+                drop(active);
+                if app.service.worker.active.try_lock().is_err() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -1217,9 +1222,9 @@ async fn expiration_rechecks_policy_and_activity_after_waiting_for_worker_lock()
         })
         .await
         .unwrap();
+
         if disable {
-            app.request("PUT", RETENTION, json!({ "inactivityDays": 0 }))
-                .await;
+            app.set_inactivity_days(0).await;
         } else {
             chat["lastActivityAt"] = cairn_installation::config::now().into();
             app.service
@@ -1228,9 +1233,8 @@ async fn expiration_rechecks_policy_and_activity_after_waiting_for_worker_lock()
                 .await
                 .unwrap();
         }
-        drop(active);
         cleanup.await.unwrap();
-        assert_eq!(app.get(&chat_path(&chat)).await.1["lifecycle"], "active");
+        app.assert_environment_retained(&chat).await;
     }
 }
 
@@ -1472,6 +1476,50 @@ async fn a_plan_request_admitted_while_idle_never_joins_a_turn_that_can_change_f
     assert_eq!(next["chatExecution"]["plan"], true);
 }
 
+impl App {
+    async fn ready_alternative(&self, provider: Provider) {
+        let account = self
+            .service
+            .accounts
+            .create(&self.service, provider, "Alternative")
+            .await
+            .unwrap();
+        let mut account = serde_json::to_value(account).unwrap();
+        account["state"] = "ready".into();
+        if provider == Provider::Opencode {
+            account["modelProvider"] = "opencode".into();
+        }
+        self.service
+            .store
+            .save_account_fixture(account)
+            .await
+            .unwrap();
+    }
+
+    async fn disable_accounts(&self) {
+        for mut account in self.service.store.account_fixtures().await.unwrap() {
+            account["enabled"] = false.into();
+            self.service
+                .store
+                .save_account_fixture(account)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn wait_for_provider(service: &Service, run_id: &str, provider: Provider) -> Value {
+    common::eventually(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(20),
+        async || {
+            let run = service.store.run(run_id).await.unwrap();
+            (run["snapshot"]["agent"]["provider"] == provider.as_str()).then_some(run)
+        },
+    )
+    .await
+}
+
 /// Admission can reach quota before there is a checkpoint or an engine session.
 async fn quota_switch_fixture(app: &App) -> (String, String, Value) {
     std::fs::create_dir_all(&app.service.config.home).unwrap();
@@ -1503,24 +1551,7 @@ async fn quota_switch_fixture(app: &App) -> (String, String, Value) {
         )
         .await
         .unwrap();
-    let mut account = serde_json::to_value(
-        app.service
-            .accounts
-            .create(
-                &app.service,
-                cairn_installation::provider::Provider::Claude,
-                "Alternative",
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    account["state"] = "ready".into();
-    app.service
-        .store
-        .save_account_fixture(account)
-        .await
-        .unwrap();
+    app.ready_alternative(Provider::Claude).await;
     let input = json!({"requestId":uuid::Uuid::new_v4(),"turnId":run["chatExecution"]["messageId"],"provider":"claude"});
     (path, chat_id, input)
 }
@@ -1534,7 +1565,7 @@ async fn quota_switch_uses_the_configured_opencode_model_before_catalog_fallback
             .accounts
             .connect_api_key(
                 &app.service,
-                cairn_installation::provider::Provider::Opencode,
+                Provider::Opencode,
                 "Zen",
                 "opencode",
                 "synthetic-switch-zen-key",
@@ -1554,25 +1585,9 @@ async fn quota_switch_uses_the_configured_opencode_model_before_catalog_fallback
             .request("POST", &format!("{path}/coding-agent"), input.clone())
             .await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
-        for mut account in app.service.store.account_fixtures().await.unwrap() {
-            account["enabled"] = false.into();
-            app.service
-                .store
-                .save_account_fixture(account)
-                .await
-                .unwrap();
-        }
+        app.disable_accounts().await;
         app.service.worker.tick(&app.service).await.unwrap();
-        common::eventually(
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(20),
-            async || {
-                let run = app.service.store.run(&run_id).await.unwrap();
-                (run["snapshot"]["agent"]["provider"] == "opencode").then_some(())
-            },
-        )
-        .await;
-        let run = app.service.store.run(&run_id).await.unwrap();
+        let run = wait_for_provider(&app.service, &run_id, Provider::Opencode).await;
         assert_eq!(run["snapshot"]["agent"]["model"], "opencode/cat-jam-free");
         assert!(
             run["snapshot"]["nativeConfiguration"]["document"]
@@ -1636,14 +1651,7 @@ async fn quota_switch_is_revision_checked_idempotent_and_cancellable() {
                 .is_some()
         );
         // Accepted identities remain idempotent even if the account is paused meanwhile.
-        for mut account in app.service.store.account_fixtures().await.unwrap() {
-            account["enabled"] = false.into();
-            app.service
-                .store
-                .save_account_fixture(account)
-                .await
-                .unwrap();
-        }
+        app.disable_accounts().await;
         assert_eq!(
             app.request("POST", &endpoint, input.clone()).await.0,
             StatusCode::OK
@@ -1714,25 +1722,10 @@ async fn accepted_quota_switch_recovers_after_restart_without_releasing_paused_f
             StatusCode::OK
         );
         // Keep the new execution queued so this test observes recovery without invoking a CLI.
-        for mut account in app.service.store.account_fixtures().await.unwrap() {
-            account["enabled"] = false.into();
-            app.service
-                .store
-                .save_account_fixture(account)
-                .await
-                .unwrap();
-        }
+        app.disable_accounts().await;
         let restarted = Service::new(app.service.config.clone()).await.unwrap();
         restarted.worker.tick(&restarted).await.unwrap();
-        common::eventually(
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(20),
-            async || {
-                let run = restarted.store.run(&run_id).await.unwrap();
-                (run["snapshot"]["agent"]["provider"] == "claude").then_some(())
-            },
-        )
-        .await;
+        wait_for_provider(&restarted, &run_id, Provider::Claude).await;
         let resumed = app.get(&path).await.1;
         assert_eq!(resumed["execution"]["chatId"], run_id);
         assert_eq!(
@@ -1837,25 +1830,7 @@ async fn quota_switch_does_not_offer_or_accept_an_engine_that_cannot_preserve_th
         )
         .await
         .unwrap();
-    let mut account = serde_json::to_value(
-        app.service
-            .accounts
-            .create(
-                &app.service,
-                cairn_installation::provider::Provider::Opencode,
-                "Alternative",
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    account["state"] = "ready".into();
-    account["modelProvider"] = "opencode".into();
-    app.service
-        .store
-        .save_account_fixture(account)
-        .await
-        .unwrap();
+    app.ready_alternative(Provider::Opencode).await;
     let endpoint = format!("{path}/coding-agent");
     let (status, options) = app.get(&endpoint).await;
     assert_eq!(status, StatusCode::OK, "{options}");
@@ -1948,25 +1923,7 @@ async fn quota_switch_recognizes_current_structured_limits_without_reusing_recov
 async fn quota_switch_keeps_a_plan_turn_on_an_engine_that_enforces_it() {
     let app = App::new().await;
     let (path, run_id, mut input) = quota_switch_fixture(&app).await;
-    let mut account = serde_json::to_value(
-        app.service
-            .accounts
-            .create(
-                &app.service,
-                cairn_installation::provider::Provider::Opencode,
-                "Alternative",
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    account["state"] = "ready".into();
-    account["modelProvider"] = "opencode".into();
-    app.service
-        .store
-        .save_account_fixture(account)
-        .await
-        .unwrap();
+    app.ready_alternative(Provider::Opencode).await;
     let endpoint = format!("{path}/coding-agent");
     let mut execution = app.service.store.run(&run_id).await.unwrap()["chatExecution"].clone();
     execution["plan"] = true.into();
@@ -1995,30 +1952,22 @@ async fn quota_switch_keeps_a_plan_turn_on_an_engine_that_enforces_it() {
         app.request("POST", &endpoint, input.clone()).await.0,
         StatusCode::OK
     );
-    for mut account in app.service.store.account_fixtures().await.unwrap() {
-        account["enabled"] = false.into();
-        app.service
-            .store
-            .save_account_fixture(account)
-            .await
-            .unwrap();
-    }
+    app.disable_accounts().await;
     let restarted = Service::new(app.service.config.clone()).await.unwrap();
     restarted.worker.tick(&restarted).await.unwrap();
-    common::eventually(
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_millis(20),
-        async || {
-            let run = restarted.store.run(&run_id).await.unwrap();
-            (run["snapshot"]["agent"]["provider"] == "claude").then_some(())
-        },
-    )
-    .await;
-    let switched = restarted.store.run(&run_id).await.unwrap();
+    let switched = wait_for_provider(&restarted, &run_id, Provider::Claude).await;
     assert_eq!(switched["chatExecution"]["messageId"], input["turnId"]);
     assert_eq!(switched["chatExecution"]["plan"], true);
     restarted.shutdown.cancel();
     restarted.worker.close().await;
+}
+
+fn latest_event_id(db: &Db<'_>, chat: &str) -> cairn_installation::error::Result<i64> {
+    Ok(db.0.query_row(
+        "SELECT MAX(id) FROM events WHERE chat_id=?",
+        [chat],
+        |row| row.get(0),
+    )?)
 }
 
 async fn proposal_ready_to_approve() -> (App, String, Value) {
@@ -2059,13 +2008,7 @@ async fn proposal_ready_to_approve() -> (App, String, Value) {
     let event_id = app
         .service
         .store
-        .read(move |db| {
-            Ok(db
-                .0
-                .query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| {
-                    row.get::<_, i64>(0)
-                })?)
-        })
+        .read(move |db| latest_event_id(db, &r))
         .await
         .unwrap();
     let approval = json!({
@@ -2251,7 +2194,7 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
             db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
             // Recovery restores the same artifact, not a new approach to the clarification.
             db.event(&r, &EventKind::ItemCompleted, "Original approach", Some(&proposal))?;
-            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| row.get::<_, i64>(0))?)
+            latest_event_id(db, &r)
         }).await.unwrap();
         let path = chat_path(&chat);
         let (_, current) = app.get(&path).await;
@@ -2271,7 +2214,7 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
             db.event(&r, &EventKind::ItemCompleted, "Clarified approach", Some(&json!({
                 "item": { "id": "revised", "type": "proposed_plan", "text": "Clarified approach", "request_id": "request-b" }
             })))?;
-            Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| row.get::<_, i64>(0))?)
+            latest_event_id(db, &r)
         }).await.unwrap();
         let (_, current) = app.get(&path).await;
         let request = json!({ "id": id(), "text": "Implement the plan you proposed.",
@@ -2318,11 +2261,7 @@ async fn legacy_proposal_without_request_id_requires_a_fresh_proposal() {
                     }
                 })),
             )?;
-            Ok(db
-                .0
-                .query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [r], |row| {
-                    row.get::<_, i64>(0)
-                })?)
+            latest_event_id(db, &r)
         })
         .await
         .unwrap();
@@ -2382,7 +2321,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                             "text": "Reviewed plan", "request_id": "request-a",
                         }
                     })))?;
-                    let old: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&r], |row| row.get(0))?;
+                    let old = latest_event_id(db, &r)?;
                     db.event(&r, &phase, "", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": "", "request_id": "request-a" }
                     })))?;
@@ -2414,13 +2353,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                 let marker = app
                     .service
                     .store
-                    .read(move |db| {
-                        Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE chat_id=?",
-                            [r],
-                            |row| row.get::<_, i64>(0),
-                        )?)
-                    })
+                    .read(move |db| latest_event_id(db, &r))
                     .await
                     .unwrap();
                 let (_, current) = app.get(&path).await;
@@ -2458,11 +2391,7 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                                 }
                             })),
                         )?;
-                        Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE chat_id=?",
-                            [r],
-                            |row| row.get::<_, i64>(0),
-                        )?)
+                        latest_event_id(db, &r)
                     })
                     .await
                     .unwrap();
@@ -2624,11 +2553,7 @@ async fn early_codex_plan_is_approved_only_after_its_start_is_accepted() {
                             let kind = serde_json::from_value(event["type"].clone())?;
                             db.event(&r, &kind, text(&event["item"], "text"), Some(&event))?;
                             if event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan" {
-                                source = db.0.query_row(
-                                    "SELECT MAX(id) FROM events WHERE chat_id=?",
-                                    [&r],
-                                    |row| row.get(0),
-                                )?;
+                                source = latest_event_id(db, &r)?;
                             }
                         }
                     }

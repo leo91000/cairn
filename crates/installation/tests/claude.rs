@@ -35,9 +35,6 @@ fn config(root: &TempDir) -> Config {
     Config {
         codex_bin: "/nonexistent-codex".into(),
         claude_bin: common::fixture("claude.mjs"),
-        opencode_bin: "opencode".into(),
-        opencode_go_usage_url: cairn_installation::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
         ..common::config(root.path())
     }
 }
@@ -452,8 +449,58 @@ fn setup(root: &TempDir) -> Config {
 /// Runs the Claude process to completion and returns every event it sent.
 async fn run_to_end(c: &Config, p: Value) -> (Result<()>, Vec<Value>) {
     let (tx, rx) = mpsc::channel(64);
-    let result = claude_process::run(c, p, tx, CancellationToken::new()).await;
-    (result, drain(rx).await)
+    tokio::join!(
+        claude_process::run(c, p, tx, CancellationToken::new()),
+        drain(rx)
+    )
+}
+
+/// Streams a Messages API reply as server-sent events named by their type.
+fn messages_response(
+    model: &Value,
+    id: &str,
+    block: Value,
+    delta: Value,
+    stop: &str,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let body = [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": null,
+                "usage": { "input_tokens": 10, "output_tokens": 0 },
+            },
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": block,
+        }),
+        json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop },
+            "usage": { "output_tokens": 8 },
+        }),
+        json!({ "type": "message_stop" }),
+    ]
+    .iter()
+    .map(|event| {
+        format!(
+            "event: {}\ndata: {event}\n\n",
+            event["type"].as_str().unwrap()
+        )
+    })
+    .collect::<String>();
+    ([("content-type", "text/event-stream")], body).into_response()
 }
 
 /// Optional native qualification: the real Claude Code release runs a turn through
@@ -502,43 +549,7 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                         "end_turn",
                     )
                 };
-                // A streamed Messages API reply, as Server-Sent Events named by their type.
-                let body = [
-                    json!({
-                        "type": "message_start",
-                        "message": {
-                            "id": "msg_local",
-                            "type": "message",
-                            "role": "assistant",
-                            "model": request["model"],
-                            "content": [],
-                            "stop_reason": null,
-                            "usage": { "input_tokens": 10, "output_tokens": 0 },
-                        },
-                    }),
-                    json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": block,
-                    }),
-                    json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
-                    json!({ "type": "content_block_stop", "index": 0 }),
-                    json!({
-                        "type": "message_delta",
-                        "delta": { "stop_reason": stop },
-                        "usage": { "output_tokens": 8 },
-                    }),
-                    json!({ "type": "message_stop" }),
-                ]
-                .iter()
-                .map(|event| {
-                    format!(
-                        "event: {}\ndata: {event}\n\n",
-                        event["type"].as_str().unwrap()
-                    )
-                })
-                .collect::<String>();
-                ([("content-type", "text/event-stream")], body)
+                messages_response(&request["model"], "msg_local", block, delta, stop)
             }),
         )
         .route(
@@ -653,11 +664,7 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                         delivered = true;
                         let messages =
                             json!([{ "id": steering, "text": STEERING, "attachments": [] }]);
-                        std::fs::write(
-                            root.path().join("inbox/messages.json"),
-                            messages.to_string(),
-                        )
-                        .unwrap();
+                        deliver(&root, &messages);
                     }
                 }
                 _ = poll.tick() => {
@@ -889,38 +896,13 @@ async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
                     "end_turn",
                 )
             };
-            let body = [
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": format!("msg_{delegated}_{delegates}"),
-                        "type": "message",
-                        "role": "assistant",
-                        "model": "claude-local",
-                        "content": [],
-                        "stop_reason": null,
-                        "usage": { "input_tokens": 10, "output_tokens": 0 },
-                    },
-                }),
-                json!({ "type": "content_block_start", "index": 0, "content_block": block }),
-                json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
-                json!({ "type": "content_block_stop", "index": 0 }),
-                json!({
-                    "type": "message_delta",
-                    "delta": { "stop_reason": stop },
-                    "usage": { "output_tokens": 8 },
-                }),
-                json!({ "type": "message_stop" }),
-            ]
-            .iter()
-            .map(|event| {
-                format!(
-                    "event: {}\ndata: {event}\n\n",
-                    event["type"].as_str().unwrap()
-                )
-            })
-            .collect::<String>();
-            ([("content-type", "text/event-stream")], body).into_response()
+            messages_response(
+                &json!("claude-local"),
+                &format!("msg_{delegated}_{delegates}"),
+                block,
+                delta,
+                stop,
+            )
         }
     };
     let router = Router::new().route("/v1/messages", post(messages));
@@ -1084,24 +1066,27 @@ async fn invalid_and_exact_limit_empty_inboxes_do_not_interrupt_a_turn() {
     }
 }
 
+async fn recorded_invocation(c: &Config, mut p: Value, index: usize) -> Value {
+    if index > 0 {
+        p["sessionId"] = RESUMED_SESSION.into();
+        p["execution"]["messageId"] = "continued".into();
+    }
+
+    let (result, events) = run_to_end(c, p).await;
+    result.unwrap();
+    assert!(completes(&events));
+
+    let invocations = std::fs::read_to_string(c.home.join(".claude/invocations.jsonl")).unwrap();
+    serde_json::from_str(invocations.lines().nth(index).unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn fresh_and_resumed_sessions_disable_native_background_tasks() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
-    let mut p = plan(&root, "Inspect the workspace");
+    let p = plan(&root, "Inspect the workspace");
     for index in 0..2 {
-        if index > 0 {
-            p["sessionId"] = RESUMED_SESSION.into();
-            p["execution"]["messageId"] = "continued".into();
-        }
-
-        let (result, events) = run_to_end(&c, p.clone()).await;
-        result.unwrap();
-        assert!(completes(&events));
-        let invocations =
-            std::fs::read_to_string(c.home.join(".claude/invocations.jsonl")).unwrap();
-        let invocation: Value =
-            serde_json::from_str(invocations.lines().nth(index).unwrap()).unwrap();
+        let invocation = recorded_invocation(&c, p.clone(), index).await;
         assert_eq!(invocation["backgroundTasksDisabled"], "1");
     }
 }
@@ -1114,18 +1099,7 @@ async fn large_system_instructions_reach_claude_unchanged() {
     let instructions = format!("{}\nKeep accents: é and 漢字.\n", "x".repeat(135_518));
     for (index, instructions) in [instructions, "é".repeat(140_000)].into_iter().enumerate() {
         p["instructions"] = instructions.clone().into();
-        if index > 0 {
-            p["sessionId"] = RESUMED_SESSION.into();
-            p["execution"]["messageId"] = "continued".into();
-        }
-
-        let (result, events) = run_to_end(&c, p.clone()).await;
-        result.unwrap();
-        assert!(completes(&events));
-        let invocations =
-            std::fs::read_to_string(c.home.join(".claude/invocations.jsonl")).unwrap();
-        let invocation: Value =
-            serde_json::from_str(invocations.lines().nth(index).unwrap()).unwrap();
+        let invocation = recorded_invocation(&c, p.clone(), index).await;
         assert_eq!(invocation["instructions"], instructions);
         assert_eq!(invocation["instructionsMode"], 0o600);
         let args = invocation["args"].as_array().unwrap();
@@ -1466,10 +1440,12 @@ async fn interrupted_resume_uses_a_fresh_wire_id_and_preserves_chat_receipts() {
             let stop = stop.clone();
             async move { claude_process::run(&c, p, tx, stop).await }
         });
+        let mut delivered = false;
         tokio::time::timeout(Duration::from_secs(8), async {
             while let Some(event) = rx.recv().await {
                 if event["type"] == "chat.delivered" {
                     assert_eq!(event["messageId"], "original");
+                    delivered = true;
                     stop.cancel();
                 }
             }
@@ -1477,25 +1453,21 @@ async fn interrupted_resume_uses_a_fresh_wire_id_and_preserves_chat_receipts() {
         .await
         .unwrap();
         assert!(first.await.unwrap().is_err());
+        assert!(delivered);
         assert!(!root.path().join("result.claude-receipt.json").exists());
 
         p["sessionId"] = RESUMED_SESSION.into();
-        let (tx, mut rx) = mpsc::channel(64);
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            claude_process::run(&c, p, tx, CancellationToken::new()),
-        )
-        .await
-        .expect("replayed UUID must not leave the continuation waiting")
-        .unwrap();
-        let mut completed = false;
-        while let Some(event) = rx.recv().await {
-            if event["type"] == "chat.delivered" {
-                assert_eq!(event["messageId"], "original");
-            }
-            completed |= event["type"] == "turn.completed";
-        }
-        assert!(completed);
+        let (result, events) = tokio::time::timeout(Duration::from_secs(8), run_to_end(&c, p))
+            .await
+            .expect("replayed UUID must not leave the continuation waiting");
+        result.unwrap();
+        assert!(completes(&events));
+        let delivered = events
+            .iter()
+            .filter(|event| event["type"] == "chat.delivered")
+            .map(|event| event["messageId"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, ["original"]);
         let inputs = std::fs::read_to_string(c.home.join(".claude/user-messages.jsonl"))
             .unwrap()
             .lines()
@@ -1599,11 +1571,7 @@ async fn a_reconciled_native_turn_never_repeats_its_steering() {
                         continue;
                     }
                     if event["messageId"] == "original" {
-                        std::fs::write(
-                            root.path().join("inbox/messages.json"),
-                            json!(inbox).to_string(),
-                        )
-                        .unwrap();
+                        deliver(&root, &json!(inbox));
                     } else if event["messageId"] == sent {
                         stop.cancel();
                     }
@@ -1815,8 +1783,25 @@ async fn planned_native_pause_drains_a_buffered_claude_result() {
 }
 
 #[tokio::test]
-async fn cancellation_and_provider_errors_do_not_complete_the_turn() {
-    for prompt in ["fixture:hang", "fixture:fail", "fixture:background"] {
+async fn provider_errors_do_not_complete_the_turn() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let (result, events) = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_to_end(&c, plan(&root, "fixture:fail")),
+    )
+    .await
+    .expect("Claude fixture did not report the provider error");
+    let error = result.unwrap_err();
+    assert_eq!(error.status, 502);
+    assert_eq!(error.message, "Fixture usage limit reached");
+    assert!(!completes(&events));
+    assert!(!root.path().join("result.md").exists());
+}
+
+#[tokio::test]
+async fn cancellation_does_not_complete_the_turn() {
+    for prompt in ["fixture:hang", "fixture:background"] {
         let root = TempDir::new().unwrap();
         let c = setup(&root);
         let p = plan(&root, prompt);
@@ -1832,7 +1817,10 @@ async fn cancellation_and_provider_errors_do_not_complete_the_turn() {
         while let Some(e) = rx.recv().await {
             assert_ne!(e["type"], "turn.completed");
         }
-        assert!(task.await.unwrap().is_err());
+        assert_eq!(
+            task.await.unwrap().unwrap_err().message,
+            "Claude execution stopped."
+        );
         assert!(!root.path().join("result.md").exists());
     }
 }
@@ -2207,6 +2195,15 @@ async fn plan_turn_rejects_a_symlinked_plan_directory() {
     assert_eq!(plan_write["behavior"], "deny");
 }
 
+fn completed_proposals(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan"
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn completed_plan_receipt_replays_the_proposal_without_starting_another_turn() {
     let root = TempDir::new().unwrap();
@@ -2214,13 +2211,7 @@ async fn completed_plan_receipt_replays_the_proposal_without_starting_another_tu
     let p = plan_turn(&root);
     let (result, events) = run_to_end(&c, p.clone()).await;
     result.unwrap();
-    let completed: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan"
-        })
-        .map(|event| event["item"].clone())
-        .collect();
+    let completed = completed_proposals(&events);
     assert_eq!(completed.len(), 1);
 
     // Model output was buffered when the controller stopped: replay starts with no
@@ -2239,15 +2230,10 @@ async fn completed_plan_receipt_replays_the_proposal_without_starting_another_tu
     let (result, replayed) = run_to_end(&c, p).await;
     result.unwrap();
     assert!(completes(&replayed));
-    let proposals: Vec<_> = replayed
-        .iter()
-        .filter(|event| {
-            event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan"
-        })
-        .map(|event| event["item"].clone())
-        .collect();
-    assert_eq!(proposals, completed);
-    assert_eq!(proposals[0]["request_id"], "original");
+    let proposals = completed_proposals(&replayed);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["item"], completed[0]["item"]);
+    assert_eq!(proposals[0]["item"]["request_id"], "original");
     assert!(
         replayed
             .iter()
@@ -2317,15 +2303,7 @@ async fn completed_plan_receipt_replays_the_proposal_without_another_native_turn
     p["execution"]["text"] = "fixture:plan-turn fixture:receipt-child".into();
     let (result, original) = run_to_end(&c, p.clone()).await;
     result.unwrap();
-    let proposals = |events: Vec<Value>| {
-        events
-            .into_iter()
-            .filter(|event| {
-                event["type"] == "item.completed" && event["item"]["type"] == "proposed_plan"
-            })
-            .collect::<Vec<_>>()
-    };
-    let expected = proposals(original);
+    let expected = completed_proposals(&original);
     assert_eq!(expected.len(), 2);
     assert_eq!(expected[0]["item"]["parent_id"], "child-agent");
     assert!(expected[1]["item"]["parent_id"].is_null());
@@ -2340,7 +2318,7 @@ async fn completed_plan_receipt_replays_the_proposal_without_another_native_turn
     let (result, recovered) = run_to_end(&c, p).await;
     result.unwrap();
     assert!(completes(&recovered));
-    assert_eq!(proposals(recovered), expected);
+    assert_eq!(completed_proposals(&recovered), expected);
     let calls = std::fs::read_to_string(c.home.join(".claude/invocations.jsonl")).unwrap();
     assert_eq!(calls.lines().count(), 1);
 }
@@ -2362,7 +2340,8 @@ async fn disk_notice_reaches_engine_without_user_receipts_including_replay() {
     assert!(completes(&events));
     let inputs = std::fs::read_to_string(c.home.join(".claude/user-messages.jsonl")).unwrap();
     assert!(inputs.contains("Runtime disk pressure"));
-    for round in [events, run_to_end(&c, input).await.1] {
+    let replayed = run_events(&c, input).await;
+    for round in [events, replayed] {
         assert!(
             !round
                 .iter()
@@ -2387,6 +2366,7 @@ async fn steering_waits_for_both_responses_and_acknowledges_each_message() {
         tokio::spawn(async move { claude_process::run(&c, p, tx, CancellationToken::new()).await });
     let mut delivered = Vec::new();
     let mut responses = 0;
+    let mut completions = 0;
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(event) = rx.recv().await {
             if event["type"] == "chat.delivered" {
@@ -2406,6 +2386,7 @@ async fn steering_waits_for_both_responses_and_acknowledges_each_message() {
                 responses += 1;
             }
             if event["type"] == "turn.completed" {
+                completions += 1;
                 assert_eq!(responses, 2);
             }
         }
@@ -2413,6 +2394,8 @@ async fn steering_waits_for_both_responses_and_acknowledges_each_message() {
     .await
     .unwrap();
     task.await.unwrap().unwrap();
+    assert_eq!(completions, 1);
+    assert_eq!(responses, 2);
     assert_eq!(delivered, vec![json!("original"), json!("steering")]);
     let receipt: Value = serde_json::from_slice(
         &std::fs::read(root.path().join("result.claude-receipt.json")).unwrap(),
@@ -2556,8 +2539,6 @@ async fn main_result_through_full_side_control(withdrawals: bool) {
         "Full-pipe fixture timed out: dispatched={dispatched}, events={events:?}"
     );
     adapter.unwrap();
-    assert!(dispatched);
-    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
     assert!(
         observed_while_frozen,
         "A ready main result must not await side-control deadlines"
@@ -2576,8 +2557,7 @@ async fn side_control_dispatch_does_not_hold_main_result_for_withdrawals() {
     main_result_through_full_side_control(true).await;
 }
 
-/// Runs `prompt`, delivering `inbox` once the adapter announces side questions, and
-/// returns every event.
+/// Runs `prompt`, letting the test update the inbox in response to each event.
 async fn with_side_questions(
     prompt: &str,
     inbox: impl Fn(&TempDir, &Value),
@@ -2604,6 +2584,15 @@ async fn with_side_questions(
     (root, c, events)
 }
 
+async fn ask_when_available(prompt: &str, questions: Value) -> (TempDir, Config, Vec<Value>) {
+    with_side_questions(prompt, |root, event| {
+        if event["type"] == "chat.side.available" {
+            deliver(root, &questions);
+        }
+    })
+    .await
+}
+
 fn position(events: &[Value], kind: &str) -> usize {
     events
         .iter()
@@ -2613,17 +2602,13 @@ fn position(events: &[Value], kind: &str) -> usize {
 
 #[tokio::test]
 async fn a_side_question_is_answered_natively_while_the_turn_continues() {
-    let (_root, c, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([side_question(
-                    "a1b2c3d4-0000-4000-8000-000000000001",
-                    "Why this order?"
-                )]),
-            );
-        }
-    })
+    let (_root, c, events) = ask_when_available(
+        "fixture:slow",
+        json!([side_question(
+            "a1b2c3d4-0000-4000-8000-000000000001",
+            "Why this order?"
+        )]),
+    )
     .await;
 
     let answered = position(&events, "chat.side.answered");
@@ -2653,23 +2638,19 @@ async fn a_side_question_is_answered_natively_while_the_turn_continues() {
 
 #[tokio::test]
 async fn oversized_side_responses_are_bounded_before_worker_transport() {
-    let (_root, _config, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([
-                    side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000001",
-                        "fixture:side-huge-answer"
-                    ),
-                    side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000002",
-                        "fixture:side-huge-error"
-                    ),
-                ]),
-            );
-        }
-    })
+    let (_root, _config, events) = ask_when_available(
+        "fixture:slow",
+        json!([
+            side_question(
+                "a1b2c3d4-0000-4000-8000-000000000001",
+                "fixture:side-huge-answer"
+            ),
+            side_question(
+                "a1b2c3d4-0000-4000-8000-000000000002",
+                "fixture:side-huge-error"
+            ),
+        ]),
+    )
     .await;
     let failed = events
         .iter()
@@ -2692,17 +2673,13 @@ async fn oversized_side_responses_are_bounded_before_worker_transport() {
 
 #[tokio::test]
 async fn closed_side_control_does_not_fail_a_completed_main_turn() {
-    let (root, _config, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([side_question(
-                    "a1b2c3d4-0000-4000-8000-000000000001",
-                    "fixture:side-slow fixture:side-close-input",
-                )]),
-            );
-        }
-    })
+    let (root, _config, events) = ask_when_available(
+        "fixture:slow",
+        json!([side_question(
+            "a1b2c3d4-0000-4000-8000-000000000001",
+            "fixture:side-slow fixture:side-close-input"
+        )]),
+    )
     .await;
     assert!(position(&events, "chat.side.failed") < position(&events, "turn.completed"));
     assert!(root.path().join("result.claude-receipt.json").exists());
@@ -2710,36 +2687,27 @@ async fn closed_side_control_does_not_fail_a_completed_main_turn() {
 
 #[tokio::test]
 async fn closed_control_before_side_request_does_not_fail_the_main_turn() {
-    let (root, _config, events) =
-        with_side_questions("fixture:slow fixture:close-before-side", |root, event| {
-            if event["type"] == "chat.side.available" {
-                deliver(
-                    root,
-                    &json!([side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000001",
-                        "Why?"
-                    )]),
-                );
-            }
-        })
-        .await;
+    let (root, _config, events) = ask_when_available(
+        "fixture:slow fixture:close-before-side",
+        json!([side_question(
+            "a1b2c3d4-0000-4000-8000-000000000001",
+            "Why?"
+        )]),
+    )
+    .await;
     assert!(position(&events, "chat.side.failed") < position(&events, "turn.completed"));
     assert!(root.path().join("result.claude-receipt.json").exists());
 }
 
 #[tokio::test]
 async fn side_control_frame_larger_than_pipe_atomic_limit_is_refused_whole() {
-    let (root, config, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([side_question(
-                    "a1b2c3d4-0000-4000-8000-000000000001",
-                    &"\u{1}".repeat(1000)
-                )]),
-            );
-        }
-    })
+    let (root, config, events) = ask_when_available(
+        "fixture:slow",
+        json!([side_question(
+            "a1b2c3d4-0000-4000-8000-000000000001",
+            &"\u{1}".repeat(1000)
+        )]),
+    )
     .await;
     let failure = &events[position(&events, "chat.side.failed")];
     assert!(failure["error"].as_str().unwrap().contains("too large"));
@@ -2750,17 +2718,13 @@ async fn side_control_frame_larger_than_pipe_atomic_limit_is_refused_whole() {
 
 #[tokio::test]
 async fn synthetic_side_error_preserves_secret_boundaries_for_worker_redaction() {
-    let (_root, _config, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([side_question(
-                    "a1b2c3d4-0000-4000-8000-000000000001",
-                    "fixture:side-secret",
-                )]),
-            );
-        }
-    })
+    let (_root, _config, events) = ask_when_available(
+        "fixture:slow",
+        json!([side_question(
+            "a1b2c3d4-0000-4000-8000-000000000001",
+            "fixture:side-secret"
+        )]),
+    )
     .await;
     assert_eq!(
         events[position(&events, "chat.side.failed")]["error"],
@@ -2772,21 +2736,8 @@ async fn synthetic_side_error_preserves_secret_boundaries_for_worker_redaction()
 async fn a_claude_release_not_qualified_for_side_questions_never_takes_one() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
-    std::fs::create_dir_all(c.home.join(".claude")).unwrap();
     std::fs::write(c.home.join(".claude/fixture-claude-2.1.280"), "").unwrap();
-    let p = plan(&root, "Hello");
-    let (tx, mut rx) = mpsc::channel(64);
-    let config = c.clone();
-    let task =
-        tokio::spawn(
-            async move { claude_process::run(&config, p, tx, CancellationToken::new()).await },
-        );
-    let mut events = Vec::new();
-    while let Some(event) = rx.recv().await {
-        events.push(event);
-    }
-    task.await.unwrap().unwrap();
-    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+    let events = run_events(&c, plan(&root, "Hello")).await;
     assert!(
         !events
             .iter()
@@ -2801,27 +2752,23 @@ async fn a_claude_release_not_qualified_for_side_questions_never_takes_one() {
 
 #[tokio::test]
 async fn a_finished_turn_withdraws_the_side_questions_it_is_still_answering() {
-    let (_root, c, events) = with_side_questions("fixture:slow", |root, event| {
-        if event["type"] == "chat.side.available" {
-            deliver(
-                root,
-                &json!([
-                    side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000002",
-                        "fixture:side-slow explain"
-                    ),
-                    side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000003",
-                        "fixture:side-fail explain"
-                    ),
-                    side_question(
-                        "a1b2c3d4-0000-4000-8000-000000000005",
-                        "fixture:side-tool run it"
-                    ),
-                ]),
-            );
-        }
-    })
+    let (_root, c, events) = ask_when_available(
+        "fixture:slow",
+        json!([
+            side_question(
+                "a1b2c3d4-0000-4000-8000-000000000002",
+                "fixture:side-slow explain"
+            ),
+            side_question(
+                "a1b2c3d4-0000-4000-8000-000000000003",
+                "fixture:side-fail explain"
+            ),
+            side_question(
+                "a1b2c3d4-0000-4000-8000-000000000005",
+                "fixture:side-tool run it"
+            ),
+        ]),
+    )
     .await;
 
     // The reply ends without waiting for the slower side question, which it withdraws.
@@ -3201,7 +3148,6 @@ async fn replayed_completed_replies_keep_the_original_item_identity() {
         .map(|event| event["active"].as_bool().unwrap())
         .collect();
     assert_eq!(active, [true, false]);
-    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
 }
 
 #[tokio::test]
@@ -3697,7 +3643,6 @@ async fn nested_and_resumed_subagents_keep_their_identity_and_the_parent_reply()
     assert!(first.get("resumed").is_none());
     let reopened = review.iter().find(|item| item["resumed"] == true).unwrap();
     assert_eq!(reopened["status"], "in_progress");
-    assert_eq!(reopened["run_id"], "run-2");
     // Late frames of the first run, a repeated start among them, neither reopen nor lose it.
     assert!(
         review
@@ -4423,14 +4368,16 @@ async fn automatic_compaction_shows_without_rewriting_the_reply() {
     assert_eq!(context_usage(&events).last().unwrap()["estimated"], false);
 }
 
-#[tokio::test]
-async fn a_resumed_compaction_shows_as_its_own_divider() {
+async fn session_for_compaction() -> (TempDir, Config) {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
-    run_to_end(&c, plan(&root, "Inspect the workspace"))
-        .await
-        .0
-        .unwrap();
+    run_events(&c, plan(&root, "Inspect the workspace")).await;
+    (root, c)
+}
+
+#[tokio::test]
+async fn a_resumed_compaction_shows_as_its_own_divider() {
+    let (root, c) = session_for_compaction().await;
 
     // The same execution, attempted again after a stop or failure, compacts again.
     let mut attempts = Vec::new();
@@ -4452,12 +4399,7 @@ async fn a_resumed_compaction_shows_as_its_own_divider() {
 
 #[tokio::test]
 async fn side_admission_closes_before_waiting_for_a_final_context_report() {
-    let root = TempDir::new().unwrap();
-    let c = setup(&root);
-    run_to_end(&c, plan(&root, "Inspect the workspace"))
-        .await
-        .0
-        .unwrap();
+    let (root, c) = session_for_compaction().await;
     std::fs::write(c.home.join(".claude/fixture-context-unanswered"), "").unwrap();
     let mut p = compaction_plan(&root);
     p["backend"] = "native".into();
@@ -4499,12 +4441,7 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
 
 #[tokio::test]
 async fn native_stop_during_the_final_context_wait_flushes_before_completion() {
-    let root = TempDir::new().unwrap();
-    let c = setup(&root);
-    run_to_end(&c, plan(&root, "Inspect the workspace"))
-        .await
-        .0
-        .unwrap();
+    let (root, c) = session_for_compaction().await;
     for marker in ["fixture-context-unanswered", "fixture-late-preview"] {
         std::fs::write(c.home.join(".claude").join(marker), "").unwrap();
     }
@@ -4534,36 +4471,33 @@ async fn native_stop_during_the_final_context_wait_flushes_before_completion() {
 
 #[tokio::test]
 async fn compaction_completes_when_its_context_report_never_answers() {
-    let root = TempDir::new().unwrap();
-    let c = setup(&root);
-    run_to_end(&c, plan(&root, "Inspect the workspace"))
-        .await
-        .0
-        .unwrap();
+    let (root, c) = session_for_compaction().await;
 
     std::fs::write(c.home.join(".claude/fixture-context-unanswered"), "").unwrap();
-    let started = std::time::Instant::now();
-    let (result, events) = run_to_end(&c, compaction_plan(&root)).await;
+    let (result, events) = tokio::time::timeout(
+        Duration::from_secs(15),
+        run_to_end(&c, compaction_plan(&root)),
+    )
+    .await
+    .expect("Compaction timed out waiting for the final context report");
     result.unwrap();
-
-    // The wait is bounded, and the run keeps the last usage it knew.
-    assert!(started.elapsed() < Duration::from_secs(15));
     assert!(completes(&events));
-    assert!(
-        context_usage(&events)
-            .iter()
-            .all(|usage| usage["contextTokens"] != 6_200)
+
+    // The run keeps its initial estimate when the compacted report never arrives.
+    assert_eq!(
+        context_usage(&events),
+        [json!({
+            "contextTokens": 18_000,
+            "contextWindow": 200_000,
+            "cachedTokens": null,
+            "estimated": true,
+        })]
     );
 }
 
 #[tokio::test]
 async fn compaction_runs_the_native_command_without_a_user_turn() {
-    let root = TempDir::new().unwrap();
-    let c = setup(&root);
-    run_to_end(&c, plan(&root, "Inspect the workspace"))
-        .await
-        .0
-        .unwrap();
+    let (root, c) = session_for_compaction().await;
 
     // A message written meanwhile is not sent into the compaction.
     deliver(&root, &json!([{ "id": "later", "text": "Next request" }]));

@@ -35,6 +35,14 @@ async fn main_client(root: &TempDir) -> (Arc<Service>, RunClient) {
     (service, client)
 }
 
+async fn main_client_with_target(root: &TempDir) -> (Arc<Service>, RunClient, Value) {
+    let service = service(root).await;
+    let main = enabled_main(&service).await;
+    let (_, client) = active_run(&service, &main).await;
+    let (target, _) = active_run(&service, &main).await;
+    (service, client, target)
+}
+
 async fn active_run(s: &Arc<Service>, agent: &Value) -> (Value, RunClient) {
     let chat = cairn_installation::config::id();
     let mut run = s
@@ -146,11 +154,7 @@ impl RunClient {
 
     async fn call(&self, name: &str, args: Value) -> Value {
         let s = &self.service;
-        let args = if name == "delete_agent" && args.get("id").is_some() {
-            json!({ "agentId": args["id"] })
-        } else {
-            agent_arguments(s, name, args).await
-        };
+        let args = agent_arguments(s, name, args).await;
         let token = self.token();
         let (status, result) =
             request(s, token, "tools/call", common::mcp_arguments(name, &args)).await;
@@ -187,7 +191,9 @@ async fn agent_arguments(s: &Service, name: &str, args: Value) -> Value {
 
 fn result(response: &Value) -> &Value {
     assert_ne!(response["result"]["isError"], true, "{response}");
-    &response["result"]["structuredContent"]["result"]
+    response["result"]["structuredContent"]
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing structured tool result in {response}"))
 }
 
 /// Raw JSON-RPC on an issued grant, including transport errors and pending operations.
