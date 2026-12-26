@@ -1,0 +1,32 @@
+name: Restore bounded third-party Rust dependency cache
+description: Restores an exact-key third-party Rust dependency cache with no cross-lockfile restore-keys fallback.
+inputs:
+  key:
+    description: Job role identifier (e.g. build, rust-check, backend, cli-qualification, node-checks)
+    required: true
+outputs:
+  cache-hit:
+    description: Whether the exact lockfile-keyed dependency cache matched
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-key:
+    description: Exact cache key used for restore and subsequent save
+    value: ${{ steps.meta.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: meta
+      shell: bash
+      env:
+        CACHE_ROLE: ${{ inputs.key }}
+        CACHE_OS: ${{ runner.os }}
+        CACHE_HASH: ${{ hashFiles('Cargo.lock', 'vendor/**') }}
+      run: printf 'key=rust-deps-v1-%s-%s-rust1.97.1-%s\n' "$CACHE_ROLE" "$CACHE_OS" "$CACHE_HASH" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          target/debug/deps
+          target/debug/build
+          target/debug/.fingerprint
+        key: ${{ steps.meta.outputs.key }}

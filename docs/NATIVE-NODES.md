@@ -225,13 +225,16 @@ therefore bounds quota credit by an independent project inventory.
   grants with 191 GB of verified backing still need 75 GB. A 32 GiB start
   adds about 34 GB before staging. Shared blocks and metadata can reduce the
   credit below 191 GB.
-  For a new start or resume, the controller reports the fixed cost of
-  other projects, indexes, quota files, allocated inode chunks and exceptional
-  migrated limits. The manager bounds new inode chunks using the sum of all
-  live grants on the node and the full incoming grant. The controller repeats
-  the calculation under its storage lock. A missing breakdown or a combined
-  pre-deletion inventory keeps the pool-wide bound. Growth and independent
-  copies also retain that bound. Existing workspace quotas never shrink.
+  For a new start, a resume or the growth of a live grant, the controller
+  reports the fixed cost of other projects, indexes, quota files, allocated
+  inode chunks and exceptional migrated limits. The manager bounds new inode
+  chunks using the sum of all live grants on the node and the incoming bytes:
+  the full grant of a start or resume, or the added part of a growth step. The
+  controller repeats the calculation under its storage lock. A missing breakdown
+  or a combined pre-deletion inventory keeps the pool-wide bound. Independent
+  copies, archives and spares also retain that bound: no live grant covers their
+  inodes.
+  Existing workspace quotas never shrink.
   When no authorized node can start a queued conversation, early expiration
   uses the same verified XFS backing as admission. A logical quota charge
   alone cannot prove that shared blocks are already backed. This requires

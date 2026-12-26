@@ -7,19 +7,25 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub(crate) const DELEGATED_OUTCOME: &str = "For delegated work, finish without a blocked report \
+    once you deliver what the requester asked for. Delivering a requested patch completes the \
+    task even if the requester will integrate, test or push it. Use blocked with waitingOn \
+    requester only when the requester must act before you can finish your assignment.";
+
 pub fn tool() -> Value {
+    let description = format!(
+        "Report blocked only when you cannot finish your assigned work, including when a required \
+         push, CI check or release fails. Give a precise reason and concrete evidence. \
+         Ask the user with cairn_workspace.ask_questions and report blocked if you end the turn \
+         still waiting for a required answer. Set waitingOn to user (default) for user action \
+         or external for a check or review already in progress. {DELEGATED_OUTCOME} \
+         A turn without a blocked report counts as completed. Report completed only to clear \
+         a blocked report made earlier in this turn. It also retires pending questions."
+    );
+
     json!({
         "name": "report_outcome",
-        "description": "Report blocked work: a turn without a blocked report counts as completed. \
-            Work is blocked when the request cannot be delivered, including an authorized push, \
-            CI check or release that did not succeed. Give a precise reason and concrete evidence. \
-            Ask the user with cairn_workspace.ask_questions; when the turn ends still waiting for \
-            an answer, also report blocked. \
-            waitingOn names who acts next: user (default), requester (the delegating conversation \
-            kept the remaining steps) or external (a check or reviewer already underway that \
-            finishes on its own). Missing credentials, permissions or run access need the user or \
-            requester. Report completed only to clear a blocked report made earlier in this turn; \
-            it also retires pending questions.",
+        "description": description,
         "inputSchema": {
             "type": "object",
             "properties": {

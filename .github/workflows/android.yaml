@@ -57,6 +57,7 @@ jobs:
           install: false
       - uses: ./.github/actions/setup-android-sdk
       - name: Check Kotlin formatting
+        if: matrix.task == 'lintDebug'
         working-directory: apps/android
         run: ./gradlew spotlessCheck --no-daemon
       - uses: ./.github/actions/setup-robolectric
