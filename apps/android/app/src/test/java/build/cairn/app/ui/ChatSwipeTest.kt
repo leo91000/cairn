@@ -28,7 +28,7 @@ class ChatSwipeTest : ChatSwipeCases() {
     @Test
     @Config(qualifiers = "w1200dp-h840dp-mdpi")
     fun tabletNavigationWorksOutsideCenteredHistory() =
-        onlyTheLeftEdgeOpensADrawerWithoutMovingTheConversation()
+        aRightSwipeFromAnywhereOpensTheListWithoutMovingTheConversation()
 
     @After
     fun cleanup() {

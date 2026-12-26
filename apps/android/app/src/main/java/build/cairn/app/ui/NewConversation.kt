@@ -3,7 +3,13 @@
 package build.cairn.app.ui
 
 import android.os.Build
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
@@ -199,6 +205,12 @@ internal fun otherNewDrafts(drafts: Map<String, ChatDraft>, currentKey: String):
         else NewDraft(key, target, draft)
     }
 
+/** The choice open above the composer: one thing at a time. */
+internal enum class TargetChoice {
+    AGENT,
+    PROJECT,
+}
+
 /** Above the composer: the open choice, else what the reader may want to pick up again. */
 @Composable
 internal fun NewConversationIntro(
@@ -209,7 +221,7 @@ internal fun NewConversationIntro(
     allProjects: List<Project>,
     recents: List<ConversationTarget>,
     drafts: List<NewDraft>,
-    choosing: Boolean,
+    choosing: TargetChoice?,
     enabled: Boolean,
     /** Another draft stays within reach even once this one has its conversation. */
     canOpenDraft: Boolean,
@@ -221,85 +233,117 @@ internal fun NewConversationIntro(
     fun projectName(id: String) =
         if (id.isEmpty()) ALL_PROJECTS else allProjects.find { it.id == id }?.name ?: "Projet"
 
-    Column(
+    val moving = motionAllowed()
+    AnimatedContent(
+        choosing,
         Modifier.fillMaxWidth().testTag("new-conversation"),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        if (choosing) {
-            Surface(
-                Modifier.fillMaxWidth().testTag("new-conversation-target"),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
-                shadowElevation = 4.dp,
-            ) {
-                Column(Modifier.padding(16.dp)) {
-                    IntroTitle("À qui")
-                    LazyRow(
-                        Modifier.padding(top = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        items(agents, key = { it.id }) { item ->
-                            AgentTile(item, item.id == agent, enabled) { chooseAgent(item.id) }
-                        }
-                    }
-                    IntroTitle("Dans quel projet", Modifier.padding(top = 18.dp, bottom = 4.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SignalChip(ALL_PROJECTS, project.isEmpty()) {
-                            if (enabled) chooseProject("")
-                        }
-                        projects.forEach {
-                            SignalChip(it.name, project == it.id, leading = identityColor(it.id)) {
-                                if (enabled) chooseProject(it.id)
+        transitionSpec = {
+            // A choice rises from its chip, and gives way downwards.
+            val opens = fadeIn(settle(moving)) + slideInVertically(settle(moving)) { it / 6 }
+            val closes = fadeOut(settle(moving, QUICK_MS))
+            opens togetherWith closes using SizeTransform(clip = false) { _, _ -> settle(moving) }
+        },
+        contentAlignment = Alignment.BottomCenter,
+        label = "new conversation choice",
+    ) { choice ->
+        Column(
+            Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (choice != null) {
+                Surface(
+                    Modifier.fillMaxWidth().testTag("new-conversation-target"),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border =
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
+                    shadowElevation = 4.dp,
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        if (choice == TargetChoice.AGENT) {
+                            IntroTitle("À qui")
+                            LazyRow(
+                                Modifier.padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(agents, key = { it.id }) { item ->
+                                    AgentTile(item, item.id == agent, enabled) {
+                                        chooseAgent(item.id)
+                                    }
+                                }
+                            }
+                        } else {
+                            IntroTitle("Dans quel projet", Modifier.padding(bottom = 4.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SignalChip(ALL_PROJECTS, project.isEmpty()) {
+                                    if (enabled) chooseProject("")
+                                }
+                                projects.forEach {
+                                    SignalChip(
+                                        it.name,
+                                        project == it.id,
+                                        leading = identityColor(it.id),
+                                    ) {
+                                        if (enabled) chooseProject(it.id)
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                return@Column
             }
-            return@Column
-        }
 
-        if (drafts.isNotEmpty())
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                IntroTitle(if (drafts.size > 1) "Brouillons" else "Brouillon")
-                drafts.forEach { (key, target, draft) ->
-                    val place =
-                        listOfNotNull(
-                                agents.find { it.id == target.agent }?.name,
-                                projectName(target.project),
-                            )
-                            .joinToString(" · ")
-                    DraftCard(draft.text.trim().ifEmpty { "Pièce jointe" }, place, canOpenDraft) {
-                        openDraft(key)
-                    }
-                }
-            }
-        if (recents.isNotEmpty())
-            Column {
-                IntroTitle("Récents", Modifier.padding(bottom = 4.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    recents.forEach { target ->
-                        val name = agents.find { it.id == target.agent }?.name.orEmpty()
-                        TargetChip(
-                            description = "Récent : $name · ${projectName(target.project)}",
-                            enabled = enabled,
-                            open = null,
-                            onClick = { chooseRecent(target) },
+            if (drafts.isNotEmpty())
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IntroTitle(if (drafts.size > 1) "Brouillons" else "Brouillon")
+                    drafts.forEach { (key, target, draft) ->
+                        val place =
+                            listOfNotNull(
+                                    agents.find { it.id == target.agent }?.name,
+                                    projectName(target.project),
+                                )
+                                .joinToString(" · ")
+                        DraftCard(
+                            draft.text.trim().ifEmpty { "Pièce jointe" },
+                            place,
+                            canOpenDraft,
                         ) {
-                            AgentAvatar(name, target.agent, 24.dp)
-                            Text(name, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                            Text(
-                                projectName(target.project),
-                                Modifier.widthIn(max = 160.dp),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            openDraft(key)
                         }
                     }
                 }
-            }
+            if (recents.isNotEmpty())
+                Column {
+                    IntroTitle("Récents", Modifier.padding(bottom = 4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        recents.forEach { target ->
+                            val name = agents.find { it.id == target.agent }?.name.orEmpty()
+                            TargetChip(
+                                description = "Récent : $name · ${projectName(target.project)}",
+                                enabled = enabled,
+                                open = null,
+                                onClick = { chooseRecent(target) },
+                            ) {
+                                AgentAvatar(name, target.agent, 24.dp)
+                                Text(
+                                    name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    projectName(target.project),
+                                    Modifier.widthIn(max = 160.dp),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+        }
     }
 }
 
@@ -360,9 +404,9 @@ internal fun ComposerTarget(
     agent: String,
     projects: List<Project>?,
     chosen: String,
-    open: Boolean,
+    open: TargetChoice?,
     enabled: Boolean,
-    toggle: () -> Unit,
+    toggle: (TargetChoice) -> Unit,
 ) {
     Row(
         Modifier.fillMaxWidth()
@@ -371,35 +415,72 @@ internal fun ComposerTarget(
             .padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        TargetChip("Agent : $agentName", enabled, open, toggle) {
-            AgentAvatar(agentName, agent, 24.dp)
-            Text(
-                agentName,
-                Modifier.widthIn(max = 160.dp),
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        TargetChip(
+            "Agent : $agentName",
+            enabled,
+            open == TargetChoice.AGENT,
+            { toggle(TargetChoice.AGENT) },
+        ) {
+            Chosen(agent to agentName) { (id, name) ->
+                AgentAvatar(name, id, 24.dp)
+                Text(
+                    name,
+                    Modifier.widthIn(max = 160.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         val place = destination(projects, chosen)
         val project = projects?.find { it.id == place }
         val projectName = project?.name ?: if (place.isEmpty()) ALL_PROJECTS else "Projet"
-        TargetChip("Projet : $projectName", enabled, open, toggle) {
-            Icon(
-                if (place.isEmpty()) CairnIcons.Layers else CairnIcons.Folder,
-                null,
-                Modifier.size(16.dp),
-                tint =
-                    project?.let { identityColor(it.id) }
-                        ?: MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                projectName,
-                Modifier.widthIn(max = 180.dp),
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        TargetChip(
+            "Projet : $projectName",
+            enabled,
+            open == TargetChoice.PROJECT,
+            { toggle(TargetChoice.PROJECT) },
+        ) {
+            Chosen(Triple(place, project?.id, projectName)) { (place, known, name) ->
+                Icon(
+                    if (place.isEmpty()) CairnIcons.Layers else CairnIcons.Folder,
+                    null,
+                    Modifier.size(16.dp),
+                    tint =
+                        known?.let { identityColor(it) }
+                            ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    name,
+                    Modifier.widthIn(max = 180.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** What a chip names, the chip following the length of another name. */
+@Composable
+private fun <T> Chosen(value: T, content: @Composable RowScope.(T) -> Unit) {
+    val moving = motionAllowed()
+    AnimatedContent(
+        value,
+        transitionSpec = {
+            fadeIn(settle(moving)) togetherWith
+                fadeOut(settle(moving, QUICK_MS)) using
+                SizeTransform { _, _ -> settle(moving) }
+        },
+        contentAlignment = Alignment.CenterStart,
+        label = "chosen target",
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            content(it)
         }
     }
 }

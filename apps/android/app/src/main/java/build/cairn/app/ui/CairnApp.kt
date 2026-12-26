@@ -6,7 +6,10 @@
 package build.cairn.app.ui
 
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
@@ -59,6 +62,8 @@ internal val LocalChatBottomInset = compositionLocalOf { 0.dp }
 private fun WorkspaceBody(
     padding: PaddingValues,
     chat: Boolean,
+    /** The page keeps clear of the system bars that this padding leaves to it. */
+    newChat: Boolean,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val bodyPadding =
@@ -71,7 +76,11 @@ private fun WorkspaceBody(
         }
     val bottom = if (chat) padding.calculateBottomPadding() else 0.dp
     CompositionLocalProvider(LocalChatBottomInset provides bottom) {
-        Column(Modifier.padding(bodyPadding), content = content)
+        Column(
+            Modifier.padding(bodyPadding)
+                .then(if (newChat) Modifier.consumeWindowInsets(bodyPadding) else Modifier),
+            content = content,
+        )
     }
 }
 
@@ -80,6 +89,12 @@ private val topLevel = setOf("fil", "agents", "rules", "atelier")
 private const val NEW_CHAT_ROUTE = "new-chat?agent={agent}&project={project}&draft={draft}"
 private const val RULES_ROUTE = "rules?agent={agent}&instance={instance}&rule={rule}"
 private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
+
+/** How long a page takes to replace another; a new conversation is quicker. */
+private const val PAGE_MS = 700
+
+private val NavBackStackEntry.newChat
+    get() = destination.route == NEW_CHAT_ROUTE
 
 /** The dock's field folds away while the reader scrolls down, and returns on the way up. */
 @Stable
@@ -437,6 +452,7 @@ private fun WorkspaceApp(
     // Shared by the Fil and by the conversations started from it.
     var filProject by rememberSaveable { mutableStateOf<String?>(null) }
     val backdrop = rememberPageBackdrop()
+    val launcher = remember { ComposerLauncher() }
     val foldDistance = with(LocalDensity.current) { 24.dp.toPx() }
     val dockScroll = remember(foldDistance) { DockScroll(foldDistance) }
     LaunchedEffect(filProject) { dockScroll.show() }
@@ -446,6 +462,7 @@ private fun WorkspaceApp(
     }
     LaunchedEffect(route) {
         dockScroll.show()
+        if (!route.startsWith("new-chat")) launcher.forget()
         // A page opened over a new conversation leaves the same page behind it.
         if (!nav.holds(NEW_CHAT_ROUTE)) backdrop.clear()
     }
@@ -532,6 +549,7 @@ private fun WorkspaceApp(
                 project.ifEmpty { filProject.orEmpty() },
             )
         if (!route.startsWith("new-chat")) backdrop.request()
+        launcher.launch()
         nav.navigate("new-chat?agent=${segment(agent)}&project=${segment(place)}&draft=") {
             launchSingleTop = true
         }
@@ -551,6 +569,7 @@ private fun WorkspaceApp(
         val draft = newDraftKey()
         vm.chatDrafts[draft] = ChatDraft(text = text)
         backdrop.request()
+        launcher.launch()
         nav.navigate("new-chat?agent=$MAIN_AGENT_ID&project=&draft=${segment(draft)}")
         focusComposer()
     }
@@ -619,6 +638,7 @@ private fun WorkspaceApp(
                 return@LaunchedEffect
             }
         backdrop.request()
+        launcher.launch()
         nav.navigate("new-chat?agent=&project=&draft=${segment(draft)}") {
             popUpTo(NEW_CHAT_ROUTE) { inclusive = true }
         }
@@ -664,6 +684,7 @@ private fun WorkspaceApp(
         LocalFilSnapshot provides FilSnapshot(conversations),
         LocalFilAttention provides attention,
         LocalPageBackdrop provides backdrop.picture,
+        LocalComposerLauncher provides launcher,
     ) {
         BoxWithConstraints(
             Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
@@ -722,7 +743,9 @@ private fun WorkspaceApp(
                     containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(snackbar) },
                     bottomBar = {
-                        if (!wide && !focused && !WindowInsets.isImeVisible)
+                        // The touched field stays until the composer stands in its place.
+                        val leaving = launcher.waiting && launcher.origin?.dock == true
+                        if (!wide && (leaving || (!focused && !WindowInsets.isImeVisible)))
                             CairnDock(
                                 selected,
                                 ::navigate,
@@ -735,15 +758,21 @@ private fun WorkspaceApp(
                                     }
                                     ?.let { DockAgent(it.name, it.id) },
                                 showField =
-                                    route.substringBefore('?') in topLevel && dockScroll.shown,
+                                    leaving ||
+                                        (route.substringBefore('?') in topLevel &&
+                                            dockScroll.shown),
                             )
                     },
                 ) { padding ->
-                    WorkspaceBody(
-                        padding,
-                        chat =
-                            route.startsWith("chat/") || route.substringBefore('?') in behindDock,
-                    ) {
+                    val newChat = route.startsWith("new-chat")
+                    // A new conversation keeps the place of the page behind it, which is still
+                    // drawn as it opens and as it closes.
+                    val behind = remember { mutableStateOf(true) }
+                    val full =
+                        if (newChat) behind.value
+                        else route.startsWith("chat/") || route.substringBefore('?') in behindDock
+                    SideEffect { behind.value = full }
+                    WorkspaceBody(padding, chat = full, newChat = newChat) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
@@ -753,10 +782,23 @@ private fun WorkspaceApp(
                             nav,
                             "fil",
                             Modifier.weight(1f).nestedScroll(dockScroll).then(backdrop.modifier),
+                            enterTransition = { fadeIn(tween(PAGE_MS)) },
+                            exitTransition = {
+                                when {
+                                    // The new conversation covers it, once it is laid out.
+                                    launcher.waiting -> fadeOut(snap(PAGE_MS))
+                                    targetState.newChat -> fadeOut(tween(NEW_CHAT_ENTER_MS))
+                                    else -> fadeOut(tween(PAGE_MS))
+                                }
+                            },
+                            popEnterTransition = {
+                                val soon = initialState.newChat
+                                fadeIn(tween(if (soon) NEW_CHAT_ENTER_MS else PAGE_MS))
+                            },
                             // The default predictive back only scales the leaving screen, so its
                             // content stayed opaque while the screen below faded in.
                             predictivePopExitTransition = {
-                                scaleOut(targetScale = 0.7f) + fadeOut(tween(700))
+                                scaleOut(targetScale = 0.7f) + fadeOut(tween(PAGE_MS))
                             },
                         ) {
                             composable("fil") {
@@ -817,7 +859,15 @@ private fun WorkspaceApp(
                                     chooseFilProject = { filProject = it },
                                 )
                             }
-                            composable(NEW_CHAT_ROUTE) { entry ->
+                            composable(
+                                NEW_CHAT_ROUTE,
+                                enterTransition = {
+                                    // The composer plays its own arrival from the touched field.
+                                    if (launcher.waiting) EnterTransition.None
+                                    else fadeIn(tween(NEW_CHAT_ENTER_MS))
+                                },
+                                popExitTransition = { fadeOut(tween(NEW_CHAT_EXIT_MS)) },
+                            ) { entry ->
                                 val composerFocusRequest by
                                     entry.savedStateHandle
                                         .getStateFlow(NEW_CHAT_FOCUS_REQUEST, 0)

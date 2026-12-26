@@ -48,6 +48,7 @@ internal class NavigationPull {
     var settleOpen by mutableStateOf<Boolean?>(null)
 }
 
+/** A swipe to the right, from anywhere in the history, pulls the conversations in. */
 @Composable
 internal fun Modifier.conversationNavigation(
     onPull: (NavigationPull) -> Unit,
@@ -67,8 +68,7 @@ internal fun Modifier.conversationNavigation(
             awaitEachGesture {
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (start.position.y.toInt() !in bounds() || start.position.x > 96.dp.toPx())
-                    return@awaitEachGesture
+                if (start.position.y.toInt() !in bounds()) return@awaitEachGesture
 
                 // Outside the original edge, let horizontal children such as tables claim
                 // the drag first. Once claimed, the drawer owns the rest of the gesture.
