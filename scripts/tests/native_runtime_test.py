@@ -220,10 +220,8 @@ def default_io_caps(group, device, mib):
     return mib is None
 
 
-def idle_io_caps(group, device):
-    return (default_io_caps(group, device, 64) and
-            default_io_caps(group.parent, device, None) and
-            default_io_caps(group.parent.parent, device, 256))
+def unlimited_io(group, device):
+    return all(default_io_caps(path, device, None) for path in (group, group.parent, group.parent.parent))
 
 
 class FixturePool:
@@ -529,7 +527,7 @@ def main():
                    workload='Seeded random42 8MiB asset +128 fsynced 4KiB text writes, per-process wall/CPU milliseconds.',
                    resources=dict(nativeCpu=1, nativeMemoryMiB=512, nativeDiskMiB=256,
                                   reference='Host root process without workload cgroup limits',
-                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; per-attempt IO fallback 64MiB/s',
+                                  native='Unprivileged systemd workload, retained directories on dedicated ext4 project quotas; no bandwidth limit',
                                   build='Cargo development profile, debug info disabled'))
 
     def progress(phase):
@@ -1094,20 +1092,15 @@ fi
                     group = attempt_group(namespace, supervisor, attempt)
                     attempt_slices[attempt] = group.parent
                     device = (state / 'native-data').stat().st_dev
-                    # Even a transient service must expose the aggregate writeback
-                    # counter used before the first charged IO reaches io.stat.
-                    memory_stats = dict(row.split() for row in (group / 'memory.stat').read_text().splitlines())
-                    assert int(memory_stats['file_writeback']) >= 0
-                    # The temporary limit on the per-attempt slice must also
-                    # disappear once startup IO subsides on a direct loop.
-                    eventually(lambda: idle_io_caps(group, device), timeout=5)
+                    assert unlimited_io(group, device), 'The workload cannot use the whole disk.'
                     # The pool's independent dirty-page bound protects syncfs.
                     bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
                     bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
                     metrics.setdefault('poolWritebackBound', []).append(bound)
                     assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
                     assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
-                    assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
+                    # The kernel recomputes these bytes from the memory available now.
+                    assert 0 < int(bound['max_bytes']) <= 128 * 1024**2, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
@@ -1166,20 +1159,7 @@ fi
             assert not (state / (attempt + '.exit')).exists()
             assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['jobs'] is True
             device = (state / 'native-data').stat().st_dev
-            block = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}'
-            if not administrator and (block / 'loop/dio').read_text().strip() == '0':
-                # Direct writes by a service on a buffered loop must still use
-                # the fallback throughout the transfer, even when it runs alone.
-                fallback_job = api(control, dict(operation='start_job', requestId='io-fallback', name='io-fallback',
-                    command='dd if=/dev/zero of=.io-fallback bs=1M count=48 oflag=direct status=none && rm .io-fallback'))
-
-                def fallback_finished():
-                    assert idle_io_caps(service, device), 'Buffered loop lent bandwidth.'
-                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=fallback_job['jobId']))
-                    return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
-
-                assert eventually(fallback_finished)['exitCode'] == 0
-                metrics['bufferedLoopFallback'] = True
+            assert unlimited_io(service, device), 'The workload cannot use the whole disk.'
             docker_job = None
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
                 docker_job = api(control, dict(operation='start_job', requestId='docker', name='container',
@@ -1601,7 +1581,7 @@ fi
             fixture.mount(root / 'native-data.ext4')
             assert default_io_caps(workload, backing_device, 256)
             start_controller()
-            assert default_io_caps(workload, readonly_mount.stat().st_dev, 256)
+            assert default_io_caps(workload, readonly_mount.stat().st_dev, None)
             assert default_io_caps(workload, backing_device, None), 'Old pool bandwidth limit survived remount.'
             metrics['staleBackingLimitCleared'] = True
             # Opening retained files can return EIO while the journal is
@@ -1792,12 +1772,12 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'kill', '--signal=SIGKILL', '--kill-who=main', supervisor)
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=ActiveState', '--value').stdout.strip() not in ('active', 'activating'))
             eventually(lambda: command('systemctl', 'show', supervisor, '--property=LoadState', '--value').stdout.strip() == 'not-found')
-            # A hard kill cannot run the governor's destructor. Simulate its
-            # surviving kernel override on the fixture's own workload slice.
-            (slice_group / 'io.max').write_text(f'{os.major(device)}:{os.minor(device)} rbps=536870912')
-            assert not default_io_caps(slice_group, device, 256)
+            # Earlier versions limited the bandwidth of this surviving slice.
+            limit = 256 * 1024**2
+            (slice_group / 'io.max').write_text(f'{os.major(device)}:{os.minor(device)} rbps={limit} wbps={limit}')
+            assert default_io_caps(slice_group, device, 256)
             start_controller()
-            assert default_io_caps(slice_group, device, 256), 'Stale slice IO burst survived restart.'
+            assert default_io_caps(slice_group, device, None), 'Former slice IO limit survived the update.'
             fenced(run, crashed)
             final = start(run, long=False)
             fenced(run, final)
