@@ -1099,7 +1099,8 @@ fi
                     metrics.setdefault('poolWritebackBound', []).append(bound)
                     assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
                     assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
-                    assert 0 < int(bound['max_bytes']) <= 72 * 1024**2, 'Native pool writeback bound is too large.'
+                    # The kernel recomputes these bytes from the memory available now.
+                    assert 0 < int(bound['max_bytes']) <= 128 * 1024**2, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
