@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import {
+  nextTick,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
 import {
   accountApi,
   accountSessionEnded,
@@ -7,6 +12,7 @@ import {
   state,
 } from '../api'
 import { accountSettingsUrl, installationHost } from '../beacon-location'
+import { restoreUnclaimedFocus } from '../navigation-focus'
 import AccountSecurity from './AccountSecurity.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
@@ -16,6 +22,15 @@ const emit = defineEmits<{ close: [], confirmed: [] }>()
 const account = ref<{ email: string }>()
 const passkeys = ref(false)
 const error = ref('')
+const root = ref<HTMLElement>()
+
+// What opened it is gone, and its own title changes once the account is known: the keyboard follows it.
+async function followTitle() {
+  await nextTick()
+  restoreUnclaimedFocus(document, root.value?.querySelector<HTMLElement>('[data-confirmation-title]'))
+}
+
+watch([account, error], followTitle)
 
 async function load() {
   if (installationHost) {
@@ -39,33 +54,42 @@ async function load() {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void followTitle()
+  void load()
+})
 </script>
 
 <template>
-  <AccountSecurity
-    v-if="account"
-    :email="account.email"
-    :passkeys="passkeys"
-    confirmation-only
-    :confirmation-title="props.title"
-    :return-label="props.returnLabel"
-    @close="emit('close')"
-    @confirmed="emit('confirmed')"
-    @signed-out="accountSessionEnded"
-  />
-  <div v-else class="grid gap-3">
-    <UiAlert v-if="error">
-      {{ error }}
-    </UiAlert>
-    <p v-else role="status">
-      Loading account confirmation…
-    </p>
-    <UiButton v-if="error" @click="load">
-      Try again
-    </UiButton>
-    <UiButton @click="emit('close')">
-      {{ props.returnLabel }}
-    </UiButton>
+  <div ref="root" class="min-w-0">
+    <AccountSecurity
+      v-if="account"
+      :email="account.email"
+      :passkeys="passkeys"
+      embedded
+      confirmation-only
+      :confirmation-title="props.title"
+      :return-label="props.returnLabel"
+      @close="emit('close')"
+      @confirmed="emit('confirmed')"
+      @signed-out="accountSessionEnded"
+    />
+    <div v-else class="grid min-w-0 grid-cols-1 gap-3">
+      <h2 class="text-[21px]! leading-tight! font-bold! outline-none" tabindex="-1" data-confirmation-title>
+        Confirm identity
+      </h2>
+      <UiAlert v-if="error" class="my-0!">
+        {{ error }}
+      </UiAlert>
+      <p v-else role="status" class="text-[13px] text-muted">
+        Loading account confirmation…
+      </p>
+      <UiButton v-if="error" class="rounded-full" @click="load">
+        Try again
+      </UiButton>
+      <UiButton class="rounded-full border-transparent" @click="emit('close')">
+        {{ props.returnLabel }}
+      </UiButton>
+    </div>
   </div>
 </template>

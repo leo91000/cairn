@@ -4,11 +4,16 @@ import { analytics } from '../analytics'
 import { accountApi, redirect, state } from '../api'
 import { accountSettingsUrl, installationHost } from '../beacon-location'
 import { BellRing } from '../icons'
+import { useSwappedFocus } from '../navigation-focus'
 import AccountConfirmation from './AccountConfirmation.vue'
-import Icon from './Icon.vue'
+import SettingsRow from './SettingsRow.vue'
+import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
+// Settings give it a card of its own; a dialog already is one, with their name on it.
+defineProps<{ embedded?: boolean }>()
+const root = ref<HTMLElement>()
 const deviceKey = `cairn-push-device:${state.accountId}`
 const signedIn = !!state.accountId
 const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window && window.isSecureContext
@@ -18,6 +23,7 @@ const loading = ref(true)
 const error = ref('')
 const denied = ref(supported && Notification.permission === 'denied')
 const confirmingIdentity = ref(false)
+useSwappedFocus(() => confirmingIdentity.value, root)
 const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 const installed = window.matchMedia('(display-mode: standalone)').matches || (navigator as Navigator & { standalone?: boolean }).standalone
 let registration: ServiceWorkerRegistration | undefined
@@ -94,65 +100,79 @@ async function toggle() {
 </script>
 
 <template>
-  <AccountConfirmation
-    v-if="confirmingIdentity"
-    title="Confirm identity before enabling notifications"
-    return-label="Back to notifications"
-    @close="confirmingIdentity = false"
-    @confirmed="confirmingIdentity = false; error = ''"
-  />
-  <div v-show="!confirmingIdentity" class="space-y-3">
-    <div class="flex items-start gap-3">
-      <span class="grid size-10 shrink-0 place-items-center rounded-xl bg-accent/10 text-accent"><Icon :name="BellRing" :size="20" /></span>
-      <div>
-        <h3 class="text-sm font-semibold">
-          Agent notifications
-        </h3>
-        <p class="mt-1! mb-0! text-xs leading-relaxed text-muted">
-          Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.
+  <div :id="embedded ? 'notifications' : undefined" ref="root" class="min-w-0 scroll-mt-7">
+    <div v-if="confirmingIdentity" class="settings-card" :class="{ 'rounded-[20px] border border-line bg-surface p-5 phone:p-4': embedded }">
+      <AccountConfirmation
+        title="Confirm identity before enabling notifications"
+        return-label="Back to notifications"
+        @close="confirmingIdentity = false"
+        @confirmed="confirmingIdentity = false; error = ''"
+      />
+    </div>
+    <SettingsSection
+      v-show="!confirmingIdentity"
+      :title="embedded ? 'Notifications' : 'This device'"
+      :label="embedded ? 'Notifications' : 'This device'"
+      :bare="!embedded"
+    >
+      <SettingsRow :icon="BellRing">
+        <template #label>
+          <h3 class="text-sm! font-semibold!">
+            Agent notifications
+          </h3>
+        </template>
+        <template #detail>
+          <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
+            Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.
+          </p>
+        </template>
+        <span v-if="enabled" class="rounded-full bg-success-surface px-2.5 py-1 text-xs font-semibold text-success" role="status">Notifications on</span>
+      </SettingsRow>
+      <div class="grid min-w-0 grid-cols-1 gap-3 border-t border-line py-4 text-[13px] leading-relaxed text-muted">
+        <p v-if="!signedIn">
+          Sign in to your Cairn account to manage push notifications on this device.
         </p>
+        <div v-else-if="installationHost">
+          <UiButton size="small" class="rounded-full" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))">
+            Manage notifications
+          </UiButton>
+        </div>
+        <p v-else-if="ios && !installed">
+          On iPhone or iPad, add Cairn to your Home Screen from Safari’s Share menu, then enable notifications in that app.
+        </p>
+        <p v-else-if="!supported">
+          This browser doesn’t support push notifications. Use a browser with Web Push on HTTPS.
+        </p>
+        <p v-else-if="denied">
+          Notifications are blocked. Allow them in this site’s browser settings, then reopen this panel.
+        </p>
+        <div v-else class="flex flex-wrap items-center gap-2">
+          <UiButton
+            v-if="!enabled"
+            size="small"
+            class="rounded-full"
+            :disabled="busy || loading"
+            @click="confirmingIdentity = true"
+          >
+            Confirm identity
+          </UiButton>
+          <UiButton
+            size="small"
+            class="rounded-full"
+            :variant="enabled ? 'default' : 'primary'"
+            :disabled="busy || loading"
+            @click="toggle"
+          >
+            {{ busy ? 'Updating…' : enabled ? 'Disable on this device' : 'Enable on this device' }}
+          </UiButton>
+        </div>
+        <p v-if="signedIn && supported && !enabled && !installationHost">
+          Confirm with an email code or passkey before enabling notifications. Google or GitHub sign-in alone doesn’t confirm this action.
+        </p>
+        <UiAlert v-if="error" class="my-0!">
+          {{ error }}
+        </UiAlert>
       </div>
-    </div>
-    <p v-if="!signedIn" class="text-xs text-muted">
-      Sign in to your Cairn account to manage push notifications on this device.
-    </p>
-    <div v-else-if="installationHost">
-      <UiButton size="small" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))">
-        Manage notifications
-      </UiButton>
-    </div>
-    <p v-else-if="ios && !installed" class="text-xs text-muted">
-      On iPhone or iPad, add Cairn to your Home Screen from Safari’s Share menu, then enable notifications in that app.
-    </p>
-    <p v-else-if="!supported" class="text-xs text-muted">
-      This browser doesn’t support push notifications. Use a browser with Web Push on HTTPS.
-    </p>
-    <p v-else-if="denied" class="text-xs text-muted">
-      Notifications are blocked. Allow them in this site’s browser settings, then reopen this panel.
-    </p>
-    <div v-else class="flex items-center gap-3">
-      <UiButton
-        v-if="!enabled"
-        size="small"
-        :disabled="busy || loading"
-        @click="confirmingIdentity = true"
-      >
-        Confirm identity
-      </UiButton>
-      <UiButton
-        size="small"
-        :variant="enabled ? 'default' : 'primary'"
-        :disabled="busy || loading"
-        @click="toggle"
-      >
-        {{ busy ? 'Updating…' : enabled ? 'Disable on this device' : 'Enable on this device' }}
-      </UiButton><span v-if="enabled" class="text-[11px] text-accent" role="status">Notifications on</span>
-    </div>
-    <p v-if="signedIn && supported && !enabled && !installationHost" class="text-xs text-muted">
-      Confirm with an email code or passkey before enabling notifications. Google or GitHub sign-in alone doesn’t confirm this action.
-    </p>
-    <UiAlert v-if="error">
-      {{ error }}
-    </UiAlert>
+    </SettingsSection>
   </div>
 </template>

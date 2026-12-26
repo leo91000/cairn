@@ -534,10 +534,36 @@ test('workspace consent shows the signed-in account and defaults to the current 
   const query = '?client_id=client&redirect_uri=https%3A%2F%2Fdesk.example%2Fcb&response_type=code'
   await page.goto(`/installations/${workspace.installationSlug}/authorize${query}`)
   await expect(page).toHaveURL(`${workspace.url}/authorize${query}`)
-  await expect(page.getByRole('heading', { name: 'Connect an assistant', exact: true })).toBeVisible()
-  await expect(page.getByTitle(`Signed in as ${workspace.emailProof().email}`)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Let “Desk assistant” into Current installation?', exact: true })).toBeVisible()
+  await expect(page.getByText(`Signed in as ${workspace.emailProof().email}`, { exact: true })).toBeVisible()
   await expect(page.getByRole('combobox', { name: 'Installation', exact: true })).toHaveValue('Current installation')
   await expect(page.getByRole('main')).toHaveCount(1)
+})
+
+test('an assistant cannot reword the question about it, and a refusal that fails keeps the keyboard', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  await page.route('**/mcp/oauth/preview', route => route.fulfill({
+    json: {
+      client: { client_id: 'client', client_name: 'Desk” into nothing\u2033\u202E?', redirect_uri: 'https://desk.example/cb' },
+      // An address may ask for the same right twice.
+      scopes: ['read', 'read'],
+      installations: [{ id: workspace.installationId, name: 'Resting installation', online: false }],
+      confirmationRequired: false,
+    },
+  }))
+  await page.route('**/mcp/oauth/consent', route => route.fulfill({ status: 503, json: { error: 'Cairn is restarting.' } }))
+  await page.goto(`${workspace.url}/authorize?client_id=client&redirect_uri=https%3A%2F%2Fdesk.example%2Fcb&response_type=code`)
+  await expect(page.getByRole('heading', { name: 'Let “Desk\' into nothing\'?” into Resting installation?', exact: true })).toBeVisible()
+  await expect(page.getByText('Offline', { exact: true })).toBeVisible()
+  await expect(page.getByRole('listitem').filter({ hasText: 'Read tasks' })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: 'Allow access', exact: true })).toBeEnabled()
+  const refuse = page.getByRole('button', { name: 'Refuse', exact: true })
+  await refuse.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('alert').filter({ hasText: 'Cairn is restarting.' })).toBeVisible()
+  await expect(refuse).toBeFocused()
 })
 
 test('a failed MCP OAuth callback explains the failure and returns to the MCP servers', async ({ page }) => {

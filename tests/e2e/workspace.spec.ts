@@ -230,7 +230,7 @@ test('approves a scoped OAuth connector and revokes its grant', async ({
   await page.goto(workspacePath(`/oauth/authorize?${params}`))
   await authenticateWorkspace(page)
   await expect(
-    page.getByText('Browser QA connector', { exact: true }),
+    page.getByRole('heading', { name: /^Let “Browser QA connector” into / }),
   ).toBeVisible()
   await expect(
     page.getByText(

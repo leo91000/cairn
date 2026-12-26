@@ -3,7 +3,8 @@
 The [owner arbitration for campaign #395](https://github.com/leo91000/cairn/issues/395#issuecomment-6401632363)
 closes B6 (#421): Cairn account actions managed by Beacon (sessions, sign-in
 methods, invitations, members, MCP authorizations and notification devices) stay
-in the web and Android apps, with web/Android parity. They are excluded from the
+in the apps: sign-in methods, MCP authorizations and notification devices in the web
+and Android apps, the others on the web. They are excluded from the
 public MCP and `cairn_installation`: installation access does not confer authority
 over a person's Cairn account. No delegated account-proof protocol is planned by B6.
 This supersedes the agent exposure and follow-up plan introduced by #436.

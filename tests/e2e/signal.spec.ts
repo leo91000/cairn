@@ -370,6 +370,20 @@ test('dismissing workspace search opened from Account settings returns focus to 
   await expect(page).toHaveURL(/\/settings\/account$/)
 })
 
+test('devices that finish loading leave the keyboard on the title of the account', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await signIn(page)
+  await page.route('**/api/account/methods', async (route) => {
+    await new Promise(resolve => setTimeout(resolve, 600))
+    await route.fallback()
+  })
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).press('Enter')
+  await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('You are here', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
+})
+
 test('dismissing workspace search opened from a Fil menu returns focus to its trigger', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await signIn(page)

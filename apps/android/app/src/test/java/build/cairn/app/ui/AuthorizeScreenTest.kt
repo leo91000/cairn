@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -350,6 +352,10 @@ class AuthorizeScreenTest {
                 val payload = wireJson.parseToJsonElement(consents.first()).jsonObject
                 assertEquals("inst-2", payload["installationId"]?.jsonPrimitive?.content)
                 assertEquals("true", payload["approved"]?.jsonPrimitive?.content)
+                assertEquals(
+                    "read manage run",
+                    payload.getValue("parameters").jsonObject["scope"]?.jsonPrimitive?.content,
+                )
             } finally {
                 try {
                     compose.runOnIdle { mounted = false }
@@ -558,7 +564,11 @@ class AuthorizeScreenTest {
         }
     }
 
-    private fun slowProof(block: (SlowProof, CairnViewModel, StateRestorationTester) -> Unit) =
+    private fun slowProof(
+        // A dialog keeps its state with the activity, out of the restoration tester's reach.
+        dialog: Boolean = true,
+        block: (SlowProof, CairnViewModel, StateRestorationTester) -> Unit,
+    ) =
         MockWebServer().use { server ->
             val beacon = SlowProof(longName)
             server.dispatcher = beacon
@@ -596,12 +606,22 @@ class AuthorizeScreenTest {
                 restoration.setContent {
                     if (mounted)
                         CairnTheme {
-                            CairnApp(
-                                sharedUrl = incomingUrl,
-                                consumedShare = { incomingUrl = "" },
-                                vm = vm,
-                                credentials = credentials,
-                            )
+                            if (dialog)
+                                CairnApp(
+                                    sharedUrl = incomingUrl,
+                                    consumedShare = { incomingUrl = "" },
+                                    vm = vm,
+                                    credentials = credentials,
+                                )
+                            else {
+                                val state by vm.state.collectAsState()
+                                if (state.session.authenticated)
+                                    CompositionLocalProvider(
+                                        LocalCairnCredentials provides credentials
+                                    ) {
+                                        AuthorizeScreen(vm, state, incomingUrl)
+                                    }
+                            }
                         }
                 }
                 shown("Laisser « $longName »")
@@ -719,5 +739,37 @@ class AuthorizeScreenTest {
             until { !vm.state.value.busy }
             compose.onNodeWithText("Retourner à l’assistant").assertExists()
             assertEquals(1, beacon.previews.get())
+        }
+
+    @Test
+    fun `an approval grants only the rights left on`() =
+        slowProof(dialog = false) { beacon, vm, restoration ->
+            fun right(title: String) = compose.onNode(hasText(title) and isToggleable())
+            right("Lire").performScrollTo().assertIsOn().performClick()
+            right("Gérer l’installation").performScrollTo().assertIsOn().performClick()
+            compose.onNodeWithText("Autoriser 1 droit").assertIsEnabled()
+            right("Lancer et arrêter des tâches").performScrollTo().performClick()
+            compose.onNodeWithText("Autoriser").assertIsNotEnabled()
+
+            // What was taken back stays so when the screen rotates and reads the request again.
+            restoration.emulateSavedInstanceStateRestore()
+            until { beacon.previews.get() == 2 && !vm.state.value.busy }
+            shown("Laisser « $longName »")
+            right("Lancer et arrêter des tâches").performScrollTo().assertIsOff()
+            right("Gérer l’installation").performScrollTo().assertIsOff()
+            right("Lire").performScrollTo().assertIsOff().performClick()
+
+            compose.onNodeWithText("Autoriser 1 droit").performScrollTo().performClick()
+            compose.onNode(hasText("Il pourra") and hasText("Lire")).assertExists()
+            beacon.proof.countDown()
+            beacon.answer.countDown()
+            compose.onNodeWithText("Confirmer avec une passkey").performScrollTo().performClick()
+            shown("Accès autorisé")
+            val consent = wireJson.parseToJsonElement(beacon.consents.single()).jsonObject
+            assertEquals(
+                "read",
+                consent.getValue("parameters").jsonObject["scope"]?.jsonPrimitive?.content,
+            )
+            compose.onNode(hasText("Il peut") and hasText("Lire")).assertExists()
         }
 }

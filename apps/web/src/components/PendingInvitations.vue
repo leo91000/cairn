@@ -2,9 +2,15 @@
 import { onMounted, ref } from 'vue'
 import { state } from '../api'
 import { beaconAccountFetch } from '../beacon-account-fetch'
+import { House, RefreshCw } from '../icons'
+import { iconButton } from '../ui'
+import Icon from './Icon.vue'
+import SettingsRow from './SettingsRow.vue'
+import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
+defineProps<{ level?: 'h2' | 'h3' }>()
 const emit = defineEmits<{ accepted: [installationId: string] }>()
 const invitations = ref<Array<{
   id: string
@@ -59,25 +65,44 @@ onMounted(load)
 </script>
 
 <template>
-  <section aria-label="Pending invitations" class="grid gap-3 py-3">
-    <h2 class="font-semibold">
-      Pending invitations
-    </h2>
-    <p v-if="!invitations.length && !busy">
-      No pending invitations.
+  <SettingsSection title="Pending invitations" label="Pending invitations" :level="level">
+    <template #action>
+      <button
+        type="button"
+        :class="iconButton"
+        :disabled="busy"
+        aria-label="Refresh invitations"
+        title="Refresh invitations"
+        @click="load"
+      >
+        <Icon :name="RefreshCw" :size="16" />
+      </button>
+    </template>
+    <p v-if="!invitations.length" class="py-4 text-[13px] text-muted">
+      {{ busy ? 'Loading your invitations…' : error ? 'Your invitations could not be read.' : 'Nobody has invited you to an installation.' }}
     </p>
-    <div v-for="invitation in invitations" :key="invitation.id" class="grid gap-2">
-      <span>{{ invitation.installationName }}</span>
-      <span class="text-muted break-all">Invited by {{ invitation.ownerEmail }}</span>
-      <UiButton :disabled="busy" @click="accept(invitation)">
-        Accept invitation
-      </UiButton>
-    </div>
-    <UiAlert v-if="error">
+    <ul>
+      <SettingsRow
+        v-for="invitation in invitations"
+        :key="invitation.id"
+        tag="li"
+        :icon="House"
+        :label="invitation.installationName"
+        :detail="`Invited by ${invitation.ownerEmail}`"
+      >
+        <UiButton
+          size="small"
+          variant="primary"
+          class="rounded-full"
+          :disabled="busy"
+          @click="accept(invitation)"
+        >
+          Accept invitation
+        </UiButton>
+      </SettingsRow>
+    </ul>
+    <UiAlert v-if="error" class="mt-0! mb-4!">
       {{ error }}
     </UiAlert>
-    <UiButton size="small" :disabled="busy" @click="load">
-      Refresh invitations
-    </UiButton>
-  </section>
+  </SettingsSection>
 </template>
