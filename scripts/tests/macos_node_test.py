@@ -265,6 +265,17 @@ mkdir -p "$HOME/.cache" && printf cached > "$HOME/.cache/entry"
 case "$TMPDIR" in "%(root)s"/*) ;; *) exit 90;; esac
 printf temporary > "$TMPDIR/file"
 printf kept > persisted
+# What test suites and package managers leave behind. The node is not root.
+for parent in "$TMPDIR" "$HOME"; do
+  mkdir -p "$parent/module/nested" "$parent/closed"
+  printf source > "$parent/module/nested/file"
+  chmod 555 "$parent/module/nested" "$parent/module"
+  chmod 000 "$parent/closed"
+done
+sudo -n mkdir -m 700 "$TMPDIR/root-only"
+sudo -n touch "$TMPDIR/root-only/file"
+# Longer than the interval between two disk measurements.
+sleep 3
 ''' % dict(root=host.POOL / run)
     attempt, turn = node.start(run, script)
     receipt = eventually(lambda: turn_receipt(attempt, turn), 'The turn did not finish')
@@ -379,6 +390,36 @@ def check_protected_refusal(node, run):
     raise AssertionError('A protected execution started without isolation.')
 
 
+def check_deletion(node, run):
+    api(f'/disks/{run}/delete', dict(retirementId=str(uuid.uuid4())))
+    assert not (host.POOL / run).exists(), 'The files of a deleted conversation remain.'
+
+
+def check_privileges():
+    """Nothing that the owner runs with sudo can be changed by agents."""
+    for path in (host.SUPERVISOR, *host.SUPERVISOR.glob('*.py'), host.LOG.parent):
+        status = path.lstat()
+        assert status.st_uid == 0 and not status.st_mode & 0o022, path
+    installed = host.SUPERVISOR / 'macos-host.py'
+    refused = sudo('env', 'SUDO_USER=nobody', sys.executable, installed, 'restart', check=False)
+    assert refused.returncode != 0 and 'Run this command from that account' in refused.stderr, refused.stderr
+
+    data = host.ROOT / 'data'
+    moved = data.rename(host.ROOT / 'data-moved')
+    try:
+        data.symlink_to('/Library/LaunchDaemons')
+        account = host.pwd.getpwuid(os.geteuid()).pw_name
+        script = ('import importlib.util, pwd, sys; spec = importlib.util.spec_from_file_location("host", sys.argv[1]); '
+                  'host = importlib.util.module_from_spec(spec); spec.loader.exec_module(host); '
+                  'host.prepare_directories(pwd.getpwnam(sys.argv[2]))')
+        refused = sudo(sys.executable, '-c', script, installed, account, check=False)
+        assert refused.returncode != 0 and 'not a link' in refused.stderr, refused.stderr
+        assert Path('/Library/LaunchDaemons').stat().st_uid == 0
+    finally:
+        data.unlink()
+        moved.rename(data)
+
+
 def check_update(node, manager):
     state = manager.state
     state['release'] = release(state['artifacts'], 'synthetic-2')
@@ -477,7 +518,9 @@ def main():
                 check('an expired lease', check_lease, node, run)
                 check('a crashed node', check_crash, node, run)
                 check('the disk allowance', check_disk_allowance, node, run)
+                check('deletion of a conversation', check_deletion, node, run)
                 check('a Swift program and an iOS simulator', check_simulator, node, str(uuid.uuid4()))
+            check('files that root runs', check_privileges)
             check('an update', check_update, node, manager)
             check('a second installation', install)
     finally:
@@ -486,7 +529,7 @@ def main():
 
     def remove():
         print(sudo(sys.executable, installer, 'uninstall', '--delete-data').stdout, flush=True)
-        assert not host.ROOT.exists() and not host.INSTALL.exists()
+        assert not host.ROOT.exists() and not host.SUPERVISOR.exists() and not host.LOG.exists()
         assert not host.volumes()[1], 'The data volume remains.'
 
     check('removal', remove)

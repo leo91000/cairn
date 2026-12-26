@@ -40,8 +40,10 @@ keep it awake: `sudo pmset -c sleep 0`.
 
 | Path | Content |
 | --- | --- |
-| `/opt/cairn-native` | Cairn, the coding engines, Node.js, GitHub CLI and the browser driver |
-| `/usr/local/var/cairn` | State of the node, and its log `node.log` |
+| `/opt/cairn-native` | The installer, which only root can change |
+| `/opt/cairn-native/releases` | Cairn, the coding engines, Node.js, GitHub CLI and the browser driver |
+| `/usr/local/var/cairn` | State of the node |
+| `/var/log/cairn-node.log` | Log of the node |
 | `/data` | APFS volume named `Cairn`, with the files of the conversations |
 | `/opt/cairn-gateway`, `/var/lib/cairn-gateway` | Connection to the installation, without a direct manager address |
 
@@ -74,7 +76,7 @@ because the node must start before anyone signs in.
 
 The node updates itself when the installation does, once its conversations have ended.
 Run the installation command again to update the supervisor or the gateway. This does not
-stop work in progress. Then load the new supervisor when the machine is idle:
+stop work in progress. Use the account that installed the node. Then load the new supervisor when the machine is idle:
 
 ```sh
 sudo python3 /opt/cairn-native/macos-host.py restart
@@ -95,7 +97,7 @@ stops. The `/data` entry in `/etc/synthetic.conf` stays: it is an empty director
 
 ```sh
 sudo launchctl print system/dev.cairn.node
-tail -50 /usr/local/var/cairn/node.log
+tail -50 /var/log/cairn-node.log
 sudo tail -50 /var/log/cairn-node-gateway.log
 ```
 

@@ -29,7 +29,10 @@ SPEC = importlib.util.spec_from_file_location('native_host', SOURCE.with_name('n
 node = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(node)
 
-INSTALL = Path('/opt/cairn-native')
+# The owner runs the files of this directory with sudo, so only root can change them.
+SUPERVISOR = Path('/opt/cairn-native')
+# The node updates these files itself, in the account that also runs its agents.
+INSTALL = SUPERVISOR / 'releases'
 # Short enough for Unix sockets below it: macOS limits their paths to 103 bytes.
 ROOT = Path('/usr/local/var/cairn')
 # Agents see real paths, and conversations store them. This one is the same on every node.
@@ -42,7 +45,7 @@ DAEMONS = Path('/Library/LaunchDaemons')
 SERVICE = 'dev.cairn.node'
 VOLUME_SERVICE = 'dev.cairn.volume'
 KEYCHAIN = '/Library/Keychains/System.keychain'
-LOG = ROOT / 'node.log'
+LOG = Path('/var/log/cairn-node.log')
 # Installed by bootstrap.sh, which reaches the manager without its address.
 GATEWAY_SERVICE = 'dev.cairn.node-gateway'
 GATEWAY_FILES = (Path('/opt/cairn-gateway'), Path('/var/lib/cairn-gateway'))
@@ -83,6 +86,15 @@ def require_mac():
     version = tuple(int(part) for part in platform.mac_ver()[0].split('.')[:2])
     if version < MINIMUM_VERSION:
         raise InstallError('macOS 14 or newer is required.')
+
+
+def node_account(account):
+    """Refuses a second account: it could not read what the first one installed."""
+    if ROOT.exists():
+        uid = ROOT.lstat().st_uid
+        if uid not in (0, account.pw_uid):
+            raise InstallError(f'Cairn was installed here from the account {pwd.getpwuid(uid).pw_name}. '
+                               'Run this command from that account.')
 
 
 def owner():
@@ -235,18 +247,36 @@ def prepare_volume(account):
     os.chown(VOLUME_ROOT, account.pw_uid, account.pw_gid)
     VOLUME_ROOT.chmod(0o755)
     POOL.mkdir(mode=0o700, exist_ok=True)
-    os.chown(POOL, account.pw_uid, account.pw_gid)
+    os.close(own_directory(POOL, account.pw_uid, account.pw_gid, 0o700))
+
+
+def own_directory(path, uid, gid, mode):
+    """Returns a descriptor of the directory. Agents can replace some of these paths, and
+    root must not follow a link that they left there."""
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise InstallError(f'{path} must be a directory, not a link.') from None
+    os.fchown(descriptor, uid, gid)
+    os.fchmod(descriptor, mode)
+    return descriptor
 
 
 def prepare_directories(account):
-    for path in (INSTALL, ROOT, ROOT / 'data', ROOT / 'state'):
-        path.mkdir(parents=True, exist_ok=True)
-        path.chmod(0o755 if path == INSTALL else 0o700)
-        os.chown(path, account.pw_uid, account.pw_gid)
-    link = ROOT / 'state/native-data'
-    if not link.is_symlink():
-        link.symlink_to(POOL)
-        os.lchown(link, account.pw_uid, account.pw_gid)
+    os.close(own_directory(SUPERVISOR, 0, 0, 0o755))
+    uid, gid = account.pw_uid, account.pw_gid
+    os.close(own_directory(INSTALL, uid, gid, 0o755))
+    os.close(own_directory(ROOT, uid, gid, 0o700))
+    os.close(own_directory(ROOT / 'data', uid, gid, 0o700))
+    state = own_directory(ROOT / 'state', uid, gid, 0o700)
+    try:
+        os.symlink(POOL, 'native-data', dir_fd=state)
+        os.chown('native-data', uid, gid, dir_fd=state, follow_symlinks=False)
+    except FileExistsError:
+        pass
+    finally:
+        os.close(state)
 
 
 # --- Supervisor hooks ------------------------------------------------------------
@@ -322,9 +352,13 @@ def enroll(manager):
 
 
 def start_supervisor(account):
+    node_account(account)
+    # Only root can replace a file here, so the log cannot redirect launchd elsewhere.
+    LOG.touch(mode=0o640)
+    os.chown(LOG, account.pw_uid, account.pw_gid)
     load_service({
         'Label': SERVICE,
-        'ProgramArguments': [sys.executable, str(INSTALL / SOURCE.name), 'run'],
+        'ProgramArguments': [sys.executable, str(SUPERVISOR / SOURCE.name), 'run'],
         'UserName': account.pw_name,
         'EnvironmentVariables': {'HOME': account.pw_dir, 'PATH': SYSTEM_PATH},
         'RunAtLoad': True,
@@ -345,18 +379,19 @@ def install(manager):
     manager = node.origin(manager)
     require_mac()
     account = owner()
+    node_account(account)
     prepare_volume(account)
     prepare_directories(account)
     for name in (SOURCE.name, 'native-host.py'):
         source = SOURCE.with_name(name)
-        if source.parent != INSTALL:
-            node.atomic_bytes(INSTALL / name, source.read_bytes(), mode=0o755)
+        if source.parent != SUPERVISOR:
+            node.atomic_bytes(SUPERVISOR / name, source.read_bytes(), mode=0o755)
 
     if (ROOT / 'data/node/identity.json').exists():
         # A restart stops the executions in progress, so leave its time to the owner.
         if command('/bin/launchctl', 'print', 'system/' + SERVICE, check=False).returncode == 0:
             print('This Mac was already enrolled; its supervisor was updated. When the node is idle, load it with: '
-                  f'sudo {sys.executable} {INSTALL / SOURCE.name} restart')
+                  f'sudo {sys.executable} {SUPERVISOR / SOURCE.name} restart')
             return
         start_supervisor(account)
         print('This Mac was already enrolled; its node was started again.')
@@ -382,11 +417,12 @@ def uninstall(delete_data):
 
     _, found = volumes()
     mounted = mounted_volume().get('VolumeUUID')
+    if any(volume['APFSVolumeUUID'] != mounted for volume in found):
+        raise InstallError(f'A volume named {VOLUME_NAME} is not the one mounted at {VOLUME_ROOT}; nothing was erased. '
+                           'Rename it if Cairn did not create it, then run this command again.')
     unload_service(VOLUME_SERVICE)
     for volume in found:
         identifier = volume['APFSVolumeUUID']
-        if identifier != mounted:
-            raise InstallError(f'The {VOLUME_NAME} volume is not the one mounted at {VOLUME_ROOT}; nothing was erased.')
         command('/usr/sbin/diskutil', 'apfs', 'deleteVolume', identifier)
         command('/usr/bin/security', 'delete-generic-password', '-a', identifier, '-s', VOLUME_SERVICE, KEYCHAIN, check=False)
         if FSTAB.exists():
@@ -395,11 +431,12 @@ def uninstall(delete_data):
     service_file(VOLUME_SERVICE).unlink(missing_ok=True)
     unload_service(GATEWAY_SERVICE)
     service_file(GATEWAY_SERVICE).unlink(missing_ok=True)
-    GATEWAY_LOG.unlink(missing_ok=True)
+    for log in (LOG, GATEWAY_LOG):
+        log.unlink(missing_ok=True)
     for path in GATEWAY_FILES:
         shutil.rmtree(path, ignore_errors=True)
     shutil.rmtree(ROOT, ignore_errors=True)
-    shutil.rmtree(INSTALL, ignore_errors=True)
+    shutil.rmtree(SUPERVISOR, ignore_errors=True)
     print('Cairn was removed from this Mac. Delete the machine in Cairn as well.')
 
 

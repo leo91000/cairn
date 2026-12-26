@@ -68,13 +68,12 @@ fn measure(root: &Path) -> Result<Usage> {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             // The workload can remove or restrict a directory during the walk.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
             Err(error)
                 if !first
                     && matches!(
                         error.kind(),
-                        std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::NotADirectory
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
             {
                 continue;
@@ -393,7 +392,7 @@ pub(super) async fn adopt_prepared(_: &Path, _: &Path, _: &Path) -> Result<()> {
 pub(super) async fn retire(control: &Path) -> Result<()> {
     let workload = super::workspace::workload_for_control(control)?;
     super::workspace::require_no_mounts(&workload)?;
-    match tokio::fs::remove_dir_all(&workload).await {
+    match super::workspace::remove_tree(&workload).await {
         Ok(()) => {
             if let Some(pool) = workload.parent() {
                 tokio::fs::File::open(pool).await?.sync_all().await?;

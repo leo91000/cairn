@@ -21,11 +21,13 @@ const WAKE: Duration = Duration::from_millis(20);
 /// A full inventory reads two records for every process on the Mac.
 const INVENTORY: Duration = Duration::from_millis(100);
 
-/// Every process that this job ever started, by identifiers that Darwin does not
-/// reuse before the next boot.
+/// Every process that this job ever started. Darwin does not reuse the identifiers
+/// in `lineage` before the next boot, but it reuses the number of an empty group.
 struct Family {
     lineage: HashSet<u64>,
     groups: HashSet<u32>,
+    /// The root's number cannot be reused until the root is collected.
+    uncollected_root: Option<u32>,
 }
 
 impl Family {
@@ -36,13 +38,32 @@ impl Family {
                 .into_iter()
                 .collect(),
             groups: HashSet::from([root]),
+            uncollected_root: Some(root),
         }
     }
 
+    fn descends(&self, process: &Process) -> bool {
+        self.lineage.contains(&process.unique) || self.lineage.contains(&process.parent_unique)
+    }
+
+    /// Forgets the groups that ended. Darwin gives a number to a new process only
+    /// once no group uses it, so an unrelated process with that number, or an empty
+    /// group, proves the end.
+    fn forget_ended_groups(&mut self, processes: &[Process]) {
+        let mut groups = std::mem::take(&mut self.groups);
+        groups.retain(|group| {
+            self.uncollected_root == Some(*group)
+                || (processes.iter().any(|process| process.group == *group)
+                    && processes
+                        .iter()
+                        .filter(|process| process.pid as u32 == *group)
+                        .all(|leader| self.descends(leader)))
+        });
+        self.groups = groups;
+    }
+
     fn owns(&self, process: &Process) -> bool {
-        self.lineage.contains(&process.unique)
-            || self.lineage.contains(&process.parent_unique)
-            || self.groups.contains(&process.group)
+        self.descends(process) || self.groups.contains(&process.group)
     }
 
     /// The living members. Repeats until a pass finds no new relative, because
@@ -52,6 +73,7 @@ impl Family {
             .into_iter()
             .filter_map(host::process)
             .collect::<Vec<_>>();
+        self.forget_ended_groups(&processes);
         loop {
             let known = self.lineage.len();
             for process in &processes {
@@ -195,6 +217,9 @@ pub(super) fn watch(
         }
         if root_exited {
             root_status = reap(root).map_err(|error| proof_failure(&error))?;
+            if root_status.is_some() {
+                family.uncollected_root = None;
+            }
         }
 
         if members.is_empty() && root_status.is_some() {
@@ -315,5 +340,46 @@ fn wait(
                 drain(pipe, tail)?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn process(pid: i32, unique: u64, parent_unique: u64, group: u32) -> Process {
+        Process {
+            pid,
+            parent: 1,
+            unique,
+            parent_unique,
+            group,
+            uid: 501,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn a_reused_group_number_does_not_join_the_job() {
+        let mut family = Family {
+            lineage: HashSet::from([10, 11]),
+            groups: HashSet::from([100, 200, 300, 400]),
+            uncollected_root: Some(100),
+        };
+
+        family.forget_ended_groups(&[
+            // Its leader exited, but the group never became empty.
+            process(201, 21, 20, 200),
+            // Another application received this number.
+            process(300, 30, 1, 300),
+            process(301, 31, 30, 300),
+        ]);
+        assert_eq!(family.groups, HashSet::from([100, 200]));
+        assert!(family.owns(&process(201, 21, 20, 200)));
+        assert!(!family.owns(&process(301, 31, 30, 300)));
+
+        family.uncollected_root = None;
+        family.forget_ended_groups(&[]);
+        assert!(family.groups.is_empty());
     }
 }

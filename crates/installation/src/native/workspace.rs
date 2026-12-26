@@ -473,6 +473,69 @@ pub(super) fn extent_usage(
     })
 }
 
+/// Removes a tree that a fenced workload may have restricted.
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn remove_tree(path: &Path) -> std::io::Result<()> {
+    tokio::fs::remove_dir_all(path).await
+}
+
+/// The controller on a Mac is not root: read-only directories, such as those of
+/// Go's module cache, need write access first. Files of other accounts need sudo.
+#[cfg(target_os = "macos")]
+pub(super) async fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let denied = |error: &std::io::Error| error.kind() == std::io::ErrorKind::PermissionDenied;
+    match tokio::fs::remove_dir_all(path).await {
+        Err(error) if denied(&error) => {}
+        result => return result,
+    }
+
+    let owned = path.to_owned();
+    tokio::task::spawn_blocking(move || make_removable(&owned))
+        .await
+        .map_err(std::io::Error::other)?;
+    let error = match tokio::fs::remove_dir_all(path).await {
+        Err(error) if denied(&error) => error,
+        result => return result,
+    };
+
+    let removed = tokio::process::Command::new("/usr/bin/sudo")
+        .args(["-n", "--", "/bin/rm", "-rf", "--"])
+        .arg(path)
+        .env_clear()
+        .current_dir("/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    if removed.success() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Never follows a link. What stays restricted makes the next removal fail.
+#[cfg(target_os = "macos")]
+fn make_removable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        pending.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path()),
+        );
+    }
+}
+
 /// Darwin has no path to an open directory's entries. This walk never follows a
 /// link, but the workload can move a directory while the walk reads it.
 #[cfg(target_os = "macos")]
@@ -503,8 +566,17 @@ fn measure_with_seen(
         }
         Err(error) => return Err(error.into()),
     };
-    let vanished =
-        |error: &std::io::Error| !reclaimable && error.kind() == std::io::ErrorKind::NotFound;
+    // Unlike the Linux controller, this one is not root. A directory that the
+    // workload restricts must not end its execution.
+    let vanished = |error: &std::io::Error| {
+        !reclaimable
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotADirectory
+            )
+    };
     let mut pending = vec![root.to_owned()];
     let mut total = 0u64;
     while let Some(directory) = pending.pop() {
@@ -750,6 +822,37 @@ mod tests {
             assert_eq!(fs::read(file).unwrap(), [index; 8]);
         }
         fs::set_permissions(nested, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restricted_directories_are_measured_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(tree.join("module/nested")).unwrap();
+        std::fs::create_dir(tree.join("closed")).unwrap();
+        std::fs::write(tree.join("module/nested/file"), vec![7; 64 * 1024]).unwrap();
+        let restrict = |path: &str, mode| {
+            std::fs::set_permissions(tree.join(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+        restrict("module/nested", 0o555);
+        restrict("module", 0o555);
+
+        // The Linux controller is root, so nothing is closed to it.
+        if cfg!(target_os = "macos") {
+            restrict("closed", 0);
+        }
+        assert!(measure(&tree, true).unwrap() >= 64 * 1024);
+
+        if cfg!(target_os = "macos") || unsafe { libc::geteuid() } == 0 {
+            remove_tree(&tree).await.unwrap();
+            assert!(!tree.exists());
+        } else {
+            restrict("module", 0o755);
+            restrict("module/nested", 0o755);
+        }
     }
 
     #[test]

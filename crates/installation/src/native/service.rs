@@ -2351,7 +2351,7 @@ impl Controller {
             trace.phase(Phase::TemporaryPrepare);
             let temporary = directory::temporary(&controller.state, text(&plan, "runId"))?;
             if temporary.exists() {
-                tokio::fs::remove_dir_all(&temporary).await?;
+                workspace::remove_tree(&temporary).await?;
             }
             check.lock().map_err(Error::internal)?.admit(5120)?;
             private_dir(&temporary).await?;

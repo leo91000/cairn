@@ -163,6 +163,6 @@ it('shows the same removal command for a Mac on web and Android', () => {
   const [, file, ...options] = removal.match(/^sudo python3 (\S+) uninstall (--delete-data)$/)!
   const supervisor = readFileSync(new URL('../../deploy/nodes/macos-host.py', import.meta.url), 'utf8')
   expect(file).toBe('/opt/cairn-native/macos-host.py')
-  expect(supervisor).toContain('INSTALL = Path(\'/opt/cairn-native\')')
+  expect(supervisor).toContain('SUPERVISOR = Path(\'/opt/cairn-native\')')
   expect(supervisor).toContain(`['uninstall', '${options[0]}']`)
 })

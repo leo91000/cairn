@@ -185,7 +185,7 @@ where
         let writeback = tokio::fs::File::open(&data).await?.into_std().await;
         let staged = data.join(".cairn-initial-seed");
         if staged.exists() {
-            tokio::fs::remove_dir_all(&staged).await?;
+            workspace::remove_tree(&staged).await?;
         }
         admit.lock().map_err(Error::internal)?(5120)?;
         private_dir(&staged).await?;
@@ -232,7 +232,7 @@ where
                 private_dir(&data.join(name)).await?;
             }
             if workspace_target.try_exists()? {
-                tokio::fs::remove_dir_all(&workspace_target).await?;
+                workspace::remove_tree(&workspace_target).await?;
             }
             tokio::fs::rename(staged.join(WORKSPACES), &workspace_target).await?;
             Ok::<_, Error>(())
@@ -241,7 +241,7 @@ where
         if let Err(error) = prepared {
             // Admission counts retained quota before it can enter this
             // function again. Release only this unpublished seed now.
-            tokio::fs::remove_dir_all(&staged).await?;
+            workspace::remove_tree(&staged).await?;
             return Err(error);
         }
         let marker = data.join(".cairn-seed-complete");
@@ -261,12 +261,12 @@ where
             // A parent sync may fail after the marker became visible. Never
             // remove its workspace in that case, or when visibility is unknown.
             if !marker.try_exists()? {
-                tokio::fs::remove_dir_all(&workspace_target).await?;
-                tokio::fs::remove_dir_all(&staged).await?;
+                workspace::remove_tree(&workspace_target).await?;
+                workspace::remove_tree(&staged).await?;
             }
             return Err(error);
         }
-        tokio::fs::remove_dir_all(staged).await?;
+        workspace::remove_tree(&staged).await?;
     }
     atomic_write(&root.join("block-initialized"), b"1").await?;
     atomic_write(&root.join("initialized"), b"1").await?;
@@ -1168,7 +1168,7 @@ async fn remove_temporary(path: &Path) -> Result<()> {
     workspace::require_no_mounts(path)?;
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            tokio::fs::remove_dir_all(path).await?;
+            workspace::remove_tree(path).await?;
         }
         Ok(_) => tokio::fs::remove_file(path).await?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

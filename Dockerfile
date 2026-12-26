@@ -74,7 +74,8 @@ COPY crates/installation/src ./crates/installation/src
 COPY live/browser.py ./live/browser.py
 COPY crates/node-transport/src ./crates/node-transport/src
 COPY crates/protocol/src ./crates/protocol/src
-COPY deploy/nodes ./deploy/nodes
+# Not the macOS release files, which would rebuild everything below.
+COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/docker-administrator ./deploy/nodes/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/direct-peer/src/lib.rs crates/installation-core/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
@@ -141,7 +142,8 @@ COPY crates/protocol/src ./crates/protocol/src
 COPY crates/node-gateway/src ./crates/node-gateway/src
 COPY crates/node-transport/src ./crates/node-transport/src
 COPY deploy/installations ./deploy/installations
-COPY deploy/nodes ./deploy/nodes
+# Not the macOS release files, which would rebuild everything below.
+COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/docker-administrator ./deploy/nodes/
 # Beacon serves the node gateway to machines added without a manager address.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/contracts/src/lib.rs crates/plugin-api/src/lib.rs crates/beacon/src/main.rs crates/beacon/src/lib.rs crates/protocol/src/lib.rs \
@@ -158,8 +160,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=beacon-backend /usr/local/bin/cairn-beacon /usr/local/bin/cairn-beacon
 COPY --from=beacon-backend /usr/local/lib/cairn/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway
-# Release builds add the macOS gateway to this directory (macos-release.yaml).
-COPY --chmod=755 deploy/nodes/macos /usr/local/lib/cairn/
+# Only release builds have the macOS gateway (macos-release.yaml). A pattern without
+# a match would fail alone, so the README comes with it.
+COPY --chmod=755 deploy/nodes/macos/README.md deploy/nodes/macos/cairn-node-gateway-macos-arm64* /usr/local/lib/cairn/
 COPY --from=build /app/dist ./dist
 ARG VCS_REF=development
 ENV APP_COMMIT=$VCS_REF APP_RUNTIME_ID=$VCS_REF CAIRN_BEACON_LISTEN=0.0.0.0:4311 CAIRN_BEACON_WEB_DIR=/app/dist
