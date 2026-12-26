@@ -672,6 +672,7 @@ test('conversation sharing defaults to one day, includes every private revision 
   // A link that could not be read is not taken for none.
   await expect(dialog.getByRole('alert')).toHaveText('The link could not be read.')
   await expect(dialog.getByRole('button', { name: 'Create link', exact: true })).toHaveCount(0)
+  await expect(dialog.getByRole('button', { name: '1 day', exact: true })).toHaveAttribute('aria-pressed', 'true')
   // Wrong hours take the focus that the button cannot keep.
   await dialog.getByRole('button', { name: 'Other', exact: true }).click()
   await dialog.getByRole('spinbutton').fill('721')
@@ -700,7 +701,7 @@ test('conversation sharing defaults to one day, includes every private revision 
   await hours.fill('36')
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 844 })
-    await expect.poll(() => dialog.evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0)
+    await expect.poll(() => dialog.locator('.modal-inner').evaluate(element => element.scrollWidth - element.clientWidth)).toBe(0)
     // Every duration stays readable in full.
     await expect.poll(() => dialog.getByRole('group', { name: 'Expires after' }).locator('span').evaluateAll(labels => labels.filter(label => label.scrollWidth > label.clientWidth).length)).toBe(0)
   }
