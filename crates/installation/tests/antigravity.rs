@@ -2958,8 +2958,10 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
         (false, "fixture:acp-permission-on-stop", false),
     ] {
         // Late evidence counts only inside Stop's time limits. A busy host can
-        // delay the fixture or Stop past them; Stop must then fail closed, and
-        // only an attempt that met them proves what was preserved.
+        // delay the fixture or Stop past them. Such an attempt may or may not
+        // have read admitted input's evidence, but input without evidence must
+        // still fail closed. Only an attempt within the limits proves what was
+        // preserved.
         let case = format!("steering={steering} marker={marker:?}");
         let mut attempts = 0;
         let HeldStop {
@@ -3150,7 +3152,8 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 #[tokio::test]
 async fn acp_stop_requires_fresh_input_when_admission_arrives_after_its_drain() {
     // The terminal reply would prove admission, but agy sends it 10 s after
-    // the cancellation, long after the 1.2 s Stop has ended. Stop cannot wait for it, so it fails closed.
+    // the cancellation, long after the 1.2 s Stop has ended. Stop cannot
+    // wait for it, so it fails closed.
     let HeldStop {
         root: _root,
         s,

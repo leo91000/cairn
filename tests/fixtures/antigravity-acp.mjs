@@ -1213,6 +1213,8 @@ async function main() {
 
         if (interruptedPrompt.wait) {
           // Visible output after the step shows that Stop's drain read the step.
+          // This answer is admission evidence too; fixture:late-acp-step still
+          // covers a lone step, since its cancelled reply proves nothing.
           send({
             method: 'session/update',
             params: {
