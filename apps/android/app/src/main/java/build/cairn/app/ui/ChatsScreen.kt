@@ -708,8 +708,8 @@ internal fun ChatPage(
         composer.speed = saved?.speed.orEmpty()
     }
     /** A choice made in a catalog keeps its coding agent, whichever the agent turns out to have. */
-    fun keepCodingAgent() {
-        if (knownProvider == null && composer.provider.isBlank())
+    fun keepCodingAgent(vararg choice: String) {
+        if (knownProvider == null && composer.provider.isBlank() && choice.any { it.isNotEmpty() })
             composer.provider = currentProvider
     }
     val planEnabled = live.state?.planTurnsEnabled == true
@@ -2554,7 +2554,7 @@ internal fun ChatPage(
                                                     speed = composer.speed,
                                                     defaultSpeed = defaultSpeed,
                                                     changeSpeed = {
-                                                        keepCodingAgent()
+                                                        keepCodingAgent(it)
                                                         composer.speed = it
                                                     },
                                                     onReasoningIntent = ::setResumeReasoningIntent,
@@ -2573,7 +2573,7 @@ internal fun ChatPage(
                                                             state.isOwner
                                                         },
                                                 ) { m, r ->
-                                                    keepCodingAgent()
+                                                    keepCodingAgent(m, r)
                                                     composer.model = m
                                                     composer.reasoning = r
                                                 }
