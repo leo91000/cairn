@@ -46,12 +46,14 @@ function request<T>(path: string, options: RequestInit) {
   return api<T>(path, { ...options, signal: controller.signal })
 }
 
-// The link's controls go with it: only the focus they held moves on.
+// The link's controls go with it, and wrong hours hold the main button back: only the focus
+// they held moves on.
 async function show(next?: ChatShare) {
-  const held = card.value?.contains(document.activeElement)
+  const active = document.activeElement
+  const held = card.value?.contains(active) || active === create.value?.$el
   share.value = next
   await nextTick()
-  if (held && !card.value)
+  if (held && (!active?.isConnected || active.matches(':disabled')))
     (next && !valid.value ? hoursInput.value : create.value?.$el)?.focus()
 }
 
@@ -81,10 +83,14 @@ async function update(action: 'get' | 'set' | 'revoke') {
   catch (cause) {
     if (controller.signal.aborted)
       return
-    // The change may have been made all the same.
-    if (action !== 'get')
-      await show(await getChatShare(request, input).catch(() => undefined))
+    // A lost connection is told without a message.
     error.value = (cause as Error).message
+      || (action === 'get' ? 'The link could not be read.' : 'The connection was lost before the change was confirmed.')
+    // The change may have been made all the same.
+    if (action !== 'get') {
+      doing.value = 'get'
+      await show(await getChatShare(request, input).catch(() => undefined))
+    }
   }
   finally { doing.value = undefined }
 }
@@ -105,7 +111,7 @@ async function copy() {
 const waiting = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-60'
 const createLabel = computed(() => {
   if (!share.value)
-    return error.value ? 'Retry' : 'Loading…'
+    return doing.value ? 'Loading…' : 'Retry'
   if (share.value.publicUrl)
     return doing.value === 'set' ? 'Replacing…' : 'Replace link'
   return doing.value === 'set' ? 'Creating…' : 'Create link'

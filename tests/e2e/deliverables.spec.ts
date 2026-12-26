@@ -672,11 +672,16 @@ test('conversation sharing defaults to one day, includes every private revision 
   // A link that could not be read is not taken for none.
   await expect(dialog.getByRole('alert')).toHaveText('The link could not be read.')
   await expect(dialog.getByRole('button', { name: 'Create link', exact: true })).toHaveCount(0)
+  // Wrong hours take the focus that the button cannot keep.
+  await dialog.getByRole('button', { name: 'Other', exact: true }).click()
+  await dialog.getByRole('spinbutton').fill('721')
   await dialog.getByRole('button', { name: 'Retry', exact: true }).press('Enter')
+  await expect(dialog.getByRole('spinbutton')).toBeFocused()
+  await expect(dialog.getByRole('button', { name: 'Create link', exact: true })).toBeDisabled()
+  await dialog.getByRole('button', { name: '1 day', exact: true }).click()
   await expect(dialog.getByRole('button', { name: '1 day', exact: true })).toHaveAttribute('aria-pressed', 'true')
   const create = dialog.getByRole('button', { name: 'Create link', exact: true })
   await expect(create).toBeEnabled()
-  await expect(create).toBeFocused()
   await expect(dialog.getByRole('alert')).toHaveCount(0)
   await page.screenshot({ path: test.info().outputPath('share-dialog.png'), animations: 'disabled' })
   await create.press('Enter')

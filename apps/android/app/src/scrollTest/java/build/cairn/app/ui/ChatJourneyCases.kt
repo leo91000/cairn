@@ -49,11 +49,19 @@ abstract class ChatJourneyCases {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
+            // The next answers about the link that are lost, though the server acted.
+            val lostShareAnswers = java.util.concurrent.atomic.AtomicInteger()
             fun shareConversation() {
+                lostShareAnswers.set(1)
                 compose.onNodeWithContentDescription("Panneau de la conversation").performClick()
                 compose.onNodeWithText("Partager").performClick()
 
                 val inSharingDialog = hasAnyAncestor(isDialog())
+                // A link that could not be read is not taken for none.
+                waitText("Réessayer")
+                compose.onNodeWithText("Réponse perdue").assertExists()
+                compose.onNodeWithText("Créer le lien").assertDoesNotExist()
+                compose.onNodeWithText("Réessayer").performScrollTo().performClick()
                 val create = hasText("Créer le lien") and isEnabled() and inSharingDialog
                 compose.waitUntil(10000) {
                     compose.onAllNodes(create).fetchSemanticsNodes().isNotEmpty()
@@ -78,8 +86,16 @@ abstract class ChatJourneyCases {
                         ?.int,
                 )
                 screenshot("conversation-sharing", dialog = true)
+                // A lost answer leaves the link as the installation has it.
+                lostShareAnswers.set(1)
+                compose.onNode(hasText("Remplacer le lien")).performScrollTo().performClick()
+                waitText("Réponse perdue")
+                compose
+                    .onNodeWithText("https://example.test/conversations/fixture-link")
+                    .assertExists()
                 compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
                 waitText("Le lien ne fonctionne plus.")
+                compose.onNodeWithText("Réponse perdue").assertDoesNotExist()
                 waitText("Créer le lien")
                 compose
                     .onNodeWithText("https://example.test/conversations/fixture-link")
@@ -295,6 +311,10 @@ abstract class ChatJourneyCases {
                                 "/api/installations/fixture/api/chats/$chatId/share" -> {
                                     if (method == "PUT") shared = true
                                     if (method == "DELETE") shared = false
+                                    if (lostShareAnswers.getAndUpdate { maxOf(0, it - 1) } > 0)
+                                        return MockResponse()
+                                            .setResponseCode(500)
+                                            .setBody("{\"error\":\"Réponse perdue\"}")
                                     if (shared)
                                         """{"token":"fixture-link","publicUrl":"https://example.test/conversations/fixture-link","expiresAt":1893456000000}"""
                                     else """{"token":null,"publicUrl":null,"expiresAt":null}"""
