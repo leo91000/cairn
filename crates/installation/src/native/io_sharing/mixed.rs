@@ -319,10 +319,10 @@ impl Watch {
             return governor.pace();
         }
         self.last = Some(now);
-        if governor.share(policy.tuning.disk_share)? {
+        if governor.share(policy.tuning.disk_share, now)? {
             // Start observing afresh if the fixed caps return.
             policy.discard_samples();
-            return governor.lift();
+            return Ok(());
         }
         governor.tick(policy)
     }
@@ -508,7 +508,7 @@ mod tests {
             parent: [SLICE; 2],
             loans: Loans::new(),
             guards: Loans::new(),
-            root: PathBuf::new(),
+            paths: share::Paths::default(),
             share: share::State::Off,
         };
         let pair = Loans::from([

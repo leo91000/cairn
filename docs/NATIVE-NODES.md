@@ -594,8 +594,12 @@ using a directory on the disk that holds the pool image:
 sudo /opt/cairn-native/current/cairn native-disk-measure /var/lib/cairn-native
 ```
 
-The command loads the disk for about 40 seconds, needs 16 GiB of free space and
-writes at least 4 GiB, more on a fast disk. Merge the printed object into
+The command loads the disk for about 40 seconds and needs 16 GiB of free space. It
+writes at full speed for 20 of them, so up to about 100 GiB on a fast disk. Many
+SSDs absorb such a burst in a cache and then slow down. A second argument
+extends the bulk write phase to up to 600 seconds to get past that cache, at the
+cost of wear. Otherwise set `writeMibS` to the rate the disk keeps afterwards.
+Remove `diskShare` before measuring again. Merge the printed object into
 `/etc/cairn/native-io.json`:
 
 ```json
@@ -618,9 +622,11 @@ The setting takes effect within two seconds. While it is active the group
 settings are unused, and each ceiling stays at 8 GiB/s. Cairn refuses to replace
 another `io.cost` policy on the disk. If that happens, if the kernel lacks the
 controller or if someone changes the settings, Cairn logs a warning and returns
-to the ordinary limits until `diskShare` changes. Removing the key or stopping
+to the ordinary limits. It tries again when `diskShare` changes, or after five
+minutes. Removing the key or stopping
 the controller restores the limits first and then disables `io.cost` on the
-disk. After an unclean stop the next startup disables it.
+disk. `/run/cairn-native-io-cost.json` records the policy, so the next startup
+disables it after an unclean stop, even if the pool has moved to another disk.
 
 ### Migration and updates
 

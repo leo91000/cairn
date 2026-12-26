@@ -2,7 +2,8 @@
 //! split the protected slice among sustained bulk transfers, or give one of them
 //! what its light peers leave unused.
 //! systemd retains the conservative configuration on both units. Only the
-//! running kernel cgroups change, never the loop or backing disk's queue.
+//! running kernel cgroups change, never the loop or backing disk's queue. The
+//! optional proportional mode also configures `io.cost` on the backing disk.
 use std::{
     collections::HashMap,
     fs,
@@ -20,6 +21,8 @@ mod pair;
 mod share;
 pub(super) mod stale;
 mod tuning;
+
+pub(super) use share::RECORD as SHARE_RECORD;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;
@@ -769,8 +772,7 @@ struct Governor {
     // Track these separately. A failure updating the parent must undo
     // both the new child limit and the previous parent limit.
     parent: Pair,
-    /// Where the kernel exposes the per-disk `io.cost` settings.
-    root: PathBuf,
+    paths: share::Paths,
     share: share::State,
 }
 
@@ -841,6 +843,11 @@ impl Drop for Governor {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             tracing::warn!(%error, "Cannot restore native IO caps");
+            // A lifted cap still needs the kernel policy. The next startup,
+            // which reapplies every cap, turns it off.
+            if let share::State::On(share) = std::mem::take(&mut self.share) {
+                std::mem::forget(share);
+            }
         }
     }
 }
@@ -854,6 +861,12 @@ impl Drop for Monitor {
             let _ = worker.join();
         }
     }
+}
+
+/// Turns off proportional sharing left by a controller that stopped uncleanly.
+/// Call it before `start`, which may not support the current pool.
+pub(super) fn release_stale() -> Result<()> {
+    share::Paths::system().release()
 }
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
@@ -872,10 +885,9 @@ fn start_with_settings(
         slice,
         loans: Loans::new(),
         parent: [SLICE; 2],
-        root: "/sys/fs/cgroup".into(),
+        paths: share::Paths::system(),
         share: share::State::Off,
     };
-    share::release(&governor.pool.disk, &governor.root)?;
     let (stop, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
         .name("native-io".into())
@@ -1272,7 +1284,7 @@ mod tests {
                 (other.clone(), [SLICE / 2, ATTEMPT]),
             ]),
             parent: [SLICE; 2],
-            root: PathBuf::new(),
+            paths: share::Paths::default(),
             share: share::State::Off,
         };
         caps(&other, SLICE / 2, ATTEMPT);
@@ -1769,7 +1781,7 @@ mod tests {
             slice: slice.to_owned(),
             loans: Loans::from([(path.clone(), [old, ATTEMPT])]),
             parent: [old, SLICE],
-            root: PathBuf::new(),
+            paths: share::Paths::default(),
             share: share::State::Off,
         };
         caps(&path, old, ATTEMPT);

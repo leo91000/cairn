@@ -7,7 +7,7 @@
 use super::*;
 
 /// Sustained capacity measured by the operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Capacity {
     pub read_mib_s: u64,
@@ -89,39 +89,97 @@ fn assignments(values: &[(&str, u64)]) -> String {
         .collect()
 }
 
-/// Owns the `io.cost` settings of one disk and turns them off when dropped.
-pub(super) struct Share {
+/// Lives as long as the kernel settings do: both disappear on reboot.
+pub(in crate::native) const RECORD: &str = "/run/cairn-native-io-cost.json";
+const RETRY: Duration = Duration::from_secs(300);
+
+/// Identifies the policy Cairn configured, so that cleanup finds the right disk
+/// even after the pool moved, and never touches anyone else's settings.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
     id: String,
-    root: PathBuf,
     capacity: Capacity,
 }
 
+/// Where the kernel exposes `io.cost` and where Cairn records its use.
+#[derive(Clone, Default)]
+pub(super) struct Paths {
+    pub root: PathBuf,
+    pub record: PathBuf,
+}
+
+impl Paths {
+    pub(super) fn system() -> Self {
+        Self {
+            root: "/sys/fs/cgroup".into(),
+            record: RECORD.into(),
+        }
+    }
+
+    fn qos(&self) -> PathBuf {
+        self.root.join("io.cost.qos")
+    }
+
+    fn model(&self) -> PathBuf {
+        self.root.join("io.cost.model")
+    }
+
+    fn owned(&self, record: &Record) -> Result<bool> {
+        let qos = entry(&self.qos(), &record.id)?;
+        let model = entry(&self.model(), &record.id)?;
+        Ok(qos.is_some_and(|qos| matches(&qos, &QOS))
+            && model.is_some_and(|model| matches(&model, &record.capacity.model())))
+    }
+
+    /// Turns off the recorded policy, unless someone changed it since.
+    pub(super) fn release(&self) -> Result<()> {
+        let bytes = match fs::read(&self.record) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let record: Record = serde_json::from_slice(&bytes)?;
+        if self.owned(&record)? {
+            write(&self.qos(), &format!("{} enable=0 ctrl=auto", record.id))?;
+            write(&self.model(), &format!("{} ctrl=auto", record.id))?;
+        }
+        fs::remove_file(&self.record)
+    }
+}
+
+/// Owns the `io.cost` settings of one disk and turns them off when dropped.
+pub(super) struct Share {
+    record: Record,
+    paths: Paths,
+}
+
 impl Share {
-    pub(super) fn enable(disk: &Path, root: &Path, capacity: Capacity) -> Result<Self> {
+    pub(super) fn enable(disk: &Path, paths: &Paths, capacity: Capacity) -> Result<Self> {
+        paths.release()?;
         let id = fs::read_to_string(disk.join("dev"))?.trim().to_owned();
-        release_stale(&id, root)?;
-        if entry(&root.join("io.cost.qos"), &id)?
+        if entry(&paths.qos(), &id)?
             .is_some_and(|qos| qos.get("enable").is_none_or(|enabled| enabled != "0"))
         {
             return Err(Error::other("another io.cost policy owns the disk"));
         }
+        let record = Record { id, capacity };
+        fs::write(&paths.record, serde_json::to_vec(&record)?)?;
         // From here on, dropping the value undoes a partial setup.
         let share = Self {
-            id,
-            root: root.to_owned(),
-            capacity,
+            record,
+            paths: paths.clone(),
         };
+        let id = &share.record.id;
         write(
-            &share.root.join("io.cost.model"),
+            &paths.model(),
             &format!(
-                "{} ctrl=user model=linear{}",
-                share.id,
+                "{id} ctrl=user model=linear{}",
                 assignments(&capacity.model())
             ),
         )?;
         write(
-            &share.root.join("io.cost.qos"),
-            &format!("{} ctrl=user{}", share.id, assignments(&QOS)),
+            &paths.qos(),
+            &format!("{id} ctrl=user{}", assignments(&QOS)),
         )?;
         share.verify()?;
         Ok(share)
@@ -129,11 +187,7 @@ impl Share {
 
     /// Fails once anyone else changed the settings the lifted caps rely on.
     pub(super) fn verify(&self) -> Result<()> {
-        let qos = entry(&self.root.join("io.cost.qos"), &self.id)?;
-        let model = entry(&self.root.join("io.cost.model"), &self.id)?;
-        if qos.is_some_and(|qos| matches(&qos, &QOS))
-            && model.is_some_and(|model| matches(&model, &self.capacity.model()))
-        {
+        if self.paths.owned(&self.record)? {
             return Ok(());
         }
         Err(Error::other("io.cost settings changed"))
@@ -142,30 +196,10 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
-        if let Err(error) = release_stale(&self.id, &self.root) {
+        if let Err(error) = self.paths.release() {
             tracing::warn!(%error, "Cannot turn off proportional disk sharing");
         }
     }
-}
-
-/// Turns off sharing left by a controller that stopped uncleanly.
-pub(super) fn release(disk: &Path, root: &Path) -> Result<()> {
-    // Kernels without io.cost have nothing to turn off.
-    if !root.join("io.cost.qos").try_exists()? {
-        return Ok(());
-    }
-    release_stale(fs::read_to_string(disk.join("dev"))?.trim(), root)
-}
-
-/// Turns off settings left by Cairn, including after an unclean stop, and
-/// leaves any other policy alone.
-fn release_stale(id: &str, root: &Path) -> Result<()> {
-    let file = root.join("io.cost.qos");
-    if !entry(&file, id)?.is_some_and(|qos| matches(&qos, &QOS)) {
-        return Ok(());
-    }
-    write(&file, &format!("{id} enable=0 ctrl=auto"))?;
-    write(&root.join("io.cost.model"), &format!("{id} ctrl=auto"))
 }
 
 /// What the governor does with the operator's choice.
@@ -174,49 +208,62 @@ pub(super) enum State {
     #[default]
     Off,
     On(Share),
-    /// Setup failed. Keep the ordinary caps until the settings change.
-    Refused(Capacity),
+    /// Sharing failed. Keep the ordinary caps until the settings change, or
+    /// for a while in case the cause has gone.
+    Refused(Capacity, Instant),
 }
 
 impl Governor {
-    /// Applies the requested mode and reports whether the disk is shared
-    /// proportionally. A refusal is logged once, then ordinary loans continue.
-    pub(super) fn share(&mut self, wanted: Option<Capacity>) -> Result<bool> {
-        let failed = match (&self.share, wanted) {
+    /// Applies the requested mode, and reports whether the disk is shared
+    /// proportionally with every cap lifted. After a failure, which is logged
+    /// once per attempt, ordinary loans continue.
+    pub(super) fn share(&mut self, wanted: Option<Capacity>, now: Instant) -> Result<bool> {
+        let result = match (&self.share, wanted) {
             (State::Off, None) => return Ok(false),
-            (State::Refused(capacity), Some(wanted)) if *capacity == wanted => return Ok(false),
-            (State::On(share), Some(wanted)) if share.capacity == wanted => match share.verify() {
-                Ok(()) => return Ok(true),
-                Err(error) => Some(error),
-            },
-            _ => None,
+            (State::Refused(capacity, until), Some(wanted))
+                if *capacity == wanted && now < *until =>
+            {
+                return Ok(false);
+            }
+            (State::On(share), Some(wanted)) if share.record.capacity == wanted => {
+                share.verify().and_then(|()| self.lift())
+            }
+            (_, None) => {
+                self.restore()?;
+                self.share = State::Off;
+                return Ok(false);
+            }
+            (_, Some(wanted)) => {
+                self.restore()?;
+                self.begin(wanted)
+            }
         };
+        let (Err(error), Some(wanted)) = (result, wanted) else {
+            return Ok(true);
+        };
+        tracing::warn!(%error, "Proportional disk sharing unavailable, using bandwidth caps");
         // Lower the caps before the kernel policy that made them unnecessary.
         self.restore()?;
-        let Some(wanted) = wanted else {
-            self.share = State::Off;
-            return Ok(false);
-        };
-        let result = match failed {
-            Some(error) => Err(error),
-            None => Share::enable(&self.pool.disk, &self.root, wanted),
-        };
-        match result {
-            Ok(share) => {
-                tracing::info!("Sharing the native disk proportionally");
-                self.share = State::On(share);
-                Ok(true)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Proportional disk sharing unavailable, using bandwidth caps");
-                self.share = State::Refused(wanted);
-                Ok(false)
-            }
+        self.share = State::Refused(wanted, now + RETRY);
+        Ok(false)
+    }
+
+    fn begin(&mut self, wanted: Capacity) -> Result<()> {
+        // Check what lifting needs before touching the settings of the disk.
+        self.pool.stats()?;
+        if counters(&self.slice.join("io.max"), &self.pool.id, BANDWIDTH)? != Some([SLICE; 2]) {
+            return Err(Error::other(
+                "unexpected bandwidth limit on the shared slice",
+            ));
         }
+        self.share = State::On(Share::enable(&self.pool.disk, &self.paths, wanted)?);
+        self.lift()?;
+        tracing::info!("Sharing the native disk proportionally");
+        Ok(())
     }
 
     /// Lifts the caps of every running service, then of the slice.
-    pub(super) fn lift(&mut self) -> Result<()> {
+    fn lift(&mut self) -> Result<()> {
         // Also checks direct IO and the dirty-page bound.
         self.pool.stats()?;
         let mut services = Vec::new();
@@ -234,19 +281,29 @@ impl Governor {
             else {
                 continue;
             };
-            if self.loans.contains_key(&path) {
-                if limits != Some([MAX; 2]) {
-                    return Err(Error::other("native IO caps changed"));
+            if limits == Some([ATTEMPT; 2]) {
+                // Record the loan first, so that a failure still restores it.
+                self.loans.insert(path.clone(), [MAX; 2]);
+                if gone(set(&path, &self.pool.id, [ATTEMPT; 2], [MAX; 2]))?.is_none() {
+                    self.loans.remove(&path);
                 }
-            } else if limits == Some([ATTEMPT; 2]) {
-                // systemd may still be preparing a service without these caps.
-                set(&path, &self.pool.id, [ATTEMPT; 2], [MAX; 2])?;
-                self.loans.insert(path, [MAX; 2]);
+            } else if limits != Some([MAX; 2]) && self.loans.contains_key(&path) {
+                return Err(Error::other("native IO caps changed"));
             }
+            // systemd may still be preparing any other service.
         }
-        change(&self.slice, &self.pool.id, self.parent, [MAX; 2])?;
-        self.parent = [MAX; 2];
-        Ok(())
+        // Applying a CPU or memory budget rewrites the slice's own baseline.
+        let limits = counters(&self.slice.join("io.max"), &self.pool.id, BANDWIDTH)?;
+        if limits == Some([SLICE; 2]) {
+            self.parent = [MAX; 2];
+            return set(&self.slice, &self.pool.id, [SLICE; 2], [MAX; 2]);
+        }
+        if limits == Some([MAX; 2]) && self.parent == [MAX; 2] {
+            return Ok(());
+        }
+        Err(Error::other(
+            "unexpected bandwidth limit on the shared slice",
+        ))
     }
 }
 
@@ -312,13 +369,20 @@ mod tests {
         }
     }
 
+    fn paths(root: &Path) -> Paths {
+        Paths {
+            root: root.into(),
+            record: root.join("record.json"),
+        }
+    }
+
     #[test]
     fn another_policy_is_neither_replaced_nor_turned_off() {
         let root = tempfile::tempdir().unwrap();
         let disk = disk(root.path());
         let foreign = "259:0 enable=1 ctrl=user rpct=99.00 rlat=100 wpct=99.00 wlat=100 min=50.00 max=150.00\n";
         fs::write(root.path().join("io.cost.qos"), foreign).unwrap();
-        assert!(Share::enable(&disk, root.path(), CAPACITY).is_err());
+        assert!(Share::enable(&disk, &paths(root.path()), CAPACITY).is_err());
         let qos = fs::read_to_string(root.path().join("io.cost.qos")).unwrap();
         assert_eq!(qos, foreign);
         assert_eq!(
@@ -378,63 +442,103 @@ mod tests {
             slice: slice.clone(),
             loans: Loans::new(),
             parent: [SLICE; 2],
-            root: root.path().into(),
+            paths: paths(root.path()),
             share: State::Off,
         };
 
-        assert!(!governor.share(None).unwrap());
+        let now = Instant::now();
+        assert!(!governor.share(None, now).unwrap());
         assert_eq!(qos(), "");
-        assert!(governor.share(Some(CAPACITY)).unwrap());
-        governor.lift().unwrap();
+
+        // An unexpected limit is refused without touching the disk's policy.
+        fs::write(slice.join("io.max"), caps(SLICE / 2)).unwrap();
+        assert!(!governor.share(Some(CAPACITY), now).unwrap());
+        assert_eq!(qos(), "");
+        fs::write(slice.join("io.max"), caps(SLICE)).unwrap();
+        assert!(!governor.share(Some(CAPACITY), now + SAMPLE).unwrap());
+        let now = now + RETRY;
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
         assert_eq!(limits(&first), caps(MAX));
         assert_eq!(limits(&slice), caps(MAX));
 
         // A service without its caps yet is left for a later tick.
         let second = service('b');
         fs::write(second.join("io.max"), "").unwrap();
-        governor.lift().unwrap();
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
         assert_eq!(limits(&second), "");
         fs::write(second.join("io.max"), caps(ATTEMPT)).unwrap();
-        governor.lift().unwrap();
+        // A budget change resets the slice at the same time.
+        fs::write(slice.join("io.max"), caps(SLICE)).unwrap();
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
         assert_eq!(limits(&second), caps(MAX));
+        assert_eq!(limits(&slice), caps(MAX));
 
-        // A stopped service is forgotten. An unexpected cap is an error.
+        // A stopped service is forgotten.
         fs::remove_dir_all(second.parent().unwrap()).unwrap();
-        governor.lift().unwrap();
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
         assert_eq!(governor.loans.len(), 1);
-        fs::write(first.join("io.max"), caps(ATTEMPT)).unwrap();
-        assert!(governor.lift().is_err());
-        fs::write(first.join("io.max"), caps(MAX)).unwrap();
 
         // Someone else takes the disk over: the caps return, their policy stays,
-        // and the refusal lasts until the settings change.
+        // and the refusal survives ordinary restores.
         let foreign = "259:0 enable=1 ctrl=user rpct=50.00";
         fs::write(root.path().join("io.cost.qos"), foreign).unwrap();
-        assert!(!governor.share(Some(CAPACITY)).unwrap());
+        assert!(!governor.share(Some(CAPACITY), now).unwrap());
         assert!(governor.loans.is_empty());
         assert!(limits(&first).starts_with(&caps(ATTEMPT)));
-        assert!(limits(&slice).starts_with("259:0 rbps=268435456 wbps=268435456"));
+        assert!(limits(&slice).starts_with(&caps(SLICE)));
         assert_eq!(qos(), foreign);
         governor.restore().unwrap();
-        fs::write(root.path().join("io.cost.qos"), "").unwrap();
-        assert!(!governor.share(Some(CAPACITY)).unwrap());
-        assert!(!governor.share(None).unwrap());
-        assert!(governor.share(Some(CAPACITY)).unwrap());
+        assert!(!governor.share(Some(CAPACITY), now).unwrap());
 
-        // Removing the setting, like stopping, turns the kernel policy off.
-        assert!(!governor.share(None).unwrap());
+        // Removing the setting forgets the refusal and later turns sharing off.
+        let reset = || {
+            fs::write(root.path().join("io.cost.qos"), "").unwrap();
+            fs::write(first.join("io.max"), caps(ATTEMPT)).unwrap();
+            fs::write(slice.join("io.max"), caps(SLICE)).unwrap();
+        };
+        reset();
+        assert!(!governor.share(None, now).unwrap());
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
+        assert!(!governor.share(None, now).unwrap());
         assert!(qos().starts_with("259:0 enable=0 ctrl=auto"));
+        assert!(!root.path().join("record.json").exists());
+
+        // A cap that cannot be restored keeps the kernel policy for the next
+        // startup to clean up.
+        reset();
+        assert!(governor.share(Some(CAPACITY), now).unwrap());
+        fs::remove_file(first.join("io.max")).unwrap();
+        fs::create_dir(first.join("io.max")).unwrap();
+        drop(governor);
+        assert!(qos().contains("enable=1"));
+        paths(root.path()).release().unwrap();
+        assert!(qos().starts_with("259:0 enable=0"));
     }
 
     #[test]
-    fn sharing_left_by_an_unclean_stop_is_turned_off() {
+    fn cleanup_only_turns_off_the_recorded_policy() {
         let root = tempfile::tempdir().unwrap();
         let disk = disk(root.path());
-        std::mem::forget(Share::enable(&disk, root.path(), CAPACITY).unwrap());
-        release(&disk, root.path()).unwrap();
-        let qos = fs::read_to_string(root.path().join("io.cost.qos")).unwrap();
-        assert!(qos.starts_with("259:0 enable=0"));
-        fs::remove_file(root.path().join("io.cost.qos")).unwrap();
-        release(&disk, root.path()).unwrap();
+        let paths = paths(root.path());
+        let qos = || fs::read_to_string(paths.qos()).unwrap();
+        std::mem::forget(Share::enable(&disk, &paths, CAPACITY).unwrap());
+        let ours = qos();
+
+        // The same policy with another model belongs to someone else.
+        let model = fs::read_to_string(paths.model()).unwrap();
+        fs::write(paths.model(), model.replace("60000", "60001")).unwrap();
+        let record = fs::read(&paths.record).unwrap();
+        paths.release().unwrap();
+        assert_eq!(qos(), ours);
+
+        // So does an identical policy without a record.
+        fs::write(paths.model(), &model).unwrap();
+        paths.release().unwrap();
+        assert_eq!(qos(), ours);
+
+        fs::write(&paths.record, record).unwrap();
+        paths.release().unwrap();
+        assert!(qos().starts_with("259:0 enable=0"));
+        assert!(!paths.record.exists());
     }
 }

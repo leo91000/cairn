@@ -101,7 +101,7 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
         parent: [SLICE; 2],
         loans: Loans::new(),
         guards: Loans::new(),
-        root: PathBuf::new(),
+        paths: share::Paths::default(),
         share: share::State::Off,
     };
     mixed
@@ -310,15 +310,28 @@ fn proportional_sharing_uses_the_disk_and_protects_a_light_reader() {
         "writeIops": capacity[3],
     }});
     fs::write(settings.path(), share.to_string()).unwrap();
+    let qos = || fs::read_to_string("/sys/fs/cgroup/io.cost.qos").unwrap();
     for flags in ["oflag=direct", "conv=notrunc"] {
         let (_, rate) = compare_beside_light_peer(flags, settings.path());
         assert!(rate > capacity[1] as f64 * 0.5, "the disk stayed idle");
-        let qos = fs::read_to_string("/sys/fs/cgroup/io.cost.qos").unwrap();
         assert!(
-            !qos.contains("enable=1"),
-            "sharing outlived its controller: {qos}"
+            !qos().contains("enable=1"),
+            "sharing outlived its controller"
         );
     }
+
+    // Leave the policy behind, as a killed controller would.
+    let mount = fs::File::open("/pool").unwrap();
+    let id = device(mount.metadata().unwrap().dev());
+    let share = format!("/sys/dev/block/{id}/bdi/max_ratio_fine");
+    let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
+    let disk = Pool::open(&mount, ratio).unwrap().disk;
+    let capacity = tuning::Tuning::read(settings.path()).unwrap().disk_share;
+    let paths = share::Paths::system();
+    std::mem::forget(share::Share::enable(&disk, &paths, capacity.unwrap()).unwrap());
+    assert!(qos().contains("enable=1"));
+    release_stale().unwrap();
+    assert!(!qos().contains("enable=1"));
 }
 
 fn compare_beside_light_peer(flags: &str, settings: &Path) -> (f64, f64) {
@@ -450,6 +463,22 @@ for values in samples:
     let governor = start_with_settings(&mount, slice.to_owned(), ratio, settings.into()).unwrap();
     thread::sleep(Duration::from_secs(1));
     let (lent_rate, lent, changes, lent_cpu) = measure();
+    let shared = || {
+        fs::read_to_string("/sys/fs/cgroup/io.cost.qos").is_ok_and(|qos| qos.contains("enable=1"))
+    };
+    if shared() {
+        // Applying a CPU or memory budget rewrites the slice's own limit.
+        let limits = || {
+            counters(&slice.join("io.max"), &id, BANDWIDTH)
+                .unwrap()
+                .unwrap()
+        };
+        set(slice, &id, limits(), [SLICE; 2]).unwrap();
+        wait_for(Duration::from_secs(1), || {
+            assert!(shared(), "a budget change interrupted sharing");
+            limits() == [MAX; 2]
+        });
+    }
     eprintln!("{flags} fixed: writer {fixed_rate:.0} MiB/s, peer {fixed:?} us, {fixed_cpu}");
     eprintln!("{flags} controller: writer {lent_rate:.0} MiB/s, peer {lent:?} us, {lent_cpu}");
 

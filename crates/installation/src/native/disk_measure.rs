@@ -128,12 +128,25 @@ fn free_bytes(directory: &Path) -> Result<u64> {
 
 /// Prints a `diskShare` object for the disk holding `directory`.
 pub fn command(args: &[String]) -> Result<()> {
-    let [directory] = args else {
-        return Err(Error::new(
+    let usage = || {
+        Error::new(
             ErrorKind::InvalidInput,
-            "Use native-disk-measure <directory on the backing disk>",
-        ));
+            "Use native-disk-measure <directory on the backing disk> [<write seconds, 12 to 600>]",
+        )
     };
+    let (directory, seconds) = match args {
+        [directory] => (directory, 12),
+        [directory, seconds] => (directory, seconds.parse().map_err(|_| usage())?),
+        _ => return Err(usage()),
+    };
+    if !(12..=600).contains(&seconds) {
+        return Err(usage());
+    }
+    if Path::new(super::io_sharing::SHARE_RECORD).try_exists()? {
+        return Err(Error::other(
+            "Remove diskShare first. The active policy would limit the measurement.",
+        ));
+    }
     let directory = Path::new(directory);
     if free_bytes(directory)? < 4 * FILE {
         return Err(Error::other("The disk needs 16 GiB of free space."));
@@ -144,7 +157,10 @@ pub fn command(args: &[String]) -> Result<()> {
         .write(true)
         .custom_flags(libc::O_TMPFILE | libc::O_DIRECT)
         .open(directory)?;
-    eprintln!("Loading the disk for about 40 seconds. Keep it otherwise idle.");
+    eprintln!(
+        "Loading the disk for {} seconds or more. Keep it otherwise idle.",
+        seconds + 20
+    );
 
     let bulk = |write| Load {
         write,
@@ -165,7 +181,7 @@ pub fn command(args: &[String]) -> Result<()> {
         file.write_all_at(buffer.bytes(), offset)?;
     }
     file.sync_all()?;
-    let write = run(&file, bulk(true), Duration::from_secs(12))?;
+    let write = run(&file, bulk(true), Duration::from_secs(seconds))?;
     let read = run(&file, bulk(false), Duration::from_secs(6))?;
     let write_iops = run(&file, small(true), Duration::from_secs(8))?;
     let read_iops = run(&file, small(false), Duration::from_secs(6))?;
@@ -178,6 +194,10 @@ pub fn command(args: &[String]) -> Result<()> {
         }
     });
     println!("{}", serde_json::to_string_pretty(&capacity)?);
+    eprintln!(
+        "Many SSDs slow down once their write cache is full. If writeMibS is above the rate \
+         the disk keeps after hundreds of GiB, lower it or measure writes for longer."
+    );
     Ok(())
 }
 
@@ -198,5 +218,8 @@ mod tests {
     fn usage_errors_do_not_touch_the_disk() {
         assert!(command(&[]).is_err());
         assert!(command(&["/proc".into()]).is_err());
+        for seconds in ["11", "601", "x"] {
+            assert!(command(&["/tmp".into(), seconds.into()]).is_err());
+        }
     }
 }
