@@ -1765,6 +1765,8 @@ impl Execution<'_> {
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // A resting environment whose containers Cairn could not observe.
+            let mut unavailable = false;
             loop {
                 tokio::select! {
                     biased;
@@ -1777,7 +1779,9 @@ impl Execution<'_> {
                     _ = timer.tick() => {}
                 }
                 if let Some(idle) = &mut resting {
-                    let rest = if hold.release.is_cancelled() {
+                    let rest = if unavailable {
+                        Rest::Release("unavailable")
+                    } else if hold.release.is_cancelled() {
                         Rest::Release("pressure")
                     } else {
                         let supplied = workspace.authorization.supplied();
@@ -1995,10 +1999,12 @@ impl Execution<'_> {
                 // Only the container probe refuses an activity request, and only while
                 // no job runs. Its answer matters only for a pending wait without a keep
                 // (ADR-0089); otherwise the environment is observed as having none.
+                let mut unobserved = false;
                 let activity = match activity {
                     Ok(crate::background_jobs::protocol::Event::Refused { request_id, .. })
                         if kept || !waiting =>
                     {
+                        unobserved = !kept;
                         Ok(crate::background_jobs::protocol::Event::Activity {
                             request_id,
                             jobs: false,
@@ -2045,7 +2051,8 @@ impl Execution<'_> {
                             self.end_rest(&mut resting, &hold, "working").await?;
                         } else if resting.is_none() {
                             // A person who ended the keep asked for its work to stop now.
-                            if keep != super::keep::Hold::EndedByPerson {
+                            // An environment Cairn cannot observe takes no message.
+                            if keep != super::keep::Hold::EndedByPerson && !unobserved {
                                 resting = self.rest_environment(&held, &hold).await?;
                             }
                             if resting.is_some() {
@@ -2055,6 +2062,9 @@ impl Execution<'_> {
                                 return Ok(retirement);
                             }
                             s.worker.notify();
+                        } else if unobserved {
+                            // The resting environment can no longer take a message.
+                            unavailable = true;
                         }
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {

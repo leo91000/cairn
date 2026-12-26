@@ -136,8 +136,9 @@ with the `cairn_workspace` tool `keep_environment`:
   arguments is refused. Each applied call is remembered until an hour after
   the environment's deadline, and deleted with the environment's keep.
 - Planning and read-only turns cannot keep an environment, as they cannot
-  start jobs. They cannot call the tool at all, so a keep set earlier runs on
-  through them until it ends or the person ends it.
+  start jobs: plan turns are not offered the tool and read-only turns are
+  refused, so a keep set earlier runs on through them until it ends or the
+  person ends it.
 - While it lasts, the keep holds the environment whether or not anything runs
   in it, and the environment is not idle in the sense of [ADR-0105: idle native environments](0105-idle-native-environments.md): node pressure on
   idle environments does not close it.
