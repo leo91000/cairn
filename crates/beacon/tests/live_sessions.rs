@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use axum::{Json, Router, http::HeaderMap, routing::post};
 use common::{Fixture, RelayedInstallation, TestRequest};

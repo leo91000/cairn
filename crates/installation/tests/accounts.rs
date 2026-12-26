@@ -1,6 +1,6 @@
 use common::account_fixture::AccountFixtures;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{
     config::{Config, now},

@@ -4,10 +4,15 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 publish = { workspace = true }
+autotests = false
 
 [[bin]]
 name = "cairn-beacon"
 path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 cairn-contracts = { workspace = true }

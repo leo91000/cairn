@@ -1,5 +1,5 @@
 //! Clock rule scheduling, overlap, manual triggering and outcome reporting.
-mod common;
+use crate::common;
 
 use axum::{Router, body::Body, http::StatusCode};
 use cairn_installation::{

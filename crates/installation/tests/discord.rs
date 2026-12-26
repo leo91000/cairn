@@ -6,7 +6,7 @@ use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 
 use common::AgentFixture;
 
-mod common;
+use crate::common;
 
 use axum::{
     Json, Router,

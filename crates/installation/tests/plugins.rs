@@ -7,7 +7,7 @@ use common::AgentFixture;
 use common::ChatRunFixture;
 use common::ProjectFixture;
 
-mod common;
+use crate::common;
 
 use axum::{
     Json, Router,

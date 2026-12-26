@@ -7,7 +7,7 @@ use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 use common::AgentFixture;
 use common::ChatRunFixture;
 
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{

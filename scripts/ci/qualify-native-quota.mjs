@@ -23,7 +23,8 @@ const binary = records.find(record => record.reason === 'compiler-artifact' && r
 if (!binary)
   throw new Error('Cargo did not produce the isolated quota qualification executable.')
 // migrate-pool drives the installed runtime's offline pool subcommand.
-const runtime = spawnSync('cargo', ['build', '--locked', '-p', 'cairn-installation', '--bin', 'cairn', '--message-format=json'], {
+// Keep --workspace so Cargo reuses the unified feature graph built above.
+const runtime = spawnSync('cargo', ['build', '--locked', '--workspace', '--bin', 'cairn', '--message-format=json'], {
   encoding: 'utf8',
   stdio: ['ignore', 'pipe', 'inherit'],
   maxBuffer: 64 * 1024 * 1024,

@@ -5,9 +5,8 @@
 //! conversation's history (ADR-0093). No credential or external service is used. Run
 //! through the credential-isolated backend launcher, for example:
 //! `CODEX_NATIVE_BIN=… CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_side_questions -- --ignored --test-threads 1`.
-#[path = "common/codex_model.rs"]
-mod codex_model;
-mod common;
+use crate::codex_model;
+use crate::common;
 
 use codex_model::{codex_exec, codex_message, codex_model, codex_reply, sse};
 

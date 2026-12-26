@@ -5,10 +5,10 @@ use common::node_fixture::*;
 use common::run_fixture::DbRunFixture;
 use common::run_fixture::*;
 
-#[path = "nodes/backend_migration.rs"]
 mod backend_migration;
-mod common;
-#[path = "nodes/human_priority.rs"]
+
+use crate::common;
+
 mod human_priority;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;

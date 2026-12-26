@@ -1,5 +1,5 @@
 //! Account access to agents at the API boundary (ADR-0075, « Accès des comptes aux agents »).
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{

@@ -2,8 +2,7 @@
 // The helpers below nest JSON literals, which read better by value.
 #![allow(clippy::needless_pass_by_value)]
 
-mod common;
-
+use crate::{fixture, hooks};
 use axum::http::StatusCode;
 use cairn_installation::{
     config::{MAIN_AGENT_ID, now},
@@ -12,12 +11,6 @@ use cairn_installation::{
 };
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
-
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
-
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
 
 use fixture::Fixture;
 use hooks::{MEMBER, OWNER, granted, queue_on};

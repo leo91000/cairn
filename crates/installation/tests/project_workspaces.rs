@@ -5,7 +5,7 @@ use common::ChatRunFixture;
 use common::ProjectFixture;
 use common::StoreAgentFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;
 use cairn_installation::{
@@ -1405,7 +1405,7 @@ async fn question_tools_only_withdraw_the_authorized_conversations_pending_quest
     assert_eq!(retried["status"], "cancelled");
     assert_eq!(s.chat_detail(&chat_id).await.unwrap()["messages"], messages);
 
-    let (_, other_run) = crate::run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let (_, other_run) = self::run(&s, Value::Null, MAIN_AGENT_ID).await;
     let other_token = running_run_token(&s, &other_run).await;
     let rejected = project_workspaces::rpc(
         &s,

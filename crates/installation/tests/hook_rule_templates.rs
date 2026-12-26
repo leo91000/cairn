@@ -1,17 +1,15 @@
 //! Rule templates declared by plugins (ADR-0075, « Modèles de règles »): installing one
 //! creates ordinary rules owned by the installer, with no link to the template.
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use cairn_installation::{config::MAIN_AGENT_ID, validation::text};
 use common::AgentFixture;
 use serde_json::{Value, json};
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::hooks;
 
 use hooks::{MEMBER, OWNER, mcp_result};
 
