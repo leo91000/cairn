@@ -16,6 +16,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 import { filList, showWholeFil } from './navigation'
 import { startConversation } from './schedule-fixture'
 
@@ -426,7 +427,8 @@ test('switching coding agents preserves one chat, context and provider selection
   await picker.click()
   await expect(menu.getByRole('radio', { name: 'Codex', exact: true })).toHaveAttribute('aria-checked', 'true')
   await menu.getByRole('radio', { name: 'Claude Code', exact: true }).click()
-  await expect(menu.getByText('The next message starts a new Claude Code session', { exact: false })).toBeVisible()
+  await expect(menu.getByText('Starts a new session with this chat’s context.', { exact: true })).toBeVisible()
+  await expectHelp(menu, 'the new session', 'The next message starts a new Claude Code session')
   // Claude's own "default" alias is merged into one card with its resolved model name.
   await expect(menu.getByRole('radio', { name: 'Default (recommended)', exact: true })).toHaveCount(0)
   await expect(menu.getByRole('radio', { name: 'Opus Fixture (1M context)', exact: true })).toHaveAccessibleDescription('Opus with 1M context · Best for everyday tasks')

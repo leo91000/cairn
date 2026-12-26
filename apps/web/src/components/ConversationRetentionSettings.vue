@@ -8,6 +8,7 @@ import Modal from './Modal.vue'
 import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const days = ref<number | string>(7)
 const reserve = ref<number | string>(0)
@@ -75,8 +76,8 @@ async function save() {
 </script>
 
 <template>
-  <SettingsSection title="Automatic environment cleanup">
-    <template #description>
+  <SettingsSection title="Automatic environment cleanup" description="Inactive environments are permanently removed, with their unpushed changes. 0 disables this.">
+    <template #help>
       Remove working environments after this many days without activity, including existing conversations. On native machines that lack space for new work, inactive environments can be removed earlier. History, uploaded attachments, all published file versions and shared links are retained. Unpushed changes, tools stored in the environment and other working files are permanently removed. The next message starts a fresh environment and informs the agent. Use 0 to disable.
     </template>
     <UiAlert v-if="error && !confirming" class="my-4!">
@@ -92,31 +93,36 @@ async function save() {
       </UiButton>
     </UiAlert>
     <form v-if="loaded" class="grid min-w-0 grid-cols-1 gap-4 py-5" @submit.prevent="confirming = true">
-      <label>Days of inactivity<input
-        v-model="days"
-        type="number"
-        min="0"
-        max="36500"
-        step="1"
-        required
-        :disabled="busy"
-      ></label>
-      <p class="text-[13px] leading-relaxed text-muted">
-        Running agents, pending messages, open questions and scheduled wakeups are protected. The delay starts from the latest conversation activity or the end of the agent’s work. Reading a conversation does not restart the delay.
-      </p>
-      <label v-if="reserveSupported">Free space target per native machine (GiB)<input
-        v-model="reserve"
-        type="number"
-        min="0"
-        max="65535"
-        step="1"
-        required
-        :disabled="busy"
-        aria-describedby="native-disk-reserve-help"
-      ></label>
-      <p v-if="reserveSupported" id="native-disk-reserve-help" class="text-[13px] leading-relaxed text-muted">
-        Cairn tries to keep this much disk space available after active reservations. The default is 64 GiB. Cairn can remove inactive environments in the background. Use 0 to turn off the reserve. An inactivity delay of 0 suspends the reserve.
-      </p>
+      <div class="relative min-w-0">
+        <label>Days of inactivity<input
+          v-model="days"
+          type="number"
+          min="0"
+          max="36500"
+          step="1"
+          required
+          :disabled="busy"
+        ></label>
+        <UiHelp corner about="Days of inactivity" text="Running agents, pending messages, open questions and scheduled wakeups are protected. The delay starts from the latest conversation activity or the end of the agent’s work. Reading a conversation does not restart the delay." />
+      </div>
+      <div v-if="reserveSupported" class="relative min-w-0">
+        <label>Free space target per native machine (GiB)<input
+          v-model="reserve"
+          type="number"
+          min="0"
+          max="65535"
+          step="1"
+          required
+          :disabled="busy"
+          aria-describedby="native-disk-reserve-help"
+        ></label>
+        <UiHelp
+          id="native-disk-reserve-help"
+          corner
+          about="Free space target per native machine"
+          text="Cairn tries to keep this much disk space available after active reservations. The default is 64 GiB. Cairn can remove inactive environments in the background. Use 0 to turn off the reserve. An inactivity delay of 0 suspends the reserve."
+        />
+      </div>
       <UiButton type="submit" class="justify-self-start rounded-full" :disabled="busy || !valid">
         Save conversation retention
       </UiButton>

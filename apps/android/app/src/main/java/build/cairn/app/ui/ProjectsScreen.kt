@@ -166,10 +166,12 @@ internal fun ProjectsScreen(
                 when {
                     state.projects.isEmpty() -> "Aucun projet pour l’instant."
                     listed.isEmpty() -> "Aucun projet ne correspond."
-                    state.isOwner ->
-                        "Un projet est un dépôt que vos agents peuvent ouvrir. Leur accès se règle sur la page de chaque agent."
-                    else -> "Un projet est un dépôt que vos agents peuvent ouvrir."
+                    else -> "Des dépôts que vos agents peuvent ouvrir."
                 },
+                about = "Projets",
+                help =
+                    "Un projet est un dépôt que vos agents peuvent ouvrir. Leur accès se règle sur la page de chaque agent."
+                        .takeIf { state.isOwner && listed.isNotEmpty() },
                 Modifier.padding(top = 16.dp),
             )
     }
@@ -261,8 +263,7 @@ internal fun ProjectScreen(
                 "Règles qui lancent un travail ici",
                 "Aucune règle ne désigne ce projet.",
                 projectRules(rules.listed, id).takeUnless { untold },
-                "Cette installation n’indique pas encore quelles règles lancent un travail ici. Mettez-la à jour pour les voir."
-                    .takeIf { untold },
+                "Mettez à jour l’installation pour voir ces règles.".takeIf { untold },
             )
             item(key = "agents") {
                 ProjectAgents(agents, state.agentsLoaded, failed, state.isOwner) {
@@ -722,15 +723,11 @@ internal fun ProjectEditor(
                     "remote" to "Dernière branche distante",
                     "local" to "Instantané de la branche locale",
                 ),
+                help =
+                    "Dernière branche distante : une copie fraîche de la branche distante ; les fichiers locaux restent intacts.\n\nInstantané de la branche locale : utilise les fichiers commités de la branche locale.",
             ) {
                 form = form.copy(sourceMode = it)
             }
-            Text(
-                if (form.sourceMode == "remote")
-                    "Une copie fraîche de la branche distante ; les fichiers locaux restent intacts."
-                else "Utilise les fichiers commités de la branche locale.",
-                style = MaterialTheme.typography.bodySmall,
-            )
             Field(
                 "Chemin sur le serveur",
                 form.path,

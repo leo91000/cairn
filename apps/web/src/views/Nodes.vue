@@ -54,6 +54,7 @@ import NodeDetail from '../components/NodeDetail.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
 import { Plus, Settings2 } from '../icons'
 import { machineOrder } from '../machine-work'
@@ -77,7 +78,21 @@ const uninstallCommands = {
   firecracker: `sudo systemctl disable --now cairn-node; sudo docker rm -f cairn-execution-node; sudo rm -rf /etc/systemd/system/cairn-node.service /opt/cairn-node /var/lib/cairn-node; sudo sh -c 'if [ ! -e /var/lib/cairn-native ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi'`,
   native: nativeUninstallCommand,
 }
+const mountedHelp = 'If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.'
+const grantHelp = [
+  'Chosen agents may run their conversations on this machine. A tag or capability never grants access by itself.',
+  'You can change this later on each agent’s page.',
+].join('\n\n')
 const backendNames = { firecracker: 'Firecracker VM', native: 'native process' }
+const enrollmentHelp = computed(() => {
+  const name = replacing.value?.name
+  return [
+    name
+      ? `Install the ${backendNames[enrollmentBackend.value]} runtime on the machine running ${name}. It appears here beside ${name}; once it connects and is set up, Cairn offers to revoke ${name}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.`
+      : 'Connect a trusted Linux machine, then choose its execution backend and authorized agents.',
+    'Cairn introduces the machine to the manager: no manager address, certificate or open port is needed. They connect directly when the networks allow it. Otherwise their traffic, including conversation disks, passes through Cairn’s servers encrypted end to end, so Cairn cannot read it.',
+  ].join('\n\n')
+})
 const editing = ref<ExecutionNode | null>(null)
 const tags = ref('')
 const name = ref('')
@@ -657,15 +672,12 @@ function revoke() {
       @close="adding = false"
     >
       <section class="node-form">
-        <p v-if="replacing" class="text-sm text-muted">
-          Install the {{ backendNames[enrollmentBackend] }} runtime on the machine running {{ replacing.name }}. It appears here beside {{ replacing.name }}; once it connects and is set up, Cairn offers to revoke {{ replacing.name }}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.
-        </p>
-        <p v-else class="text-sm text-muted">
-          Connect a trusted Linux machine, then choose its execution backend and authorized agents.
-        </p>
-        <p class="text-sm text-muted">
-          Cairn introduces the machine to the manager: no manager address, certificate or open port is needed. They connect directly when the networks allow it. Otherwise their traffic, including conversation disks, passes through Cairn’s servers encrypted end to end, so Cairn cannot read it.
-        </p>
+        <div class="flex items-start gap-1">
+          <p class="text-sm text-muted">
+            {{ replacing ? `Install the ${backendNames[enrollmentBackend]} runtime on ${replacing.name}. You revoke the old one after.` : 'Connect a trusted Linux machine.' }}
+          </p>
+          <UiHelp class="-my-0.5" :about="replacing ? 'Switching the runtime' : 'Adding a machine'" :text="enrollmentHelp" />
+        </div>
         <UiAlert v-if="shownError">
           {{ shownError }}
         </UiAlert>
@@ -679,9 +691,12 @@ function revoke() {
               { value: 'native', label: 'Native process · trusted people only' },
             ]"
           />
-          <p v-if="enrollmentBackend === 'native'" class="text-sm text-muted">
-            Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem.
-          </p>
+          <div v-if="enrollmentBackend === 'native'" class="flex items-start gap-1">
+            <p class="text-sm text-muted">
+              Weaker isolation than a VM. Linux x86-64 with systemd.
+            </p>
+            <UiHelp class="-my-0.5" about="Native process" text="Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem." />
+          </div>
           <label>Machine name<input
             v-model="name"
             class="mt-1 block"
@@ -692,15 +707,20 @@ function revoke() {
             <summary class="cursor-pointer text-muted">
               Connect directly instead
             </summary>
-            <label class="mt-2 block">Direct manager address<input
-              v-model="managerUrl"
-              type="url"
-              placeholder="https://manager.vpn.example:4310"
-              aria-describedby="node-manager-address-help"
-            ></label>
-            <p id="node-manager-address-help" class="mt-1 text-muted">
-              Optional. A LAN or VPN address keeps machine traffic off Cairn’s servers even when the networks prevent a direct connection. Use HTTPS with a certificate trusted by the machine; HTTP is allowed only on loopback for local tests. This is the manager’s address, not the beacon app’s address.
-            </p>
+            <div class="relative mt-2">
+              <label class="block">Direct manager address<input
+                v-model="managerUrl"
+                type="url"
+                placeholder="https://manager.vpn.example:4310"
+                aria-describedby="node-manager-address-help"
+              ></label>
+              <UiHelp
+                id="node-manager-address-help"
+                about="Direct manager address"
+                corner
+                text="Optional. A LAN or VPN address keeps machine traffic off Cairn’s servers even when the networks prevent a direct connection. Use HTTPS with a certificate trusted by the machine; HTTP is allowed only on loopback for local tests. This is the manager’s address, not the beacon app’s address."
+              />
+            </div>
           </details>
           <UiButton type="submit" :disabled="busy">
             Create enrollment code
@@ -721,9 +741,12 @@ function revoke() {
             </template>
           </template>
           <code class="block break-all select-all" aria-label="Single-use enrollment code">{{ enrollment.code }}</code>
-          <p class="text-sm text-muted">
-            <strong>3.</strong> {{ enrollment.backend === 'native' ? 'This page detects the machine once it connects, opens its configuration to enable native execution and choose trusted people, then asks which agents may use it.' : 'This page detects the machine once it connects and asks which agents may use it, as the last step.' }}
-          </p>
+          <div class="flex items-start gap-1">
+            <p class="text-sm text-muted">
+              <strong>3.</strong> This page continues once it connects.
+            </p>
+            <UiHelp class="-my-0.5" about="Step 3" :text="enrollment.backend === 'native' ? 'This page detects the machine once it connects, opens its configuration to enable native execution and choose trusted people, then asks which agents may use it.' : 'This page detects the machine once it connects and asks which agents may use it, as the last step.'" />
+          </div>
           <div>
             <UiButton variant="default" @click="enrollment = null">
               Hide code
@@ -804,29 +827,34 @@ function revoke() {
       @close="recovery = null"
     >
       <form class="node-form" @submit.prevent="saveRecovery">
-        <p class="text-sm text-muted">
-          How long a machine may continue after losing contact, and how long it has to stop. Working files stay on their machine.
-        </p>
-        <fieldset class="form-section">
-          <legend>Timing &amp; capacity</legend><div class="form-grid">
-            <label>Pause after disconnection (seconds)<input
-              v-model.number="recovery.disconnectTimeoutSeconds"
-              class="mt-1 block"
-              type="number"
-              min="10"
-              max="300"
-              required
-            ></label>
-            <label>Shutdown preparation limit (seconds)<input
-              v-model.number="recovery.shutdownTimeoutSeconds"
-              class="mt-1 block"
-              type="number"
-              min="30"
-              max="300"
-              required
-            ></label>
-          </div>
-        </fieldset>
+        <div class="relative min-w-0">
+          <fieldset class="form-section">
+            <legend>Timing &amp; capacity</legend><div class="form-grid">
+              <label>Pause after disconnection (seconds)<input
+                v-model.number="recovery.disconnectTimeoutSeconds"
+                class="mt-1 block"
+                type="number"
+                min="10"
+                max="300"
+                required
+              ></label>
+              <label>Shutdown preparation limit (seconds)<input
+                v-model.number="recovery.shutdownTimeoutSeconds"
+                class="mt-1 block"
+                type="number"
+                min="30"
+                max="300"
+                required
+              ></label>
+            </div>
+          </fieldset>
+          <UiHelp
+            class="rounded-full bg-raised"
+            about="Timing & capacity"
+            text="How long a machine may continue after losing contact, and how long it has to stop. Working files stay on their machine."
+            corner
+          />
+        </div>
         <UiAlert v-if="error">
           {{ error }}
         </UiAlert>
@@ -842,9 +870,12 @@ function revoke() {
       @close="closeGrants"
     >
       <form class="node-form" @submit.prevent="saveGrants">
-        <p class="text-sm text-muted">
-          Chosen agents may run their conversations on this machine. A tag or capability never grants access by itself.
-        </p>
+        <div class="flex items-center gap-1">
+          <h3 class="text-[13px]! font-semibold">
+            Agents
+          </h3>
+          <UiHelp about="Agents" :text="grantHelp" />
+        </div>
         <p v-if="granting.nativeModeRequest?.mode === 'administrator'" class="text-power">
           Granting access here gives these agents unrestricted passwordless sudo on the real host. Every trusted person may direct them to administer this machine. Root can read local credentials and defeat cooperative limits. Saving confirms this access.
         </p>
@@ -869,9 +900,6 @@ function revoke() {
           >
           <span class="min-w-0">{{ agent.name }}<span v-if="mismatch(agent.id)" class="block text-xs text-muted">{{ mismatch(agent.id) }}</span><span v-else-if="allNodes(agent.id)" class="block text-xs text-muted">Allowed on all machines</span><span v-else-if="allowed(agent.id)" class="block text-xs text-muted">Already allowed on this machine</span></span>
         </label>
-        <p class="text-xs text-muted">
-          You can change this later on each agent’s page.
-        </p>
         <UiAlert v-if="error">
           {{ error }}
         </UiAlert>
@@ -914,10 +942,10 @@ function revoke() {
         </p>
       </div>
       <div v-else class="node-form">
-        <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
-        <p class="text-sm text-muted">
-          Disks in use are kept. Cleanup retries when the machine reconnects.
-        </p>
+        <div class="flex items-start gap-1">
+          <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
+          <UiHelp about="Old disks" text="Disks in use are kept. Cleanup retries when the machine reconnects." />
+        </div>
         <UiAlert v-if="error">
           {{ error }}
         </UiAlert>
@@ -947,7 +975,12 @@ function revoke() {
         <label>Tags, separated by commas<input v-model="tags" class="mt-1 block w-full"></label>
         <fieldset v-if="editing.capabilities.backend === 'native'" class="form-section">
           <legend>Native execution</legend>
-          <p>Only selected native agents and trusted people may run here. Disabling native execution or removing a person stops affected work after its lease expires.</p>
+          <div class="mb-3 flex items-start gap-1">
+            <p class="mb-0!">
+              Only selected agents and people may run here.
+            </p>
+            <UiHelp class="-my-0.5" about="Native execution" text="Only selected native agents and trusted people may run here. Disabling native execution or removing a person stops affected work after its lease expires." />
+          </div>
           <p v-if="editing.nativeModeRequest?.mode === 'administrator'" class="text-power">
             Every trusted person selected here may direct unrestricted host administration through admitted agents. Saving confirms this access.
           </p>
@@ -966,68 +999,80 @@ function revoke() {
           <p v-if="!nativeCallers.length" class="text-sm text-muted">
             No current people are available. Refresh the installation connection before granting access.
           </p>
-          <label class="access-row mt-4"><input
-            v-model="editing.browserGpuDisabled"
-            type="checkbox"
-            :true-value="false"
-            :false-value="true"
-            aria-describedby="browser-gpu-help"
-          >Use the graphics card for agent browsers</label>
-          <p id="browser-gpu-help" class="text-sm text-muted">
-            Makes 3D pages much lighter on the processor. Without a usable card, browsers keep software rendering. Turn this off if a page displays incorrectly.
-          </p>
-        </fieldset>
-        <fieldset class="form-section">
-          <legend>Slots and shared budgets</legend><p>All slots share these budgets. Resources are used on demand.</p><div class="form-grid">
-            <label>Execution slots<input
-              v-model.number="editing.slots"
-              class="mt-1 block"
-              type="number"
-              min="1"
-              max="4096"
-              required
-            ></label>
-            <label>Shared CPU budget<input
-              v-model.number="editing.limits.cpu"
-              class="mt-1 block"
-              type="number"
-              min="1"
-              :max="editing.capabilities.cpu"
-              required
-            ></label>
-            <label>Shared RAM budget (GiB)<input
-              v-model.number="memoryGiB"
-              class="mt-1 block"
-              type="number"
-              min="0.125"
-              step="any"
-              :max="editing.capabilities.memoryMiB / 1024"
-              required
-            ></label>
-            <label>Shared disk budget (GiB)<input
-              v-model.number="diskGiB"
-              class="mt-1 block"
-              type="number"
-              min="0.125"
-              step="any"
-              :max="diskCapacity(editing) / 1024"
-              required
-            ></label>
+          <div class="mt-4 flex items-center gap-1">
+            <label class="access-row min-w-0 flex-1"><input
+              v-model="editing.browserGpuDisabled"
+              type="checkbox"
+              :true-value="false"
+              :false-value="true"
+              aria-describedby="browser-gpu-help"
+            >Use the graphics card for agent browsers</label>
+            <UiHelp id="browser-gpu-help" about="Use the graphics card for agent browsers" text="Makes 3D pages much lighter on the processor. Without a usable card, browsers keep software rendering. Turn this off if a page displays incorrectly." />
           </div>
-        </fieldset><p class="text-sm text-muted">
+        </fieldset>
+        <div class="relative min-w-0">
+          <fieldset class="form-section">
+            <legend>Slots and shared budgets</legend><div class="form-grid">
+              <label>Execution slots<input
+                v-model.number="editing.slots"
+                class="mt-1 block"
+                type="number"
+                min="1"
+                max="4096"
+                required
+              ></label>
+              <label>Shared CPU budget<input
+                v-model.number="editing.limits.cpu"
+                class="mt-1 block"
+                type="number"
+                min="1"
+                :max="editing.capabilities.cpu"
+                required
+              ></label>
+              <label>Shared RAM budget (GiB)<input
+                v-model.number="memoryGiB"
+                class="mt-1 block"
+                type="number"
+                min="0.125"
+                step="any"
+                :max="editing.capabilities.memoryMiB / 1024"
+                required
+              ></label>
+              <label>Shared disk budget (GiB)<input
+                v-model.number="diskGiB"
+                class="mt-1 block"
+                type="number"
+                min="0.125"
+                step="any"
+                :max="diskCapacity(editing) / 1024"
+                required
+              ></label>
+            </div>
+          </fieldset>
+          <UiHelp
+            class="rounded-full bg-raised"
+            about="Slots and shared budgets"
+            text="All slots share these budgets. Resources are used on demand."
+            corner
+          />
+        </div>
+        <p class="text-sm text-muted">
           Detected on this machine: {{ editing.capabilities.cpu }} CPU · {{ formatMiB(editing.capabilities.memoryMiB) }} RAM · {{ formatMiB(diskCapacity(editing)) }} disk ({{ formatMiB(editing.capabilities.diskMiB) }} free).
         </p>
         <label class="access-row"><input v-model="editing.accepting" type="checkbox">Accept new work</label>
         <section class="form-section grid gap-1.5 text-sm" aria-label="Agents">
-          <h3 class="text-[13px]! font-semibold">
-            Agents <span class="text-xs font-normal text-muted">read-only</span>
-          </h3>
+          <div class="flex items-center gap-1">
+            <h3 class="text-[13px]! font-semibold">
+              Agents <span class="text-xs font-normal text-muted">read-only</span>
+            </h3>
+            <UiHelp about="Agents" text="Access is set on each agent’s page." />
+          </div>
           <p>{{ editing.agents?.length ? `${editing.agents.length} ${editing.agents.length === 1 ? 'agent can' : 'agents can'} run here: ${editing.agents.map(agent => agent.name).join(', ')}` : 'No agent can run here yet.' }}</p>
           <p v-if="editing.exclusiveAgents?.length">
             {{ editing.exclusiveAgents.length }} can reserve it exclusively: {{ agentNames(editing.exclusiveAgents) }}
           </p>
           <p class="text-xs">
-            Access is set on each agent’s page. <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
+            <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
               Manage access from the agents ›
             </RouterLink>
           </p>
@@ -1046,15 +1091,15 @@ function revoke() {
     >
       <div class="node-form">
         <p>{{ revoking.name }} will immediately lose access to the master, and agents lose their permission to use it.</p>
-        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on this machine.</p>
+        <p>The working files of every conversation on this machine will be lost. Their history, attachments and artifacts are kept.</p>
         <p>Their environments expire. The next message starts an empty environment on an authorized machine. Conversations fixed to this machine wait until their placement changes.</p>
-        <p>Files stored on the machine are not deleted. To uninstall it, run on the machine:</p>
+        <div class="flex items-start gap-1">
+          <p>Files stored on the machine are not deleted. To uninstall it, run on the machine:</p>
+          <UiHelp v-if="revoking.capabilities.backend === 'native'" about="Uninstalling the machine" :text="mountedHelp" />
+        </div>
         <code class="block break-all select-all">{{ uninstallCommands[nodeBackend(revoking)] }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept on that machine.
-        </p>
-        <p v-if="revoking.capabilities.backend === 'native'" class="text-sm text-muted">
-          If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">
           {{ error }}
@@ -1073,7 +1118,10 @@ function revoke() {
       @close="retiring = null"
     >
       <div class="node-form">
-        <p>{{ retiring.next.name }} now runs with the {{ backendNames[nodeBackend(retiring.next)] }} runtime. Revoke {{ retiring.previous.name }}, its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.</p>
+        <div class="flex items-start gap-1">
+          <p>{{ retiring.next.name }} is ready. Revoke its previous {{ backendNames[nodeBackend(retiring.previous)] }} runtime to finish the switch.</p>
+          <UiHelp about="Finishing the switch" :text="`${retiring.next.name} now runs with the ${backendNames[nodeBackend(retiring.next)]} runtime. Revoke ${retiring.previous.name}, its previous ${backendNames[nodeBackend(retiring.previous)]} runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.`" />
+        </div>
         <p v-if="retiring.previous.agents?.some(agent => !agent.allNodes)">
           Agents allowed on the previous runtime: {{ retiring.previous.agents.filter(agent => !agent.allNodes).map(agent => agent.name).join(', ') }}. To run them on the new one, set them to {{ backendNames[nodeBackend(retiring.next)] }} on their page and allow it.
           <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:py-3.5">
@@ -1081,15 +1129,15 @@ function revoke() {
           </RouterLink>
         </p>
         <p>Conversations fixed to or preferring the previous runtime return to automatic placement. Conversations keep their execution backend: their next environments start on other {{ backendNames[nodeBackend(retiring.previous)] }} machines.</p>
-        <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on the previous runtime.</p>
+        <p>The working files of every conversation on the previous runtime will be lost. Their history, attachments and artifacts are kept.</p>
         <p>Their environments expire. The next message starts an empty environment.</p>
-        <p>Then uninstall the previous runtime on the machine:</p>
+        <div class="flex items-start gap-1">
+          <p>Then uninstall the previous runtime on the machine:</p>
+          <UiHelp v-if="nodeBackend(retiring.previous) === 'native'" about="Uninstalling the previous runtime" :text="mountedHelp" />
+        </div>
         <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommands[nodeBackend(retiring.previous)] }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept for the previous runtime.
-        </p>
-        <p v-if="nodeBackend(retiring.previous) === 'native'" class="text-sm text-muted">
-          If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">
           {{ error }}

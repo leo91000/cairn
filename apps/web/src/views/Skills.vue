@@ -30,6 +30,7 @@ import SkillReader from '../components/SkillReader.vue'
 import SkillWorkbench from '../components/SkillWorkbench.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import { ArrowLeft, Import, Plus } from '../icons'
 import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import { phoneLayoutKey } from '../settings-paths'
@@ -324,14 +325,17 @@ const listAction = 'grid size-9 shrink-0 place-items-center rounded-[11px] text-
       <div v-else-if="chosen && !wide" class="px-3">
         <ResourceListStatus kind="skills" />
       </div>
-      <Empty v-else-if="none" title="Your playbook starts here" description="Add repeatable instructions, scripts and references for reviews, releases, research, and the work you do often.">
-        <div v-if="owner" class="flex flex-wrap justify-center gap-2.5">
-          <UiButton @click="importing = true">
-            <Icon :name="Import" :size="16" />Import a skill
-          </UiButton>
-          <UiButton variant="primary" @click="edit(null)">
-            <Icon :name="Plus" :size="16" />Create your first skill
-          </UiButton>
+      <Empty v-else-if="none" title="Your playbook starts here" description="Add instructions your agents can reuse.">
+        <div class="flex flex-wrap items-center justify-center gap-2.5">
+          <template v-if="owner">
+            <UiButton @click="importing = true">
+              <Icon :name="Import" :size="16" />Import a skill
+            </UiButton>
+            <UiButton variant="primary" @click="edit(null)">
+              <Icon :name="Plus" :size="16" />Create your first skill
+            </UiButton>
+          </template>
+          <UiHelp about="Your playbook" text="Add repeatable instructions, scripts and references for reviews, releases, research, and the work you do often." />
         </div>
       </Empty>
     </div>

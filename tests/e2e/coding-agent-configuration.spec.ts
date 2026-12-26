@@ -1071,11 +1071,11 @@ test('resizing keeps the native editor reading position when its caret is offscr
     editor.focus({ preventScroll: true })
     editor.setSelectionRange(0, 0)
     editor.scrollTop = 0
-    scrollport.scrollTop += editor.getBoundingClientRect().top + 200
+    scrollport.scrollTop += editor.getBoundingClientRect().top + 100
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     return scrollport.scrollTop
   })
-  await expect.poll(() => raw.evaluate(control => control.getBoundingClientRect().top)).toBeLessThan(-150)
+  await expect.poll(() => raw.evaluate(control => control.getBoundingClientRect().top)).toBeLessThan(-80)
 
   await page.setViewportSize({ width: 360, height: 580 })
   await expect(raw).toBeFocused()

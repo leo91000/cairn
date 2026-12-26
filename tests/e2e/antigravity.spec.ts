@@ -283,7 +283,7 @@ test('Antigravity composes Google Cloud credentials with their project and regio
     private_key: '-----BEGIN PRIVATE KEY-----\nsynthetic-browser-private-key\n-----END PRIVATE KEY-----\n',
     client_email: 'agent@synthetic-browser-project.iam.gserviceaccount.com',
   }
-  await dialog.getByLabel('Credentials JSON').fill(JSON.stringify(serviceAccount))
+  await dialog.getByRole('textbox', { name: 'Credentials JSON' }).fill(JSON.stringify(serviceAccount))
   // The project defaults to the one the file names.
   await expect(dialog.getByLabel('Project', { exact: true })).toHaveAttribute('placeholder', 'synthetic-browser-project')
   await dialog.getByLabel('Region', { exact: true }).fill('us-central1')

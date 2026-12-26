@@ -401,7 +401,7 @@ private fun LinkStep(
 ) {
     AuthTitle(
         "Autoriser un assistant",
-        "Partagez une page d’autorisation Cairn vers cette application depuis votre navigateur, ou collez son lien ici.",
+        "Partagez ou collez le lien d’autorisation.",
         Modifier.padding(top = 24.dp, bottom = 20.dp),
     )
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -411,6 +411,8 @@ private fun LinkStep(
             change,
             enabled = !busy,
             keyboardOptions = InputKeyboards.Uri,
+            help =
+                "Partagez une page d’autorisation Cairn vers cette application depuis votre navigateur, ou collez son lien ici.",
         )
         MainAction("Examiner la demande", enabled = url.isNotBlank() && !busy, onClick = review)
         if (cancel != null)

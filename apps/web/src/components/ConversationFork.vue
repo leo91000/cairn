@@ -14,6 +14,7 @@ import { questionAnswerText } from '../question-answer'
 import { chatPath } from '../workspace-links'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{
   chatId: string
@@ -78,7 +79,10 @@ async function fork() {
 <template>
   <Modal title="Fork conversation" @close="!busy && emit('close')">
     <form class="grid min-w-0 gap-4 p-6 phone:p-5" @submit.prevent="fork">
-      <p>Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here.</p>
+      <div class="flex items-start gap-1">
+        <p>Copies the messages. Files and pending work stay here.</p>
+        <UiHelp about="Fork conversation" text="Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here." />
+      </div>
       <label class="min-w-0">Copy through
         <select v-model="point" class="w-full min-w-0" :disabled="busy">
           <option :value="null">Latest message</option>

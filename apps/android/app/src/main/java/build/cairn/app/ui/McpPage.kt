@@ -398,9 +398,11 @@ private fun McpPage(
                 McpSection.Network ->
                     SwitchRow(
                         "Autoriser le réseau privé",
-                        "Permet à ce serveur et à son fournisseur OAuth d’utiliser HTTP ou des adresses internes. À réserver aux services auto-hébergés de confiance.",
+                        "Serveurs de confiance seulement",
                         draft.allowPrivateNetwork,
                         enabled = !busy,
+                        help =
+                            "Permet à ce serveur et à son fournisseur OAuth d’utiliser HTTP ou des adresses internes. À réserver aux services auto-hébergés de confiance.",
                     ) {
                         edit(draft.copy(allowPrivateNetwork = it))
                     }
@@ -680,8 +682,7 @@ private fun Overview(
         ) {
             Text(
                 when (health) {
-                    McpHealth.OFF ->
-                        "Désactivé : les agents gardent leur sélection mais ne peuvent pas appeler ce MCP tant qu’il n’est pas de nouveau disponible."
+                    McpHealth.OFF -> DISABLED_MCP
                     McpHealth.SIGN_IN ->
                         oauthSignInReason(
                             connection,
@@ -700,13 +701,6 @@ private fun Overview(
                     connection.clientId.isBlank() &&
                     connection.state != "connected" &&
                     !oauthSettingsRequired(connection)
-            if (showManualClientHint) {
-                Text(
-                    "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             val fix = connectionFix(connection)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -723,7 +717,12 @@ private fun Overview(
                 if (fix != null && fix != McpFix.SIGN_IN)
                     McpAction(fix.label, true, icon = CairnIcons.Key) { open(fix.section) }
                 if (showManualClientHint)
-                    McpAction("Réglages OAuth", false) { open(McpSection.SignIn) }
+                    Explained(
+                        "Réglages OAuth",
+                        "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
+                    ) {
+                        McpAction("Réglages OAuth", false) { open(McpSection.SignIn) }
+                    }
             }
         }
     }
@@ -945,6 +944,8 @@ private fun ServerSection(
         { change(draft.copy(command = it)) },
         enabled = enabled,
         keyboardOptions = InputKeyboards.Literal,
+        help =
+            "Les commandes s’exécutent dans l’environnement de l’agent. Le test lance la commande dans le dossier personnel du gestionnaire.",
     )
     draft.args.forEachIndexed { index, value ->
         Field(
@@ -1014,9 +1015,6 @@ private fun ServerSection(
     ) {
         Text("Ajouter une variable")
     }
-    InfoBox(
-        "Les commandes s’exécutent dans l’environnement de l’agent. Le test lance la commande dans le dossier personnel du gestionnaire."
-    )
 }
 
 @Composable
@@ -1051,13 +1049,21 @@ private fun SignInSection(
                 Triple(
                     "oauth",
                     "OAuth",
-                    "Approuvez l’accès avec votre compte. Les jetons se renouvellent seuls.",
+                    "Avec votre compte",
                 ),
                 Triple("bearer", "Jeton d’API", "Un jeton fourni par le serveur."),
                 Triple("none", "Aucune", "Serveurs publics ou du réseau privé."),
             )
             .forEach { (value, title, detail) ->
-                AuthChoice(title, detail, draft.auth == value, enabled = !busy) {
+                AuthChoice(
+                    title,
+                    detail,
+                    draft.auth == value,
+                    enabled = !busy,
+                    help =
+                        "Approuvez l’accès avec votre compte. Les jetons se renouvellent seuls."
+                            .takeIf { value == "oauth" },
+                ) {
                     change(draft.copy(auth = value))
                 }
             }
@@ -1113,14 +1119,11 @@ private fun SignInSection(
             { change(draft.copy(clientId = it)) },
             enabled = !busy,
             keyboardOptions = InputKeyboards.Literal,
+            help =
+                "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni."
+                    .takeUnless { slackEndpoint },
         )
-        Text(
-            if (slackEndpoint) "Utilisez une app Slack qui autorise le MCP et PKCE."
-            else
-                "Si le fournisseur refuse le client automatique, saisissez l’identifiant qu’il vous a fourni.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (slackEndpoint) Note("Utilisez une app Slack qui autorise le MCP et PKCE.")
         SecretField(
             when {
                 draft.clientSecretNeedsValue -> "Secret client OAuth à renseigner"
@@ -1159,8 +1162,12 @@ private fun SignInSection(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Note("Les jetons et secrets enregistrés restent chiffrés sur cette installation.")
-        McpAction("Retirer les identifiants", false, !busy, CairnIcons.Key, removeCredentials)
+        Explained(
+            "Retirer les identifiants",
+            "Les jetons et secrets enregistrés restent chiffrés sur cette installation.",
+        ) {
+            McpAction("Retirer les identifiants", false, !busy, CairnIcons.Key, removeCredentials)
+        }
     }
 }
 
@@ -1185,18 +1192,21 @@ private fun ToolsSection(
     var filter by rememberSaveable { mutableStateOf(ToolFilter.All) }
     var effect by rememberSaveable { mutableStateOf<ToolEffect?>(null) }
     val tools = connection.tools
-    Text(
-        "$enabledCount sur ${tools.size} activés",
-        style = MaterialTheme.typography.titleSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Note(
-        "Les agents ayant accès à ${connection.name} ne peuvent appeler que les outils activés. Vous pouvez restreindre davantage par agent."
-    )
+    Explained(
+        "Outils activés",
+        "Les agents ayant accès à ${connection.name} ne peuvent appeler que les outils activés. Vous pouvez restreindre davantage par agent.",
+    ) {
+        Text(
+            "$enabledCount sur ${tools.size} activés",
+            Modifier.weight(1f, fill = false),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     Column(Modifier.semantics { contentDescription = "Accès aux outils" }) {
         AuthChoice(
             "Tous les outils, y compris les nouveaux",
-            "Les outils ajoutés plus tard par le serveur sont disponibles immédiatement.",
+            "Disponibles dès leur ajout par le serveur",
             draft.enabledTools == null,
             enabled = !busy,
         ) {
@@ -1205,7 +1215,7 @@ private fun ToolsSection(
         }
         AuthChoice(
             "Seulement ceux que je choisis",
-            "Les nouveaux outils restent désactivés jusqu’à ce que vous les activiez ici.",
+            "Les nouveaux restent désactivés",
             draft.enabledTools != null,
             enabled = !busy,
         ) {
@@ -1220,7 +1230,8 @@ private fun ToolsSection(
         )
     if (picked != null && (picked.size > MAX_PICKED_TOOLS || tools.size > MAX_PICKED_TOOLS)) {
         val over = picked.size > MAX_PICKED_TOOLS
-        Text(
+        Explained(
+            "Limite d’outils",
             "${picked.size} sur $MAX_PICKED_TOOLS outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux ».",
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
@@ -1228,10 +1239,16 @@ private fun ToolsSection(
                     if (over) signal.attentionSoft else MaterialTheme.colorScheme.secondaryContainer
                 )
                 .testTag("mcp-tool-limit")
-                .padding(14.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (over) signal.attention else MaterialTheme.colorScheme.onSecondaryContainer,
-        )
+                .padding(start = 14.dp),
+        ) {
+            Text(
+                "${picked.size} sur $MAX_PICKED_TOOLS outils au plus",
+                Modifier.weight(1f, fill = false).padding(vertical = 14.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color =
+                    if (over) signal.attention else MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+        }
     }
     if (tools.isEmpty()) {
         Column(
@@ -1412,6 +1429,9 @@ private fun ToolRow(tool: McpTool, on: Boolean, enabled: Boolean, toggle: (Boole
     }
 }
 
+private const val DISABLED_MCP =
+    "Désactivé : les agents ne peuvent plus l’appeler. Leurs sélections sont conservées."
+
 @Composable
 private fun AgentsSection(
     connection: Mcp,
@@ -1420,10 +1440,7 @@ private fun AgentsSection(
     enabledCount: Int,
     navigate: (String) -> Unit,
 ) {
-    if (!connection.enabled || !draft.enabled)
-        InfoBox(
-            "Désactivé : les agents gardent leur sélection mais ne peuvent pas appeler ce MCP tant qu’il n’est pas de nouveau disponible."
-        )
+    if (!connection.enabled || !draft.enabled) InfoBox(DISABLED_MCP)
     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(0.dp)) {
         if (access.isEmpty())
             Text(
@@ -1480,11 +1497,10 @@ private fun AgentsSection(
             }
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Note(
-            "Donnez l’accès à un autre agent depuis sa page, dans MCP & outils.",
-            Modifier.weight(1f),
-        )
+    Explained(
+        "Agents",
+        "Donnez l’accès à un autre agent depuis sa page, dans MCP & outils.",
+    ) {
         TextButton(onClick = { navigate("agents") }) { Text("Agents") }
     }
 }

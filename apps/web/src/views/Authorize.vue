@@ -217,7 +217,7 @@ function handleConfirmed() {
         </template>
       </h1>
       <p v-if="details" class="mt-2 text-[15px] leading-relaxed text-muted">
-        It asks for what is below. You can take it back at any time in Settings.
+        You can take it back at any time in Settings.
       </p>
       <p v-else-if="loading" role="status" class="mt-2 text-[15px] text-muted">
         Loading authorization request…

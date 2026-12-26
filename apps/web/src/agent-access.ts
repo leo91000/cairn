@@ -40,9 +40,24 @@ export interface SelectionItem {
 export const mainLockedSections: SectionId[] = ['projects', 'skills', 'mcps']
 
 export const sandboxOptions = [
-  { value: 'yolo', label: 'YOLO', description: 'Private VM with sudo and Docker. Default.' },
-  { value: 'workspace-write', label: 'Workspace write', description: 'Writes limited to task workspaces, no sudo.' },
-  { value: 'read-only', label: 'Read only', description: 'Project files are read-only; nothing can be changed.' },
+  {
+    value: 'yolo',
+    label: 'YOLO',
+    description: 'Private VM, sudo and Docker',
+    help: 'Private VM with sudo and Docker. Default.',
+  },
+  {
+    value: 'workspace-write',
+    label: 'Workspace write',
+    description: 'Writes in the workspace only',
+    help: 'Writes limited to task workspaces, no sudo.',
+  },
+  {
+    value: 'read-only',
+    label: 'Read only',
+    description: 'Changes nothing',
+    help: 'Project files are read-only; nothing can be changed.',
+  },
 ] as const
 
 /**
@@ -52,14 +67,14 @@ export const sandboxOptions = [
 export function sandboxOptionsFor(backend: Backend) {
   if (backend === 'auto') {
     return sandboxOptions.map(option => option.value === 'yolo'
-      ? { ...option, description: 'Privileges follow the selected machine: private VM or trusted native host.' }
+      ? { ...option, description: 'Privileges of the selected machine', help: 'Privileges follow the selected machine: private VM or trusted native host.' }
       : option)
   }
 
   if (backend !== 'native')
     return sandboxOptions
   return sandboxOptions.map(option => option.value === 'yolo'
-    ? { ...option, description: 'Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.' }
+    ? { ...option, description: 'Native process with the machine’s privileges', help: 'Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.' }
     : option)
 }
 
@@ -70,6 +85,11 @@ export function isolationNote(backend: Backend) {
   return backend === 'native'
     ? 'This agent runs as a native process on its native machines, with weaker isolation than a VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.'
     : 'Every agent runs in a private VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.'
+}
+
+/** The longer explanation of the execution modes, then of where conversations run. */
+export function sandboxHelp(backend: Backend) {
+  return [...sandboxOptionsFor(backend).map(option => `${option.label}: ${option.help}`), isolationNote(backend)].join('\n\n')
 }
 
 export const alwaysAvailable = 'Publish deliverables (including public links), wait for a delay or a condition, see its machines and move the conversation between them, report its outcome.'

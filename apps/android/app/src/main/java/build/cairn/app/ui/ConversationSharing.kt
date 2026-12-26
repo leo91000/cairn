@@ -74,9 +74,7 @@ internal fun ConversationSharingDialog(vm: CairnViewModel, chatId: String, close
                 Text(
                     "Toute personne disposant du lien peut lire la conversation et tous les fichiers publiés, y compris les prochains messages et fichiers jusqu’à expiration, sans connexion."
                 )
-                Text(
-                    "La page demande aux moteurs de recherche de ne pas l’indexer. Réservez le lien à ses destinataires."
-                )
+                Text("La page demande à ne pas être indexée. Réservez le lien à ses destinataires.")
                 OutlinedTextField(
                     value = hours,
                     onValueChange = { hours = it },

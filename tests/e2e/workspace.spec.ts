@@ -85,10 +85,10 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
     .getByRole('dialog')
     .getByLabel('Name', { exact: true })
     .fill('Design system')
-  await page.getByLabel('Base branch').fill('')
-  await expect(page.getByLabel('Base branch')).toHaveValue('')
-  await page.getByLabel('Base branch').fill('main')
-  await page.getByLabel('Project directory').fill('/does-not-exist')
+  await page.getByLabel('Base branch', { exact: true }).fill('')
+  await expect(page.getByLabel('Base branch', { exact: true })).toHaveValue('')
+  await page.getByLabel('Base branch', { exact: true }).fill('main')
+  await page.getByLabel('Project directory', { exact: true }).fill('/does-not-exist')
   await page.getByRole('button', { name: 'Save project' }).click()
   // Direct requests have a 35s deadline; await the business error, not a latency target.
   await expect(page.getByRole('alert')).toContainText('does not exist', { timeout: 40000 })
@@ -96,7 +96,7 @@ test('sign in, author skills, schedule work, inspect results, and sign out', asy
   await page.screenshot({ path: 'test-results/theme-validation-error.png', animations: 'disabled' })
   await page.emulateMedia({ colorScheme: 'light' })
   await page
-    .getByLabel('Project directory')
+    .getByLabel('Project directory', { exact: true })
     .fill(workspace.projectPath)
   await page.getByRole('button', { name: 'Save project' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)

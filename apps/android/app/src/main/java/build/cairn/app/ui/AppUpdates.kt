@@ -6,6 +6,7 @@ import android.provider.Settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -74,9 +75,17 @@ fun AppUpdateSettings() {
     val vm = LocalAppUpdates.current ?: return
     val state by vm.state.collectAsStateWithLifecycle()
     Panel {
-        Text("Mises à jour", style = MaterialTheme.typography.titleLarge)
+        Explained(
+            "Mises à jour",
+            "Les nouvelles versions sont recherchées automatiquement à l’ouverture.",
+        ) {
+            Text(
+                "Mises à jour",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
         Text("Application Android ${BuildConfig.VERSION_NAME}")
-        Text("Les nouvelles versions sont recherchées automatiquement à l’ouverture.")
         if (state.available != null) {
             TextButton(onClick = vm::show) {
                 Text("Voir la mise à jour ${state.available!!.versionName}")

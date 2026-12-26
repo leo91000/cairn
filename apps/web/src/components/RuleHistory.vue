@@ -14,6 +14,7 @@ import { ChevronDown, ChevronRight, Lock } from '../icons'
 import { relativeTime } from '../time'
 import Icon from './Icon.vue'
 import RuleOverlapNotice from './RuleOverlapNotice.vue'
+import UiHelp from './UiHelp.vue'
 
 // Every member sees each triggering's state; its event and actions show only to those
 // the installation allows.
@@ -130,12 +131,18 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
 
 <template>
   <section class="grid gap-3" aria-label="History">
-    <p v-if="withoutEffect" class="m-0! text-xs text-muted">
-      {{ withoutEffect }} {{ withoutEffect === 1 ? 'event' : 'events' }} in the last 24 hours had no action or recorded overlap. These events are counted only here and use no hourly budget.
-    </p>
-    <p v-if="notAdmitted" class="m-0! rounded-xl bg-coral/8 px-3 py-2 text-xs text-coral">
-      {{ notAdmitted }} {{ notAdmitted === 1 ? 'event was' : 'events were' }} not admitted in the last 24 hours: pending capacity or the admission deadline was reached. Other rules kept receiving their events.
-    </p>
+    <div v-if="withoutEffect" class="flex items-center gap-1">
+      <p class="m-0! text-xs text-muted">
+        {{ withoutEffect }} {{ withoutEffect === 1 ? 'event' : 'events' }} had no effect in 24 hours.
+      </p>
+      <UiHelp about="Events without effect" text="In the last 24 hours, these events had no action or recorded overlap. They are counted only here and use no hourly budget." />
+    </div>
+    <div v-if="notAdmitted" class="flex items-center gap-1 rounded-xl bg-coral/8 px-3 py-1 text-coral">
+      <p class="m-0! text-xs">
+        {{ notAdmitted }} {{ notAdmitted === 1 ? 'event was' : 'events were' }} not admitted in 24 hours.
+      </p>
+      <UiHelp about="Events not admitted" text="In the last 24 hours, pending capacity or the admission deadline was reached, so these events were not admitted. Other rules kept receiving their events." />
+    </div>
     <p v-if="error" class="m-0! text-sm text-coral" role="alert">
       {{ error }}
     </p>

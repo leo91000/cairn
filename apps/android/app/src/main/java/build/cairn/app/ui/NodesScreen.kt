@@ -310,7 +310,7 @@ fun NodesScreen(
                 }
                 SignalRow(
                     "Délais des machines",
-                    "Pause après une déconnexion, préparation de l’arrêt",
+                    "Déconnexion et arrêt",
                     leading = { RowMark(CairnIcons.Hourglass) },
                 ) {
                     vm.perform {
@@ -575,15 +575,17 @@ fun NodesScreen(
             details = {
                 Code(command)
                 CopyButton("Copier la commande", command)
-                Text(
-                    "Supprimer ces répertoires efface aussi les disques de conversation conservés sur la machine.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                if (native)
+                Explained(
+                    "Désinstallation",
+                    "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande."
+                        .takeIf { native },
+                ) {
                     Text(
-                        "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande.",
+                        "Supprimer ces répertoires efface aussi les disques de conversation conservés sur la machine.",
+                        Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
             },
         ) {
             vm.perform {
@@ -659,24 +661,32 @@ internal fun RetireNode(
             Text(
                 "Agents autorisés sur l’ancien runtime : ${agents.joinToString(", ")}. Pour les faire tourner sur le nouveau, passez-les en ${if (nextNative) "exécution native" else "VM Firecracker"} sur leur fiche et autorisez-le."
             )
-        Text(
-            "Les conversations fixées sur l’ancien runtime ou qui le préfèrent reviennent au placement automatique. Les conversations gardent leur backend d’exécution : leurs prochains environnements démarrent sur d’autres machines ${if (previousNative) "natives" else "VM"}."
-        )
+        Explained(
+            "Conversations de l’ancien runtime",
+            "Les conversations fixées sur l’ancien runtime ou qui le préfèrent reviennent au placement automatique. Les conversations gardent leur backend d’exécution : leurs prochains environnements démarrent sur d’autres machines ${if (previousNative) "natives" else "VM"}.",
+        ) {
+            Text(
+                "Ses conversations reviennent au placement automatique.",
+                Modifier.weight(1f, fill = false),
+            )
+        }
         Text(
             "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de l’ancien runtime. Leurs environnements expirent. Le prochain message crée un environnement vide."
         )
         Text("Puis désinstallez l’ancien runtime sur la machine :")
         Code(uninstallCommand(previous))
         CopyButton("Copier la commande", uninstallCommand(previous))
-        Text(
-            "Supprimer ces répertoires efface aussi les disques de conversation conservés pour l’ancien runtime.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (previousNative)
+        Explained(
+            "Désinstallation",
+            "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez-la."
+                .takeIf { previousNative },
+        ) {
             Text(
-                "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez-la.",
+                "Supprimer ces répertoires efface aussi les disques de conversation conservés pour l’ancien runtime.",
+                Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.bodySmall,
             )
+        }
         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = keep, enabled = !state.busy) {
@@ -710,10 +720,16 @@ private fun FirstAgents(
 ) {
     var selected by remember(node.id) { mutableStateOf(emptySet<String>()) }
     DetailSheet("Qui peut utiliser « ${node.name} » ?", later) {
-        Text(
-            "Les agents choisis pourront exécuter leurs conversations sur cette machine. Un tag ou une capacité ne donne jamais d’accès à lui seul.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        Explained(
+            "Agents autorisés",
+            "Les agents choisis pourront exécuter leurs conversations sur cette machine. Un tag ou une capacité ne donne jamais d’accès à lui seul.\n\nVous pourrez modifier cela plus tard sur la fiche de chaque agent.",
+        ) {
+            Text(
+                "Agents autorisés",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
         if (node.nativeModeRequest?.mode == "administrator") Text(NATIVE_ADMIN_WARNING)
         val granted = node.grantedAgents(state.agents)
         state.agents.forEach { agent ->
@@ -761,11 +777,6 @@ private fun FirstAgents(
                 }
             }
         }
-        Text(
-            "Vous pourrez modifier cela plus tard sur la fiche de chaque agent.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(
             Modifier.fillMaxWidth(),
@@ -851,7 +862,16 @@ internal fun NodeEditor(
             Field("Tags séparés par des virgules", tags, { tags = it }, enabled = !state.busy)
         }
         Panel {
-            Text("Slots et budgets partagés", style = MaterialTheme.typography.titleSmall)
+            Explained(
+                "Slots et budgets partagés",
+                "Tous les slots partagent ces budgets. Les ressources sont utilisées à la demande.",
+            ) {
+                Text(
+                    "Slots et budgets partagés",
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
             Field(
                 "Slots d’exécution",
                 slots,
@@ -862,20 +882,23 @@ internal fun NodeEditor(
             Field("Budget RAM partagé (Gio)", memory, { memory = it }, enabled = !state.busy)
             Field("Budget disque partagé (Gio)", disk, { disk = it }, enabled = !state.busy)
             Text(
-                "Tous les slots partagent ces budgets. Les ressources sont utilisées à la demande.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Text(
-                "Détecté sur cette machine : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque.",
+                "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
         if (node.capabilities.backend == "native")
             Panel {
-                Text("Exécution native", style = MaterialTheme.typography.titleSmall)
-                Text(
-                    "Seuls les agents natifs et les personnes sélectionnées peuvent travailler ici. Retirer une autorisation arrête les travaux concernés à l’expiration de leur bail."
-                )
+                Explained(
+                    "Exécution native",
+                    "Seuls les agents natifs et les personnes sélectionnées peuvent travailler ici. Retirer une autorisation arrête les travaux concernés à l’expiration de leur bail.",
+                ) {
+                    Text(
+                        "Exécution native",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+                Note("Retirer un accès arrête les travaux concernés.")
                 if (node.nativeModeRequest?.mode == "administrator")
                     Text(
                         "Chaque personne sélectionnée pourra diriger l’administration complète de cet hôte via les agents admis. Enregistrer confirme cet accès."
@@ -894,15 +917,16 @@ internal fun NodeEditor(
                             if (selected) nativeAccounts + person.id else nativeAccounts - person.id
                     }
                 }
-                Toggle("Utiliser la carte graphique pour les navigateurs", browserGpu) {
+                Toggle(
+                    "GPU pour les navigateurs",
+                    browserGpu,
+                    help =
+                        "Utiliser la carte graphique pour les navigateurs. Allège nettement les pages 3D pour le processeur. Sans carte utilisable, les navigateurs gardent le rendu logiciel. Désactivez cette option si une page s’affiche mal.",
+                ) {
                     browserGpu = it
                 }
-                Text(
-                    "Allège nettement les pages 3D pour le processeur. Sans carte utilisable, les navigateurs gardent le rendu logiciel. Désactivez cette option si une page s’affiche mal.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
-        Toggle("Accepter de nouveaux travaux", accepting, { if (!state.busy) accepting = it })
+        Toggle("Accepter de nouveaux travaux", accepting) { if (!state.busy) accepting = it }
     }
 }
 
@@ -932,11 +956,17 @@ private fun RuntimeSettingsEditor(
             save(NodeRuntimeSettings(disconnect.toInt(), shutdown.toInt()))
         },
     ) {
-        Text(
-            "Les fichiers de travail restent sur leur machine. Ces délais encadrent la déconnexion et l’arrêt de l’exécution."
-        )
         Panel {
-            Text("Délais", style = MaterialTheme.typography.titleSmall)
+            Explained(
+                "Délais",
+                "Les fichiers de travail restent sur leur machine. Ces délais encadrent la déconnexion et l’arrêt de l’exécution.",
+            ) {
+                Text(
+                    "Délais",
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
             Field(
                 "Suspension après déconnexion (secondes)",
                 disconnect,
@@ -978,9 +1008,17 @@ private fun NodeStorageEditor(
             )
         },
     ) {
-        Text("Les fichiers de travail restent sur cette machine.")
         Panel {
-            Text("Disque local", style = MaterialTheme.typography.titleSmall)
+            Explained(
+                "Disque local",
+                "Les fichiers de travail restent sur cette machine.\n\nLa plus grande réserve s’applique aux transferts du contrôleur et aux machines à VM. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
+            ) {
+                Text(
+                    "Disque local",
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
             Field(
                 "Espace libre minimum (Mio)",
                 reserve,
@@ -994,10 +1032,6 @@ private fun NodeStorageEditor(
                 { percent = it },
                 enabled = !state.busy,
                 keyboardOptions = InputKeyboards.Number,
-            )
-            Text(
-                "La plus grande réserve s’applique aux transferts du contrôleur et aux machines à VM. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
-                style = MaterialTheme.typography.bodySmall,
             )
         }
     }

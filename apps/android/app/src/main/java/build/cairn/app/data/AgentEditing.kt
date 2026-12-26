@@ -438,7 +438,7 @@ val SANDBOX_CHOICES =
         Triple(
             "workspace-write",
             "Écriture limitée",
-            "Écritures limitées aux espaces de travail des tâches, sans sudo.",
+            "Espaces de travail des tâches seulement, sans sudo",
         ),
         Triple("read-only", "Lecture seule", "Lit les fichiers sans rien modifier."),
     )

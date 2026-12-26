@@ -112,7 +112,6 @@ abstract class TaskStorageSettingsCases {
                 }
             }
         }
-        compose.onNodeWithText("4 ou 8 Gio", substring = true).assertExists()
         compose.onNodeWithText(field).performScrollTo().assertTextContains("75")
         compose.onNodeWithText(button).assertIsNotEnabled()
         compose.onNodeWithText(field).performTextReplacement("150")
@@ -121,6 +120,12 @@ abstract class TaskStorageSettingsCases {
         assertEquals(TaskStorageLimits(150, "revision-1"), saves.single())
         compose.onNodeWithText("Limite enregistrée").assertExists()
         compose.onNodeWithText(button).assertIsNotEnabled()
+        compose.onNodeWithText("4 ou 8 Gio", substring = true).assertDoesNotExist()
+        compose
+            .onNodeWithContentDescription(helpLabel("Stockage par tâche"))
+            .performScrollTo()
+            .performClick()
+        compose.onNodeWithText("4 ou 8 Gio", substring = true).assertExists()
     }
 
     @Test

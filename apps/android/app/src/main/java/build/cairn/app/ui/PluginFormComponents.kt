@@ -104,13 +104,21 @@ internal fun DeviceSignIn(
                     Modifier.fillMaxWidth().padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        if (manifest.credential?.oauth != null)
+                    val oauth = manifest.credential?.oauth != null
+                    Explained(
+                        "Connexion à ${manifest.name}",
+                        if (oauth)
                             "Ouvrez ${manifest.name}, autorisez l’accès puis revenez ici pour enregistrer le compte. Votre mot de passe reste chez ${manifest.name}."
                         else
                             "Ouvrez ${manifest.name} et saisissez ce code. Votre mot de passe reste chez ${manifest.name}.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    ) {
+                        Text(
+                            if (oauth) "Autorisez l’accès dans ${manifest.name}, puis revenez ici."
+                            else "Saisissez ce code dans ${manifest.name}.",
+                            Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                     if (flow.userCode.isNotBlank())
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             androidx.compose.foundation.text.selection.SelectionContainer(
@@ -150,17 +158,28 @@ internal fun DeviceSignIn(
     }
 }
 
-/** Choices that explain themselves, e.g. why one can't be picked: one row each. */
+/**
+ * Choices that explain themselves, one row each. Why one can't be picked stays written, and so does
+ * what was just read about it ([stated]), e.g. « Private »; other explanations wait behind an "i".
+ */
 @Composable
 internal fun ChoiceList(
     label: String,
     selected: String,
     options: List<PluginOption>,
     enabled: Boolean = true,
+    help: String? = null,
+    stated: Boolean = true,
     onChange: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = MaterialTheme.typography.labelLarge)
+        Explained(label, help) {
+            Text(
+                label,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
         if (options.isEmpty())
             Text(
                 "Rien à choisir pour l’instant.",
@@ -169,6 +188,7 @@ internal fun ChoiceList(
             )
         options.forEach { option ->
             val chosen = option.value == selected
+            val written = option.description.takeIf { stated || option.disabled }.orEmpty()
             Surface(
                 onClick = { onChange(option.value) },
                 enabled = enabled && !option.disabled,
@@ -185,9 +205,7 @@ internal fun ChoiceList(
                 modifier =
                     Modifier.fillMaxWidth().semantics {
                         contentDescription =
-                            option.label +
-                                if (option.description.isNotBlank()) " · ${option.description}"
-                                else ""
+                            option.label + if (written.isNotBlank()) " · $written" else ""
                     },
             ) {
                 Row(
@@ -197,18 +215,24 @@ internal fun ChoiceList(
                     RadioButton(chosen, null, enabled = enabled && !option.disabled)
                     Spacer(Modifier.width(8.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
+                        Explained(
                             option.label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color =
-                                if (option.disabled) MaterialTheme.colorScheme.onSurfaceVariant
-                                else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (option.description.isNotBlank())
+                            option.description.takeIf { it.isNotBlank() && written.isBlank() },
+                        ) {
                             Text(
-                                option.description,
+                                option.label,
+                                Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color =
+                                    if (option.disabled) MaterialTheme.colorScheme.onSurfaceVariant
+                                    else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (written.isNotBlank())
+                            Text(
+                                written,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -222,7 +246,8 @@ internal fun ChoiceList(
 /**
  * A package's declarative fields. Secret values live in their own map and are never prefilled: a
  * saved secret only shows as a placeholder and stays when left blank. Dynamic choices and errors
- * come from the package's form handler; fields marked `refresh` ask it again when they change.
+ * come from the package's form handler; fields marked `refresh` ask it again when they change. What
+ * a field is for waits behind its "i"; its error, and what a high-risk switch allows, stay written.
  */
 @Composable
 internal fun PluginFields(
@@ -245,7 +270,10 @@ internal fun PluginFields(
                 change(field.key, value)
                 if (field.refresh) refresh(field.key)
             }
-            val choices = (if (field.dynamic) options[field.key] else null) ?: field.options
+            val read = if (field.dynamic) options[field.key] else null
+            val choices = read ?: field.options
+            val warns = field.type == "boolean" && field.risk == "high"
+            val help = field.description.takeIf { it.isNotBlank() && !warns }
             if (field.section.isNotBlank() && field.section != section) {
                 section = field.section
                 Eyebrow(field.section, Modifier.padding(top = 4.dp))
@@ -253,17 +281,24 @@ internal fun PluginFields(
             when (field.type) {
                 "boolean" ->
                     if (field.risk == null)
-                        Toggle(field.title, values[field.key] == "true") {
+                        Toggle(field.title, values[field.key] == "true", help = help) {
                             if (enabled) update(it.toString())
                         }
                     else
-                        RiskToggle(field, values[field.key] == "true") {
+                        RiskToggle(field, values[field.key] == "true", help) {
                             if (enabled) update(it.toString())
                         }
                 "select" ->
                     // Dynamic and self-explaining choices read better as a list.
                     if (field.dynamic || choices.any { it.description.isNotBlank() || it.disabled })
-                        ChoiceList(field.title, values[field.key].orEmpty(), choices, enabled) {
+                        ChoiceList(
+                            field.title,
+                            values[field.key].orEmpty(),
+                            choices,
+                            enabled,
+                            help = help,
+                            stated = read != null,
+                        ) {
                             update(it)
                         }
                     else
@@ -271,6 +306,7 @@ internal fun PluginFields(
                             field.title,
                             values[field.key].orEmpty(),
                             choices.map { it.value to it.label },
+                            help = help,
                         ) {
                             update(it)
                         }
@@ -279,7 +315,13 @@ internal fun PluginFields(
                         multiselect(values[field.key].orEmpty()).mapNotNull {
                             it.jsonPrimitive.contentOrNull
                         }
-                    Text(field.title, style = MaterialTheme.typography.labelLarge)
+                    Explained(field.title, help) {
+                        Text(
+                            field.title,
+                            Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                     choices.forEach { option ->
                         Toggle(option.label, option.value in chosen) { checked ->
                             if (enabled && !option.disabled) {
@@ -299,6 +341,7 @@ internal fun PluginFields(
                         },
                         Modifier.fillMaxWidth(),
                         label = { Text(field.title) },
+                        trailingIcon = help?.let { { HelpTip(field.title, it) } },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = InputKeyboards.Password,
@@ -324,9 +367,10 @@ internal fun PluginFields(
                                 "url" -> KeyboardOptions(keyboardType = KeyboardType.Uri)
                                 else -> InputKeyboards.Sentences
                             },
+                        help = help,
                     )
             }
-            val note = errors[field.key] ?: field.description.takeIf { it.isNotBlank() }
+            val note = errors[field.key] ?: field.description.takeIf { it.isNotBlank() && warns }
             if (note != null)
                 Text(
                     note,
@@ -341,7 +385,12 @@ internal fun PluginFields(
 
 /** A switch with what it lets agents do, e.g. « Risque élevé » for deleting mail. */
 @Composable
-internal fun RiskToggle(field: PluginSetting, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun RiskToggle(
+    field: PluginSetting,
+    checked: Boolean,
+    help: String? = null,
+    onChange: (Boolean) -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = 48.dp)
@@ -349,14 +398,16 @@ internal fun RiskToggle(field: PluginSetting, checked: Boolean, onChange: (Boole
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FlowRow(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(field.title)
-            RiskPill(field.risk)
+        Explained(field.title, help, Modifier.weight(1f)) {
+            FlowRow(
+                Modifier.weight(1f, fill = false),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(field.title)
+                RiskPill(field.risk)
+            }
         }
         Switch(checked, null)
     }
@@ -374,14 +425,17 @@ internal fun AgentUsage(manifest: PluginManifest) {
                 tint = MaterialTheme.colorScheme.primary,
             )
             Spacer(Modifier.width(8.dp))
-            Text("Utilisation par les agents", style = MaterialTheme.typography.titleSmall)
+            Explained(
+                "Utilisation par les agents",
+                "Seuls les agents autorisés sur une instance active y ont accès, dans leurs conversations.",
+            ) {
+                Text(
+                    "Utilisation par les agents",
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
         }
-        Text(
-            "Seuls les agents autorisés sur une instance active y ont accès, dans leurs conversations.",
-            Modifier.padding(top = 6.dp, bottom = 4.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         if (manifest.commands.isNotEmpty()) {
             Eyebrow("Commandes", Modifier.padding(top = 8.dp, bottom = 6.dp))
             manifest.commands.forEach { command ->
@@ -394,10 +448,11 @@ internal fun AgentUsage(manifest: PluginManifest) {
                 }
                 if (command.description.isNotBlank())
                     Note(
-                        command.description +
-                            if (command.output == "secret")
-                                " La valeur va seulement dans la sortie de la commande, jamais dans la conversation."
-                            else ""
+                        command.description,
+                        about = command.name,
+                        help =
+                            "La valeur va seulement dans la sortie de la commande, jamais dans la conversation."
+                                .takeIf { command.output == "secret" },
                     )
                 Spacer(Modifier.height(6.dp))
             }
@@ -415,6 +470,28 @@ internal fun AgentUsage(manifest: PluginManifest) {
         }
     }
 }
+
+/** The limits of what a package may do, in full. */
+private fun reviewHelp(manifest: PluginManifest): String =
+    listOfNotNull(
+            manifest.hosts
+                .takeIf { it.isNotEmpty() }
+                ?.let {
+                    "Ne peut joindre que ${it.joinToString(", ")}, en HTTPS, sans suivre les redirections."
+                },
+            manifest.credential?.let {
+                "Cairn ajoute le ${it.label} de chaque instance à ses requêtes (en-tête ${it.header}). Le plugin ne le voit jamais."
+            },
+            manifest.agentAccess?.let {
+                "Les agents autorisés sur une instance obtiennent ${manifest.commands.size} commande(s) et ${manifest.tools.size} outil(s)" +
+                    (if (manifest.instructions.isNotBlank())
+                        ", et des instructions dans leur prompt"
+                    else "") +
+                    ". Rien n’est accordé par défaut."
+            },
+            "Le script s’exécute dans le bac à sable Luau de Cairn : ni fichiers, ni processus, ni autre accès réseau de lui-même. Toute modification d’un de ses fichiers sur disque demande une nouvelle validation.",
+        )
+        .joinToString("\n\n")
 
 /** Review a package: what each version may do, then approve, switch version or uninstall. */
 @Composable
@@ -594,22 +671,33 @@ internal fun PluginReview(
                         )
                     }
                 if (manifest != null) {
-                    Eyebrow("Ce qu’il peut faire")
+                    Explained("Ce qu’il peut faire", reviewHelp(manifest)) {
+                        Eyebrow("Ce qu’il peut faire", Modifier.weight(1f, fill = false))
+                    }
                     if (manifest.capabilities.isEmpty())
                         Text(
                             "Aucun accès à Cairn ni au réseau.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     manifest.capabilities.forEach { name ->
+                        val label = capabilityLabel(name)
+                        val about =
+                            capabilities
+                                .find { it.name == name }
+                                ?.description
+                                ?.takeIf { it.isNotBlank() }
+                        // A bare identifier says nothing to the person approving it.
+                        val unnamed = label == name
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Explained(label, about.takeUnless { unnamed }) {
                                     Text(
-                                        capabilityLabel(name),
+                                        label,
+                                        Modifier.weight(1f, fill = false),
                                         style = MaterialTheme.typography.titleSmall,
                                     )
                                     if (name in added) {
@@ -617,31 +705,17 @@ internal fun PluginReview(
                                         Pill("Nouveau", signal.warningSoft, signal.warning)
                                     }
                                 }
-                                capabilities
-                                    .find { it.name == name }
-                                    ?.description
-                                    ?.let {
-                                        Text(
-                                            it,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
+                                if (unnamed && about != null) Note(about)
                             }
                         }
                     }
                     if (manifest.hosts.isNotEmpty())
-                        Note(
-                            "Ne peut joindre que ${manifest.hosts.joinToString(", ")}, en HTTPS, sans suivre les redirections."
-                        )
-                    manifest.credential?.let {
-                        Note(
-                            "Cairn ajoute le ${it.label} de chaque instance à ses requêtes (en-tête ${it.header}). Le plugin ne le voit jamais."
-                        )
-                    }
+                        Note("Réseau : ${manifest.hosts.joinToString(", ")}")
                     manifest.programs.forEach { program ->
-                        Text(
-                            "Exécute ${program.path.ifBlank { program.name }} sur ce serveur, hors du bac à sable Luau, avec les fichiers et le réseau que ce programme peut atteindre." +
+                        val command = program.path.ifBlank { program.name }
+                        Explained(
+                            command,
+                            "Exécute $command sur ce serveur, hors du bac à sable Luau, avec les fichiers et le réseau que ce programme peut atteindre." +
                                 (if (program.installer.isNotBlank())
                                     " Installation et mises à jour par ${program.installer}, depuis les hôtes déclarés."
                                 else "") +
@@ -651,22 +725,16 @@ internal fun PluginReview(
                                     .orEmpty(),
                             Modifier.clip(RoundedCornerShape(12.dp))
                                 .background(signal.warningSoft)
-                                .padding(10.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = signal.warning,
-                        )
+                                .padding(start = 10.dp),
+                        ) {
+                            Text(
+                                "Exécute $command sur ce serveur, hors bac à sable.",
+                                Modifier.weight(1f, fill = false).padding(vertical = 10.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = signal.warning,
+                            )
+                        }
                     }
-                    if (manifest.agentAccess != null)
-                        Note(
-                            "Les agents autorisés sur une instance obtiennent ${manifest.commands.size} commande(s) et ${manifest.tools.size} outil(s)" +
-                                (if (manifest.instructions.isNotBlank())
-                                    ", et des instructions dans leur prompt"
-                                else "") +
-                                ". Rien n’est accordé par défaut."
-                        )
-                    Note(
-                        "Le script s’exécute dans le bac à sable Luau de Cairn : ni fichiers, ni processus, ni autre accès réseau de lui-même. Toute modification d’un de ses fichiers sur disque demande une nouvelle validation."
-                    )
                     version
                         ?.files
                         ?.takeIf { it.isNotEmpty() }

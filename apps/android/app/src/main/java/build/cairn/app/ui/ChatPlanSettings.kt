@@ -52,10 +52,16 @@ internal fun ChatPlanSettings(
     }
     LaunchedEffect(Unit) { reload() }
     Panel {
-        Text("Mode Plan du chat", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Autorise Plan dans le composeur pour cette installation. Désactivé par défaut. Avec Codex ou Claude Code, Plan explore et propose une approche avant votre choix de l’implémenter. Les demandes de plan déjà acceptées gardent leurs restrictions après désactivation."
-        )
+        Explained(
+            "Mode Plan du chat",
+            "Autorise Plan dans le composeur pour cette installation. Désactivé par défaut. Avec Codex ou Claude Code, Plan explore et propose une approche avant votre choix de l’implémenter. Les demandes de plan déjà acceptées gardent leurs restrictions après désactivation.",
+        ) {
+            Text(
+                "Mode Plan du chat",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
         settings?.let { current ->
             Text(if (current.enabled) "Activé" else "Désactivé")
             Switch(

@@ -452,7 +452,7 @@ test('failed saves keep feedback visible above a scrolled MCP form', async ({ pa
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('printf')
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('printf')
   await dialog.getByLabel('Name', { exact: true }).fill('Preserved MCP')
   for (let index = 1; index <= 8; index++) {
     await dialog.getByRole('button', { name: 'Add variable', exact: true }).click()
@@ -802,7 +802,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     const dialog = page.getByRole('dialog')
 
     // A pasted local URL asks for private network access, then detects OAuth sign-in.
-    await dialog.getByLabel('Server URL, command or JSON config').fill(`${provider.origin}/mcp`)
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(`${provider.origin}/mcp`)
     await expect(dialog.getByText('The server or its sign-in provider uses a private network address or plain HTTP.')).toBeVisible()
     await expect(dialog.getByRole('button', { name: 'Add and test', exact: true })).toBeDisabled()
     await dialog.getByRole('switch', { name: 'Allow private network' }).check()
@@ -964,7 +964,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // A pasted command keeps its variables and opens on its own page once added.
     await page.setViewportSize({ width: 390, height: 844 })
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-    const commandInput = dialog.getByLabel('Server URL, command or JSON config')
+    const commandInput = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
     // Variables of an earlier command line go away with it.
     await commandInput.fill('OLD_TOKEN=synthetic npx other-mcp')
     await expect(dialog.getByLabel('Variable 1 name')).toHaveValue('OLD_TOKEN')
@@ -1043,7 +1043,7 @@ test('a slow catalogue still returns partial OAuth detection through the real re
     await authenticateWorkspace(page)
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
-    await dialog.getByLabel('Server URL, command or JSON config').fill(`${provider.origin}/mcp`)
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(`${provider.origin}/mcp`)
     const waiting = page.waitForResponse(response => response.url().endsWith('/mcps/probe')
       && response.request().postDataJSON().allowPrivateNetwork === true, { timeout: 29000 })
     await dialog.getByRole('switch', { name: 'Allow private network' }).check()
@@ -1068,7 +1068,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       'bad-ftp': { url: 'ftp://example.com/mcp' },
       'notes': { command: 'printf', args: ['notes'] },
@@ -1124,7 +1124,7 @@ test('importing a command with an empty argument is distinct from a command with
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       'no-arguments': { command: 'printf' },
       'empty-argument': { command: 'printf', args: [''] },
@@ -1146,7 +1146,7 @@ test('a Basic authorization template cannot be imported as Bearer', async ({ pag
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     // eslint-disable-next-line no-template-curly-in-string -- A literal placeholder in pasted JSON.
     mcpServers: { 'basic-template': { url: 'https://remote.example.test/mcp', headers: { Authorization: 'Basic ${AUTH_B64}' } } },
   }))
@@ -1171,7 +1171,7 @@ test('replacing a pasted URL clears the previous API token', async ({ page }) =>
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const token = dialog.getByLabel('API token', { exact: true })
   const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
 
@@ -1201,7 +1201,7 @@ test('a public bearer connection does not require access to a private OAuth prov
   await authenticateWorkspace(page)
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const direct = 'https://mixed-auth.example.test/direct'
   const imported = 'https://mixed-auth.example.test/imported'
   const bearer = 'https://mixed-auth.example.test/bearer-imported'
@@ -1255,7 +1255,7 @@ test('an import can stay anonymous after verifying an empty public tools catalog
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const url = 'https://public-oauth.example.test/mcp'
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers: { imported: { url } } }))
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({ mcpServers: { imported: { url } } }))
   await expect(dialog.getByText('Sign in after')).toBeVisible()
   await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
   await expect(dialog.getByText('Sign in after')).toHaveCount(0)
@@ -1287,7 +1287,7 @@ test('an anonymous import still needs consent for a private MCP address', async 
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const url = 'https://private-catalogue.example.test/mcp'
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers: { imported: { url } } }))
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({ mcpServers: { imported: { url } } }))
 
   const network = dialog.getByRole('switch', { name: 'Allow private network for Imported' })
   const anonymous = dialog.getByRole('switch', { name: 'Use Imported without signing in' })
@@ -1341,7 +1341,7 @@ test('batch probes leave relay capacity available and report unavailable checks'
       `fixture-${index}`,
       { url: `https://batch-probe.example.test/mcp/${index}` },
     ]))
-    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({ mcpServers }))
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({ mcpServers }))
     await expect.poll(() => started).toBe(4)
     release.resolve()
     await expect.poll(() => started).toBe(33)
@@ -1372,7 +1372,7 @@ test('a registered OAuth client bypasses private automatic registration', async 
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const url = 'https://private-registration.example.test/mcp'
   await paste.fill(url)
   await expect(dialog.getByText('Automatic OAuth registration needs private network access.')).toBeVisible()
@@ -1419,7 +1419,7 @@ test('a different path on the same host requires its own private-network consent
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const consent = dialog.getByRole('switch', { name: 'Allow private network' })
   const first = 'http://127.0.0.1:9001/first'
   const second = 'http://127.0.0.1:9001/second'
@@ -1465,7 +1465,7 @@ test('a late probe can require credentials before an unsent import row is added'
     const dialog = page.getByRole('dialog')
     const endpoint = 'https://late-token-import.example.test/mcp'
     const probing = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
-    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
       mcpServers: { first: { command: 'printf', args: ['first'] }, second: { url: endpoint } },
     }))
     await probing
@@ -1538,7 +1538,7 @@ test('a late probe keeps an uncertain batch creation on the original settings', 
   try {
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
-    await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
       mcpServers: {
         'import-first': { command: 'printf', args: ['import-first'] },
         'import-second': { url: 'https://import.example.test/mcp' },
@@ -1550,7 +1550,7 @@ test('a late probe keeps an uncertain batch creation on the original settings', 
       && request.method() === 'POST' && request.postDataJSON().name === 'Import Second')
     await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
     await secondCreation
-    await expect(dialog.getByLabel('Server URL, command or JSON config')).toBeDisabled()
+    await expect(dialog.getByLabel('Server URL, command or JSON config', { exact: true })).toBeDisabled()
     const probeReply = page.waitForResponse(response => response.url().endsWith('/mcps/probe'))
     releaseProbe.resolve()
     await probeReply
@@ -1591,7 +1591,7 @@ test('editing a partial import keeps acknowledged servers out of the retry', asy
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const first = { command: 'printf', args: ['committed'] }
   await paste.fill(JSON.stringify({
     mcpServers: {
@@ -1659,7 +1659,7 @@ test('a late probe preserves the settings for retrying an ambiguous creation', a
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
     const probeRequest = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
-    await dialog.getByLabel('Server URL, command or JSON config').fill(url)
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(url)
     await probeRequest
     const name = dialog.getByLabel('Name', { exact: true })
     const submittedName = await name.inputValue()
@@ -1719,7 +1719,7 @@ test('switching away from an uncertain single create requires checking the list 
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const first = 'https://interrupted.example.test/first'
   await paste.fill(first)
   await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
@@ -1771,7 +1771,7 @@ test('a rejected uncertain create can be discarded after checking the list', asy
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
   await paste.fill('PATH=fixture printf discarded-request')
   await add.click()
@@ -1815,7 +1815,7 @@ test('a definite create rejection lets the private-network probe update the form
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
     const probe = page.waitForRequest(request => request.url().endsWith('/mcps/probe'))
-    await dialog.getByLabel('Server URL, command or JSON config').fill('https://split-dns.example.test/mcp')
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('https://split-dns.example.test/mcp')
     await probe
     await page.clock.fastForward(8000)
     await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
@@ -1862,7 +1862,7 @@ test('a stale list after closing Add MCP still reuses the original OAuth request
   await authenticateWorkspace(page)
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const add = dialog.getByRole('button', { name: 'Add and sign in', exact: true })
   await open.click()
   await paste.fill(url)
@@ -1898,7 +1898,7 @@ test('distinct entries in a pasted configuration keep separate creation identiti
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const endpoint = { command: 'printf', args: ['shared-fixture'] }
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       'shared-first': { ...endpoint, env: { FIRST: 'first' } },
       'shared-second': { ...endpoint, env: { SECOND: 'second' } },
@@ -1943,7 +1943,7 @@ test('an unsent import entry added elsewhere is excluded from the retry', async 
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill(JSON.stringify({
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(JSON.stringify({
     mcpServers: {
       first: { command: 'node', args: ['first.js'] },
       second: { command: 'node', args: ['second.js'] },
@@ -1978,7 +1978,7 @@ test('an unexplained create 400 keeps recovery', async ({ page, workspace }) => 
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
   await open.click()
-  await dialog.getByLabel('Server URL, command or JSON config').fill('printf generic-400')
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('printf generic-400')
   await dialog.getByLabel('Name', { exact: true }).fill('Generic 400 fixture')
   await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
   await expect(dialog.getByText('Request failed. Please try again.')).toBeVisible()
@@ -2083,7 +2083,7 @@ test('probe errors keep verified sign-in distinct from an undetected one', async
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   await paste.fill('{"mcpServers":{"query":{"url":"https://query.example.test/mcp?hint=fixture"}}}')
   await expect(dialog.getByText('Test after adding', { exact: true })).toBeVisible()
   await expect(dialog.getByText('The server did not answer.')).toHaveCount(0)
@@ -2381,12 +2381,14 @@ test('only the exact pasted command keeps the values typed for it', async ({ pag
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
 
   await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
+  await dialog.getByRole('button', { name: 'About Server URL, command or JSON config', exact: true }).click()
   await expect(dialog.getByText('Command tests run in the installation manager’s home directory.')).toBeVisible()
+  await page.keyboard.press('Escape')
   await value.fill('edited-fixture')
 
   // The same command written differently, including after a temporary syntax error.
@@ -2443,7 +2445,7 @@ test('editing a lookup variable in the form asks for the other values again', as
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
 
@@ -2486,7 +2488,7 @@ for (const kind of ['command', 'configuration'] as const) {
             },
           },
         })
-    await dialog.getByLabel('Server URL, command or JSON config').fill(source)
+    await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill(source)
     const index = dialog.getByLabel(kind === 'command' ? 'Variable 1 value' : 'UV_INDEX for Registry Client')
     const password = dialog.getByLabel(kind === 'command' ? 'Variable 2 value' : 'UV_INDEX_PRIVATE_PASSWORD for Registry Client')
     const add = dialog.getByRole('button', { name: kind === 'command' ? 'Add and test' : 'Add MCP', exact: true })
@@ -2510,7 +2512,7 @@ test('another command keeps the names of hand-added variables and asks for their
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   const value = dialog.getByLabel('Variable 1 value')
   const add = dialog.getByRole('button', { name: 'Add and test' })
   await paste.fill('node first.js')
@@ -2548,7 +2550,7 @@ test('pasted endpoints and commands mark unresolved values before probing or add
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   const placeholder = `\${input:mcpToken}`
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
+  const paste = dialog.getByLabel('Server URL, command or JSON config', { exact: true })
   await paste.fill(JSON.stringify({
     servers: {
       'local-tools': { command: 'node', args: ['server.js', '--token', '<your-token>'] },
@@ -2763,7 +2765,7 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
   await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('https://detached.example.test/mcp')
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('https://detached.example.test/mcp')
   try {
     await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
     await received.promise
@@ -2893,7 +2895,7 @@ test('a created connection page can render before the list recovers', async ({ p
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('printf detail-fixture')
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('printf detail-fixture')
   await dialog.getByLabel('Name', { exact: true }).fill('Created during list outage')
   await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Created during list outage', level: 1 })).toBeVisible()
@@ -3066,7 +3068,7 @@ test('automatic sign-in stops if the new connection was replaced before it start
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('https://new-sign-in.example.test/mcp')
+  await dialog.getByLabel('Server URL, command or JSON config', { exact: true }).fill('https://new-sign-in.example.test/mcp')
   const response = page.waitForResponse(response => response.url().endsWith('/connect'))
   await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
   expect((await response).status()).toBe(409)

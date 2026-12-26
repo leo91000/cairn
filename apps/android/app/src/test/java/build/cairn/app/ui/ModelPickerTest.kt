@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
@@ -168,6 +169,13 @@ class ModelPickerTest : ModelPickerCases() {
         )
     }
 
+    private fun explain(about: String) {
+        compose
+            .onNodeWithContentDescription(helpLabel(about))
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+    }
+
     private fun capture(name: String, tag: String = "model-settings-sheet") {
         val file = java.io.File("build/reports/model-picker/$name.png")
         file.parentFile!!.mkdirs()
@@ -327,16 +335,21 @@ class ModelPickerTest : ModelPickerCases() {
             }
         }
         compose.onNodeWithTag("model-picker").performClick()
+        compose.onNodeWithText("Dans l’ordre de vos connexions.").assertExists()
+        capture("opencode-routes-auto")
+        explain("Connexion")
         compose
             .onNodeWithText("Essaie OpenCode Go, puis OpenCode Zen", substring = true)
             .assertExists()
-        capture("opencode-routes-auto")
+        explain("Connexion")
         compose.onNodeWithText("OpenCode Zen · Crédits").performClick()
         compose.waitForIdle()
         // Pinning keeps the model and a reasoning level both routes offer.
         assert(chosen == ("opencode/claude-sonnet-4-5" to "high")) { chosen.toString() }
-        compose.onNodeWithText("Uniquement sur OpenCode Zen", substring = true).assertExists()
+        compose.onNodeWithText("Attend si la limite est atteinte.").assertExists()
         capture("opencode-routes-pinned")
+        explain("Connexion")
+        compose.onNodeWithText("Uniquement sur OpenCode Zen", substring = true).assertExists()
         compose.onNodeWithText("Auto").performClick()
         compose.waitForIdle()
         assert(chosen.first == "auto/claude-sonnet-4-5") { chosen.toString() }
@@ -394,6 +407,7 @@ class ModelPickerTest : ModelPickerCases() {
         compose.onNodeWithTag("model-picker").performClick()
         compose.onNodeWithText("Via Gemini API, Google Cloud").assertExists()
         compose.onNodeWithText("Défaut du fournisseur").assertExists()
+        explain("Modèles de vos connexions")
         compose
             .onNodeWithText("clé API Gemini, Google Cloud ou compte Google", substring = true)
             .assertExists()
@@ -477,16 +491,20 @@ class ModelPickerTest : ModelPickerCases() {
         compose.onNodeWithText("Ultrafast").performClick()
         compose.waitForIdle()
         assert(chosen.third == "ultrafast") { chosen.toString() }
-        compose.onNodeWithText("Tous vos comptes Codex", substring = true).assertExists()
         capture("speed-ultrafast")
+        explain("Vitesse")
+        compose.onNodeWithText("Tous vos comptes Codex", substring = true).assertExists()
+        explain("Vitesse")
 
         // A model change resets the reasoning level, not the speed, and never claims a speed
         // the new model lacks.
         compose.onNodeWithText("GPT-6 Luna").performClick()
         compose.waitForIdle()
         assert(chosen == Triple("gpt-6-luna", "", "ultrafast")) { chosen.toString() }
-        compose.onNodeWithText("ne liste pas la vitesse Ultrafast", substring = true).assertExists()
+        compose.onNodeWithText("Vitesse Ultrafast non listée, sans doute Standard.").assertExists()
         capture("speed-unavailable")
+        explain("Vitesse")
+        compose.onNodeWithText("ne liste pas la vitesse Ultrafast", substring = true).assertExists()
         compose
             .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
             .performClick()

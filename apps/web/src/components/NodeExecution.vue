@@ -30,6 +30,7 @@ import BackendMigration from './BackendMigration.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
@@ -59,7 +60,12 @@ const storageShort: Record<string, string> = {
   'storage-observation': 'Checking storage',
 }
 const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a machine' }, { value: 'fixed', label: 'Fix to a machine' }]
-const modeHelp: Record<Mode, string> = { automatic: 'Picks an authorized machine with a free slot and shared resource headroom.', preferred: 'Uses this machine when it is available, otherwise fails over to another.', fixed: 'Waits for this machine; no automatic failover.' }
+const modeHelp: Record<Mode, string> = { automatic: 'Any free machine.', preferred: 'Falls back to another machine.', fixed: 'Waits for this machine.' }
+const placementHelp = [
+  'Automatic: picks an authorized machine with a free slot and shared resource headroom.',
+  'Prefer a machine: uses this machine when it is available, otherwise fails over to another.',
+  'Fix to a machine: waits for this machine; no automatic failover.',
+].join('\n\n')
 const node = computed(() => nodes.value.find(node => node.id === props.run.nodeId))
 const privilegeError = ref('')
 const privilegeNotice = computed(() => {
@@ -456,9 +462,10 @@ onUnmounted(() => {
           </p>
           <div v-if="run.status === 'running' && run.suspendedByExclusive" role="status" class="mt-2 rounded-lg border border-line p-2">
             <p>Suspended for exclusive work: {{ run.suspendedByExclusive.reason }}</p>
-            <p v-if="run.suspendedByExclusive.expiresAt">
-              Reservation ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}. Work resumes automatically after release when its other pauses are cleared.
-            </p>
+            <div v-if="run.suspendedByExclusive.expiresAt" class="flex items-center gap-1">
+              <p>Ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}, then resumes.</p>
+              <UiHelp about="Suspended for exclusive work" text="The reservation ends at this time. Work resumes automatically after release when its other pauses are cleared." />
+            </div>
             <RouterLink :to="`/chats/${run.suspendedByExclusive.ownerChatId}`">
               View reservation owner
             </RouterLink>
@@ -468,68 +475,73 @@ onUnmounted(() => {
           </p>
         </section>
 
-        <fieldset :disabled="busy || !loaded" class="mt-3 border-t border-line pt-3">
-          <legend class="float-left mb-2 w-full text-xs font-semibold text-ink">
-            Next start runs on
-          </legend>
-          <div
-            v-if="host"
-            role="group"
-            aria-label="Placement"
-            class="clear-both space-y-1"
-          >
-            <button
-              v-for="option in modes"
-              :key="option.value"
-              type="button"
-              :aria-label="option.label"
-              :aria-pressed="mode === option.value"
-              class="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-hover"
-              :class="mode === option.value && 'bg-soft'"
-              @click="mode = option.value"
-            >
-              <span class="size-4 shrink-0 rounded-full" :class="mode === option.value ? 'border-5 border-accent' : 'border border-control'" />
-              <span>
-                <span class="block text-sm font-medium text-ink">{{ option.label }}</span>
-                {{ modeHelp[option.value] }}
-              </span>
-            </button>
+        <div class="mt-3 border-t border-line pt-3">
+          <div class="relative">
+            <fieldset :disabled="busy || !loaded">
+              <legend class="float-left mb-2 w-full text-xs font-semibold text-ink">
+                Next start runs on
+              </legend>
+              <div
+                v-if="host"
+                role="group"
+                aria-label="Placement"
+                class="clear-both space-y-1"
+              >
+                <button
+                  v-for="option in modes"
+                  :key="option.value"
+                  type="button"
+                  :aria-label="option.label"
+                  :aria-pressed="mode === option.value"
+                  class="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-hover"
+                  :class="mode === option.value && 'bg-soft'"
+                  @click="mode = option.value"
+                >
+                  <span class="size-4 shrink-0 rounded-full" :class="mode === option.value ? 'border-5 border-accent' : 'border border-control'" />
+                  <span>
+                    <span class="block text-sm font-medium text-ink">{{ option.label }}</span>
+                    {{ modeHelp[option.value] }}
+                  </span>
+                </button>
+              </div>
+              <UiSegments
+                v-else
+                v-model="mode"
+                label="Placement"
+                :options="modes"
+                stretch
+                class="rounded-lg border border-line bg-inset p-0.5"
+              />
+              <VirtualSelect
+                v-if="mode !== 'automatic'"
+                v-model="selection"
+                label="Machine"
+                :options="nodeOptions"
+                placeholder="Select a machine"
+                :disabled="busy || !loaded"
+                compact
+                hide-label
+                class="mt-2 w-full!"
+              />
+              <p class="m-0! mt-2!">
+                <template v-if="!host">
+                  {{ modeHelp[mode] }}
+                </template> This does not move the conversation now.
+              </p>
+              <div class="mt-3 flex justify-end">
+                <UiButton
+                  size="small"
+                  variant="primary"
+                  :disabled="!loaded || busy || !changed || (mode !== 'automatic' && !selection)"
+                  @click="savePreference"
+                >
+                  Save preference
+                </UiButton>
+              </div>
+            </fieldset>
+            <UiHelp about="Next start runs on" :text="placementHelp" corner />
           </div>
-          <UiSegments
-            v-else
-            v-model="mode"
-            label="Placement"
-            :options="modes"
-            stretch
-            class="rounded-lg border border-line bg-inset p-0.5"
-          />
-          <VirtualSelect
-            v-if="mode !== 'automatic'"
-            v-model="selection"
-            label="Machine"
-            :options="nodeOptions"
-            placeholder="Select a machine"
-            :disabled="busy || !loaded"
-            compact
-            hide-label
-            class="mt-2 w-full!"
-          />
-          <p class="m-0! mt-2!">
-            <template v-if="!host">
-              {{ modeHelp[mode] }}
-            </template>This does not move the conversation now.
-          </p>
-          <div class="mt-3 flex justify-end">
-            <UiButton
-              size="small"
-              variant="primary"
-              :disabled="!loaded || busy || !changed || (mode !== 'automatic' && !selection)"
-              @click="savePreference"
-            >
-              Save preference
-            </UiButton>
-          </div>
-        </fieldset>
+        </div>
 
         <p v-if="saved" role="status" class="m-0! mt-3!">
           {{ saved }}
@@ -554,9 +566,10 @@ onUnmounted(() => {
         <p v-if="run.environmentExpired">
           The previous environment expired. Choose the machine for its first admission.
         </p>
-        <p v-else>
-          The current turn stops and open questions close. The next environment waits for capacity on this destination. A completed turn’s scheduled wait can resume there. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
-        </p>
+        <div v-else class="flex items-start gap-1">
+          <p>The current turn stops and open questions close.</p>
+          <UiHelp about="Moving to another machine" text="The current turn stops and open questions close. The next environment waits for capacity on this destination. A completed turn’s scheduled wait can resume there. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message." />
+        </div>
         <div class="mt-3 flex justify-end">
           <UiButton size="small" :disabled="!canMove" type="submit">
             Move now

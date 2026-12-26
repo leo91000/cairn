@@ -187,6 +187,14 @@ internal object CairnIcons {
             lineTo(11f, 14.7f)
             lineTo(15.7f, 9.5f)
         }
+    val Info =
+        line("Info") {
+            ring()
+            moveTo(12f, 11f)
+            lineTo(12f, 16f)
+            moveTo(12f, 8f)
+            lineTo(12f, 8.01f)
+        }
     val CircleX =
         line("CircleX") {
             ring()

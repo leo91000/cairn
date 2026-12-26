@@ -30,6 +30,7 @@ import RuleDescribe from '../components/RuleDescribe.vue'
 import SavedRuleCode from '../components/SavedRuleCode.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import { highlight } from '../highlight-core'
 import { cairnHookTitles, sameRuleDefinition, triggerKey } from '../hook-rules'
@@ -72,6 +73,12 @@ const error = ref('')
 const code = ref('')
 const original = ref('')
 const fields = ref<ReturnType<typeof handlerFields> | null>(null)
+const referenceHelp = computed(() => fields.value
+  ? [
+      'JavaScript runs on each event. Use payload, event, values and now (Unix milliseconds). Await each call. Checking runs no actions.',
+      'Add { "instanceId": "…", "tool": "…" } to handler.tools before calling a plugin. Set handler.startAgentId or handler.projectId to override the default launch.',
+    ].join('\n\n')
+  : 'JavaScript builds the rule when you check and save. Use cel(\'payload.field\') or template() for event data. Checking runs no actions.')
 const draft = computed(() => JSON.stringify([fields.value, code.value]))
 
 // What a limit field holds while it is not a whole number: the settings keep their last valid one.
@@ -590,14 +597,12 @@ onBeforeUnmount(() => {
           </details>
         </section>
         <section aria-labelledby="rule-reference" class="grid grid-cols-1 gap-3">
-          <h2 id="rule-reference" class="text-lg! font-bold!">
-            Reference
-          </h2>
-          <p v-if="fields" class="text-muted">
-            JavaScript runs on each event. Use payload, event, values and now (Unix milliseconds).
-            Await each call. Checking runs no actions. Add { "instanceId": "…", "tool": "…" } to handler.tools before calling a plugin.
-            Set handler.startAgentId or handler.projectId to override the default launch.
-          </p>
+          <div class="flex items-center gap-1">
+            <h2 id="rule-reference" class="text-lg! font-bold!">
+              Reference
+            </h2>
+            <UiHelp about="Reference" :text="referenceHelp" />
+          </div>
           <button
             v-if="fields && !rule && draft === original"
             type="button"
@@ -606,9 +611,6 @@ onBeforeUnmount(() => {
           >
             Use legacy builder
           </button>
-          <p v-if="!fields" class="text-muted">
-            JavaScript builds the rule when you check and save. Use <code>cel('payload.field')</code> or <code>template()</code> for event data. Checking runs no actions.
-          </p>
           <ClockPreview
             v-if="!fields && definition?.trigger.type === 'clock' && definition.trigger.cron"
             :cron="definition.trigger.cron"

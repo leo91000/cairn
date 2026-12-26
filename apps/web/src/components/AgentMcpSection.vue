@@ -39,10 +39,10 @@ function toolSummary(connection: McpView) {
     title="MCP connections"
     noun="connection"
     :items="items"
+    all-help="Every MCP connection, including future ones, with all of its enabled tools unless you choose some below."
   >
-    <template #all>
-      <p>Every MCP connection, including future ones, with all of its enabled tools unless you choose some below.</p>
-      <ul v-if="mcps.length" class="mt-3 min-w-0 divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface text-ink" aria-label="MCP connections">
+    <template v-if="mcps.length" #all>
+      <ul class="min-w-0 divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface text-ink" aria-label="MCP connections">
         <li
           v-for="connection in mcps"
           :key="connection.id"

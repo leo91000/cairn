@@ -17,6 +17,7 @@ import SettingsSection from './SettingsSection.vue'
 import SocialBrandIcon from './SocialBrandIcon.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{
   email: string
@@ -256,9 +257,12 @@ async function enableEmail() {
             </UiButton>
           </form>
           <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
-            <p class="min-w-0 flex-1 basis-56 text-[13px] leading-relaxed text-muted">
-              Adding or removing a sign-in method requires an email code or existing passkey confirmed in the last five minutes.
-            </p>
+            <div class="flex min-w-0 flex-1 basis-56 items-center gap-1">
+              <p class="text-[13px] leading-relaxed text-muted">
+                Needs a recent identity confirmation.
+              </p>
+              <UiHelp about="adding or removing a sign-in method" text="Adding or removing a sign-in method requires an email code or existing passkey confirmed in the last five minutes." />
+            </div>
             <UiButton
               size="small"
               class="rounded-full"

@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 import { apiOnce } from '../api'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 interface Session {
   id: string
@@ -150,9 +151,12 @@ onMounted(() => run('list'))
           @focus="($event.target as HTMLInputElement).select()"
         >
       </label>
-      <p v-if="sessions.length" class="text-xs text-muted">
-        Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Machines can see test browsers, web previews and emulators.
-      </p>
+      <div v-if="sessions.length" class="flex items-start gap-1">
+        <p class="text-xs text-muted">
+          Access lasts five minutes. Sign in only in the private browser: machines can see the others.
+        </p>
+        <UiHelp class="-my-1" about="Live sessions" text="Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Machines can see test browsers, web previews and emulators." />
+      </div>
       <UiButton size="small" :disabled="busy" @click="run('list')">
         Refresh
       </UiButton>

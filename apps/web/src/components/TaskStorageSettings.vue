@@ -9,7 +9,9 @@ import { useBusyFocus } from '../navigation-focus'
 import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
+const maximumHelp = 'Choose 32–1,024 GiB. New installations default to 150 GiB. Machine budgets and host reserves still apply.\n\nChanges limit future growth. Space already granted to running or saved workspaces is preserved, and existing larger workspaces cannot grow further. No files are deleted.'
 const current = ref<TaskStorageLimits>()
 const maximum = ref<number | string>(150)
 const busy = ref(false)
@@ -60,7 +62,7 @@ onMounted(load)
 
 <template>
   <SettingsSection ref="section" title="Storage per task">
-    <template #description>
+    <template #help>
       New native conversations usually start with 4 or 8 GiB. Large projects can start with up to 32 GiB. Native workspaces can grow as needed, up to this installation-wide limit. The workspace and managed temporary files count together.
     </template>
     <UiAlert v-if="error" class="my-4!">
@@ -76,24 +78,24 @@ onMounted(load)
     </UiAlert>
     <form v-if="current" class="grid min-w-0 grid-cols-1 gap-3 py-5" @submit.prevent="save">
       <div class="flex min-w-0 flex-wrap items-end gap-2">
-        <label class="flex-1 basis-48">Maximum disk per task (GiB)<input
-          v-model="maximum"
-          type="number"
-          min="32"
-          max="1024"
-          step="1"
-          required
-          :disabled="busy"
-        ></label>
+        <div class="relative min-w-0 flex-1 basis-48">
+          <label>Maximum disk per task (GiB)<input
+            v-model="maximum"
+            type="number"
+            min="32"
+            max="1024"
+            step="1"
+            required
+            :disabled="busy"
+          ></label>
+          <UiHelp corner about="Maximum disk per task" :text="maximumHelp" />
+        </div>
         <UiButton type="submit" class="rounded-full" :disabled="busy || !valid || !changed">
           {{ busy ? 'Saving…' : 'Save task storage limit' }}
         </UiButton>
       </div>
       <p class="text-[13px] leading-relaxed text-muted">
-        Choose 32–1,024 GiB. New installations default to 150 GiB. Machine budgets and host reserves still apply.
-      </p>
-      <p class="text-[13px] leading-relaxed text-muted">
-        Changes limit future growth. Space already granted to running or saved workspaces is preserved, and existing larger workspaces cannot grow further. No files are deleted.
+        32–1,024 GiB.
       </p>
     </form>
     <p v-else-if="busy" role="status" class="py-4 text-[13px] text-muted">

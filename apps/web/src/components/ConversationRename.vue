@@ -11,6 +11,7 @@ import { renameChat } from '../../../../packages/contracts/generated/renameChat'
 import { api, ApiError } from '../api'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ chat: ChatView }>()
 
@@ -84,22 +85,27 @@ async function save() {
 <template>
   <Modal title="Rename conversation" @close="!saving && emit('close')">
     <form class="grid gap-4 p-6 phone:p-5" @submit.prevent="save()">
-      <label>Title<input
-        ref="field"
-        v-model="title"
-        required
-        autocomplete="off"
-        :aria-invalid="tooLong || undefined"
-        :aria-describedby="tooLong ? 'rename-too-long rename-hint' : 'rename-hint'"
-        :disabled="saving"
-        autofocus
-        @focus.once="($event.target as HTMLInputElement).select()"
-      ></label>
+      <div class="relative">
+        <label>Title<input
+          ref="field"
+          v-model="title"
+          required
+          autocomplete="off"
+          :aria-invalid="tooLong || undefined"
+          :aria-describedby="tooLong ? 'rename-too-long rename-hint' : 'rename-hint'"
+          :disabled="saving"
+          autofocus
+          @focus.once="($event.target as HTMLInputElement).select()"
+        ></label>
+        <UiHelp
+          id="rename-hint"
+          about="Title"
+          text="Cairn stops naming this conversation automatically once you rename it."
+          corner
+        />
+      </div>
       <p v-if="tooLong" id="rename-too-long" class="m-0! text-sm text-danger">
         Use at most {{ MAX_TITLE }} characters ({{ length }} now).
-      </p>
-      <p id="rename-hint" class="m-0! text-sm text-muted">
-        Cairn stops naming this conversation automatically once you rename it.
       </p>
       <p v-if="meanwhile !== undefined" role="alert" class="m-0! text-sm text-danger">
         The title changed to “{{ meanwhile }}” meanwhile; saving replaces it.

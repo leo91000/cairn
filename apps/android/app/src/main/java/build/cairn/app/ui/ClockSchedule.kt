@@ -390,6 +390,12 @@ internal fun ScheduleAgentPage(
                     Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Explained(
+                        "Horaire",
+                        "Un lancement est ignoré tant que la conversation précédente travaille encore.",
+                    ) {
+                        Text("Horaire", style = MaterialTheme.typography.titleSmall)
+                    }
                     ClockScheduleFields(trigger) { triggerJson = wireJson.encodeToString(it) }
                 }
             }
@@ -417,7 +423,6 @@ internal fun ScheduleAgentPage(
                 label = { Text("Brief") },
                 minLines = 3,
             )
-            Note("Un lancement est ignoré tant que la conversation précédente travaille encore.")
             trigger.cron?.let { ClockPreview(it, trigger.timezone, vm.api) }
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             Button(

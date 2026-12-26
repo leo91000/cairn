@@ -32,6 +32,7 @@ import Modal from './Modal.vue'
 import PluginFields from './PluginFields.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
@@ -262,13 +263,22 @@ async function submit() {
               :fields="plugin.fields"
               :disabled="!!busy"
             />
-            <label>Folder <span class="font-normal text-subtle">(optional)</span><input
-              v-model="folder"
-              aria-label="Folder"
-              placeholder="skills/review"
-              autocomplete="off"
-              spellcheck="false"
-            ><small>Where the skill is within this location, when it holds several.</small></label>
+            <div class="relative">
+              <label>Folder <span class="font-normal text-subtle">(optional)</span><input
+                v-model="folder"
+                aria-label="Folder"
+                aria-describedby="skill-folder-help"
+                placeholder="skills/review"
+                autocomplete="off"
+                spellcheck="false"
+              ></label>
+              <UiHelp
+                id="skill-folder-help"
+                about="Folder"
+                text="Where the skill is within this location, when it holds several."
+                corner
+              />
+            </div>
           </template>
 
           <VirtualSelect

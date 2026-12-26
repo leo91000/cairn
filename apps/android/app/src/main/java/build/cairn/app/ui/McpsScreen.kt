@@ -458,20 +458,23 @@ internal fun SignInProgress(
         ) {
             CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
             Column(Modifier.weight(1f)) {
-                Text("Autorisation OAuth en cours", style = MaterialTheme.typography.titleSmall)
+                Explained(
+                    "Autorisation OAuth en cours",
+                    "Si le fournisseur bloque la connexion, revenez ici et saisissez l’identifiant client qu’il vous a fourni."
+                        .takeIf { showClientIdHint },
+                ) {
+                    Text(
+                        "Autorisation OAuth en cours",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
                 Text(
                     "Terminez l’autorisation dans le navigateur, puis revenez dans Cairn.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        }
-        if (showClientIdHint) {
-            Text(
-                "Si le fournisseur bloque la connexion, revenez ici et saisissez l’identifiant client qu’il vous a fourni.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
         OutlinedButton(onClick = cancel, enabled = !busy, shape = RoundedCornerShape(10.dp)) {
             Text("Annuler cette connexion")
@@ -746,13 +749,6 @@ private fun McpAttentionRow(
                     item.clientId.isBlank() &&
                     item.state != "connected" &&
                     !oauthSettingsRequired(item)
-            if (showManualClientHint) {
-                Text(
-                    "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             FlowRow(
                 Modifier.padding(top = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -772,11 +768,16 @@ private fun McpAttentionRow(
                     onClick = test,
                 )
                 if (showManualClientHint)
-                    McpAction(
-                        "Réglages OAuth",
-                        false,
-                        onClick = { settings(McpSection.SignIn) },
-                    )
+                    Explained(
+                        "Réglages OAuth de ${item.name}",
+                        "Si le fournisseur bloque la connexion, saisissez son identifiant client dans Réglages OAuth.",
+                    ) {
+                        McpAction(
+                            "Réglages OAuth",
+                            false,
+                            onClick = { settings(McpSection.SignIn) },
+                        )
+                    }
             }
         }
         Icon(

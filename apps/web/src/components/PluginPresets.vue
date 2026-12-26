@@ -6,7 +6,7 @@ import { matchingPreset, presetValues, riskLabels } from '../plugin-setup'
 import { riskTones } from '../plugins'
 
 // A step's switches as a few named choices, e.g. "Read only". Fine-tuned switches that
-// match no preset leave none selected.
+// match no preset leave none selected. The step's title explains what each one allows.
 const props = defineProps<{
   step: SetupStep
   fields: SettingField[]
@@ -31,7 +31,7 @@ function choose(preset: SetupPreset) {
     <label
       v-for="preset in step.presets"
       :key="preset.id"
-      class="grid! grid-cols-[auto_1fr_auto] items-start gap-x-2.5! gap-y-0.5! rounded-xl border border-line px-3.5 py-2.5 font-normal!"
+      class="grid! grid-cols-[auto_1fr_auto] items-start gap-x-2.5! rounded-xl border border-line px-3.5 py-2.5 font-normal!"
       :class="selected === preset.id ? 'border-accent bg-soft' : 'hover:bg-hover/40'"
     >
       <input
@@ -43,7 +43,6 @@ function choose(preset: SetupPreset) {
         @change="choose(preset)"
       ><span class="text-xs font-semibold">{{ preset.title }}</span>
       <span v-if="preset.risk" class="rounded-full px-2 py-px text-3xs font-semibold" :class="riskTones[preset.risk]">{{ riskLabels[preset.risk] }}</span>
-      <small v-if="preset.description" class="col-start-2 col-end-4">{{ preset.description }}</small>
     </label>
     <small v-if="!selected" class="text-muted">Custom permissions, set below.</small>
   </fieldset>

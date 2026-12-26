@@ -256,12 +256,14 @@ fun Field(
     lines: Int = 1,
     enabled: Boolean = true,
     keyboardOptions: KeyboardOptions = InputKeyboards.Sentences,
+    help: String? = null,
 ) {
     OutlinedTextField(
         value,
         onChange,
         Modifier.fillMaxWidth(),
         label = { Text(label) },
+        trailingIcon = help?.let { { HelpTip(label, it) } },
         keyboardOptions = keyboardOptions,
         minLines = lines,
         maxLines = if (lines == 1) 1 else 20,
@@ -275,8 +277,9 @@ fun Choice(
     label: String,
     selected: String,
     choices: List<Pair<String, String>>,
+    help: String? = null,
     onChange: (String) -> Unit,
-) = Choice(label, selected, choices, enabled = true, onChange = onChange)
+) = Choice(label, selected, choices, enabled = true, help = help, onChange = onChange)
 
 @Composable
 fun Choice(
@@ -284,11 +287,18 @@ fun Choice(
     selected: String,
     choices: List<Pair<String, String>>,
     enabled: Boolean,
+    help: String? = null,
     onChange: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Column {
-        Text(label, style = MaterialTheme.typography.labelLarge)
+        Explained(label, help) {
+            Text(
+                label,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelLarge,
+            )
+        }
         OutlinedButton(
             onClick = { expanded = true },
             enabled = enabled,
@@ -312,7 +322,12 @@ fun Choice(
 }
 
 @Composable
-fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+fun Toggle(
+    label: String,
+    checked: Boolean,
+    help: String? = null,
+    onChange: (Boolean) -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth()
             .heightIn(min = 48.dp)
@@ -321,6 +336,7 @@ fun Toggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f))
+        if (help != null) HelpTip(label, help)
         Switch(checked, null)
     }
 }

@@ -4,6 +4,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
@@ -61,13 +62,16 @@ internal fun TaskStorageSettings(
         if (revision.isEmpty()) reload()
     }
     Panel {
-        Text("Stockage par tâche", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Une conversation native démarre généralement avec 4 ou 8 Gio, jusqu’à 32 Gio pour les gros projets. Les environnements natifs peuvent grandir jusqu’à cette limite commune à l’installation. L’espace de travail et les fichiers temporaires gérés sont comptés ensemble."
-        )
-        Text(
-            "Les changements limitent les futurs agrandissements. L’espace déjà accordé est conservé ; les environnements plus grands ne peuvent plus grandir. Aucun fichier n’est supprimé."
-        )
+        Explained(
+            "Stockage par tâche",
+            "Une conversation native démarre généralement avec 4 ou 8 Gio, jusqu’à 32 Gio pour les gros projets. Les environnements natifs peuvent grandir jusqu’à cette limite commune à l’installation. L’espace de travail et les fichiers temporaires gérés sont comptés ensemble.\n\nLes changements limitent les futurs agrandissements. L’espace déjà accordé est conservé ; les environnements plus grands ne peuvent plus grandir. Aucun fichier n’est supprimé.",
+        ) {
+            Text(
+                "Stockage par tâche",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
         if (revision.isNotEmpty()) {
             Field(
                 "Disque maximal par tâche (Gio)",
@@ -78,10 +82,10 @@ internal fun TaskStorageSettings(
                 },
                 enabled = !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                help =
+                    "De 32 à 1 024 Gio ; 150 Gio par défaut. Les budgets et réserves de la machine restent applicables.",
             )
-            Text(
-                "De 32 à 1 024 Gio ; 150 Gio par défaut. Les budgets et réserves de la machine restent applicables."
-            )
+            Note("32 à 1 024 Gio · 150 par défaut")
             Button(
                 enabled = !busy && valid && parsed != savedMaximum,
                 onClick = saveClick@{

@@ -179,11 +179,17 @@ internal fun SkillImportSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
+                Explained(
                     "Importer un skill",
+                    "Le nom du skill vient de son SKILL.md. Les fichiers cachés et __MACOSX sont ignorés.",
                     Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleLarge,
-                )
+                ) {
+                    Text(
+                        "Importer un skill",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
                 ActionIcon(
                     "Fermer l’import",
                     CairnIcons.Close,
@@ -191,11 +197,6 @@ internal fun SkillImportSheet(
                     onClick = close,
                 )
             }
-            Text(
-                "Le nom du skill vient de son SKILL.md. Les fichiers cachés et __MACOSX sont ignorés.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 listOf("archive" to "Archive", "plugin" to "Plugin").forEachIndexed {
                     index,

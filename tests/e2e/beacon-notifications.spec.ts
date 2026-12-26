@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { expireAccountProof } from './beacon-relay-fixture'
+import { expectHelp } from './help'
 import { openSettings } from './navigation'
 
 test('a browser registers once for all Cairn installations and can disable account push', async ({ page, context }) => {
@@ -149,7 +150,8 @@ test('a browser registers once for all Cairn installations and can disable accou
     await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Agent notifications' })).toBeVisible()
-    await expect(page.getByText('Google or GitHub sign-in alone doesn’t confirm this action.', { exact: false })).toBeVisible()
+    await expect(page.getByText('Confirm with an email code or passkey first.', { exact: true })).toBeVisible()
+    await expectHelp(page, 'enabling notifications', 'Google or GitHub sign-in alone doesn’t confirm this action.')
     expireAccountProof(new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!), email)
     await page.getByRole('button', { name: 'Enable on this device' }).click()
     await expect(page.getByRole('alert')).toContainText('Confirm your identity')

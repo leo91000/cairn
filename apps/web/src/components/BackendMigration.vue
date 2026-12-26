@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref } from 'vue'
 import { api } from '../api'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 interface Migration {
@@ -27,6 +28,22 @@ const busy = ref(false)
 const error = ref('')
 const completed = ref(false)
 const label = computed(() => state.value?.toBackend === 'native' ? 'native execution' : 'a Firecracker VM')
+const help = computed(() => {
+  const current = state.value
+  if (completed.value || !current)
+    return ''
+  if (current.pending)
+    return current.environmentExpired ? `Migrating to ${label.value}. The next message will create an empty environment. Conversation history and published files are retained.` : ''
+  if (current.environmentExpired)
+    return ''
+  return current.optional
+    ? `You can explicitly change this conversation to ${label.value}. Its current environment is kept until you confirm.`
+    : `The agent now uses ${label.value}. Change this conversation to continue with its history in a fresh environment.`
+})
+const confirmHelp = computed(() => [
+  'The next environment starts on the selected machine with a fresh engine session and the conversation history. It waits for capacity there while that machine stays authorized.',
+  ...state.value?.environmentExpired ? [] : ['The current turn stops and open questions close. A completed turn’s scheduled wait can resume on the destination. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.'],
+].join('\n\n'))
 const options = computed(() => state.value?.nodes.map(node => ({ value: node.id, label: node.name })) || [])
 let stopped = false
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -88,9 +105,17 @@ async function migrate() {
 
 <template>
   <section v-if="state?.required || state?.optional || state?.pending || completed" class="mt-3 border-t border-line pt-3" aria-label="Change execution backend">
-    <h3 class="m-0! text-xs! font-semibold text-ink">
-      Change execution backend
-    </h3>
+    <div class="flex items-center gap-1">
+      <h3 class="m-0! text-xs! font-semibold text-ink">
+        Change execution backend
+      </h3>
+      <UiHelp
+        v-if="help"
+        class="-my-1"
+        about="Change execution backend"
+        :text="help"
+      />
+    </div>
     <template v-if="completed">
       <p role="status">
         Execution backend changed. Continue in this conversation.
@@ -102,7 +127,7 @@ async function migrate() {
     <p v-else-if="state?.pending" role="status">
       Migrating to {{ label }}.
       <template v-if="state.environmentExpired">
-        The next message will create an empty environment. Conversation history and published files are retained.
+        The next message starts an empty environment.
       </template>
       <template v-else>
         The previous environment expired. Waiting for the next environment to start on the destination. You can leave this screen.
@@ -112,11 +137,8 @@ async function migrate() {
       <p v-if="state?.environmentExpired">
         The previous environment expired. Confirm {{ label }} to continue in the same conversation with an empty environment. History, uploads and published artifacts are retained.
       </p>
-      <p v-else-if="state?.optional">
-        You can explicitly change this conversation to {{ label }}. Its current environment is kept until you confirm.
-      </p>
-      <p v-else>
-        The agent now uses {{ label }}. Change this conversation to continue with its history in a fresh environment.
+      <p v-else-if="!state?.optional">
+        The agent now uses {{ label }}.
       </p>
       <p v-if="state?.reason" class="text-warning">
         {{ state.reason }}
@@ -152,10 +174,10 @@ async function migrate() {
         <p v-else>
           This conversation's working files will be lost. Its history, attachments and artifacts are kept.
         </p>
-        <p>The next environment starts on the selected machine with a fresh engine session and the conversation history. It waits for capacity there while that machine stays authorized.</p>
-        <p v-if="!state?.environmentExpired">
-          The current turn stops and open questions close. A completed turn’s scheduled wait can resume on the destination. If a turn stops with a pending wait, Cairn keeps that wait, its recorded results and queued messages until your next message.
-        </p>
+        <div class="flex items-start gap-1">
+          <p>{{ state?.environmentExpired ? 'The next environment starts on the selected machine.' : 'The current turn stops and open questions close.' }}</p>
+          <UiHelp about="Migrating this conversation" :text="confirmHelp" />
+        </div>
         <div class="mt-4 flex justify-end gap-2">
           <UiButton :disabled="busy" @click="confirm = false">
             Cancel

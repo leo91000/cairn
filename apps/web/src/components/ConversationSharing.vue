@@ -8,6 +8,7 @@ import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ chatId: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -60,10 +61,10 @@ void update('get')
 <template>
   <Modal title="Share conversation" @close="emit('close')">
     <div class="space-y-4">
-      <p>Anyone with this link can read the conversation and every published file, including future messages and files until it expires. No sign-in is required.</p>
-      <p class="text-sm text-muted">
-        This page asks search engines not to index it. Keep the link private to its recipients.
-      </p>
+      <div class="flex items-start gap-1">
+        <p>Anyone with this link can read the conversation and every published file, including future messages and files until it expires. No sign-in is required.</p>
+        <UiHelp about="Share conversation" text="This page asks search engines not to index it. Keep the link private to its recipients." />
+      </div>
       <label class="flex items-center gap-3 text-sm">
         Expires after (hours)
         <input
@@ -102,9 +103,12 @@ void update('get')
       <UiButton :disabled="busy || !share || !Number.isInteger(hours) || hours < 1 || hours > 720" @click="update('set')">
         {{ busy ? 'Loading…' : share?.publicUrl ? 'Replace link with this expiration' : 'Create link' }}
       </UiButton>
-      <p v-if="share?.publicUrl" class="text-xs text-muted">
-        Replacing or revoking the link blocks further access. Downloaded copies remain with their recipients.
-      </p>
+      <div v-if="share?.publicUrl" class="flex items-center gap-1">
+        <p class="text-xs text-muted">
+          Downloaded copies remain.
+        </p>
+        <UiHelp about="Downloaded copies" text="Replacing or revoking the link blocks further access. Downloaded copies remain with their recipients." />
+      </div>
       <p v-if="error" role="alert" class="text-sm text-danger">
         {{ error }}
       </p>

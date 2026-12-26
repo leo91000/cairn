@@ -127,6 +127,7 @@ internal fun SignalSection(
     modifier: Modifier = Modifier,
     /** What the section offers beside its name. */
     action: String? = null,
+    help: String? = null,
     onAction: () -> Unit = {},
 ) {
     Row(
@@ -134,18 +135,20 @@ internal fun SignalSection(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(
-            Modifier.weight(1f).semantics(mergeDescendants = true) { heading() },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (count != null)
-                Text(
-                    count.toString(),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        Explained(title, help, Modifier.weight(1f)) {
+            Row(
+                Modifier.weight(1f, fill = false).semantics(mergeDescendants = true) { heading() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                if (count != null)
+                    Text(
+                        count.toString(),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+            }
         }
         if (action != null)
             androidx.compose.material3.TextButton(onClick = onAction) {

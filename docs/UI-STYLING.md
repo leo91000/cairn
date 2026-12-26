@@ -17,6 +17,10 @@ so the same theme, utilities, and icons compile locally and in the release image
   icon buttons merge caller utilities with `tailwind-merge`, so local sizing or
   responsive visibility replaces defaults deterministically. Links retain their
   native navigation semantics and use the shared button styles when appropriate.
+- Write settings in a few words and put the longer explanation in `UiHelp`, or in the
+  `help` of `SettingsSection` and `SettingsRow`. Losses, access, costs, errors and
+  states stay on the page. Place it outside any `<label>`, whose name and presses it
+  would take; `corner` lines it up with the name of a field.
 - Theme colors live in `apps/web/src/styles/theme.css`. Use `bg-surface`, `bg-inset`,
   `text-ink`, `text-muted`, `text-accent`, and `border-line`. The existing theme
   controller and `light-dark()` support system, saved light, and saved dark

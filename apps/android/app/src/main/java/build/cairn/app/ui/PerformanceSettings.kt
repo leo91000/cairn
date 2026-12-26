@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,15 +50,25 @@ internal fun PerformanceSettings(
     }
     LaunchedEffect(Unit) { refresh() }
     Panel {
-        Text("Diagnostic des performances", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Aidez à améliorer Cairn en envoyant automatiquement les mesures de performances à Beacon. Les rapports sont liés à votre compte et conservés 14 jours. Aucun message, identifiant de conversation ou secret n’est envoyé."
+        Explained(
+            "Diagnostic des performances",
+            "Pour analyser un ralentissement, remettez les mesures à zéro, naviguez et balayez entre les conversations, puis revenez copier le rapport.",
+        ) {
+            Text(
+                "Diagnostic des performances",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
+        Toggle(
+            "Envoyer les diagnostics de performances",
+            telemetryEnabled,
+            help =
+                "Aidez à améliorer Cairn en envoyant automatiquement les mesures de performances à Beacon. Les rapports sont liés à votre compte et conservés 14 jours. Aucun message, identifiant de conversation ou secret n’est envoyé.\n\nL’envoi est automatique pendant l’utilisation de l’application. Désactivé, les mesures restent sur ce téléphone.",
+            onChange = setTelemetryEnabled,
         )
-        Toggle("Envoyer les diagnostics de performances", telemetryEnabled, setTelemetryEnabled)
-        Text(
-            if (telemetryEnabled) "Envoi automatique activé pendant l’utilisation de l’application."
-            else "Envoi automatique désactivé. Les mesures restent sur ce téléphone."
-        )
+        Note("Sans message ni secret. Lié à votre compte, conservé 14 jours.")
+        if (!telemetryEnabled) Note("Les mesures restent sur ce téléphone.")
         snapshot?.let { data ->
             val frames = data.frames.sumOf { it.count }
             val missed = data.frames.sumOf { it.missedDeadline }
@@ -68,9 +79,6 @@ internal fun PerformanceSettings(
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        Text(
-            "Pour analyser un ralentissement, remettez les mesures à zéro, naviguez et balayez entre les conversations, puis revenez copier le rapport."
-        )
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             TextButton(onClick = { scope.launch { refresh() } }) { Text("Actualiser les mesures") }
             TextButton(
@@ -105,13 +113,15 @@ internal fun PerformanceSettings(
     }
     Panel {
         Text("Statistiques produit", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Aidez à améliorer Cairn en partageant les événements d’utilisation via PostHog à travers Beacon. Les événements sont liés à votre compte et à votre adresse e-mail, sans jamais inclure de messages, prompts, titres, noms de dépôts ou secrets."
+        Toggle(
+            "Partager les statistiques produit",
+            analyticsEnabled,
+            help =
+                "Aidez à améliorer Cairn en partageant les événements d’utilisation via PostHog à travers Beacon. Les événements sont liés à votre compte et à votre adresse e-mail, sans jamais inclure de messages, prompts, titres, noms de dépôts ou secrets.\n\nCe choix vaut pour cet appareil.",
+            onChange = setAnalyticsEnabled,
         )
-        Toggle("Partager les statistiques produit", analyticsEnabled, setAnalyticsEnabled)
-        Text(
-            if (analyticsEnabled) "Partage des statistiques produit activé."
-            else "Partage des statistiques produit désactivé sur cet appareil."
+        Note(
+            "Événements d’utilisation via PostHog, liés à votre compte et à votre e-mail. Sans message, titre ni secret."
         )
     }
 }

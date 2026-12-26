@@ -813,6 +813,10 @@ private fun AgentPage(
                 current.title,
                 if (current.tab == AgentTab.Settings) "Réglages de $name" else "Accès de $name",
                 ::leave,
+                action = {
+                    val help = sectionHelp(current, draft.agent, baseline.name)
+                    if (help == null) Spacer(Modifier.size(48.dp)) else HelpTip(current.title, help)
+                },
             )
             Column(
                 Modifier.weight(1f)

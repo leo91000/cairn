@@ -3,6 +3,7 @@ import type { HookRuleDefinition } from '../../../../packages/contracts/generate
 import { computed } from 'vue'
 import { highlight } from '../highlight-core'
 import { displayRuleCode, generatedSourceNotice, savedDefinition } from '../rule-code'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ definition: HookRuleDefinition }>()
 const source = computed(() => displayRuleCode(props.definition))
@@ -26,9 +27,12 @@ const compiledHtml = computed(() => highlight(saved.value.json, 'json'))
       <summary class="cursor-pointer text-sm font-semibold">
         {{ definition.handler ? 'Saved settings' : 'Saved compiled rule' }}
       </summary>
-      <p v-if="saved.unsafe" class="mt-3 text-sm text-muted">
-        Large integers may be rounded in this view. For exact values, read the version through the structured API with a lossless JSON parser.
-      </p>
+      <div v-if="saved.unsafe" class="mt-3 flex items-center gap-1">
+        <p class="text-sm text-muted">
+          Large integers may be rounded here.
+        </p>
+        <UiHelp about="Large integers" text="Large integers may be rounded in this view. For exact values, read the version through the structured API with a lossless JSON parser." />
+      </div>
       <pre class="mt-3 overflow-auto text-xs" v-html="compiledHtml" />
     </details>
   </div>

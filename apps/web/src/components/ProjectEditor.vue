@@ -30,6 +30,7 @@ import Modal from './Modal.vue'
 import PluginProjectPicker from './PluginProjectPicker.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 // Adds a project, or changes `project`.
@@ -57,6 +58,10 @@ const form = ref<ProjectSettings>({
   baseBranch: props.project?.baseBranch ?? 'main',
   sourceMode: props.project?.sourceMode ?? 'remote',
 })
+const startHelp = [
+  'Latest remote branch: fetch a fresh copy; local files stay untouched.',
+  'Local branch snapshot: use committed files from the local branch.',
+].join('\n\n')
 // "local", or the key of a plugin's project source to import from.
 const projectMode = ref('local')
 const instance = ref('')
@@ -217,21 +222,42 @@ async function save() {
           maxlength="500"
           placeholder="A short reminder of what this is for."
         /></label>
-        <VirtualSelect
-          v-if="!importSource"
-          v-model="form.sourceMode"
-          label="New work starts from"
-          :options="[{ value: 'remote', label: 'Latest remote branch', description: 'Fetch a fresh copy; local files stay untouched' }, { value: 'local', label: 'Local branch snapshot', description: 'Use committed files from the local branch' }]"
-        />
-        <label v-if="!importSource" class="span-2 col-span-2 phone:col-span-1">Project directory<input
-          v-model="form.path"
-          required
-          placeholder="/workspaces/my-project"
-        ><small>Must be inside one of your configured workspace roots.</small></label><label class="span-2 col-span-2 phone:col-span-1">Base branch<input
-          v-model="form.baseBranch"
-          required
-          placeholder="main"
-        ><small>Used for new private workspaces.</small></label>
+        <div v-if="!importSource" class="relative min-w-0">
+          <VirtualSelect
+            v-model="form.sourceMode"
+            label="New work starts from"
+            :options="[{ value: 'remote', label: 'Latest remote branch', description: 'Fetches a fresh copy' }, { value: 'local', label: 'Local branch snapshot', description: 'Committed files only' }]"
+          />
+          <UiHelp about="New work starts from" :text="startHelp" corner />
+        </div>
+        <div v-if="!importSource" class="span-2 relative col-span-2 phone:col-span-1">
+          <label>Project directory<input
+            v-model="form.path"
+            required
+            placeholder="/workspaces/my-project"
+            aria-describedby="project-directory-help"
+          ></label>
+          <UiHelp
+            id="project-directory-help"
+            about="Project directory"
+            text="Must be inside one of your configured workspace roots."
+            corner
+          />
+        </div>
+        <div class="span-2 relative col-span-2 phone:col-span-1">
+          <label>Base branch<input
+            v-model="form.baseBranch"
+            required
+            placeholder="main"
+            aria-describedby="base-branch-help"
+          ></label>
+          <UiHelp
+            id="base-branch-help"
+            about="Base branch"
+            text="Used for new private workspaces."
+            corner
+          />
+        </div>
         <UiAlert v-if="error" ref="saveAlert" class="col-span-2 scroll-mb-24 phone:col-span-1">
           {{ error }}
         </UiAlert>

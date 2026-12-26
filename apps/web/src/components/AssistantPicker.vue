@@ -27,7 +27,6 @@ import {
   Check,
   ChevronDown,
   Gauge,
-  Info,
   LoaderCircle,
   RefreshCw,
   Search,
@@ -44,6 +43,7 @@ import {
 } from '../speeds'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
+import UiHelp from './UiHelp.vue'
 
 // One menu for the coding agent, its model, the reasoning effort and Codex's speed. Empty values
 // keep inheriting the agent's (or provider's) defaults. The speed is kept across model changes.
@@ -729,9 +729,12 @@ onBeforeUnmount(() => removeEventListener('resize', place))
               Retry
             </button>
           </p>
-          <p v-if="switching && !disconnected" class="flex items-start gap-2 rounded-lg bg-soft px-3 py-2 text-2xs text-ink" role="status">
-            <Icon :name="Info" :size="14" class="mt-px text-accent" />The next message starts a new {{ current.label }} session with this chat’s context and existing files.
-          </p>
+          <div v-if="switching && !disconnected" class="flex min-w-0 items-center gap-1 rounded-lg bg-soft px-3 py-1 text-2xs text-ink">
+            <p role="status">
+              Starts a new session with this chat’s context.
+            </p>
+            <UiHelp about="the new session" :text="`The next message starts a new ${current.label} session with this chat’s context and existing files.`" />
+          </div>
         </section>
 
         <section v-if="disconnected" class="flex flex-col gap-2" :aria-labelledby="`${id}-model`">
@@ -762,27 +765,17 @@ onBeforeUnmount(() => removeEventListener('resize', place))
           </div>
         </section>
         <section v-if="!disconnected || searching || query" class="contents" aria-label="Model">
-          <div v-if="!disconnected && provider === 'opencode'" class="flex gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-2xs">
-            <Icon :name="Info" :size="15" class="mt-0.5 shrink-0 text-accent" />
-            <div>
-              <p class="font-semibold text-ink">
-                Models from your connections
-              </p>
-              <p class="mt-1 text-muted">
-                Access depends on your provider’s plan, balance and Privacy settings. A listed model may still be blocked when you use it.
-              </p>
-            </div>
+          <div v-if="!disconnected && provider === 'opencode'" class="flex min-w-0 items-center gap-1 text-2xs">
+            <p class="font-semibold text-ink">
+              Models from your connections
+            </p>
+            <UiHelp about="Models from your connections" text="Access depends on your provider’s plan, balance and Privacy settings. A listed model may still be blocked when you use it." />
           </div>
-          <div v-else-if="!disconnected && provider === 'antigravity'" class="flex gap-2.5 rounded-xl border border-line bg-surface px-3 py-2.5 text-2xs">
-            <Icon :name="Info" :size="15" class="mt-0.5 shrink-0 text-accent" />
-            <div>
-              <p class="font-semibold text-ink">
-                Models from your Antigravity connections
-              </p>
-              <p class="mt-1 text-muted">
-                Each model runs only on connections of the kind that offers it: Gemini API key, Google Cloud or Google account.
-              </p>
-            </div>
+          <div v-else-if="!disconnected && provider === 'antigravity'" class="flex min-w-0 items-center gap-1 text-2xs">
+            <p class="font-semibold text-ink">
+              Models from your Antigravity connections
+            </p>
+            <UiHelp about="Models from your Antigravity connections" text="Each model runs only on connections of the kind that offers it: Gemini API key, Google Cloud or Google account." />
           </div>
           <label v-if="searching || visible.length > 6 || query" class="flex items-center gap-2 rounded-lg bg-hover/60 px-3 text-muted focus-within:ring-2 focus-within:ring-accent/30">
             <Icon :name="Search" :size="14" /><span class="sr-only">Search models</span>
@@ -988,8 +981,8 @@ onBeforeUnmount(() => removeEventListener('resize', place))
             </p>
             <template v-if="speedShown">
               <hr class="my-0.5 border-line">
-              <div class="flex items-baseline justify-between gap-2">
-                <span class="text-2xs font-medium text-muted">Speed</span>
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex items-center gap-1 text-2xs font-medium text-muted">Speed<UiHelp v-if="speedOffered && appliedTier?.limited" about="Speed" text="Not every Codex account confirms it; runs prefer one that does. Each turn says when it runs at Standard or Codex can’t confirm the speed." /></span>
                 <strong class="flex items-baseline gap-1.5 text-sm text-accent">
                   <span>{{ speedLabel(appliedSpeed, knownTiers) }}</span>
                   <span v-if="!speed && speedOffered" class="text-2xs font-normal text-muted">· {{ speedDefault }}</span>
@@ -1054,9 +1047,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                 Codex’s catalog doesn’t list {{ speedLabel(currentSpeed, knownTiers) }} for this model, so its turns will likely run at Standard; each turn says how it runs.
               </p>
               <p v-else-if="appliedTier" class="text-2xs text-muted">
-                {{ appliedTier.description || `${appliedTier.name} speed` }}<template v-if="appliedTier.limited">
-                  · Not every Codex account confirms it; runs prefer one that does. Each turn says when it runs at Standard or Codex can’t confirm the speed.
-                </template> · <a
+                {{ appliedTier.description || `${appliedTier.name} speed` }} · <a
                   :href="speedUsageUrl"
                   target="_blank"
                   rel="noopener noreferrer"

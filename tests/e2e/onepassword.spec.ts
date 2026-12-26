@@ -7,6 +7,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
@@ -46,7 +47,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await dialog.getByRole('button', { name: 'Continue' }).click()
   // Writing is a separate, high-risk permission that stays off unless the owner turns it on.
   await expect(dialog.getByRole('heading', { name: 'Permissions' })).toBeVisible()
-  await expect(dialog.getByLabel('Create items and edit fields')).not.toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: /^Create items and edit fields/ })).not.toBeChecked()
   await dialog.getByRole('button', { name: 'Continue' }).click()
   // A new account may be granted on its last step; nothing is granted unless ticked.
   await expect(dialog.getByRole('heading', { name: 'Agents' })).toBeVisible()
@@ -71,7 +72,7 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}`))
   await openAgentSection(page, 'Secrets & plugins')
   const accounts1Password = page.getByRole('region', { name: '1Password · service accounts' })
-  await expect(accounts1Password).toContainText('No access by default, including Main')
+  await expectHelp(accounts1Password, '1Password · service accounts', 'No access by default, including Main')
   await expect(accounts1Password.getByText('Not granted', { exact: true })).toBeVisible()
   await accounts1Password.getByRole('switch', { name: 'Access to 1Password Production secrets' }).check()
   for (const width of [1440, 390, 320]) {

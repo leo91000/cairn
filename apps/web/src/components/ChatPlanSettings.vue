@@ -59,15 +59,14 @@ onMounted(load)
         Reload chat plan settings
       </UiButton>
     </UiAlert>
-    <SettingsRow v-if="settings">
+    <SettingsRow
+      v-if="settings"
+      label="Offer Plan in the composer"
+      help="Disabled by default. With Codex, Claude Code or Antigravity, Plan explores and proposes an approach before you choose to implement it. Already accepted plan requests keep their restrictions when disabled."
+    >
       <template #label>
         <p class="cursor-pointer text-sm font-semibold text-ink" @click="toggle">
           Offer Plan in the composer
-        </p>
-      </template>
-      <template #detail>
-        <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
-          Disabled by default. With Codex, Claude Code or Antigravity, Plan explores and proposes an approach before you choose to implement it. Already accepted plan requests keep their restrictions when disabled.
         </p>
       </template>
       <UiSwitch

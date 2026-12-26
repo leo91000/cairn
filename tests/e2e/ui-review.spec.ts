@@ -181,7 +181,7 @@ test('keeps projects compact and agent summaries readable with several resources
   await page.goto(workspacePath('/projects'))
   await page.getByRole('button', { name: 'More for Web app', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Edit Web app', exact: true }).click()
-  await expect(page.getByRole('dialog').getByLabel('Project directory')).toHaveValue(projects[0]!.path)
+  await expect(page.getByRole('dialog').getByLabel('Project directory', { exact: true })).toHaveValue(projects[0]!.path)
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
   await page.getByRole('link', { name: 'New task in Web app', exact: true }).click()
   const availableProjects = page.getByRole('group', { name: 'Project', exact: true })

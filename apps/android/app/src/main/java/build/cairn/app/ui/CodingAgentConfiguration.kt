@@ -249,7 +249,17 @@ internal fun CodingAgentConfigurationEditor(
             "Configuration ${providerLabel(provider)}",
             current?.agentName ?: "Valeurs de l’installation",
             ::close,
-        ) {}
+        ) {
+            current?.let {
+                HelpTip(
+                    "Configuration ${providerLabel(provider)}",
+                    if (it.agentId == null)
+                        "Les agents héritent de ces valeurs et peuvent personnaliser leurs propres réglages."
+                    else
+                        "Les valeurs non personnalisées continuent de suivre les réglages de l’installation.",
+                )
+            }
+        }
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -262,12 +272,6 @@ internal fun CodingAgentConfigurationEditor(
             current
                 ?.takeUnless { loading }
                 ?.let { configuration ->
-                    Text(
-                        if (configuration.agentId == null)
-                            "Les agents héritent de ces valeurs et peuvent personnaliser leurs propres réglages."
-                        else
-                            "Les valeurs non personnalisées continuent de suivre les réglages de l’installation."
-                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             mode == "form",
@@ -305,9 +309,21 @@ internal fun CodingAgentConfigurationEditor(
                         color = MaterialTheme.colorScheme.error,
                     )
                     if (mode == "text") {
-                        Text(configuration.filename, fontFamily = FontFamily.Monospace)
-                        if (configuration.agentId != null)
-                            Note("Configuration effective, valeurs héritées comprises.")
+                        Explained(
+                            configuration.filename,
+                            listOfNotNull(
+                                    "Configuration effective, valeurs héritées comprises."
+                                        .takeIf { configuration.agentId != null },
+                                    "Les options avancées sont conservées en changeant de mode.",
+                                )
+                                .joinToString("\n\n"),
+                        ) {
+                            Text(
+                                configuration.filename,
+                                Modifier.weight(1f, fill = false),
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                         OutlinedTextField(
                             value = document,
                             onValueChange = {
@@ -331,7 +347,7 @@ internal fun CodingAgentConfigurationEditor(
                         Note(
                             if (checking) "Vérification…"
                             else if (validation != null) "Corrigez le document avant d’enregistrer."
-                            else "Les options avancées sont conservées en changeant de mode."
+                            else "Document valide."
                         )
                     } else {
                         Field(
@@ -349,10 +365,7 @@ internal fun CodingAgentConfigurationEditor(
                                             .contains(search, ignoreCase = true)
                                 }
                                 .groupBy { it.group }
-                        if (groups.isEmpty())
-                            Note(
-                                "Aucun réglage trouvé. Le mode texte permet aussi les options natives avancées."
-                            )
+                        if (groups.isEmpty()) Note("Aucun réglage trouvé. Essayez le mode texte.")
                         for ((group, fields) in groups) {
                             Panel {
                                 Text(group, style = MaterialTheme.typography.titleMedium)
@@ -364,10 +377,8 @@ internal fun CodingAgentConfigurationEditor(
                                             { change(field, it) },
                                         )
                                     }
-                                    Text(
-                                        field.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
+                                    if (field.path == "/enableTerminalSandbox")
+                                        Note("Ne limite ni le réseau ni l’espace de travail.")
                                     if (configuration.agentId != null)
                                         Note(
                                             if (field.inherited) "Hérité de l’installation"
@@ -412,10 +423,9 @@ internal fun CodingAgentConfigurationEditor(
                         }
                     }
                     Note(
-                        "Les changements s’appliquent au prochain message, y compris aux conversations existantes. Un tour en cours garde sa configuration."
-                    )
-                    Note(
-                        "Le processus natif peut redémarrer entre deux messages. La conversation et les fichiers sont conservés."
+                        "Appliqué au prochain message.",
+                        "Appliqué au prochain message",
+                        "Les changements s’appliquent au prochain message, y compris aux conversations existantes. Un tour en cours garde sa configuration.\n\nLe processus natif peut redémarrer entre deux messages. La conversation et les fichiers sont conservés.",
                     )
                 }
         }
@@ -488,12 +498,13 @@ private fun NativeConfigurationField(
             runCatching { Json.parseToJsonElement(it).jsonPrimitive.content }.getOrDefault("")
         } ?: ""
     var entered by rememberSaveable(field.path, selected) { mutableStateOf(selected) }
+    val help = field.description.ifBlank { null }
     if (field.kind == "select" || field.kind == "boolean") {
         val choices =
             listOf("" to "Automatique / héritée") +
                 if (field.kind == "boolean") listOf("true" to "Activé", "false" to "Désactivé")
                 else field.choices.map { it to it }
-        Choice(field.label, selected, choices, enabled, change)
+        Choice(field.label, selected, choices, enabled, help, change)
     } else {
         Field(
             field.label,
@@ -506,6 +517,7 @@ private fun NativeConfigurationField(
             lines = if (field.path == "/developer_instructions") 4 else 1,
             keyboardOptions =
                 if (field.kind == "integer") InputKeyboards.Number else InputKeyboards.Literal,
+            help = help,
         )
     }
 }

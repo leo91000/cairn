@@ -44,28 +44,26 @@ async function share() {
 <template>
   <div class="grid min-w-0 grid-cols-1 gap-8">
     <SettingsSection title="Performance diagnostics" label="Performance diagnostics" :bare="!embedded">
-      <SettingsRow>
+      <template #help>
+        Local measurements continue when sending is off. API times include connection recovery;
+        browser responsiveness measures event-loop delays and long tasks where supported, rather than display frames.
+        Measurements pause in the background. Reset starts a new local report; it does not delete reports already sent.
+      </template>
+      <SettingsRow label="Send performance diagnostics" detail="No messages, URLs or account details. Kept 14 days.">
         <template #label>
           <p class="cursor-pointer text-sm font-semibold text-ink" @click="enabled = !enabled">
             Send performance diagnostics
           </p>
         </template>
-        <template #detail>
-          <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
-            Help identify slow screens and requests. Reports contain durations, fixed screen categories,
-            connection type and this web build. They exclude messages, URLs, account details and device identifiers.
-            Reports are private to your Cairn account and expire after 14 days.
-          </p>
+        <template #help>
+          Help identify slow screens and requests. Reports contain durations, fixed screen categories,
+          connection type and this web build. They exclude messages, URLs, account details and device identifiers.
+          Reports are private to your Cairn account and expire after 14 days.
         </template>
         <UiSwitch v-model="enabled" label="Send performance diagnostics" class="self-start" />
       </SettingsRow>
       <div class="border-t border-line py-4">
-        <p class="text-[13px] leading-relaxed text-muted">
-          Local measurements continue when sending is off. API times include connection recovery;
-          browser responsiveness measures event-loop delays and long tasks where supported, rather than display frames.
-          Measurements pause in the background. Reset starts a new local report; it does not delete reports already sent.
-        </p>
-        <div class="mt-3.5 flex flex-wrap gap-2">
+        <div class="flex flex-wrap gap-2">
           <UiButton size="small" class="rounded-full" @click="refresh">
             Refresh report
           </UiButton>
@@ -106,18 +104,16 @@ async function share() {
     </SettingsSection>
 
     <SettingsSection title="Product analytics" label="Product analytics" :bare="!embedded">
-      <SettingsRow>
+      <SettingsRow label="Share product analytics" detail="Linked to your account and email address. Never your content.">
         <template #label>
           <p class="cursor-pointer text-sm font-semibold text-ink" @click="analyticsEnabled = !analyticsEnabled">
             Share product analytics
           </p>
         </template>
-        <template #detail>
-          <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
-            Help improve Cairn by sharing product usage events through PostHog via Beacon’s first-party endpoint.
-            Events are linked to your Cairn account and email address and record actions such as opening screens or creating conversations.
-            They never include conversation content, prompts, titles, repository names or secrets.
-          </p>
+        <template #help>
+          Help improve Cairn by sharing product usage events through PostHog via Beacon’s first-party endpoint.
+          Events are linked to your Cairn account and email address and record actions such as opening screens or creating conversations.
+          They never include conversation content, prompts, titles, repository names or secrets.
         </template>
         <UiSwitch v-model="analyticsEnabled" label="Share product analytics" class="self-start" />
       </SettingsRow>

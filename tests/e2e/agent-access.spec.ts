@@ -17,6 +17,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 import {
   expectNewConversationFocusHandoff,
   expectTarget,
@@ -867,7 +868,7 @@ for (const kind of ['projects'] as const) {
       const dialog = page.getByRole('dialog')
       const name = `Retry ${kind} ${failure}`
       await dialog.getByLabel('Name', { exact: true }).fill(name)
-      await dialog.getByLabel('Project directory').fill(workspace.projectPath)
+      await dialog.getByLabel('Project directory', { exact: true }).fill(workspace.projectPath)
 
       const creations: string[] = []
       let rejectRefresh = false
@@ -1360,7 +1361,8 @@ test('installation management is a reviewed power, and the main agent keeps its 
   // Reloading re-reads the workspace: start with a fresh request budget, keeping the data.
   await workspace.restart()
   await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}?tab=access`))
-  await expect(page.getByText('The main agent always has access to every project, skill and MCP connection').filter({ visible: true })).toBeVisible()
+  await expect(page.getByText('Its projects, skills and MCP connections are fixed.', { exact: true })).toBeVisible()
+  await expectHelp(page, 'fixed access', 'The main agent always has access to every project, skill and MCP connection')
   const fixed = [['projects', 'Projects'], ['skills', 'Skills'], ['mcps', 'MCP & tools']] as const
   for (const [section, title] of fixed) {
     await expect(page.getByRole('main').locator(`[data-agent-card="${section}"]`)).toContainText('Fixed')
@@ -1368,8 +1370,9 @@ test('installation management is a reviewed power, and the main agent keeps its 
   }
 
   // A link to the section itself says the same.
-  for (const [section] of fixed) {
+  for (const [section, title] of fixed) {
     await page.goto(workspacePath(`/agents/${MAIN_AGENT_ID}?section=${section}`))
+    await expectHelp(page, title, 'The main agent always has access to every project, skill and MCP connection')
     await expect(page.getByText('Fixed', { exact: true }).last()).toBeVisible()
     await expect(page.getByRole('button', { name: 'Choose', exact: true })).toHaveCount(0)
     await expect(page.getByRole('radio')).toHaveCount(0)
@@ -1900,7 +1903,8 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   // Native agents may grant all nodes; each host still controls trusted people.
   await page.getByRole('combobox', { name: 'Agent execution backend' }).click()
   await page.getByRole('option', { name: 'Native process · trusted people only', exact: true }).click()
-  await expect(page.getByText('Uses the host GPU and OS tools with weaker isolation.')).toBeVisible()
+  await expect(page.getByText('Native machines have weaker isolation than a VM.', { exact: true })).toBeVisible()
+  await expectHelp(page, 'native machines', 'Uses the host GPU and OS tools with weaker isolation.')
   await expect(page.getByRole('switch', { name: 'All machines, including future' })).toBeVisible()
   await expect(nodes.getByRole('listitem', { name: 'vm-box' })).toHaveCount(0)
   await expect(nodes.getByRole('listitem', { name: 'Current runner' })).toHaveCount(0)

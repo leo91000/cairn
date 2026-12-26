@@ -11,6 +11,7 @@ import SettingsRow from './SettingsRow.vue'
 import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ installationId: string, ownerEmail: string }>()
 const root = ref<HTMLElement>()
@@ -159,9 +160,12 @@ onMounted(() => update())
         {{ error }}
       </UiAlert>
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5 border-t border-line py-4">
-        <p class="min-w-0 flex-1 basis-56 text-[13px] leading-relaxed text-muted">
-          Inviting or removing someone requires an email code or passkey confirmed in the last five minutes.
-        </p>
+        <div class="flex min-w-0 flex-1 basis-56 items-center gap-1">
+          <p class="text-[13px] leading-relaxed text-muted">
+            Needs a recent identity confirmation.
+          </p>
+          <UiHelp about="inviting or removing someone" text="Inviting or removing someone requires an email code or passkey confirmed in the last five minutes." />
+        </div>
         <UiButton
           size="small"
           class="rounded-full"

@@ -183,9 +183,7 @@ fun NodePlacement(
                     Text(reservation.reason)
                     Text(exclusiveReservationState(reservation.state))
                     reservation.expiresAt?.let { Text("Réservation jusqu’au ${date(it)}") }
-                    Text(
-                        "La reprise est automatique après la libération, dès que la machine est disponible."
-                    )
+                    Text("Reprise automatique dès que la machine est libérée et disponible.")
                 }
             }
             Panel {
@@ -199,13 +197,17 @@ fun NodePlacement(
                 }
                 execution.capacityWaitUntil?.let { Text("Attente de capacité jusqu’à ${date(it)}") }
             }
-            if (savedMode == "fixed")
-                Text(
-                    "Machine fixe : aucune bascule automatique ailleurs.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
             BackendMigration(vm, chatId) { placementRevision++ }
-            Text("Où elle tournera la prochaine fois", style = MaterialTheme.typography.titleSmall)
+            Explained(
+                "Où elle tournera la prochaine fois",
+                "Automatique : choisit la machine autorisée avec des slots libres et des ressources disponibles.\n\nPréférer : utilise cette machine si elle est disponible, sinon reprend ailleurs.\n\nFixer : attend cette machine, sans bascule automatique.\n\nCela ne déplace pas la conversation maintenant.",
+            ) {
+                Text(
+                    "Où elle tournera la prochaine fois",
+                    Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 listOf("automatic" to "Automatique", "preferred" to "Préférer", "fixed" to "Fixer")
                     .forEachIndexed { index, (value, label) ->
@@ -225,12 +227,10 @@ fun NodePlacement(
                 }
             Text(
                 when (mode) {
-                    "preferred" ->
-                        "Utilise cette machine si elle est disponible, sinon reprend ailleurs."
-                    "fixed" -> "Attend cette machine, sans bascule automatique."
-                    else ->
-                        "Choisit la machine autorisée avec des slots libres et des ressources disponibles."
-                } + " Cela ne déplace pas la conversation maintenant.",
+                    "preferred" -> "Cette machine si possible, sinon une autre."
+                    "fixed" -> "Attend cette machine."
+                    else -> "Selon les slots et ressources disponibles."
+                },
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -304,9 +304,10 @@ fun NodePlacement(
             ) {
                 Text("Déplacer maintenant")
             }
-            Text(
-                "Le changement de machine fait expirer l’environnement de travail. La première admission attend la capacité sur la destination tant qu’elle reste autorisée.",
-                style = MaterialTheme.typography.bodySmall,
+            Note(
+                "Les fichiers de travail actuels seront perdus.",
+                "Déplacer maintenant",
+                "Le changement de machine fait expirer l’environnement de travail et ses fichiers. La première admission attend la capacité sur la destination tant qu’elle reste autorisée.",
             )
             saved?.let { Text(it) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }

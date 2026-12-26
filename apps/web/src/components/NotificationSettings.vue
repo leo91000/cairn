@@ -10,6 +10,7 @@ import SettingsRow from './SettingsRow.vue'
 import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 // Settings give it a card of its own; a dialog already is one, with their name on it.
 defineProps<{ embedded?: boolean }>()
@@ -115,16 +116,15 @@ async function toggle() {
       :label="embedded ? 'Notifications' : 'This device'"
       :bare="!embedded"
     >
-      <SettingsRow :icon="BellRing">
+      <SettingsRow
+        :icon="BellRing"
+        label="Agent notifications"
+        help="Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private."
+      >
         <template #label>
           <h3 class="text-sm! font-semibold!">
             Agent notifications
           </h3>
-        </template>
-        <template #detail>
-          <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
-            Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.
-          </p>
         </template>
         <span v-if="enabled" class="rounded-full bg-success-surface px-2.5 py-1 text-xs font-semibold text-success" role="status">Notifications on</span>
       </SettingsRow>
@@ -166,9 +166,10 @@ async function toggle() {
             {{ busy ? 'Updating…' : enabled ? 'Disable on this device' : 'Enable on this device' }}
           </UiButton>
         </div>
-        <p v-if="signedIn && supported && !enabled && !installationHost">
-          Confirm with an email code or passkey before enabling notifications. Google or GitHub sign-in alone doesn’t confirm this action.
-        </p>
+        <div v-if="signedIn && supported && !enabled && !installationHost" class="flex min-w-0 items-center gap-1">
+          <p>Confirm with an email code or passkey first.</p>
+          <UiHelp about="enabling notifications" text="Confirm with an email code or passkey before enabling notifications. Google or GitHub sign-in alone doesn’t confirm this action." />
+        </div>
         <UiAlert v-if="error" class="my-0!">
           {{ error }}
         </UiAlert>

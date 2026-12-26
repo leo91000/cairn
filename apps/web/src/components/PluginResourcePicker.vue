@@ -24,9 +24,20 @@ import { pluginRequest } from '../plugin-operations'
 import { listPluginGrantResources, resolvePluginResourcePage, resolvePluginResourcePath } from '../plugin-resource-paths'
 import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 
-const props = defineProps<{ pluginId: string, instanceId: string, types: PluginResourceType[] }>()
+const props = defineProps<{
+  /** What it restricts, as named on the page. */
+  contribution: string
+  pluginId: string
+  instanceId: string
+  types: PluginResourceType[]
+}>()
+const restrictionsHelp = [
+  'Without a restriction, all resources are covered. Add a resource to restrict this contribution.',
+  'Then only the chosen resources and their contents are covered. Each restricted type must match; other types stay unrestricted.',
+].join('\n\n')
 const selected = defineModel<PluginResourceRef[]>({ required: true })
 const type = ref(props.types[0]?.name ?? '')
 const query = ref('')
@@ -136,9 +147,12 @@ onBeforeUnmount(() => generation++)
     <legend class="text-xs font-semibold">
       Resource restrictions
     </legend>
-    <p class="text-xs text-muted">
-      {{ selected.length ? 'Only these resources and their contents are covered. Each restricted type must match; other types stay unrestricted.' : 'All resources. Add a resource to restrict this contribution.' }}
-    </p>
+    <div class="flex items-center gap-1">
+      <p class="text-xs text-muted">
+        {{ selected.length ? 'Only these resources.' : 'All resources.' }}
+      </p>
+      <UiHelp :about="`Resource restrictions of ${contribution}`" :text="restrictionsHelp" />
+    </div>
     <ul v-if="selected.length" class="flex flex-wrap gap-1.5" aria-label="Selected resources">
       <li v-for="item in selected" :key="key(item)" class="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-surface py-0.5 pr-0.5 pl-2.5 text-xs">
         <span class="min-w-0 truncate" :title="rootLabel(item)">{{ rootLabel(item) }}</span>

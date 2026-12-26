@@ -5,7 +5,6 @@ import { computed } from 'vue'
 import { alwaysAvailable } from '../agent-access'
 import {
   Bot,
-  ChevronDown,
   GitFork,
   Globe,
   Lock,
@@ -13,9 +12,10 @@ import {
 } from '../icons'
 import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSwitch from './UiSwitch.vue'
 
-// What the agent may do beyond its own work. The first line says it plainly; the rest unfolds.
+// What the agent may do beyond its own work. One line says it plainly; the rest is behind the "i".
 const props = defineProps<{
   owner: boolean
   disabled: boolean
@@ -90,20 +90,15 @@ const powers = computed<Power[]>(() => [
           :class="power.strong ? 'text-coral' : 'text-muted'"
         />
         <div class="min-w-0 flex-1">
-          <h3 class="font-sans text-sm! leading-snug! font-semibold!">
-            {{ power.title }}
-          </h3>
+          <div class="flex min-w-0 items-center gap-1">
+            <h3 class="font-sans text-sm! leading-snug! font-semibold!">
+              {{ power.title }}
+            </h3>
+            <UiHelp :about="power.title" :text="power.detail" />
+          </div>
           <p class="text-xs leading-relaxed text-muted">
             {{ power.summary }}
           </p>
-          <details class="group mt-0.5">
-            <summary class="inline-flex min-h-6 cursor-pointer list-none items-center gap-1 rounded text-xs font-medium text-muted hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11 [&::-webkit-details-marker]:hidden">
-              What this allows<Icon :name="ChevronDown" :size="13" class="transition-transform group-open:rotate-180 motion-reduce:transition-none" />
-            </summary>
-            <p class="pt-1 pb-0.5 text-xs leading-relaxed text-muted">
-              {{ power.detail }}
-            </p>
-          </details>
           <div v-if="power.key === 'browser' && profile" class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted">
             <p class="min-w-0 flex-1 basis-60">
               {{ profile.detail }}
@@ -130,9 +125,12 @@ const powers = computed<Power[]>(() => [
       <li class="flex items-start gap-3.5 py-3.5">
         <Icon :name="Lock" :size="19" class="mt-0.5 shrink-0 text-muted" />
         <div class="min-w-0 flex-1">
-          <h3 class="font-sans text-sm! leading-snug! font-semibold!">
-            Exclusive reservation
-          </h3>
+          <div class="flex min-w-0 items-center gap-1">
+            <h3 class="font-sans text-sm! leading-snug! font-semibold!">
+              Exclusive reservation
+            </h3>
+            <UiHelp about="Exclusive reservation" text="It can take the machines you choose for itself for up to 15 minutes; other conversations there wait." />
+          </div>
           <p class="wrap-anywhere text-xs leading-relaxed text-muted">
             {{ exclusive }}
           </p>
@@ -146,8 +144,11 @@ const powers = computed<Power[]>(() => [
         </button>
       </li>
     </ul>
-    <p class="px-1 text-xs leading-relaxed text-muted">
-      <span class="font-semibold text-ink">Always available:</span> {{ alwaysAvailable }}
-    </p>
+    <div class="flex items-center gap-1 px-1 text-xs">
+      <p class="font-semibold text-ink">
+        Always available
+      </p>
+      <UiHelp about="Always available" :text="alwaysAvailable" />
+    </div>
   </div>
 </template>

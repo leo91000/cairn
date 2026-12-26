@@ -7,6 +7,7 @@ import {
   computed,
   nextTick,
   ref,
+  useId,
 } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteHookRule } from '../../../../packages/contracts/generated/deleteHookRule'
@@ -54,6 +55,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ changed: [rule: HookRule | null], close: [], olderVersions: [] }>()
 const router = useRouter()
+const pauseHelp = useId()
 
 const tab = defineModel<RuleTab>('tab', { required: true })
 const expandedVersions = defineModel<number[]>('expandedVersions', { required: true })
@@ -212,10 +214,15 @@ const pill = 'press pointer-events-auto inline-flex h-9 items-center justify-cen
               role="menuitem"
               tabindex="-1"
               class="menu-item"
-              title="Stops it and its triggerings in progress; only you can resume it."
+              aria-label="Emergency pause"
+              :aria-describedby="pauseHelp"
               @click="select(() => pause(true))"
             >
-              <Icon :name="CirclePause" :size="16" />Emergency pause
+              <Icon :name="CirclePause" :size="16" />
+              <span class="grid max-w-60 gap-0.5">
+                Emergency pause
+                <span :id="pauseHelp" class="text-xs font-normal whitespace-normal text-muted">Stops it and its triggerings in progress; only you can resume it.</span>
+              </span>
             </button>
             <button
               v-if="rule.allowed.delete"

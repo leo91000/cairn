@@ -286,17 +286,27 @@ fun PluginGrantEditor(
                                     enabled = enabled,
                                 )
                                 Spacer(Modifier.width(12.dp))
-                                Text(connection.name, Modifier.weight(1f))
+                                Explained(
+                                    "${entry.name} · ${connection.name}",
+                                    listOfNotNull(
+                                            manifest.agentAccess?.description?.takeIf {
+                                                it.isNotBlank()
+                                            },
+                                            "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément.\n\nCe que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits.\n\nRetirer l’accès bloque immédiatement les lectures suivantes ; un secret déjà lu ne peut pas être rappelé."
+                                                .takeIf { entry.id == "onepassword" },
+                                        )
+                                        .joinToString("\n\n")
+                                        .ifEmpty { null },
+                                    Modifier.weight(1f),
+                                ) {
+                                    Text(connection.name, Modifier.weight(1f, fill = false))
+                                }
                             }
                             if (entry.id == "onepassword")
                                 Text(
                                     "Aucun accès par défaut, Main compris",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
-                            manifest.agentAccess
-                                ?.description
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 ToneChip(connection.state())
                                 Spacer(Modifier.weight(1f))
@@ -345,17 +355,26 @@ fun PluginGrantEditor(
                                                 },
                                             enabled = enabled,
                                         )
-                                        Text(label)
+                                        Explained(
+                                            "$label · ${connection.name}",
+                                            when (value) {
+                                                "full" ->
+                                                    "Toutes les contributions actuelles et futures. Les identifiants exigent en plus un choix explicite, plus bas. Les étapes partagées de configuration exigent l’accès complet."
+                                                "selected" ->
+                                                    "Seules les contributions cochées sont accordées. Les nouveautés restent désactivées. Rien ne change avant l’enregistrement."
+                                                else -> null
+                                            },
+                                        ) {
+                                            Text(label, Modifier.weight(1f, fill = false))
+                                        }
                                     }
                                 }
                             if (mode == "full")
                                 Text(
-                                    "Toutes les contributions actuelles et futures. Les identifiants exigent le choix explicite ci-dessous. Les étapes partagées de configuration exigent l’accès complet."
+                                    "Tout, y compris les ajouts futurs",
+                                    style = MaterialTheme.typography.bodySmall,
                                 )
                             if (mode == "selected") {
-                                Text(
-                                    "Seules les contributions cochées sont accordées. Les nouveautés restent désactivées. Rien ne change avant l’enregistrement."
-                                )
                                 val availableContributions = manifest.grantContributions()
                                 availableContributions.forEach { contribution ->
                                     val item = contribution.grant
@@ -509,16 +528,19 @@ fun PluginGrantEditor(
                                                 contribution.resourceTypes,
                                                 manifest.resources,
                                                 held.resources,
+                                                "Ressources · ${contribution.label} · ${connection.name}",
                                                 enabled,
                                             ) {
                                                 update(true, it)
                                             }
                                         } else if (held != null && staleResources.isEmpty())
-                                            Text(
-                                                if (item.kind == "condition")
+                                            Note(
+                                                "Sans restriction de ressource.",
+                                                about =
+                                                    "Ressources · ${contribution.label} · ${connection.name}",
+                                                help =
                                                     "Sans restriction de ressource. L’attente reste limitée par l’accès aux projets."
-                                                else "Sans restriction de ressource.",
-                                                style = MaterialTheme.typography.bodySmall,
+                                                        .takeIf { item.kind == "condition" },
                                             )
                                     }
                                 }
@@ -601,10 +623,16 @@ fun PluginGrantEditor(
                                         it.pluginId == entry.id &&
                                             it.id in draft.runCredentialInstances
                                     }
-                                Text(
-                                    "Les identifiants de run donnent tout le pouvoir du compte de service et rendent vaines les restrictions de ressource des outils. Une seule instance par plugin les fournit. Fournisseur actuel : ${supplier?.name ?: "Aucun"}.",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
+                                Explained(
+                                    "Identifiants de run · ${connection.name}",
+                                    "Les identifiants de run donnent tout le pouvoir du compte de service et rendent vaines les restrictions de ressource des outils. Une seule instance par plugin les fournit.\n\nRetirer ce fournisseur laisse l’agent sans identifiants jusqu’à un nouveau choix. L’accès complet aux autres instances n’en fournit pas.",
+                                ) {
+                                    Text(
+                                        "Les identifiants de run donnent tout le pouvoir du compte de service. Fournisseur actuel : ${supplier?.name ?: "Aucun"}.",
+                                        Modifier.weight(1f, fill = false),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
                                 if (mode == "full")
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(
@@ -629,15 +657,9 @@ fun PluginGrantEditor(
                                             Modifier.weight(1f),
                                         )
                                     }
-                                Text(
-                                    "Retirer ce fournisseur laisse l’agent sans identifiants jusqu’à un nouveau choix. L’accès complet aux autres instances n’en fournit pas.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
                             }
                             if (entry.id == "onepassword")
-                                Note(
-                                    "Avec un compte accordé, l’agent peut lister les coffres, les éléments et les noms de champs, puis lire une valeur avec cairn plugin onepassword read. Il ne peut créer des éléments et modifier des champs qu’avec les comptes dont l’écriture est autorisée ; il ne supprime jamais d’élément. Ce que le compte voit et écrit se règle dans 1Password : créez un autre compte de service pour d’autres droits. Retirer l’accès bloque immédiatement les lectures suivantes ; un secret déjà lu ne peut pas être rappelé."
-                                )
+                                Note("Un secret déjà lu ne peut pas être rappelé.")
                         }
                     }
                 }
@@ -663,7 +685,10 @@ fun PluginGrantEditor(
                 }
             }
             Note(
-                "Ce plugin ne donne plus d’accès aux agents (version non approuvée, invalide ou sans accès agent). L’accès est conservé, mais ne donne rien tant qu’il ne redevient pas disponible."
+                "Accès conservé, mais sans effet.",
+                about = connection.name + (packageName?.let { " · $it" } ?: ""),
+                help =
+                    "Ce plugin ne donne plus d’accès aux agents (version non approuvée, invalide ou sans accès agent). L’accès est conservé, mais ne donne rien tant qu’il ne redevient pas disponible.",
             )
         }
     }
@@ -701,7 +726,10 @@ fun PluginGrantEditor(
                 }
             }
             Note(
-                "Modifier les accès de cet agent suspend ces bots jusqu’à leur reconfirmation (vous pourrez les réapprouver en enregistrant)."
+                "Modifier les accès suspend ces bots.",
+                about = "Délégations",
+                help =
+                    "Modifier les accès de cet agent suspend ces bots jusqu’à leur reconfirmation (vous pourrez les réapprouver en enregistrant).",
             )
         }
     if (groups.isEmpty() && delegations.isEmpty() && unavailable.isEmpty()) {
@@ -721,6 +749,8 @@ private fun ResourceGrantPicker(
     types: List<PluginResourceType>,
     manifestTypes: List<PluginResourceType>,
     selected: List<PluginResourceRef>,
+    /** Names this contribution's resources, for its help. */
+    about: String,
     enabled: Boolean,
     change: (List<PluginResourceRef>) -> Unit,
 ) {
@@ -754,18 +784,18 @@ private fun ResourceGrantPicker(
                 .toMap()
         }
     }
-    Text(
-        if (selected.isEmpty())
-            "Toutes les ressources. Choisissez une ressource pour restreindre cette contribution."
-        else
-            "Ressources racines sélectionnées et leurs descendants uniquement. Chaque type restreint doit correspondre ; les autres types restent libres.",
-        style = MaterialTheme.typography.bodySmall,
-    )
-    Text(
-        "${selected.size}/$MAX_PLUGIN_RESOURCE_ROOTS_PER_CONTRIBUTION ressources racines sélectionnées pour cette contribution. Maximum 100 ; retirez-en une pour en choisir une autre.",
-        Modifier.testTag("plugin-resource-root-count"),
-        style = MaterialTheme.typography.bodySmall,
-    )
+    if (selected.isEmpty())
+        Text("Toutes les ressources", style = MaterialTheme.typography.bodySmall)
+    Explained(
+        about,
+        "Sans choix, la contribution s’étend à toutes les ressources. Choisissez une ressource pour restreindre cette contribution.\n\nElle se limite alors aux ressources racines sélectionnées et à leurs descendants. Chaque type restreint doit correspondre ; les autres types restent libres.\n\n$MAX_PLUGIN_RESOURCE_ROOTS_PER_CONTRIBUTION ressources racines au maximum pour cette contribution ; retirez-en une pour en choisir une autre.",
+    ) {
+        Text(
+            "${selected.size}/$MAX_PLUGIN_RESOURCE_ROOTS_PER_CONTRIBUTION ressources",
+            Modifier.weight(1f, fill = false).testTag("plugin-resource-root-count"),
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
     selected.forEach { item ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(

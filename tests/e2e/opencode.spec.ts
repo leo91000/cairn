@@ -10,6 +10,7 @@ import {
   test,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 test('OpenCode connects a Zen key, selects native models and runs a conversation', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
@@ -304,6 +305,7 @@ test('OpenCode keeps an explicitly selected model and reasoning after opening an
   await expect(inherited).toHaveAttribute('aria-checked', 'true')
   await expect(inherited).toContainText('Conversation default')
   await expect(menu.getByText('Models from your connections')).toBeVisible()
+  await expectHelp(menu, 'Models from your connections', 'A listed model may still be blocked when you use it.')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.screenshot({ path: testInfo.outputPath('opencode-catalog-desktop.png'), animations: 'disabled' })
   await page.setViewportSize({ width: 390, height: 844 })

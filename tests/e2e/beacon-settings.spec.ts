@@ -897,7 +897,7 @@ isolatedWorkspaceTest('private Cargo caching requires each isolated client and p
   await signIn(page)
   await page.goto(workspacePath('/settings/installation'))
   await page.getByLabel('Share compiled Rust code').check()
-  const server = page.getByLabel('Private mbx-cache server')
+  const server = page.getByRole('textbox', { name: 'Private mbx-cache server' })
   const native = page.getByLabel('Include protected native tasks')
   const vm = page.getByLabel('Include virtual machines')
   const publish = page.getByLabel('Allow participating tasks to publish binaries')

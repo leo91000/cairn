@@ -717,6 +717,12 @@ abstract class McpJourneyCases {
     private fun click(text: String) =
         compose.onNodeWithText(text).performScrollTo().performEnabledClick()
 
+    private fun explain(about: String) =
+        compose
+            .onNodeWithContentDescription(helpLabel(about))
+            .performScrollTo()
+            .performEnabledClick()
+
     private fun openSecondInstallation() {
         kotlinx.coroutines.runBlocking {
             assertTrue(
@@ -1961,6 +1967,8 @@ abstract class McpJourneyCases {
             compose.onNodeWithContentDescription("Ajouter un MCP").performClick()
             waitForTag("mcp-paste")
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
+            waitForText("OAuth passe par une adresse privée.", substring = true)
+            explain("Autoriser le réseau privé")
             waitForText(
                 "L’enregistrement automatique OAuth nécessite l’accès au réseau privé.",
                 substring = true,
@@ -2085,8 +2093,19 @@ abstract class McpJourneyCases {
                     "GITHUB_TOKEN=<token> LOG=info docker run -i --rm ghcr.io/github/github-mcp-server:v1"
                 )
             waitForText("Commande · s’exécute dans la VM de l’agent")
+            explain("Ajouter un MCP")
+            compose.waitForIdle()
+            compose.onAllNodes(isRoot()).fetchSemanticsNodes().forEach {}
+            println(
+                "DBGTXT " +
+                    compose
+                        .onAllNodesWithText("Collez l’URL", substring = true)
+                        .fetchSemanticsNodes()
+                        .map { it.config }
+            )
             waitForText(
-                "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation."
+                "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation.",
+                substring = true,
             )
             compose.onNodeWithText("Github").assertExists()
             compose.onNodeWithText("Ajouter et tester").assertIsNotEnabled()
@@ -2263,17 +2282,13 @@ abstract class McpJourneyCases {
             compose.onNodeWithTag("mcp-tool-fam_alpha_0").assertIsNotEnabled()
             compose.onNodeWithContentDescription("Tous les outils Alpha").assertIsNotEnabled()
             click("Seulement ceux que je choisis")
-            waitForText(
-                "0 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
-            )
+            waitForText("0 sur 500 outils au plus")
             // Fold both families, then pick them whole: 600 tools.
             compose.onNodeWithText("Alpha").performScrollTo().performClick()
             compose.onNodeWithText("Beta").performScrollTo().performClick()
             compose.onNodeWithContentDescription("Tous les outils Alpha").performClick()
             compose.onNodeWithContentDescription("Tous les outils Beta").performClick()
-            waitForText(
-                "600 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
-            )
+            waitForText("600 sur 500 outils au plus")
             compose.onNodeWithText("Enregistrer").performClick()
             compose.waitUntil(15000) {
                 compose.onAllNodes(isRoot()).fetchSemanticsNodes()
@@ -2281,6 +2296,10 @@ abstract class McpJourneyCases {
                     "Choisissez au plus 500 outils, ou « Tous les outils, y compris les nouveaux »."
             }
             assertFalse(fixture.writes.any { it.first.startsWith("PUT ") })
+            explain("Limite d’outils")
+            waitForText(
+                "600 sur 500 outils au plus. Pour en donner davantage aux agents, choisissez « Tous les outils, y compris les nouveaux »."
+            )
         }
     }
 

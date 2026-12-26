@@ -45,18 +45,27 @@ internal fun PluginPrograms(vm: CairnViewModel, state: Workspace, plugin: String
             Text(
                 "${program.name} · " +
                     (program.installed?.let { "Version ${it.release.version}" }
-                        ?: "Pas encore installé · préparé à la première utilisation"),
+                        ?: "S’installe à la première utilisation"),
                 Modifier.padding(top = 8.dp),
                 style = MaterialTheme.typography.bodyMedium,
             )
             program.candidate?.let { release ->
-                Note("Disponible : ${release.version}")
-                Note(release.url)
+                val named = "${program.name} ${release.version}"
                 Note(
-                    if (release.sha256 != null) "L’empreinte publiée par l’éditeur sera vérifiée."
-                    else
-                        "La provenance repose sur HTTPS ; l’empreinte sera enregistrée au téléchargement."
+                    "Disponible : ${release.version}",
+                    about = named,
+                    help =
+                        "L’empreinte publiée par l’éditeur sera vérifiée."
+                            .takeIf { release.sha256 != null },
                 )
+                Note(release.url)
+                if (release.sha256 == null)
+                    Note(
+                        "Sans empreinte de l’éditeur",
+                        about = named,
+                        help =
+                            "L’éditeur ne publie pas d’empreinte. La provenance repose sur HTTPS ; l’empreinte sera enregistrée au téléchargement.",
+                    )
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(enabled = !state.busy, onClick = { act(program, "check") }) {

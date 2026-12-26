@@ -41,14 +41,18 @@ internal fun InstallationSubdomain(state: Workspace, save: suspend (String, Stri
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Sous-domaine") },
+            trailingIcon = {
+                HelpTip(
+                    "Sous-domaine",
+                    "1 à 63 lettres minuscules, chiffres ou tirets internes.\n\nLes anciennes adresses restent réservées et redirigent vers la nouvelle. Les brouillons du navigateur restent sur l’ancien site.",
+                )
+            },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            supportingText = { Text("1 à 63 lettres minuscules, chiffres ou tirets internes.") },
+            supportingText = { Text("a-z, 0-9, tirets · 63 max.") },
             isError = error != null,
         )
-        Text(
-            "Les anciennes adresses restent réservées et redirigent vers la nouvelle. Les brouillons du navigateur restent sur l’ancien site."
-        )
+        Note("L’ancienne adresse redirige vers la nouvelle.")
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Button(
             enabled = !busy && slug != current && slug.isNotBlank() && slug.length <= 63,

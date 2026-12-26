@@ -11,6 +11,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 test('selects live models and supported reasoning for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
   test.setTimeout(60000)
@@ -497,7 +498,7 @@ test('searches connected agents and keeps model settings outside the filtered li
   await expect(speeds.getByRole('radio')).toHaveText(['Standard', 'Fast', 'Ultra Fast'])
   const ultra = speeds.getByRole('radio', { name: 'Ultra Fast' })
   await ultra.click()
-  await expect(menu.getByText(/Not every Codex account/)).toBeVisible()
+  await expectHelp(menu, 'Speed', 'Not every Codex account confirms it')
   await menu.getByRole('radio', { name: 'Slow' }).click()
   await expect(ultra).toBeDisabled()
   await menu.getByRole('radio', { name: 'Quick' }).click()

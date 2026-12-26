@@ -228,7 +228,7 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await showTree(page)
   await row(page, 'notes.md').focus()
   await page.keyboard.press('F2')
-  await page.getByLabel('New path').fill('references/notes.md')
+  await page.getByLabel('New path', { exact: true }).fill('references/notes.md')
   await page.getByRole('button', { name: 'Rename', exact: true }).click()
   await expect(row(page, 'references/notes.md')).toBeVisible()
   await row(page, 'scratch.txt').focus()
@@ -286,7 +286,7 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await showTree(page)
   await row(page, 'logo.png').focus()
   await page.keyboard.press('F2')
-  await page.getByLabel('New path').fill('assets/logo.png')
+  await page.getByLabel('New path', { exact: true }).fill('assets/logo.png')
   await page.getByRole('button', { name: 'Rename', exact: true }).click()
   await showTree(page)
   await row(page, 'references/deep/guide.md').focus()
@@ -558,7 +558,7 @@ test('file context menus rename, change modes, download and delete the selected 
   }
 
   await (await menu('notes.txt')).getByRole('menuitem', { name: /Rename or move/ }).click()
-  await page.getByLabel('New path').fill('renamed.txt')
+  await page.getByLabel('New path', { exact: true }).fill('renamed.txt')
   await page.getByRole('button', { name: 'Rename', exact: true }).click()
   await (await menu('renamed.txt')).getByRole('menuitemcheckbox', { name: 'Make executable' }).click()
   await expect(row(page, 'renamed.txt').locator('..')).toContainText('+x')

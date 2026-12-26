@@ -280,8 +280,14 @@ internal fun CodingAgentSettingsScreen(
     back: () -> Unit,
     navigate: (String) -> Unit,
 ) {
-    SignalPage("Agents de code", back, subtitle = "Pour toute l’installation") {
-        Note("Valeurs de départ. Chaque agent peut avoir les siennes.")
+    SignalPage(
+        "Agents de code",
+        back,
+        subtitle = "Pour toute l’installation",
+        action = {
+            HelpTip("Agents de code", "Valeurs de départ. Chaque agent peut avoir les siennes.")
+        },
+    ) {
         codingAgents.forEachIndexed { index, agent ->
             if (index > 0) RowDivider()
             SignalRow(

@@ -21,6 +21,7 @@ import ProjectEditor from '../components/ProjectEditor.vue'
 import RemovalDialog from '../components/RemovalDialog.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import { Plus } from '../icons'
 import { useSteadyFocus } from '../navigation-focus'
 
@@ -94,11 +95,14 @@ async function remove(projectId: string) {
   <Empty
     v-else-if="listKnown('projects')"
     title="Where should the work happen?"
-    description="Choose an existing directory on your server, or import a project through a plugin such as GitHub. Agents work on private copies in their workspaces."
+    description="Add a directory or import a repository."
   >
-    <UiButton v-if="state.installationRole === 'owner'" @click="edit()">
-      <Icon :name="Plus" :size="16" />Add your first project
-    </UiButton>
+    <div class="flex items-center justify-center gap-2.5">
+      <UiButton v-if="state.installationRole === 'owner'" @click="edit()">
+        <Icon :name="Plus" :size="16" />Add your first project
+      </UiButton>
+      <UiHelp about="Projects" text="Choose an existing directory on your server, or import a project through a plugin such as GitHub. Agents work on private copies in their workspaces." />
+    </div>
   </Empty>
   <ProjectEditor
     v-if="editing !== undefined"

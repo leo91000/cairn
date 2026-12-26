@@ -9,7 +9,9 @@ import { useBusyFocus } from '../navigation-focus'
 import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
+const serverHelp = 'Use an HTTPS origin without a trailing slash. Provision a project token in each workload. Only writable turns can participate.\n\nEvery reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.'
 const current = ref<BuildCacheSettings>()
 const draft = ref<BuildCacheSettings>()
 const busy = ref(false)
@@ -75,8 +77,8 @@ onMounted(() => request())
 </script>
 
 <template>
-  <SettingsSection ref="section" title="Cargo build cache">
-    <template #description>
+  <SettingsSection ref="section" title="Cargo build cache" description="For trusted projects only.">
+    <template #help>
       For trusted projects only. On machines with the Cairn mbx shim, native administrator tasks with unrestricted shell access (YOLO) can reuse each other’s binaries. Applies to new turns.
     </template>
     <UiAlert v-if="error" class="my-4!">
@@ -92,29 +94,29 @@ onMounted(() => request())
     </UiAlert>
     <form v-if="draft" class="grid min-w-0 grid-cols-1 gap-4 py-5" @submit.prevent="request(true)">
       <label class="check"><input v-model="draft.enabled" type="checkbox" :disabled="busy"> Share compiled Rust code</label>
-      <label>Local target per machine (GiB)<input
-        v-model.number="draft.localGiB"
-        type="number"
-        min="1"
-        max="4096"
-        required
-        :disabled="busy"
-      ></label>
-      <p class="text-[13px] leading-relaxed text-muted">
-        Active files can temporarily exceed the target. Leave both destinations empty for local administrator caching only.
-      </p>
+      <div class="relative min-w-0">
+        <label>Local target per machine (GiB)<input
+          v-model.number="draft.localGiB"
+          type="number"
+          min="1"
+          max="4096"
+          required
+          :disabled="busy"
+        ></label>
+        <UiHelp corner about="Local target per machine" text="Active files can temporarily exceed the target. Leave both destinations empty for local administrator caching only." />
+      </div>
       <label v-if="!draft.serverUrl">S3 bucket (optional)<input v-model.trim="draft.bucket" maxlength="63" :disabled="busy"></label>
       <template v-if="draft.bucket || draft.endpoint || draft.region">
-        <p class="text-[13px] leading-relaxed text-muted">
-          Install dedicated credentials on each machine. For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS.
-        </p>
-        <label>S3 endpoint<input
-          v-model.trim="draft.endpoint"
-          type="url"
-          maxlength="512"
-          :disabled="busy"
-          @input="updateEndpoint"
-        ></label>
+        <div class="relative min-w-0">
+          <label>S3 endpoint<input
+            v-model.trim="draft.endpoint"
+            type="url"
+            maxlength="512"
+            :disabled="busy"
+            @input="updateEndpoint"
+          ></label>
+          <UiHelp corner about="S3 endpoint" text="Install dedicated credentials on each machine. For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS." />
+        </div>
         <label>S3 region<input
           v-model.trim="draft.region"
           maxlength="64"
@@ -123,18 +125,20 @@ onMounted(() => request())
         ></label>
       </template>
       <template v-else>
-        <label>Private mbx-cache server (optional)<input
-          v-model.trim="draft.serverUrl"
-          type="url"
-          maxlength="512"
-          placeholder="https://cache.example.org"
-          :disabled="busy"
-          @change="!draft.serverUrl && resetRemote()"
-        ></label>
+        <div class="relative min-w-0">
+          <label>Private mbx-cache server (optional)<input
+            v-model.trim="draft.serverUrl"
+            type="url"
+            maxlength="512"
+            placeholder="https://cache.example.org"
+            :disabled="busy"
+            @change="!draft.serverUrl && resetRemote()"
+          ></label>
+          <UiHelp corner about="Private mbx-cache server" :text="serverHelp" />
+        </div>
         <template v-if="draft.serverUrl">
           <p class="text-[13px] leading-relaxed text-muted">
-            Use an HTTPS origin without a trailing slash. Provision a project token in each workload. Only writable turns can participate.
-            Every reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.
+            Share only if you trust all writers: every reader may run their binaries.
           </p>
           <label class="check"><input v-model="draft.protectedNative" type="checkbox" :disabled="busy"> Include protected native tasks</label>
           <label class="check"><input v-model="draft.virtualMachines" type="checkbox" :disabled="busy"> Include virtual machines</label>
