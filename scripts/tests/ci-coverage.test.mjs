@@ -845,6 +845,14 @@ describe('parallel CI coverage', () => {
   })
 
   it('keeps Android unit tests, lint and all device shards as publication prerequisites', () => {
+    expect(android.jobs.detect.steps.some(step => step.run === 'node scripts/android/android-changes.mjs')).toBe(true)
+    expect(android.jobs.detect.outputs.should_run).toContain('should_run')
+    for (const job of ['check', 'build', 'device', 'device-report', 'release', 'publish']) {
+      const needs = Array.isArray(android.jobs[job].needs) ? android.jobs[job].needs : [android.jobs[job].needs]
+      expect(needs, `${job} must wait on detect`).toContain('detect')
+      expect(android.jobs[job].if, `${job} must respect detect.outputs.should_run`).toContain('needs.detect.outputs.should_run == \'true\'')
+    }
+
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
     expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4]')
     const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
