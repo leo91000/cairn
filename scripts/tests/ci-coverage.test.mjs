@@ -669,7 +669,20 @@ describe('parallel CI coverage', () => {
       expect(steps.some(step => step.run?.startsWith('sudo apt-get update'))).toBe(false)
     }
 
-    const network = quality.jobs['network-bench'].steps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    const buildStep = quality.jobs.build.steps.find(step => step.name === 'Build the browser-test backend and frontend')
+    expect(buildStep.run.match(/\bcargo build\b/g)).toHaveLength(1)
+    expect(buildStep.run).toContain('--workspace')
+    expect(buildStep.run).toContain('vite build --config tests/network-qualification.vite.ts')
+    expect(quality.jobs.build.steps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+
+    const networkSteps = quality.jobs['network-bench'].steps
+    expect(networkSteps.some(step => step.run?.includes('vite build'))).toBe(false)
+    expect(networkSteps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+    expect(networkSteps.some(step => step.uses?.startsWith('actions/cache@') && step.with?.path === '~/.cache/ms-playwright')).toBe(true)
+
+    const network = networkSteps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    expect(network.env.NETWORK_GROUP).toBe(`\${{ matrix.group }}`)
+    expect(network.run).toContain('if [[ "$NETWORK_GROUP" == "lan" ]]; then')
     expect(network.run).toContain('python3 tests/network_bench_test.py')
     expect(network.run).toContain('python3 tests/network_probe_test.py')
     expect(network.run).toContain('python3 tests/stun_docker_test.py')
@@ -943,6 +956,8 @@ describe('parallel CI coverage', () => {
   it('sets up the shared Robolectric SDK cache before Android unit tests', () => {
     const setupAction = './.github/actions/setup-robolectric'
     const fullSteps = android.jobs.check.steps
+    const spotless = fullSteps.find(step => step.name === 'Check Kotlin formatting')
+    expect(spotless.if).toBe('matrix.task == \'lintDebug\'')
     const fullSetup = fullSteps.findIndex(step => step.uses === setupAction)
     expect(fullSetup).toBeGreaterThan(-1)
     expect(fullSteps[fullSetup].if).toBe('matrix.task == \'testDebugUnitTest\'')
