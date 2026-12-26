@@ -2325,8 +2325,8 @@ impl Execution<'_> {
         )
         .await?;
         Ok(match activity {
-            // A refused probe (`_` below) carries no disk observation: the node adds
-            // it only to an activity answer, so this environment is not reused.
+            // A refused probe (`_` below) means the container probe failed: a message
+            // is not dispatched to an environment Cairn could not observe.
             crate::background_jobs::protocol::Event::Activity { jobs, disk, .. } => {
                 if disk.is_some_and(|disk| disk.pending) {
                     Answer::Refused

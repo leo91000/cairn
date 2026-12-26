@@ -82,7 +82,8 @@ a command launched from the turn's shell still stops with the turn (see above).
 The keep lasts at most until the environment's fixed deadline (13 hours from its
 start) and never extends it. A later call replaces it; `durationSeconds: 0` ends
 it. The person sees it in the conversation and can end it, which closes the
-environment unless a job, or running containers with a pending wait, still hold it
+environment unless a job, or running containers with a pending wait, still hold it,
+or a message already queued continues in it
 ([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
 
 ## Waiting for a duration or date

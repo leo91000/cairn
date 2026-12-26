@@ -359,8 +359,13 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
         let next = match previous {
             // A release also records a keep that ran out unnoticed during this turn.
             Some(mut active) if active.ended.is_none() => {
-                active.ended = Some(EnvironmentKeepEnd::Agent);
-                announce_end(db, &chat, EnvironmentKeepEnd::Agent)?;
+                let end = if active.active(at) {
+                    EnvironmentKeepEnd::Agent
+                } else {
+                    EnvironmentKeepEnd::Expired
+                };
+                active.ended = Some(end);
+                announce_end(db, &chat, end)?;
                 active
             }
             Some(inactive) => inactive,
@@ -633,7 +638,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|event| event["ended"].as_str().map(str::to_owned))
                 .collect();
-            assert_eq!(ends, ["agent"]);
+            assert_eq!(ends, ["expired"]);
             Ok(())
         })
         .await;

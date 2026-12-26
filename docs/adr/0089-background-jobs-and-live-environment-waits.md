@@ -160,12 +160,13 @@ who ends it (`end_chat_environment_keep`, the **End keep** action on web and
 Android) closes the environment at once, without the idle window, unless a job
 or running containers with a pending wait still hold it. Ended while a turn runs, it closes the
 environment when that turn ends, also without the idle window: the owner reads
-the end from the stored keep. A later turn in that environment ends with the
-usual idle window. The agent may keep the environment again afterwards; the
+the end from the stored keep. A message already queued when the keep ends still
+continues in the same environment, like any queued follow-up; that later turn
+ends with the usual idle window. The agent may keep the environment again afterwards; the
 person sees that new keep and can end it too.
 
 The timeline shows each keep and its end through the shared reducer
-(ADR-0078) as an `environmentKeep` notice: until when, the agent's reason, and
+([ADR-0078: Cairn timeline](0078-cairn-timeline.md)) as an `environmentKeep` notice: until when, the agent's reason, and
 whether the agent, the person or its own end time ended it. When the
 environment itself ends first, no separate keep end is written and the
 conversation no longer shows the keep. Stop, cancellation, the fixed deadline
@@ -194,7 +195,7 @@ Closing an environment never deletes its durable storage:
   fence. Closure does not stop those, as for any other administrator change.
 
 A successful Codex VM conversation can still be CPU-paused and retained for a
-short time (ADR-0020), so its frozen processes may resume when the next message
+short time ([ADR-0020: paused conversation retention](0020-paused-conversation-retention.md)), so its frozen processes may resume when the next message
 comes within that window. Agents must not rely on it.
 
 ### Security
