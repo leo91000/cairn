@@ -296,7 +296,7 @@ and the outcome is `unknown` when that comes before any action. It also stops, w
 `continues`, after 50 actions.
 Code that only checks that a result exists, or its `typeof`, is not stopped: the result
 counts as an object.
-An event the execution agent may not receive is only counted in
+An event the execution agent may not receive, or that Cairn could not check, is only counted in
 `withheld`, as is a Cairn hook whose conversation is gone or whose agent the creator may no
 longer use. `truncated` tells that some events were left out, because time ran out before the
 oldest ones or because their answer is too large.
