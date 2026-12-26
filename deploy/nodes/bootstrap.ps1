@@ -69,7 +69,6 @@ param(
     $running = $null
     # The service runs the gateway of an installed node.
     $service = Get-Service -Name CairnNode -ErrorAction SilentlyContinue
-    $active = $service -and $service.Status -eq 'Running'
     try {
         if ($service) {
             # Windows would restart a failed service, which needs the same port.
@@ -97,8 +96,10 @@ param(
         $env:CAIRN_GATEWAY_ROOT = $previous
         # The service retries its own gateway until this one frees the port.
         if ($running -and -not $running.HasExited) { Stop-Process -Id $running.Id -Force }
-        # A repair that failed must not leave a working node stopped.
-        if ($service) { Set-Service -Name CairnNode -StartupType Automatic -ErrorAction Continue }
-        if ($active) { Start-Service -Name CairnNode -ErrorAction Continue }
+        # An interrupted or failed repair must not leave the node stopped.
+        if ($service) {
+            Set-Service -Name CairnNode -StartupType Automatic -ErrorAction Continue
+            Start-Service -Name CairnNode -ErrorAction Continue
+        }
     }
 } -Installation $Installation -Pin $Pin
