@@ -1963,6 +1963,7 @@ mod browser_exposure_tests {
                 reasoning: String::new(),
                 speed: String::new(),
                 instructions: String::new(),
+                followup_mode: None,
                 timeout_minutes: 0,
                 access: AccessPolicy {
                     backend: "firecracker".into(),

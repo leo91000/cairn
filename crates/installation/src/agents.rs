@@ -33,7 +33,7 @@ CREATE TABLE agents(
 CREATE INDEX agents_updated ON agents(updated_at DESC,id);
 ";
 
-const COLUMNS: &str = "id,name,provider,description,model,reasoning,speed,instructions,timeout_minutes,revision,created_at,updated_at,avatar_status,avatar_revision,avatar_url,avatar_error";
+const COLUMNS: &str = "id,name,provider,description,model,reasoning,speed,instructions,timeout_minutes,revision,created_at,updated_at,avatar_status,avatar_revision,avatar_url,avatar_error, (SELECT json_extract(data,'$') FROM kv WHERE key='agent-followups:' || agents.id)";
 
 fn row(
     row: &rusqlite::Row<'_>,
@@ -60,6 +60,7 @@ fn row(
             speed: row.get(6)?,
             instructions: row.get(7)?,
             timeout_minutes: row.get(8)?,
+            followup_mode: row.get(16)?,
             access,
             exclusive_nodes,
             node_priorities,
@@ -127,6 +128,12 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,desc
                 agent.revision, agent.created_at, now(),
                 avatar.map(|a| &a.status), avatar.map(|a| &a.revision), avatar.and_then(|a| a.url.as_ref()), avatar.and_then(|a| a.error.as_ref())
             ])?;
+            let key = format!("agent-followups:{}", agent.id);
+            if let Some(mode) = &settings.followup_mode {
+                db.set_as(&key, mode, None)?;
+            } else {
+                db.delete(&key)?;
+            }
             db.save_permissions(agent)?;
             Ok(agent.clone())
         })
@@ -136,6 +143,7 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,desc
         self.0
             .prepare_cached("DELETE FROM agents WHERE id=?")?
             .execute([id])?;
+        self.delete(&format!("agent-followups:{id}"))?;
         self.audit("agents.deleted", &serde_json::json!({ "id": id }))
     }
 

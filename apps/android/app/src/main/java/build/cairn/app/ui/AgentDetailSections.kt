@@ -902,7 +902,34 @@ internal fun EngineSection(
 }
 
 @Composable
-internal fun AdvancedSection(timeout: String, change: (String) -> Unit) {
+internal fun AdvancedSection(
+    timeout: String,
+    mode: String = "autonomous",
+    setMode: (String) -> Unit = {},
+    change: (String) -> Unit,
+) {
+    Text("Relances dans la conversation", style = MaterialTheme.typography.titleMedium)
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            RadioRow(
+                "Autonome",
+                "L’agent programme les vérifications utiles. Vous pouvez les annuler.",
+                mode == "autonomous",
+            ) {
+                setMode("autonomous")
+            }
+            RadioRow("Demander", "Chaque proposition attend votre confirmation.", mode == "ask") {
+                setMode("ask")
+            }
+            RadioRow("Désactivé", "Vous seul pouvez programmer une relance.", mode == "disabled") {
+                setMode("disabled")
+            }
+        }
+    }
+    Text("Durée d’exécution", style = MaterialTheme.typography.titleMedium)
     val minutes = timeout.trim().toIntOrNull()
     Toggle("Sans limite de temps", minutes == 0) { change(if (it) "0" else "120") }
     if (minutes != 0)

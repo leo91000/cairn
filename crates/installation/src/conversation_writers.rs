@@ -533,6 +533,10 @@ pub(crate) fn bind_launch(
     let Some(message) = message else {
         return Ok(());
     };
+    // A deadline launches the turn even when the owner wrote the message.
+    if crate::chats::followups::was_scheduled(db, run, message)? {
+        return Ok(());
+    }
     db.0.prepare_cached(
         "UPDATE conversation_turn_entries SET grant_digest=? WHERE chat_id=? AND message_id=? AND grant_digest IS NULL",
     )?
