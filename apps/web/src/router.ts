@@ -119,7 +119,7 @@ export function workspaceRouter(base = '/') {
       { path: '/agents/:id', component: () => import('./views/AgentPage.vue') },
       { path: '/agents/:id/configuration/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
       { path: '/projects', component: () => import('./views/Projects.vue') },
-      { path: '/skills', component: () => import('./views/Skills.vue') },
+      { path: '/skills/:scope?/:name?', component: () => import('./views/Skills.vue') },
       {
         path: '/connections',
         component: () => import('./views/Connections.vue'),
@@ -151,7 +151,7 @@ export function workspaceRouter(base = '/') {
     if (installationSubdomains && installationRoute && state.ready && state.authenticated
       && !centralAccount && to.path === '/settings/account') {
       const keyboard = to.query[accountKeyboardFocusParam] === '1'
-      redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard))
+      redirect(`${accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard)}${to.hash}`)
       return false
     }
 

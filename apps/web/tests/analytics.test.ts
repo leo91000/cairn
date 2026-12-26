@@ -55,6 +55,15 @@ describe('analytics', () => {
     expect(sanitizeAnalyticsUrl('/plugins/oauth/callback?code=secret')).toBe('/plugins/oauth/callback')
     expect(sanitizeAnalyticsUrl('https://cairn.build/conversations/deadbeef1234567890')).toBe('/conversations/:id')
     expect(sanitizeAnalyticsUrl('https://cairn.build/artifacts/deadbeef1234567890')).toBe('/artifacts/:id')
+    expect(sanitizeAnalyticsUrl('https://cairn.build/skills/global/acme-secret-plan')).toBe('/skills/:scope/:name')
+    expect(sanitizeAnalyticsUrl('/installations/acme/skills/550e8400-e29b-41d4-a716-446655440000/new')).toBe('/installations/:id/skills/:id/:name')
+    expect(sanitizeAnalyticsUrl('/skills')).toBe('/skills')
+    // An installation can be called like a page.
+    expect(sanitizeAnalyticsUrl('/installations/skills/settings/agents')).toBe('/installations/:id/settings/agents')
+    expect(sanitizeAnalyticsUrl('/installations/skills/skills/global/acme-secret-plan')).toBe('/installations/:id/skills/:scope/:name')
+    expect(sanitizeAnalyticsUrl('/installations/agents/settings')).toBe('/installations/:id/settings')
+    expect(sanitizeAnalyticsUrl('/installations/installations/skills/global/acme-secret-plan')).toBe('/installations/:id/skills/:scope/:name')
+    expect(sanitizeAnalyticsUrl('/installations/installations/chats/acme-secret-plan')).toBe('/installations/:id/chats/:id')
   })
 
   it('normalizes router templates to closed screen names', () => {
@@ -64,6 +73,7 @@ describe('analytics', () => {
     expect(normalizeAnalyticsScreen([{ path: '/settings/:section(account|installation|sensitive)?' }], { section: 'account' })).toBe('settings_account')
     expect(normalizeAnalyticsScreen([{ path: '/agents/:id' }], { id: 'a1' })).toBe('agent_detail')
     expect(normalizeAnalyticsScreen([{ path: '/rules/:id/edit' }], { id: 'r1' })).toBe('rule_editor')
+    expect(normalizeAnalyticsScreen([{ path: '/skills/:scope?/:name?' }], { scope: 'global', name: 'secret-plan' })).toBe('skills')
   })
 
   it('sanitizes PostHog built-in URL, session entry, referrer, search, campaign, and host properties', () => {

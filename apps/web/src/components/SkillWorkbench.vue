@@ -21,6 +21,7 @@ import {
   refresh,
   state,
 } from '../api'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   BookOpen,
@@ -42,6 +43,7 @@ import {
   Upload,
   X,
 } from '../icons'
+import { restoreUnclaimedFocus } from '../navigation-focus'
 import { isSaveShortcut } from '../shortcuts'
 import {
   base64ToBytes,
@@ -59,6 +61,7 @@ import {
   isMarkdown,
   joinPath,
   limitProblems,
+  manifestParts,
   newSkillManifest,
   normalizePath,
   plural,
@@ -87,7 +90,7 @@ import VirtualSelect from './VirtualSelect.vue'
 // Edits a whole skill folder locally — text, uploads, renames, deletions, modes — and saves
 // it as one batch against the revision it loaded. Members get the same view, read-only.
 const props = defineProps<{ target: { scope: string, name: string } | null }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: [], created: [skill: { scope: string, name: string }] }>()
 
 const readonly = computed(() => state.installationRole !== 'owner')
 const bundle = ref<SkillBundle | null>(null)
@@ -108,6 +111,11 @@ const editingLocked = computed(() => readonly.value || !!saving.value || sourceW
 const downloading = ref(false)
 const error = ref('')
 const conflict = ref(false)
+// Reading the latest version again is offered with the error it may answer, and leaves with it.
+const reloadable = ref(false)
+watch(error, () => {
+  reloadable.value = false
+}, { flush: 'sync' })
 const notice = ref('')
 const imageSize = ref('')
 const picker = ref<HTMLInputElement>()
@@ -115,8 +123,12 @@ const pickerFolder = ref('')
 const gutter = ref<HTMLElement>()
 const tree = ref<InstanceType<typeof SkillFileTree>>()
 const nameInput = ref<HTMLInputElement>()
+const closeButton = ref<HTMLButtonElement>()
+const retrying = ref(false)
 
-const creating = computed(() => !bundle.value)
+// An existing skill that is not read yet, or cannot be, is not a new one.
+const creating = computed(() => !props.target && !bundle.value)
+const unread = computed(() => !!props.target && !bundle.value)
 const limits = computed(() => bundle.value?.limits ?? defaultSkillLimits)
 const original = computed(() => bundle.value?.files ?? [])
 const deleted = computed(() => deletedFiles(original.value, draft.value))
@@ -165,17 +177,7 @@ const imageSource = computed(() => {
     return `data:${type};charset=utf-8,${encodeURIComponent(file.content)}`
   return ''
 })
-const manifestParts = computed(() => {
-  const content = selected.value?.content ?? ''
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(content)
-  if (!match)
-    return { fields: [] as [string, string][], body: content }
-  const fields = match[1]!.split('\n').flatMap((line) => {
-    const field = /^([\w-]+):(.*)$/.exec(line)
-    return field ? [[field[1]!, field[2]!.trim().replace(/^["']|["']$/g, '')] as [string, string]] : []
-  })
-  return { fields, body: content.slice(match[0].length) }
-})
+const manifest = computed(() => manifestParts(selected.value?.content ?? ''))
 
 // Dialog state for creating, renaming and removing files.
 const creatingFile = ref<{
@@ -247,6 +249,24 @@ async function load() {
   finally {
     loading.value = false
   }
+}
+
+/** Reads the skill for the first time: a phone shows its files before one of them. */
+async function open() {
+  await load()
+  if (draft.value.length > 1 && matchMedia('(max-width: 640px)').matches)
+    mobilePane.value = 'tree'
+}
+
+async function retry() {
+  if (retrying.value)
+    return
+  retrying.value = true
+  await open()
+  retrying.value = false
+  await nextTick()
+  // Once the skill is read, the button that asked for it is gone.
+  restoreUnclaimedFocus(document, closeButton.value)
 }
 
 async function ensureContent(path: string | null) {
@@ -604,7 +624,7 @@ async function exportArchive() {
 }
 
 async function save() {
-  if (editingLocked.value || addingFiles.value)
+  if (editingLocked.value || addingFiles.value || unread.value)
     return
   error.value = ''
   notice.value = ''
@@ -644,14 +664,19 @@ async function save() {
       file_count: result.files.length,
     })
     notify(created ? 'Skill created' : 'Skill saved')
+    if (created)
+      emit('created', target)
     await refresh()
   }
   catch (e) {
-    if (e instanceof ApiError && e.status === 409) {
-      if (creating.value)
-        error.value = `A skill named “${name.value}” already exists in ${scopeLabel.value}.`
-      else
-        conflict.value = true
+    // A new skill has nothing to reload: its name may be taken, or its project closed to changes.
+    if (e instanceof ApiError && e.status === 409 && !creating.value) {
+      // Skills followed from a repository, for one, refuse every change: reloading would only lose this one.
+      const latest = await readSkillBundle(api, target).catch(() => undefined)
+      conflict.value = !!latest && latest.revision !== revision
+      if (!conflict.value)
+        error.value = e.message
+      reloadable.value = !latest
     }
     else {
       error.value = (e as Error).message
@@ -682,7 +707,35 @@ async function reload() {
     return
   conflict.value = false
   await load()
-  notice.value = 'Reloaded the latest version.'
+  // Not read, the changes made here stay, and so does the way to read it again.
+  if (error.value)
+    reloadable.value = true
+  else
+    notice.value = 'Reloaded the latest version.'
+
+  await nextTick()
+  // The button that asked for it is gone.
+  restoreUnclaimedFocus(document, closeButton.value)
+}
+
+// Leaving the page closes the editor with it.
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
+guardEditorNavigation(() => !readonly.value && (dirty.value || editingLocked.value), async () => {
+  // As for its buttons: what is being written cannot be discarded any more.
+  if (editingLocked.value) {
+    notify('Something is still being saved or read here. Try again in a moment.')
+    return false
+  }
+
+  return confirmLeave()
+}, 'scope', 'name')
+
+function answerClosing(discard: boolean) {
+  const leaving = pendingLeave.value !== null
+  closing.value = false
+  resolveLeave(discard)
+  if (discard && !leaving)
+    emit('close')
 }
 
 function requestClose() {
@@ -733,9 +786,7 @@ watch(name, (value) => {
 
 onMounted(async () => {
   if (props.target) {
-    await load()
-    if (draft.value.length > 1 && matchMedia('(max-width: 640px)').matches)
-      mobilePane.value = 'tree'
+    await open()
   }
   else {
     startNew()
@@ -761,10 +812,12 @@ onMounted(async () => {
           </h2>
           <p class="m-0! mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-2xs leading-normal text-muted">
             <span>{{ scopeLabel }}</span>
-            <span aria-hidden="true">·</span>
-            <span>{{ plural(draft.length, 'file') }}</span>
-            <span aria-hidden="true">·</span>
-            <span>{{ formatBytes(totalBytes) }}</span>
+            <template v-if="!unread">
+              <span aria-hidden="true">·</span>
+              <span>{{ plural(draft.length, 'file') }}</span>
+              <span aria-hidden="true">·</span>
+              <span>{{ formatBytes(totalBytes) }}</span>
+            </template>
             <template v-if="scripts">
               <span aria-hidden="true">·</span><span>{{ plural(scripts, 'script') }}</span>
             </template>
@@ -799,6 +852,7 @@ onMounted(async () => {
           <Icon :name="downloading ? LoaderCircle : Download" :size="14" :class="downloading ? 'animate-spin' : ''" /><span class="phone:hidden">Download .zip</span>
         </UiButton>
         <button
+          ref="closeButton"
           type="button"
           :class="twMerge(iconButton, 'icon-button')"
           aria-label="Close dialog"
@@ -828,8 +882,17 @@ onMounted(async () => {
         />
       </div>
 
-      <div v-if="loading && !bundle" class="grid flex-1 place-items-center text-sm text-muted">
+      <div v-if="loading && !bundle && !retrying" class="grid flex-1 place-items-center text-sm text-muted">
         <span class="flex items-center gap-2"><Icon :name="LoaderCircle" :size="16" class="animate-spin" />Loading skill…</span>
+      </div>
+
+      <div v-else-if="unread" class="grid min-h-0 flex-1 place-content-center-safe justify-items-center gap-4 overflow-y-auto p-6 text-center">
+        <p class="m-0! text-sm text-ink" role="alert">
+          {{ retrying ? 'Reading the skill again…' : `This skill could not be read. ${error}` }}
+        </p>
+        <UiButton :aria-disabled="retrying" @click="retry">
+          Try again
+        </UiButton>
       </div>
 
       <div v-else class="grid min-h-0 flex-1 grid-cols-[minmax(232px,280px)_minmax(0,1fr)] tablet:grid-cols-[210px_minmax(0,1fr)] phone:grid-cols-1!">
@@ -1069,8 +1132,8 @@ onMounted(async () => {
 
             <div v-else-if="view === 'preview' && previewable" class="min-h-0 flex-1 overflow-auto overscroll-contain">
               <div class="skill-preview mx-auto max-w-[760px] px-8 py-7 phone:px-4 phone:py-5">
-                <dl v-if="kind === 'manifest' && manifestParts.fields.length" class="m-0! mb-6 grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-2 rounded-xl border border-line bg-surface px-4 py-3.5 text-xs">
-                  <template v-for="[key, value] in manifestParts.fields" :key="key">
+                <dl v-if="kind === 'manifest' && manifest.fields.length" class="m-0! mb-6 grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-2 rounded-xl border border-line bg-surface px-4 py-3.5 text-xs">
+                  <template v-for="[key, value] in manifest.fields" :key="key">
                     <dt class="font-mono text-subtle">
                       {{ key }}
                     </dt><dd class="m-0 text-ink">
@@ -1078,7 +1141,7 @@ onMounted(async () => {
                     </dd>
                   </template>
                 </dl>
-                <Markdown :content="kind === 'manifest' ? manifestParts.body : selected.content ?? ''" />
+                <Markdown :content="kind === 'manifest' ? manifest.body : selected.content ?? ''" />
               </div>
             </div>
 
@@ -1114,9 +1177,15 @@ onMounted(async () => {
           <Icon :name="RefreshCw" :size="14" />Reload
         </UiButton>
       </div>
-      <div v-else-if="error" class="border-t border-line px-5 phone:px-3.5">
+      <div v-else-if="error && !unread" class="border-t border-line px-5 phone:px-3.5">
         <UiAlert class="my-2.5">
           {{ error }}
+          <span v-if="reloadable" class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+            <span class="min-w-0 flex-1 basis-60">This skill may have changed since you opened it. Reloading discards your unsaved edits here.</span>
+            <UiButton size="small" :disabled="editingLocked" @click="reload">
+              <Icon :name="RefreshCw" :size="14" />Reload
+            </UiButton>
+          </span>
         </UiAlert>
       </div>
 
@@ -1128,6 +1197,7 @@ onMounted(async () => {
           <template v-else-if="readonly">
             <Icon :name="Lock" :size="14" />Only the owner can edit skills.
           </template>
+          <template v-else-if="unread" />
           <template v-else-if="creating">
             <span class="size-2 rounded-full bg-accent" />Not saved yet
           </template>
@@ -1249,17 +1319,17 @@ onMounted(async () => {
       </footer>
     </Modal>
 
-    <Modal v-if="closing" title="Discard unsaved changes?" @close="closing = false">
+    <Modal v-if="closing || pendingLeave" title="Discard unsaved changes?" @close="answerClosing(false)">
       <div class="modal-body px-6.5 py-6 phone:p-5">
         <p class="m-0!">
           {{ creating ? 'This skill has not been saved.' : `You have ${plural(changes, 'unsaved change')}.` }} Closing the editor discards {{ creating ? 'it' : 'them' }}.
         </p>
       </div>
       <footer class="modal-actions flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton @click="closing = false">
+        <UiButton @click="answerClosing(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="closing = false; emit('close')">
+        <UiButton variant="danger" @click="answerClosing(true)">
           Discard changes
         </UiButton>
       </footer>

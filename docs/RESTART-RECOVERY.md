@@ -44,6 +44,24 @@ acknowledgement requires its presence. OpenCode needs a saved submission
 receipt matching the session, input and original prompt key. It checks the
 inbox and transcript and can reuse only that key for a missing prompt.
 
+Claude Code continues only input its session received. Before sending a native
+continuation, the adapter saves the message, session and wire UUID. It adds each
+message or answer sent during the turn before sending it. After the previous
+attempt is fenced, the session transcript must hold an entry for every saved
+UUID. The adapter then restores a finished reply, or sends a short continuation
+prompt without the request or its attachments, and acknowledges the messages
+already received without sending them again. A missing entry cannot rule out
+delivery, so the whole turn stays uncertain. This includes messages Claude Code
+merged into one entry, which keeps only the last UUID. It also
+includes a message still queued behind a running tool, even when a planned pause
+stops a turn that was already reconciling.
+
+A reconciliation keeps the deadline of the environment that held the
+conversation. Once it passes, the turn fails as uncertain. A reconciliation that
+fails before it starts has the same outcome, whatever stopped it. An exhausted
+execution budget or an error confirmed about the previous attempt is reported as
+such. None of these outcomes replays the input.
+
 Ambiguous evidence, a missing session or an unsupported adapter leaves the
 input protected against replay. Check partial output before sending a new
 message. A delivery receipt cannot establish which external actions finished.

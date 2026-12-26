@@ -13,7 +13,15 @@ use cairn_installation::{
 };
 use common::eventually;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -457,6 +465,8 @@ async fn run_to_end(c: &Config, p: Value) -> (Result<()>, Vec<Value>) {
 async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
     use axum::{Router, body::Bytes, routing::post};
     const REPLY: &str = "Native Claude Code local model passed.";
+    const STEERING: &str = "Also mention the steering.";
+    const CONTINUATION: &str = "Continue the interrupted conversation.";
     let binary = std::env::var("CLAUDE_NATIVE_BIN").expect("set CLAUDE_NATIVE_BIN");
     let resume = std::env::var("CLAUDE_NATIVE_RESUME_BIN").unwrap_or_else(|_| binary.clone());
     let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -467,6 +477,31 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
             post(move |body: Bytes| async move {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 recorded.lock().unwrap().push(request.clone());
+                let messages = request["messages"].to_string();
+                let steered = messages.contains(STEERING) && !messages.contains(CONTINUATION);
+                if steered {
+                    // The interrupted turn never gets a reply to its steering.
+                    std::future::pending::<()>().await;
+                }
+                let tool = messages.contains("Wait once")
+                    && !messages.contains("tool_result")
+                    && request["tools"].to_string().contains("\"Bash\"");
+                let (block, delta, stop) = if tool {
+                    (
+                        json!({ "type": "tool_use", "id": "toolu_wait", "name": "Bash", "input": {} }),
+                        json!({
+                            "type": "input_json_delta",
+                            "partial_json": json!({ "command": "sleep 2" }).to_string(),
+                        }),
+                        "tool_use",
+                    )
+                } else {
+                    (
+                        json!({ "type": "text", "text": "" }),
+                        json!({ "type": "text_delta", "text": REPLY }),
+                        "end_turn",
+                    )
+                };
                 // A streamed Messages API reply, as Server-Sent Events named by their type.
                 let body = [
                     json!({
@@ -484,17 +519,13 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                     json!({
                         "type": "content_block_start",
                         "index": 0,
-                        "content_block": { "type": "text", "text": "" },
+                        "content_block": block,
                     }),
-                    json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": { "type": "text_delta", "text": REPLY },
-                    }),
+                    json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
                     json!({ "type": "content_block_stop", "index": 0 }),
                     json!({
                         "type": "message_delta",
-                        "delta": { "stop_reason": "end_turn" },
+                        "delta": { "stop_reason": stop },
                         "usage": { "output_tokens": 8 },
                     }),
                     json!({ "type": "message_stop" }),
@@ -560,6 +591,7 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
 
     c.claude_bin = launcher("claude-resume", &resume);
     let first_turn = requests.lock().unwrap().len();
+    p["backend"] = "native".into();
     p["sessionId"] = session.clone().into();
     p["execution"]["messageId"] = "follow-up".into();
     p["execution"]["text"] = "Continue in the same session. Do not call tools.".into();
@@ -569,10 +601,10 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
         .to_string_lossy()
         .into_owned()
         .into();
-    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
-        .await
-        .expect("native resume timed out");
-    server.abort();
+    let (result, events) =
+        tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p.clone()))
+            .await
+            .expect("native resume timed out");
     result.unwrap();
     assert!(completes(&events), "{events:?}");
     assert!(
@@ -595,6 +627,343 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                     && messages.contains("Continue in the same session")
             }),
         "The follow-up request did not include the first turn"
+    );
+
+    // The manager stops during a turn that already took steering, and loses its
+    // acknowledgement. The transcript authorizes one continuation, which reaches
+    // the model without a second copy of either message.
+    let steering = "b3a1c0de-5f0e-4b7e-9d55-0d6f7a1b2c3d";
+    p["execution"]["messageId"] = "interrupted".into();
+    p["execution"]["text"] = "Wait once, then reply.".into();
+    p["output"] = root.path().join("interrupted.md").to_str().unwrap().into();
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(64);
+    let interrupted = tokio::spawn({
+        let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+        async move { claude_process::run(&c, p, tx, stop).await }
+    });
+    let mut delivered = false;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                event = rx.recv() => {
+                    let Some(event) = event else { break };
+                    if !delivered && event["type"] == "chat.delivered" {
+                        delivered = true;
+                        let messages =
+                            json!([{ "id": steering, "text": STEERING, "attachments": [] }]);
+                        std::fs::write(
+                            root.path().join("inbox/messages.json"),
+                            messages.to_string(),
+                        )
+                        .unwrap();
+                    }
+                }
+                _ = poll.tick() => {
+                    let requests = requests.lock().unwrap();
+                    if requests
+                        .iter()
+                        .any(|request| request["messages"].to_string().contains(STEERING))
+                    {
+                        stop.cancel();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("Claude Code never took the steering");
+    assert!(interrupted.await.unwrap().is_err());
+
+    let interrupted_turn = requests.lock().unwrap().len();
+    p["reconcileNativeInput"] = true.into();
+    p["execution"]["recovery"] = true.into();
+    p["nativeHistoryPrompt"] = CONTINUATION.into();
+    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
+        .await
+        .expect("native reconciliation timed out");
+    server.abort();
+    result.unwrap();
+    assert!(completes(&events), "{events:?}");
+    let delivered = events
+        .iter()
+        .filter(|event| event["type"] == "chat.delivered")
+        .map(|event| event["messageId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, ["interrupted", steering]);
+    let requests = requests.lock().unwrap();
+    let continued = requests[interrupted_turn..]
+        .iter()
+        .map(|request| request["messages"].to_string())
+        .rfind(|messages| messages.contains(CONTINUATION))
+        .expect("The continuation never reached the model");
+    assert_eq!(continued.matches("Wait once, then reply.").count(), 1);
+    assert_eq!(continued.matches(STEERING).count(), 1);
+}
+
+const HOUR: i64 = 3_600_000;
+
+/// Serves a run's credential requests with each access token in turn, then with the last.
+/// The first token expires after `first_lifetime`. Answers how many requests it served.
+fn serve_tokens(
+    directory: &Path,
+    tokens: &'static [&'static str],
+    first_lifetime: i64,
+) -> Arc<AtomicUsize> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::UnixListener::bind(directory.join("cairn-auth.sock")).unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    let first_expiry = now() + first_lifetime;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            let request = count.fetch_add(1, Ordering::SeqCst);
+            let snapshot = json!({
+                "claudeAiOauth": {
+                    "accessToken": tokens[request.min(tokens.len() - 1)],
+                    "expiresAt": if request == 0 { first_expiry } else { now() + HOUR },
+                    "scopes": ["user:inference"],
+                    "subscriptionType": "team",
+                },
+            });
+            stream
+                .get_mut()
+                .write_all(format!("{snapshot}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    served
+}
+
+fn refusals(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| event["type"] == "engine.retry" && event["status"] == 401)
+        .count()
+}
+
+/// The manager rotated the login after this run's last sync, so Anthropic refuses the
+/// token the run still holds.
+#[tokio::test]
+async fn a_refused_token_is_replaced_before_claude_code_gives_up() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked", "rotated"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    // A loaded host may only be ready for the second retry.
+    assert!((1..=2).contains(&refusals(&events)), "{events:#?}");
+    assert!(served.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Continued with the replaced token"
+    );
+}
+
+/// A foreground subagent's refusal is only reported in its tool progress, and is not shown.
+#[tokio::test]
+async fn a_token_refused_to_a_foreground_subagent_is_replaced() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked", "rotated"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token foreground-subagent");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 0);
+    assert!(served.load(Ordering::SeqCst) >= 2);
+}
+
+/// A login that is really revoked still fails, with Claude Code's own message.
+#[tokio::test]
+async fn a_token_the_manager_cannot_replace_still_fails_the_turn() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let served = serve_tokens(&c.home.join(".claude"), &["revoked"], HOUR);
+    let mut p = plan(&root, "fixture:revoked-token");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    assert_eq!(
+        result.unwrap_err().message,
+        "Failed to authenticate: OAuth token revoked. Log in again."
+    );
+    assert!(!completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 2);
+    // Refusals read together share one request.
+    assert!((2..=3).contains(&served.load(Ordering::SeqCst)));
+}
+
+/// Claude Code does not report a background subagent's refused requests, so a run replaces its
+/// token as soon as the manager can rotate the login, without waiting for a refusal.
+#[tokio::test]
+async fn a_token_is_replaced_as_soon_as_its_login_is_due() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    // The manager rotates a login five minutes before its token expires.
+    let served = serve_tokens(
+        &c.home.join(".claude"),
+        &["due", "rotated"],
+        5 * 60_000 + 5_000,
+    );
+    let mut p = plan(&root, "fixture:silent-token-refusal");
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = run_to_end(&c, p).await;
+    result.unwrap();
+    assert!(completes(&events), "{events:#?}");
+    assert_eq!(refusals(&events), 0);
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
+
+/// Optional native qualification: the real Claude Code release reads the credentials the
+/// adapter replaced after Anthropic refused the token of the agent, then of its foreground
+/// subagent only. A local Messages API stands in for Anthropic and every token is synthetic.
+/// Run with CLAUDE_NATIVE_BIN set via the credential-isolated backend launcher.
+#[tokio::test]
+#[ignore = "requires a native Claude Code binary"]
+async fn native_cli_continues_with_a_replaced_token() {
+    let binary = std::env::var("CLAUDE_NATIVE_BIN").expect("set CLAUDE_NATIVE_BIN");
+    for subagent in [false, true] {
+        continue_with_a_replaced_token(&binary, subagent).await;
+    }
+}
+
+async fn continue_with_a_replaced_token(binary: &str, subagent: bool) {
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::post};
+    const REPLY: &str = "Continued with the replaced token.";
+    const AGENT: &str = "Reply with the local model result.";
+    const SUBAGENT: &str = "Answer the delegated question.";
+    const DELEGATED_REPLY: &str = "Delegated answer.";
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    let messages = move |headers: HeaderMap, body: String| {
+        let count = count.clone();
+        async move {
+            let delegated = !body.contains(AGENT);
+            if delegated == subagent && headers["authorization"] != "Bearer sk-ant-oat01-rotated" {
+                count.fetch_add(1, Ordering::SeqCst);
+                let error = json!({
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "OAuth access token has been revoked.",
+                        "details": { "error_code": "oauth_token_revoked" },
+                    },
+                });
+                return (axum::http::StatusCode::UNAUTHORIZED, axum::Json(error)).into_response();
+            }
+            // The agent delegates first, then replies once it has the subagent's result.
+            let delegates = subagent && !delegated && !body.contains("tool_result");
+            let (block, delta, stop) = if delegates {
+                let input = json!({
+                    "description": "Delegate",
+                    "prompt": SUBAGENT,
+                    "subagent_type": "general-purpose",
+                    "run_in_background": false,
+                });
+                (
+                    json!({ "type": "tool_use", "id": "toolu_local", "name": "Agent", "input": {} }),
+                    json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
+                    "tool_use",
+                )
+            } else {
+                // The agent also finishes when its subagent failed: only a real answer counts.
+                let reply = if delegated {
+                    DELEGATED_REPLY
+                } else if subagent && !body.contains(DELEGATED_REPLY) {
+                    "The subagent did not answer."
+                } else {
+                    REPLY
+                };
+                (
+                    json!({ "type": "text", "text": "" }),
+                    json!({ "type": "text_delta", "text": reply }),
+                    "end_turn",
+                )
+            };
+            let body = [
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": format!("msg_{delegated}_{delegates}"),
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-local",
+                        "content": [],
+                        "stop_reason": null,
+                        "usage": { "input_tokens": 10, "output_tokens": 0 },
+                    },
+                }),
+                json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+                json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": stop },
+                    "usage": { "output_tokens": 8 },
+                }),
+                json!({ "type": "message_stop" }),
+            ]
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>();
+            ([("content-type", "text/event-stream")], body).into_response()
+        }
+    };
+    let router = Router::new().route("/v1/messages", post(messages));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let root = TempDir::new().unwrap();
+    let mut c = setup(&root);
+    let launcher = root.path().join("claude-local");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\nexport ANTHROPIC_BASE_URL=http://{address} CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nexec '{binary}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &launcher,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    c.claude_bin = launcher.to_string_lossy().into_owned();
+    let served = serve_tokens(
+        &c.home.join(".claude"),
+        &["sk-ant-oat01-revoked", "sk-ant-oat01-rotated"],
+        HOUR,
+    );
+    let mut p = plan(&root, AGENT);
+    p["claudeManagedAuth"] = true.into();
+    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
+        .await
+        .expect("native execution timed out");
+    server.abort();
+    result.unwrap();
+    assert!(completes(&events), "{events:?}");
+    assert!(refused.load(Ordering::SeqCst) >= 1);
+    // Only the agent's own retries are shown.
+    assert_eq!(refusals(&events) == 0, subagent, "{events:?}");
+    assert!(served.load(Ordering::SeqCst) >= 2);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        REPLY
     );
 }
 
@@ -1198,6 +1567,220 @@ async fn native_questions_are_denied_with_the_common_tool_instructions() {
     assert_eq!(decision["behavior"], "deny");
     assert!(text(decision, "message").contains("cairn_workspace.ask_questions"));
     assert!(decision["updatedInput"].is_null());
+}
+
+const UNCERTAIN: &str = "The native continuation may already have reached the agent. Check its partial output and send a new message to continue.";
+
+#[tokio::test]
+async fn a_reconciled_native_turn_never_repeats_its_steering() {
+    const FIRST: &str = "b3a1c0de-5f0e-4b7e-9d55-0d6f7a1b2c3d";
+    const SECOND: &str = "c4b2d1ef-6a1f-4c8f-8e66-1e7a8b2c3d4e";
+    let steering = |id: &str| json!({ "id": id, "text": format!("Push {id}"), "attachments": [] });
+    for case in ["saved", "missing", "foreign"] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let mut p = plan(&root, "fixture:hang fixture:echo private wait result");
+        p["backend"] = "native".into();
+        p["sessionId"] = RESUMED_SESSION.into();
+        // The manager lost every acknowledgement, so the inbox keeps each message. The
+        // second attempt is a reconciliation that stops after its own steering.
+        let mut inbox = Vec::new();
+        for sent in [FIRST, SECOND] {
+            inbox.push(steering(sent));
+            let stop = CancellationToken::new();
+            let (tx, mut rx) = mpsc::channel(64);
+            let attempt = tokio::spawn({
+                let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+                async move { claude_process::run(&c, p, tx, stop).await }
+            });
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while let Some(event) = rx.recv().await {
+                    if event["type"] != "chat.delivered" {
+                        continue;
+                    }
+                    if event["messageId"] == "original" {
+                        std::fs::write(
+                            root.path().join("inbox/messages.json"),
+                            json!(inbox).to_string(),
+                        )
+                        .unwrap();
+                    } else if event["messageId"] == sent {
+                        stop.cancel();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(attempt.await.unwrap().is_err());
+            p["reconcileNativeInput"] = true.into();
+            p["execution"]["recovery"] = true.into();
+            p["nativeHistoryPrompt"] = "fixture:hang fixture:echo Continue.".into();
+        }
+
+        let transcript = c
+            .home
+            .join(".claude/projects/fixture")
+            .join(format!("{RESUMED_SESSION}.jsonl"));
+        let content = std::fs::read_to_string(&transcript).unwrap();
+        let mut entries = content
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 4);
+        match case {
+            "missing" => drop(entries.pop()),
+            "foreign" => entries[1]["sessionId"] = "other".into(),
+            _ => {}
+        }
+        let content = entries.iter().map(|entry| format!("{entry}\n"));
+        std::fs::write(&transcript, content.collect::<String>()).unwrap();
+
+        p["nativeHistoryPrompt"] = "Continue the interrupted conversation.".into();
+        let (result, events) =
+            tokio::time::timeout(Duration::from_secs(8), run_to_end(&c, p.clone()))
+                .await
+                .unwrap();
+        let inputs = std::fs::read_to_string(c.home.join(".claude/inputs.jsonl")).unwrap();
+        for sent in [FIRST, SECOND] {
+            let text = format!("Push {sent}");
+            assert_eq!(inputs.matches(&text).count(), 1, "{case}");
+        }
+        if case != "saved" {
+            assert_eq!(result.unwrap_err().message, UNCERTAIN, "{case}");
+            assert!(events.is_empty(), "{case}: {events:?}");
+            continue;
+        }
+        result.unwrap();
+        assert!(completes(&events));
+        let delivered = events
+            .iter()
+            .filter(|event| event["type"] == "chat.delivered")
+            .map(|event| event["messageId"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, ["original", FIRST, SECOND]);
+    }
+}
+
+#[tokio::test]
+async fn a_dispatched_native_input_continues_only_from_its_saved_transcript_entry() {
+    let transcript = |c: &Config| {
+        c.home
+            .join(".claude/projects/fixture")
+            .join(format!("{RESUMED_SESSION}.jsonl"))
+    };
+    let edit = |path: std::path::PathBuf, change: fn(&mut Value)| {
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut entry = serde_json::from_str::<Value>(content.trim()).unwrap();
+        change(&mut entry);
+        std::fs::write(&path, format!("{entry}\n")).unwrap();
+    };
+    for case in [
+        "saved",
+        "other message",
+        "other session",
+        "no submission",
+        "no transcript",
+        "torn transcript",
+        "other entry",
+        "subagent entry",
+        "foreign entry",
+        "quoted entry",
+        "no prompt",
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let submission = root.path().join("result.claude-submission.json");
+        let mut p = plan(&root, "fixture:hang fixture:echo private wait result");
+        p["backend"] = "native".into();
+        p["sessionId"] = RESUMED_SESSION.into();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let first = tokio::spawn({
+            let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+            async move { claude_process::run(&c, p, tx, stop).await }
+        });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "chat.delivered" {
+                    stop.cancel();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.await.unwrap().is_err());
+
+        p["reconcileNativeInput"] = true.into();
+        p["execution"]["recovery"] = true.into();
+        p["nativeHistoryPrompt"] = "Continue the interrupted conversation.".into();
+        match case {
+            "saved" => {}
+            "other message" => p["execution"]["messageId"] = "another".into(),
+            "other session" => edit(submission.clone(), |saved| {
+                saved["sessionId"] = "7be6ad0c-ff2f-4a68-93c1-2f0a4aef9ef5".into();
+            }),
+            "no submission" => std::fs::remove_file(&submission).unwrap(),
+            "no transcript" => std::fs::remove_file(transcript(&c)).unwrap(),
+            "torn transcript" => {
+                let content = std::fs::read(transcript(&c)).unwrap();
+                std::fs::write(transcript(&c), &content[..content.len() - 3]).unwrap();
+            }
+            "other entry" => edit(transcript(&c), |entry| entry["type"] = "attachment".into()),
+            "subagent entry" => edit(transcript(&c), |entry| entry["isSidechain"] = true.into()),
+            "foreign entry" => edit(transcript(&c), |entry| entry["sessionId"] = "other".into()),
+            "quoted entry" => edit(transcript(&c), |entry| {
+                let wire = entry["uuid"].take();
+                entry["uuid"] = "another".into();
+                entry["message"]["content"][0]["text"] = wire;
+            }),
+            "no prompt" => p["nativeHistoryPrompt"] = "".into(),
+            _ => unreachable!(),
+        }
+
+        let inputs = || {
+            std::fs::read_to_string(c.home.join(".claude/inputs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // A second lost attempt still proves the original input, never its own prompt.
+        for attempt in 1..=2 {
+            let saved = std::fs::read(&submission).ok();
+            let (result, events) =
+                tokio::time::timeout(Duration::from_secs(8), run_to_end(&c, p.clone()))
+                    .await
+                    .unwrap();
+            if case != "saved" {
+                assert_eq!(result.unwrap_err().message, UNCERTAIN, "{case}");
+                assert!(events.is_empty(), "{case}: {events:?}");
+                assert_eq!(inputs().len(), 1, "{case}");
+                break;
+            }
+            result.unwrap();
+            assert!(completes(&events));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["type"] == "chat.delivered"
+                        && event["messageId"] == "original")
+            );
+            assert_eq!(std::fs::read(&submission).ok(), saved);
+            let inputs = inputs();
+            assert_eq!(inputs.len(), attempt + 1);
+            assert_eq!(
+                inputs[attempt]["message"]["content"],
+                json!([{ "type": "text", "text": "Continue the interrupted conversation." }])
+            );
+            assert_ne!(inputs[attempt]["uuid"], inputs[0]["uuid"]);
+            // The completed reply was saved but the manager never recorded it.
+            let receipt = root.path().join("result.claude-receipt.json");
+            let (replayed, events) = run_to_end(&c, p.clone()).await;
+            replayed.unwrap();
+            assert!(completes(&events));
+            std::fs::remove_file(receipt).unwrap();
+        }
+    }
 }
 
 #[tokio::test]

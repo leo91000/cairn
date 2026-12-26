@@ -13,7 +13,7 @@ use crate::{
     error::{Error, Result},
     process::{bounded_output, command, read_bounded},
     service::Service,
-    skills::{atomic_write, private_dir},
+    skills::{atomic_replace, atomic_write, private_dir},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -30,6 +30,14 @@ pub const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const LIMIT: usize = 128_000;
 const USAGE_TTL: i64 = 300_000;
+/// The manager rotates a login this long before its access token expires.
+const ROTATION_WINDOW: i64 = 300_000;
+/// How often a run renews its credentials, and at least once just after they are due.
+const SYNC_PERIOD: i64 = 30_000;
+/// How soon a run asks again when the manager had no replacement for a login that is due.
+const SYNC_RETRY: i64 = 5_000;
+/// Allows for a small clock difference between a node and the manager.
+const SYNC_MARGIN: i64 = 500;
 /// The CLI files that follow an account into a run's home. Credentials never do.
 const STATE: &str = ".claude.json";
 const CREDENTIALS: &str = ".credentials.json";
@@ -107,6 +115,11 @@ impl OAuth {
 
     fn expires_within(&self, milliseconds: i64) -> bool {
         self.expires_at.unwrap_or(0) <= now() + milliseconds
+    }
+
+    /// Whether the manager must rotate the login before it hands out the access token.
+    fn rotation_due(&self) -> bool {
+        self.expires_within(ROTATION_WINDOW)
     }
 }
 
@@ -229,7 +242,7 @@ async fn access_at_inner(
 ) -> Result<Value> {
     let mut value = credentials(home).await?;
     let oauth = OAuth::of(&value);
-    if oauth.expires_within(300_000) && !oauth.refresh_token.is_empty() {
+    if oauth.rotation_due() && !oauth.refresh_token.is_empty() {
         apply(&mut value, rotate(&oauth, endpoint).await?);
         #[cfg(test)]
         if let Some(probe) = probe {
@@ -645,7 +658,21 @@ impl Driver for Claude {
         lease: &Lease,
         _request: &broker::Request,
     ) -> Result<Value> {
-        let _rotation = s.accounts.lock(&lease.account_id).await;
+        // Only rotation needs the account lock. A usage check keeps it until the CLI answers,
+        // long after it stored the rotated login, so read the login again while waiting. A
+        // rotation in progress still shows the login it replaces as due.
+        let home = account_home(&s.config, &lease.account_id);
+        let mut lock = std::pin::pin!(s.accounts.lock(&lease.account_id));
+        let _rotation = loop {
+            let stored = credentials(&home).await?;
+            if !OAuth::of(&stored).rotation_due() {
+                return snapshot(&stored);
+            }
+            tokio::select! {
+                guard = &mut lock => break guard,
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        };
         #[cfg(test)]
         let probe = {
             s.accounts
@@ -657,14 +684,9 @@ impl Driver for Claude {
         };
         #[cfg(test)]
         if let Some(probe) = probe {
-            return access_at_inner(
-                &account_home(&s.config, &lease.account_id),
-                &probe.endpoint,
-                Some(&probe),
-            )
-            .await;
+            return access_at_inner(&home, &probe.endpoint, Some(&probe)).await;
         }
-        access_at(&account_home(&s.config, &lease.account_id), TOKEN_URL).await
+        access_at(&home, TOKEN_URL).await
     }
 
     async fn redactions(&self, s: &Service, id: &str) -> Result<Vec<String>> {
@@ -704,6 +726,8 @@ pub struct Client {
     socket: PathBuf,
     home: PathBuf,
     expires: i64,
+    /// When the latest sync started, whether or not it succeeded.
+    synced: i64,
     previous: Vec<u8>,
 }
 
@@ -713,6 +737,7 @@ impl Client {
             socket: broker::socket(home),
             home: home.into(),
             expires: 0,
+            synced: 0,
             previous: Vec::new(),
         }
     }
@@ -728,7 +753,9 @@ impl Client {
         let unchanged = bytes == self.previous
             && tokio::fs::read(&path).await.ok().as_deref() == Some(bytes.as_slice());
         if !unchanged {
-            atomic_write(&path, &bytes).await?;
+            // Claude Code waits less than two seconds for a new token, and every run writes
+            // this copy again when it starts.
+            atomic_replace(&path, &bytes).await?;
             self.previous = bytes;
         }
         self.expires = OAuth::of(&value).expires_at.unwrap_or(0);
@@ -736,12 +763,28 @@ impl Client {
     }
 
     pub async fn sync(&mut self) -> Result<()> {
+        self.synced = now();
         let result = self.write().await;
         // Transient manager restarts must not interrupt a still-authenticated conversation.
         if result.is_err() && self.expires > now() + 30_000 {
             return Ok(());
         }
         result
+    }
+
+    /// When to sync next. A rotation can revoke the token this run holds, and Claude Code does
+    /// not report a background subagent's refused requests, so every run asks as soon as the
+    /// login is due instead of up to a full period later.
+    pub fn next_sync(&self) -> Duration {
+        let due = self.expires - ROTATION_WINDOW + SYNC_MARGIN;
+        let next = if self.synced < due {
+            due.min(self.synced + SYNC_PERIOD)
+        } else {
+            // Back off as the login stays due: a rotation may have failed for this run and then
+            // succeeded for another, but a login that cannot rotate must not be polled.
+            self.synced + (self.synced - due).clamp(SYNC_RETRY, SYNC_PERIOD)
+        };
+        Duration::from_millis((next - now()).clamp(0, SYNC_PERIOD).unsigned_abs())
     }
 }
 
@@ -985,6 +1028,7 @@ mod tests {
             socket,
             home: root.path().into(),
             expires: 0,
+            synced: 0,
             previous: Vec::new(),
         };
         client.sync().await.unwrap();
@@ -1000,6 +1044,33 @@ mod tests {
         client.sync().await.unwrap();
         client.expires = 0;
         assert!(client.sync().await.is_err());
+    }
+
+    #[test]
+    fn a_run_syncs_when_its_login_is_due_then_backs_off() {
+        // Milliseconds since the last sync, and until the login is due at that moment.
+        let next = |since_sync: i64, until_due: i64| {
+            let mut client = Client::new(Path::new("unused"));
+            client.synced = now() - since_sync;
+            client.expires = client.synced + ROTATION_WINDOW - SYNC_MARGIN + until_due;
+            i64::try_from(client.next_sync().as_millis()).unwrap()
+        };
+        let near = |value: i64, expected: i64| (expected - 2_000..=expected).contains(&value);
+        assert!(near(next(0, 3_600_000), SYNC_PERIOD));
+        assert!(near(next(0, 10_000), 10_000));
+        // The login became due after the last sync, for example while Claude Code started.
+        assert_eq!(next(5_000, 2_000), 0);
+        // The manager had no replacement yet: ask again soon, then return to the usual period.
+        for (since_due, delay) in [
+            (0, 5_000),
+            (5_000, 5_000),
+            (10_000, 10_000),
+            (20_000, 20_000),
+            (40_000, SYNC_PERIOD),
+        ] {
+            assert!(near(next(0, -since_due), delay), "{since_due}");
+        }
+        assert_eq!(next(40_000, -1_000), 0);
     }
 
     #[test]

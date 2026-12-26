@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Synthetic official-CLI protocol fixture. Never connects to a model provider.
 import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   closeSync,
@@ -129,6 +130,7 @@ else {
   let pendingProposalSteer
   let serial = 0
   const sides = new Map()
+  let hanging = false
   // The first message of a reply that keeps working until a steering message arrives.
   let working
   let blockedControlTurn
@@ -438,6 +440,25 @@ else {
 
     if (value.type !== 'user')
       return
+    const transcripts = path.join(home, 'projects', 'fixture')
+    const transcribe = (entry) => {
+      mkdirSync(transcripts, { recursive: true })
+      appendFileSync(path.join(transcripts, `${session}.jsonl`), `${JSON.stringify({ ...entry, sessionId: session, isSidechain: false })}\n`)
+    }
+
+    // Like Claude Code 2.1.358: input taken during a turn is saved as an attachment,
+    // and a resumed session does not recognize its UUID as a duplicate.
+    if (hanging) {
+      appendFileSync(path.join(home, 'inputs.jsonl'), `${JSON.stringify(value)}\n`)
+      transcribe({
+        type: 'attachment',
+        uuid: randomUUID(),
+        attachment: { type: 'queued_command', prompt: value.message.content, source_uuid: value.uuid },
+      })
+      out(value)
+      return
+    }
+
     // The real CLI replays duplicate UUIDs without starting a new model turn.
     if (seen.has(value.uuid)) {
       out(value)
@@ -447,6 +468,8 @@ else {
     seen.add(value.uuid)
     writeFileSync(seenFile, JSON.stringify([...seen]))
     appendFileSync(path.join(home, 'inputs.jsonl'), `${JSON.stringify(value)}\n`)
+    // Like Claude Code 2.1.358: the session transcript keeps the submitted UUID.
+    transcribe(value)
     const prompt = value.message.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
     const correlation = { user_message_uuid: value.uuid }
     if (prompt.startsWith('fixture:side-autocompact')) {
@@ -1507,6 +1530,103 @@ else {
       return
     }
 
+    if (prompt.includes('fixture:silent-token-refusal')) {
+      // Nothing reports that a background subagent's requests are refused: only a new token helps.
+      out(value)
+      const token = () => JSON.parse(readFileSync(auth, 'utf8')).claudeAiOauth.accessToken
+      const deadline = Date.now() + 15000
+      const wait = () => {
+        if (token() === 'rotated') {
+          complete('Continued with the replaced token', false, correlation)
+        }
+        else if (Date.now() < deadline) {
+          setTimeout(wait, 50)
+        }
+        else {
+          out({
+            type: 'result',
+            subtype: 'success',
+            is_error: true,
+            result: 'The token was never replaced',
+            session_id: session,
+            ...correlation,
+          })
+        }
+      }
+
+      wait()
+      return
+    }
+
+    if (prompt.includes('fixture:revoked-token')) {
+      // Anthropic refuses the access token once another run rotated the login. Like Claude Code
+      // 2.1.358, read the credential file again before each of two retries, then give up. Its
+      // second delay is about 1.1 s: this one leaves a loaded host time to answer.
+      out(value)
+      const token = () => JSON.parse(readFileSync(auth, 'utf8')).claudeAiOauth.accessToken
+      const refused = token()
+      const request = (attempt, delay) => {
+        // The first request already left with the token it read.
+        if (attempt > 1 && token() !== refused) {
+          complete('Continued with the replaced token', false, correlation)
+          return
+        }
+
+        if (attempt > 2) {
+          const text = 'Failed to authenticate: OAuth token revoked. Log in again.'
+          out({ type: 'assistant', error: 'authentication_failed', message: { id: 'revoked', content: [{ type: 'text', text }] } })
+          out({
+            type: 'result',
+            subtype: 'success',
+            is_error: true,
+            api_error_status: 401,
+            result: text,
+            session_id: session,
+            ...correlation,
+          })
+          return
+        }
+
+        const retry = {
+          attempt,
+          max_retries: 10,
+          retry_delay_ms: delay,
+          error_status: 401,
+        }
+        if (prompt.includes('foreground-subagent')) {
+          out({
+            type: 'tool_progress',
+            tool_use_id: 'agent_child',
+            tool_name: 'Agent',
+            parent_tool_use_id: 'child',
+            elapsed_time_seconds: 0,
+            subagent_retry: { agent_id: 'child', ...retry, error_category: 'authentication_failed' },
+          })
+        }
+        else {
+          out({
+            type: 'system',
+            subtype: 'api_retry',
+            ...retry,
+            error: 'authentication_failed',
+          })
+        }
+
+        setTimeout(request, delay, attempt + 1, 5000)
+      }
+
+      const revoked = path.join(process.cwd(), 'fixture-token-revoked')
+      const waitForRevocation = () => {
+        if (prompt.includes('when-told') && !existsSync(revoked))
+          setTimeout(waitForRevocation, 20)
+        else
+          request(1, 550)
+      }
+
+      waitForRevocation()
+      return
+    }
+
     if (prompt.includes('fixture:engine-retry')) {
       // Claude Code retries API requests itself, and reports the subscription limit and its
       // notices. None of them ends the turn.
@@ -2214,8 +2334,15 @@ else {
       return
     }
 
-    if (prompt.includes('fixture:hang'))
+    if (prompt.includes('fixture:hang')) {
+      if (prompt.includes('fixture:echo')) {
+        hanging = true
+        out(value)
+      }
+
       return
+    }
+
     if (prompt.includes('fixture:fail')) {
       out({
         type: 'result',

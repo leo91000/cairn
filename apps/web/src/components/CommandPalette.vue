@@ -43,6 +43,7 @@ import {
   responsiveNavKey,
 } from '../navigation-focus'
 import { modifier } from '../shortcuts'
+import { skillPath, skillTitle } from '../skills'
 import { setThemePreference, themePreference } from '../theme'
 import { shortAge } from '../time'
 import { chatPath } from '../workspace-links'
@@ -263,12 +264,12 @@ const commands = computed<Command[]>(() => {
 
   for (const skill of state.skills) {
     items.push({
-      id: `skill-${skill.name}`,
+      id: `skill-${skill.scope}-${skill.name}`,
       group: 'Skills',
-      label: skill.name,
+      label: skillTitle(skill),
       hint: skill.description,
       icon: BookOpen,
-      to: '/skills',
+      to: skillPath(skill),
     })
   }
 

@@ -43,6 +43,9 @@ export class MarkdownPreviews {
   }
 }
 
+/** Where an image of the text really is: an address, null while it is read, '' when it cannot be, nothing for the ones it does not know. */
+export type ImageResolver = (source: string) => string | null | undefined
+
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
 export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, renderPage?: (item: Deliverable, label: string) => HTMLElement) {
@@ -57,7 +60,7 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, re
     return `<span ${marker}="${index}"></span>`
   }
 
-  return (container: HTMLElement, resolve: ArtifactResolver | undefined, beforePreviews: () => void) => {
+  return (container: HTMLElement, resolve: ArtifactResolver | undefined, beforePreviews: () => void, resolveImage?: ImageResolver) => {
     for (const placeholder of container.querySelectorAll(`span[${marker}]`))
       placeholder.textContent = references[Number(placeholder.getAttribute(marker))]!.alt
     beforePreviews()
@@ -65,7 +68,15 @@ export function markdownMedia(renderer: Renderer, previews: MarkdownPreviews, re
     // Number repeated sources in reading order, including legacy private URLs.
     for (const placeholder of container.querySelectorAll(`img[src], span[${marker}]`)) {
       if (placeholder instanceof HTMLImageElement) {
-        prepareImage(placeholder, previews, resolve)
+        const local = resolveImage?.(placeholder.getAttribute('src')!)
+        if (local)
+          placeholder.src = local
+        else if (local === '')
+          placeholder.replaceWith(unavailable(placeholder.alt))
+        else if (local === null)
+          placeholder.replaceWith(unavailable(placeholder.alt, 'Loading…'))
+        else
+          prepareImage(placeholder, previews, resolve)
         continue
       }
 
@@ -242,10 +253,10 @@ function showArtifact(placeholder: Element, alt: string, item: Deliverable | und
   media.src = src
 }
 
-function unavailable(alt: string) {
+function unavailable(alt: string, state = 'File unavailable') {
   const message = document.createElement('span')
   message.className = 'text-muted'
-  message.textContent = alt ? `${alt} · File unavailable` : 'File unavailable'
+  message.textContent = alt ? `${alt} · ${state}` : state
   return message
 }
 

@@ -319,6 +319,7 @@ async fn sleeping_chat_survives_worker_restart_and_releases_capacity_before_waki
     .await
     .unwrap()["wakeup"]
         .clone();
+    fixture.finish_slow_turn(&run);
     let first = fixture.until_finished(&run).await;
     assert_eq!(first["status"], "succeeded");
     let conversation = fixture
@@ -448,6 +449,7 @@ async fn condition_wait_yields_the_only_slot_to_its_dependency_and_resumes_the_s
     .await
     .unwrap();
     assert_eq!(wait["deferred"], true);
+    fixture.finish_slow_turn(&run);
     assert_eq!(
         fixture.until_finished(&other_id).await["status"],
         "succeeded"
@@ -544,6 +546,88 @@ async fn chat_attachments_survive_worker_restart_and_reach_codex() {
         let user = find(&turn["items"], "userMessage");
         let image = find(&user["content"], "localImage");
         assert_eq!(std::fs::read(text(&image, "path")).unwrap(), PNG);
+    }
+    fixture.stop(false).await;
+}
+
+/// Two conversations hold the account's token when the manager replaces it. Neither may need
+/// a new sign-in, and the account keeps its state.
+#[tokio::test]
+async fn running_claude_chats_continue_when_their_account_token_is_replaced() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    let service = fixture.service.clone();
+    let account = claude_account(&service, 2).await;
+    let account_record = async |service: &Service, id: &str| {
+        serde_json::to_value(service.accounts.account(service, id).await.unwrap()).unwrap()
+    };
+    let before = account_record(&service, &account).await;
+    fixture.start().await;
+
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut sent = message("fixture:revoked-token when-told");
+        sent["provider"] = "claude".into();
+        let chat = fixture.start_chat(sent).await;
+        let run = fixture.chat_run(&chat).await;
+        let active = fixture
+            .until(&run, |run| {
+                run["accountId"] == account
+                    && run["sessionId"].is_string()
+                    && run["workspace"].is_string()
+            })
+            .await;
+        fixture
+            .until_chat(&chat, async |detail| {
+                detail["messages"][0]["status"] == "delivered"
+            })
+            .await;
+        runs.push((run, text(&active, "workspace").to_owned()));
+    }
+
+    let credentials = json!({
+        "claudeAiOauth": {
+            "accessToken": "fixture-replaced-access",
+            "refreshToken": "private-refresh",
+            "expiresAt": now() + 3_600_000,
+            "scopes": ["user:inference"],
+        },
+    });
+    let home = accounts::claude::account_home(&service.config, &account);
+    // The manager replaces this file whole while runs read it.
+    let replaced = home.join("replaced.json");
+    std::fs::write(&replaced, credentials.to_string()).unwrap();
+    std::fs::rename(&replaced, home.join(".credentials.json")).unwrap();
+    for (_, workspace) in &runs {
+        tokio::fs::write(Path::new(workspace).join("fixture-token-revoked"), "")
+            .await
+            .unwrap();
+    }
+
+    for (run, _) in &runs {
+        let completed = fixture.until_finished(run).await;
+        assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
+        assert_eq!(completed["accountId"], account);
+        assert_eq!(
+            fixture.checkpoint(run).await["lastMessage"],
+            "Continued with the replaced token"
+        );
+        let id = run.clone();
+        let events = service
+            .store
+            .read(move |db| db.events_fixture(&id, 0, 500))
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["type"] == "engine.retry" && event["payload"]["status"] == 401)
+        );
+    }
+    let kept = account_record(&service, &account).await;
+    assert_eq!(kept["state"], "ready");
+    for field in ["revision", "state", "error", "enabled", "identity"] {
+        assert_eq!(kept[field], before[field], "{field}");
     }
     fixture.stop(false).await;
 }

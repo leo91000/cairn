@@ -154,7 +154,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
 
         <li v-if="loaded && !members.length && !leftovers.length && !invited.length" class="flex items-start gap-3.5 px-4.5 py-4 text-sm text-muted phone:px-4">
           <Icon :name="Users" :size="18" class="mt-0.5 shrink-0" />
-          <span>No members yet. Invite people from <span class="font-medium text-ink">Members &amp; invitations</span> in the installation's settings, then choose here who can use {{ name }}.</span>
+          <span>No members yet. Invite people from <span class="font-medium text-ink">People</span> in the installation's settings, then choose here who can use {{ name }}.</span>
         </li>
       </ul>
 

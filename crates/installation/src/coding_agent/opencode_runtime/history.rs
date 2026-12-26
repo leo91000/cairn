@@ -39,7 +39,7 @@ fn prepare_database(dir: &Path) -> Result<String> {
     }
     let db = open(&legacy)?;
 
-    // Releases up to v0.99.0 also wrote V2 turns to this file for rollback. A
+    // Releases up to v0.99.1 also wrote V2 turns to this file for rollback. A
     // crash before the first one could leave it empty beside a V2 session.
     if db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",

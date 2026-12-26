@@ -166,6 +166,7 @@ test('edits supporting files and cancels work without losing history', async ({
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await openSettings(page, 'Skills')
+  await page.getByRole('link', { name: 'review', exact: true }).click()
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
   await page.getByRole('button', { name: 'New file', exact: true }).click()
   await page.getByLabel('New file path').fill('references/checks.md')
@@ -178,7 +179,7 @@ test('edits supporting files and cancels work without losing history', async ({
   await page.getByRole('button', { name: 'Close', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await page.getByRole('button', { name: 'Edit review', exact: true }).click()
-  await page.getByRole('button', { name: 'references/checks.md', exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'references/checks.md', exact: true }).click()
   await expect(page.getByLabel('Supporting file content')).toHaveValue(
     '# Checks\nRun the test suite and inspect the diff.',
   )
@@ -229,7 +230,7 @@ test('approves a scoped OAuth connector and revokes its grant', async ({
   await page.goto(workspacePath(`/oauth/authorize?${params}`))
   await authenticateWorkspace(page)
   await expect(
-    page.getByText('Browser QA connector', { exact: true }),
+    page.getByRole('heading', { name: /^Let “Browser QA connector” into / }),
   ).toBeVisible()
   await expect(
     page.getByText(

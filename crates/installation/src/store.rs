@@ -49,7 +49,7 @@ fn unsupported_version(version: i64) -> Error {
         ));
     }
     Error::bad(format!(
-        "Installation database schema {version} is not supported. This release requires schema {DATABASE_VERSION}. Start Cairn v0.99.0 once to upgrade a database on schema 39 to 49, then retry."
+        "Installation database schema {version} is not supported. This release requires schema {DATABASE_VERSION}. Start Cairn v0.99.1 once to upgrade a database on schema 39 to 49, then retry."
     ))
 }
 
@@ -1732,7 +1732,7 @@ mod schema_tests {
             let error = Store::open(root.path()).err().unwrap();
             assert!(error.message.contains(&format!("schema {version} ")));
             assert_eq!(
-                error.message.contains("v0.99.0"),
+                error.message.contains("v0.99.1"),
                 version < DATABASE_VERSION,
                 "{}",
                 error.message

@@ -8,7 +8,13 @@ import {
   watch,
 } from 'vue'
 import { listAccountMethods } from '../../../../packages/contracts/generated/list-account-methods'
+import { Fingerprint, Mail } from '../icons'
+import { useSwappedFocus } from '../navigation-focus'
 import AccountSecurity from './AccountSecurity.vue'
+import Icon from './Icon.vue'
+import SettingsRow from './SettingsRow.vue'
+import SettingsSection from './SettingsSection.vue'
+import SocialBrandIcon from './SocialBrandIcon.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -37,6 +43,8 @@ const localBusy = ref(false)
 const busy = computed(() => localBusy.value || props.busy)
 const error = ref('')
 const confirmingIdentity = ref(false)
+const root = ref<HTMLElement>()
+useSwappedFocus(() => confirmingIdentity.value, root)
 const methodNames: Record<string, string> = {
   email: 'Email',
   google: 'Google',
@@ -137,86 +145,139 @@ async function enableEmail() {
 </script>
 
 <template>
-  <section class="min-w-0" aria-label="Sign-in methods" :aria-busy="busy">
-    <AccountSecurity
-      v-if="confirmingIdentity"
-      :email="email"
-      :passkeys="options.passkeys"
-      confirmation-only
-      confirmation-title="Confirm identity before changing sign-in methods"
-      return-label="Back to sign-in methods"
-      @close="confirmingIdentity = false"
-      @confirmed="confirmingIdentity = false; error = ''; emit('clearError')"
-      @signed-out="emit('signedOut')"
-    />
+  <component
+    :is="embedded ? 'div' : 'section'"
+    :id="embedded ? 'sign-in' : undefined"
+    ref="root"
+    class="min-w-0 scroll-mt-7"
+    :aria-label="embedded ? undefined : 'Sign-in methods'"
+    :aria-busy="busy"
+  >
+    <div v-if="confirmingIdentity" class="settings-card" :class="{ 'rounded-[20px] border border-line bg-surface p-5 phone:p-4': embedded }">
+      <AccountSecurity
+        :email="email"
+        :passkeys="options.passkeys"
+        :embedded="embedded"
+        confirmation-only
+        confirmation-title="Confirm identity before changing sign-in methods"
+        return-label="Back to sign-in methods"
+        @close="confirmingIdentity = false"
+        @confirmed="confirmingIdentity = false; error = ''; emit('clearError')"
+        @signed-out="emit('signedOut')"
+      />
+    </div>
     <template v-else>
-      <component :is="embedded ? 'h2' : 'h1'" class="font-heading text-2xl mb-4">
-        Sign-in methods
-      </component>
-      <p class="text-muted mb-4 wrap-anywhere">
-        {{ email }} · Keep at least one sign-in method.
-      </p>
-      <UiAlert v-if="error || externalError">
-        {{ error || externalError }}
-      </UiAlert>
-      <ul class="grid gap-4 mb-6">
-        <li v-for="method in methods" :key="method.id" class="border border-line rounded-xl p-4 grid gap-2 min-w-0">
-          <span>{{ methodNames[method.kind] }}</span>
-          <span class="text-muted break-all">{{ method.label }}</span>
-          <UiButton
-            :disabled="busy || methods.length === 1"
-            :aria-label="`Remove ${method.kind === 'passkey' ? method.label : `${methodNames[method.kind]} ${method.label}`}`"
-            @click="removeMethod(method.id)"
-          >
-            Remove
-          </UiButton>
-        </li>
-      </ul>
-      <p class="text-muted mb-3">
-        Adding or removing a sign-in method requires an email code or existing passkey confirmed in the last five minutes.
-      </p>
-      <UiButton
-        class="mb-3"
-        :disabled="busy"
-        @click="confirmingIdentity = true"
+      <SettingsSection
+        title="Sign-in methods"
+        description="Keep at least one sign-in method."
+        :level="embedded ? 'h2' : 'h1'"
       >
-        Confirm identity
-      </UiButton>
-      <form v-if="options.passkeys" class="grid gap-3 mb-6" @submit.prevent="registerPasskey()">
-        <label>Passkey name<input
-          v-model="passkeyName"
-          required
-          maxlength="80"
-          :disabled="busy"
-        ></label>
-        <UiButton type="submit" :disabled="busy">
-          Add passkey
-        </UiButton>
-      </form>
-      <div class="grid gap-3 mb-6">
-        <UiButton v-if="options.google && !methods.some(method => method.kind === 'google')" :disabled="busy" @click="oauth('google')">
-          Add Google
-        </UiButton>
-        <UiButton v-if="options.github && !methods.some(method => method.kind === 'github')" :disabled="busy" @click="oauth('github')">
-          Add GitHub
-        </UiButton>
-        <form v-if="!methods.some(method => method.kind === 'email')" class="grid gap-3" @submit.prevent="enableEmail">
-          <label v-if="challenge">Email code<input
-            v-model="code"
-            autocomplete="one-time-code"
-            inputmode="numeric"
-            required
-            maxlength="8"
-            :disabled="busy"
-          ></label>
-          <UiButton type="submit" :disabled="busy">
-            {{ challenge ? 'Confirm email code' : 'Enable email sign-in' }}
-          </UiButton>
-        </form>
-      </div>
-      <UiButton v-if="!embedded" :disabled="busy" @click="emit('close')">
+        <template v-if="error || externalError" #action>
+          <UiAlert class="my-0! w-full">
+            {{ error || externalError }}
+          </UiAlert>
+        </template>
+        <ul>
+          <SettingsRow
+            v-for="method in methods"
+            :key="method.id"
+            tag="li"
+            :label="method.kind === 'passkey' ? method.label : methodNames[method.kind]"
+            :detail="method.kind === 'passkey' ? methodNames.passkey : method.label"
+          >
+            <template #mark>
+              <span class="grid size-9.5 shrink-0 place-items-center rounded-xl bg-variant text-ink" aria-hidden="true">
+                <SocialBrandIcon v-if="method.kind === 'google' || method.kind === 'github'" :provider="method.kind" />
+                <Icon v-else :name="method.kind === 'passkey' ? Fingerprint : Mail" :size="18" />
+              </span>
+            </template>
+            <UiButton
+              size="small"
+              class="rounded-full"
+              :disabled="busy || methods.length === 1"
+              :aria-label="`Remove ${method.kind === 'passkey' ? method.label : `${methodNames[method.kind]} ${method.label}`}`"
+              @click="removeMethod(method.id)"
+            >
+              Remove
+            </UiButton>
+          </SettingsRow>
+        </ul>
+        <p v-if="!methods.length" role="status" class="py-4 text-[13px] text-muted">
+          {{ busy ? 'Loading your sign-in methods…' : 'Your sign-in methods could not be read.' }}
+        </p>
+        <div class="border-t border-line py-4">
+          <div v-if="methods.length && (options.google || options.github || !methods.some(method => method.kind === 'email'))" class="mb-4 flex flex-wrap items-end gap-2 empty:hidden">
+            <UiButton
+              v-if="options.google && !methods.some(method => method.kind === 'google')"
+              size="small"
+              class="rounded-full"
+              :disabled="busy"
+              @click="oauth('google')"
+            >
+              <SocialBrandIcon provider="google" />Add Google
+            </UiButton>
+            <UiButton
+              v-if="options.github && !methods.some(method => method.kind === 'github')"
+              size="small"
+              class="rounded-full"
+              :disabled="busy"
+              @click="oauth('github')"
+            >
+              <SocialBrandIcon provider="github" />Add GitHub
+            </UiButton>
+            <form v-if="!methods.some(method => method.kind === 'email')" class="flex min-w-0 flex-wrap items-end gap-2" @submit.prevent="enableEmail">
+              <label v-if="challenge">Email code<input
+                v-model="code"
+                autocomplete="one-time-code"
+                inputmode="numeric"
+                required
+                maxlength="8"
+                :disabled="busy"
+              ></label>
+              <UiButton
+                type="submit"
+                size="small"
+                class="rounded-full"
+                :disabled="busy"
+              >
+                {{ challenge ? 'Confirm email code' : 'Enable email sign-in' }}
+              </UiButton>
+            </form>
+          </div>
+          <form v-if="options.passkeys" class="mb-4 flex min-w-0 flex-wrap items-end gap-2" @submit.prevent="registerPasskey()">
+            <label class="flex-1 basis-48">Passkey name<input
+              v-model="passkeyName"
+              required
+              maxlength="80"
+              :disabled="busy"
+            ></label>
+            <UiButton type="submit" class="rounded-full" :disabled="busy">
+              <Icon :name="Fingerprint" :size="16" />Add passkey
+            </UiButton>
+          </form>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
+            <p class="min-w-0 flex-1 basis-56 text-[13px] leading-relaxed text-muted">
+              Adding or removing a sign-in method requires an email code or existing passkey confirmed in the last five minutes.
+            </p>
+            <UiButton
+              size="small"
+              class="rounded-full"
+              :disabled="busy"
+              @click="confirmingIdentity = true"
+            >
+              Confirm identity
+            </UiButton>
+          </div>
+        </div>
+      </SettingsSection>
+      <UiButton
+        v-if="!embedded"
+        class="mt-6 w-full rounded-full"
+        :disabled="busy"
+        @click="emit('close')"
+      >
         Back to installations
       </UiButton>
     </template>
-  </section>
+  </component>
 </template>

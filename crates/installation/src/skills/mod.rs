@@ -146,11 +146,14 @@ fn read_listing(
     listing.path = path.to_string_lossy().into_owned();
     match metadata(&content) {
         Ok(parsed) => {
+            // Every other call finds the skill by its directory: a listing keeps that name.
             listing.valid = parsed.name == directory;
             if !listing.valid {
-                listing.error = Some("Name differs from directory".into());
+                listing.error = Some(format!(
+                    "SKILL.md names this skill “{}”, but its folder is “{directory}”. Use one name for both.",
+                    parsed.name
+                ));
             }
-            listing.name = parsed.name;
             listing.description = parsed.description;
         }
         Err(error) => listing.error = Some(error.message),
@@ -225,7 +228,18 @@ pub async fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Replaces a private file whole, once its content is on disk.
 pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_file(path, bytes, true).await
+}
+
+/// Replaces a private file whole without waiting for the disk, which can take seconds on a
+/// busy host. Only for files their owner writes again after a restart.
+pub(crate) async fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_file(path, bytes, false).await
+}
+
+async fn publish_file(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let temporary = path.with_file_name(format!(".{}.tmp", crate::config::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -237,9 +251,15 @@ pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)
         .await
         .map_err(Error::io_at("write temporary file", &temporary))?;
-    file.sync_all()
+    // Tokio writes in the background: without this, the rename could publish a partial file.
+    file.flush()
         .await
-        .map_err(Error::io_at("sync temporary file", &temporary))?;
+        .map_err(Error::io_at("write temporary file", &temporary))?;
+    if durable {
+        file.sync_all()
+            .await
+            .map_err(Error::io_at("sync temporary file", &temporary))?;
+    }
     drop(file);
     fs::rename(&temporary, path)
         .await

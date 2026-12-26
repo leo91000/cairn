@@ -184,7 +184,7 @@ describe('application image tool versions', () => {
       CLAUDE_VERSION: expression('needs.resolve.outputs.claude'),
       SERVED_CLAUDE: expression('needs.resolve.outputs.served-claude'),
     })
-    for (const test of ['native_cli_lists_its_model_catalog_without_inference', 'native_cli_executes_and_resumes_a_session_against_a_local_model'])
+    for (const test of ['native_cli_lists_its_model_catalog_without_inference', 'native_cli_continues_with_a_replaced_token', 'native_cli_executes_and_resumes_a_session_against_a_local_model'])
       expect(claude.run).toContain(test)
     for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
       expect(opencode.run).toContain(test)

@@ -5,8 +5,11 @@ import { getChatPlanSettings } from '../../../../packages/contracts/generated/ge
 import { saveChatPlanSettings } from '../../../../packages/contracts/generated/saveChatPlanSettings'
 import { analytics } from '../analytics'
 import { api, notify } from '../api'
+import SettingsRow from './SettingsRow.vue'
+import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiSwitch from './UiSwitch.vue'
 
 const settings = ref<ChatPlanSettings>()
 const busy = ref(false)
@@ -44,25 +47,39 @@ onMounted(load)
 </script>
 
 <template>
-  <section class="panel border-b border-line settings-section mb-5.5 px-0 py-7 phone:py-5">
-    <h2>Chat Plan mode</h2>
-    <p class="text-sm text-muted my-3">
-      Allow Plan in the chat composer for this installation. Disabled by default. With Codex, Claude Code or Antigravity, Plan explores and proposes an approach before you choose to implement it. Already accepted plan requests keep their restrictions when disabled.
-    </p>
-    <UiAlert v-if="error" class="my-3">
+  <SettingsSection title="Chat Plan mode">
+    <UiAlert v-if="error" class="my-4!">
       {{ error }}
-      <UiButton :disabled="busy" @click="load">
+      <UiButton
+        size="small"
+        class="mt-3 flex rounded-full"
+        :disabled="busy"
+        @click="load"
+      >
         Reload chat plan settings
       </UiButton>
     </UiAlert>
-    <UiButton
-      v-if="settings"
-      role="switch"
-      :aria-checked="settings.enabled"
-      :disabled="busy"
-      @click="toggle"
-    >
-      {{ settings.enabled ? 'Disable chat Plan mode' : 'Enable chat Plan mode' }}
-    </UiButton>
-  </section>
+    <SettingsRow v-if="settings">
+      <template #label>
+        <p class="cursor-pointer text-sm font-semibold text-ink" @click="toggle">
+          Offer Plan in the composer
+        </p>
+      </template>
+      <template #detail>
+        <p class="mt-0.5 text-[13px] leading-relaxed text-muted">
+          Disabled by default. With Codex, Claude Code or Antigravity, Plan explores and proposes an approach before you choose to implement it. Already accepted plan requests keep their restrictions when disabled.
+        </p>
+      </template>
+      <UiSwitch
+        :model-value="settings.enabled"
+        label="Offer Plan in the composer"
+        :disabled="busy"
+        class="self-start"
+        @update:model-value="toggle"
+      />
+    </SettingsRow>
+    <p v-else-if="!error" role="status" class="py-4 text-[13px] text-muted">
+      Loading chat plan settings…
+    </p>
+  </SettingsSection>
 </template>

@@ -1,5 +1,6 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
 use crate::{
+    accounts::claude::Client,
     chat_inbox::MessageKind,
     chats::side_questions,
     claude,
@@ -66,6 +67,11 @@ struct Turn<'a> {
     /// The ID Claude Code knows the request by.
     wire_id: String,
     submitted: HashSet<String>,
+    /// What this native continuation sent, for a later attempt to verify.
+    submission: Option<Submission>,
+    submission_path: PathBuf,
+    /// Steering the interrupted attempt delivered, acknowledged after the request.
+    recovered: Vec<String>,
     operational_notices: HashSet<String>,
     delivered: HashSet<String>,
     /// Receipt acknowledgements must retain delivery order when manager history was lost.
@@ -103,6 +109,8 @@ struct Turn<'a> {
     /// The error Claude Code gave the agent's latest message: `rate_limit` when the usage limit
     /// refused its request.
     api_error: String,
+    /// Anthropic refused the run's access token: renew it before Claude Code's next retry.
+    credentials_refused: bool,
     /// Tool uses whose progress notice was reported: Claude Code repeats it while the tool runs.
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
@@ -198,6 +206,16 @@ impl Turn<'_> {
             let command = json!({ "id": self.wire_id, "text": "/compact", "attachments": [] });
             let command = input(&command, self.inbox).await?;
             return send(&mut self.stdin, command).await;
+        }
+        if self.plan["reconcileNativeInput"] == true {
+            // The transcript already holds the request and its attachments.
+            let prompt = json!({
+                "id": self.wire_id,
+                "text": self.plan["nativeHistoryPrompt"],
+                "attachments": [],
+            });
+            let prompt = input(&prompt, self.inbox).await?;
+            return send(&mut self.stdin, prompt).await;
         }
         let mut message = crate::chats::execution_text(self.plan);
         if self.plan["execution"]["recovery"] == true {
@@ -390,7 +408,15 @@ impl Turn<'_> {
                 }
                 MessageKind::Input => {}
             }
-            send(&mut self.stdin, input(&message, self.inbox).await?).await?;
+            let steering = input(&message, self.inbox).await?;
+            // A notice is not user input: repeating or losing one is harmless.
+            if message["operationalNotice"] != true
+                && let Some(mut submission) = self.submission.take()
+            {
+                submission.steering.push(id.to_owned());
+                self.submission = submission.save(&self.submission_path).await?;
+            }
+            send(&mut self.stdin, steering).await?;
             self.submitted.insert(id.into());
             // An earlier wait cannot settle a new instruction, even if Claude
             // echoes that instruction before returning the tool result.
@@ -550,6 +576,12 @@ impl Turn<'_> {
                 self.subagent_task(value).await?;
             }
             "system" if value["subtype"] == "api_retry" => self.engine_retry(value).await?,
+            // A foreground subagent's retry is not shown, but it uses the same access token.
+            "tool_progress" => {
+                let retry = &value["subagent_retry"];
+                self.credentials_refused |=
+                    refuses_credentials(&retry["error_status"], &retry["error_category"]);
+            }
             "system" if value["subtype"] == "informational" => self.engine_notice(value).await?,
             // Opt-in (CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS) and not enabled: completion stays
             // correlated with results, and Cairn answers permission requests itself.
@@ -609,6 +641,7 @@ impl Turn<'_> {
         } else {
             "unknown"
         };
+        self.credentials_refused |= refuses_credentials(&value["error_status"], &value["error"]);
         let mut retry = json!({
             "type": "engine.retry",
             "attempt": value["attempt"].as_u64(),
@@ -764,6 +797,11 @@ impl Turn<'_> {
         if self.submitted.contains(&id) {
             self.consumed.insert(id.clone());
             self.deliver(&id).await?;
+            if id == self.initial_id {
+                for steering in std::mem::take(&mut self.recovered) {
+                    self.deliver(&steering).await?;
+                }
+            }
         }
         if value["origin"]["kind"] == "task-notification" {
             // A task still running when Claude sees this notification needs
@@ -1821,28 +1859,31 @@ impl Turn<'_> {
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
         buffer: &mut Vec<u8>,
-        mut auth: Option<&mut crate::accounts::claude::Client>,
+        mut auth: Option<&mut Client>,
         cancel: &CancellationToken,
     ) -> Result<()> {
         self.request_context().await?;
         self.submit_initial().await?;
         let mut publication = crate::chat_inbox::Publication::new(self.inbox);
         let mut timer = tokio::time::interval(Duration::from_millis(250));
-        let mut auth_timer = tokio::time::interval(Duration::from_secs(30));
-        auth_timer.tick().await;
+        let next_sync = |auth: Option<&Client>| {
+            tokio::time::Instant::now() + auth.map_or(Duration::ZERO, Client::next_sync)
+        };
+        let mut sync_at = next_sync(auth.as_deref());
         loop {
             // Reset on growth. A periodic flush would still repeat the entire
             // prefix indefinitely during a steady stream of small deltas.
             let flush_at = self.pending_preview.map(|(_, deadline)| deadline);
             tokio::select! {
                 () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
-                _ = auth_timer.tick(), if auth.is_some() => {
+                () = tokio::time::sleep_until(sync_at), if auth.is_some() => {
                     self.flush_preview().await?;
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
                         () = cancel.cancelled() => return self.interrupted(stdout, buffer).await,
                         result = client.sync() => result?,
                     }
+                    sync_at = next_sync(auth.as_deref());
                 }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                     self.flush_preview().await?;
@@ -1868,10 +1909,21 @@ impl Turn<'_> {
                     if self.handle_line(buffer).await? {
                         return Ok(());
                     }
+                    // Claude Code reads its credential file again before each retry, and
+                    // gives up within about two seconds. The login may have rotated since
+                    // the last sync.
+                    if std::mem::take(&mut self.credentials_refused) {
+                        sync_at = tokio::time::Instant::now();
+                    }
                 }
             }
         }
     }
+}
+
+/// Whether Claude Code retries a request because Anthropic refused its access token.
+fn refuses_credentials(status: &Value, reason: &Value) -> bool {
+    status == 401 || reason == "authentication_failed"
 }
 
 /// Appends the next line's bytes to `buffer`. Answers how many bytes were read and whether
@@ -2014,13 +2066,39 @@ pub async fn run(
     } else {
         initial_id.clone()
     };
+    let submission_path = Path::new(text(&plan, "output")).with_extension("claude-submission.json");
+    let mut recovered = Vec::new();
+    let submission = if plan["reconcileNativeInput"] == true {
+        // Keep the original submission: a later recovery proves the same input.
+        let saved = Submission::require_delivered(&submission_path, &directory, &plan).await?;
+        if text(&plan, "nativeHistoryPrompt").is_empty() {
+            return Err(Error::conflict(
+                crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+            ));
+        }
+        recovered.clone_from(&saved.steering);
+        Some(saved)
+    } else if plan["backend"] == "native"
+        && !compacting(&plan)
+        && let Some(session) = plan["sessionId"].as_str()
+    {
+        let saved = Submission {
+            message_id: initial_id.clone(),
+            session_id: session.to_owned(),
+            wire_id: wire_id.clone(),
+            steering: Vec::new(),
+        };
+        saved.save(&submission_path).await?
+    } else {
+        None
+    };
     // Native nodes put the writable secure store outside their journal, while
     // the full user/session directory stays durable. VM runs retain their home.
     let credentials = plan["claudeCredentialsDirectory"]
         .as_str()
         .map_or_else(|| directory.clone(), PathBuf::from);
     let mut auth = if plan["claudeManagedAuth"] == true {
-        let mut client = crate::accounts::claude::Client::new(&credentials);
+        let mut client = Client::new(&credentials);
         client.sync().await?;
         Some(client)
     } else {
@@ -2087,7 +2165,15 @@ pub async fn run(
         plans: directory.join("plans"),
         initial_id,
         wire_id,
-        submitted: HashSet::from([initial_id.to_owned()]),
+        // The resumed session would run a message it already took during the turn.
+        submitted: recovered
+            .iter()
+            .cloned()
+            .chain([initial_id.to_owned()])
+            .collect(),
+        submission,
+        submission_path,
+        recovered,
         operational_notices: HashSet::new(),
         delivered: HashSet::new(),
         delivery_order: Vec::new(),
@@ -2106,6 +2192,7 @@ pub async fn run(
         answered: false,
         session_opened: false,
         api_error: String::new(),
+        credentials_refused: false,
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
         pending_preview: None,

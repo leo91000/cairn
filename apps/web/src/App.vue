@@ -103,6 +103,7 @@ import {
   phoneSettingsReturnSection,
   settingsPage,
 } from './settings-paths'
+import { settingsSectionId, settingsSectionRequest } from './settings-sections'
 import { typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
 import { useSpaceNotes } from './space-status'
@@ -292,6 +293,9 @@ const settingsMode = computed(() => settingsPage(route.path))
 const settingsScope = computed(() => workspaceSection(route.path) === 'settings' ? 'settings' : workspaceSection(route.path) === 'agents' ? 'agents' : 'space')
 // The Rules page fills this list itself. Its editor takes the whole width instead.
 const rulesPage = computed(() => workspaceSection(route.path) === 'rules')
+// A list beside the page it opens: each scrolls on its own, and choosing keeps the list in place.
+const skillsPage = computed(() => /^\/skills(?:\/|$)/.test(route.path))
+const splitPage = computed(() => rulesPage.value || skillsPage.value)
 const listHidden = computed(() => fullWidthPage(route.path))
 const rulesList = computed(() => rulesPage.value && !listHidden.value)
 const integrations = computed(() => [
@@ -438,6 +442,12 @@ function focusMain() {
 }
 
 function focusDestination(path: string) {
+  const section = path.startsWith('/settings/') && settingsSectionId(path.slice('/settings/'.length), route.hash)
+  if (section) {
+    settingsSectionRequest.value = { id: section, keyboard: true }
+    return
+  }
+
   focusNavigationDestination(mainScroller.value, path, sidebarBackLink.value)
 }
 
@@ -671,7 +681,7 @@ watch(() => route.path, async () => {
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/') || /^\/skills\/./.test(route.path))
 const chats = useChatList()
 const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
 
@@ -1044,12 +1054,12 @@ function submitSnooze() {
         class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-top:var(--editor-top-clearance,0px)] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
-          'page-tasks': rulesPage,
-          'phone:pb-0!': rulesPage && reading,
+          'page-tasks': splitPage,
+          'phone:pb-0!': splitPage && reading,
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
-          // Wide windows give the week, a rule and its editor the whole sheet.
-          'page-default': !filPage && !route.path.startsWith('/chats') && !(rulesPage && !phone),
+          // Wide windows give the week, a rule and its editor, or the skills, the whole sheet.
+          'page-default': !filPage && !route.path.startsWith('/chats') && !(splitPage && !phone),
           'phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))]': !configurationActions,
           '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
@@ -1104,13 +1114,19 @@ function submitSnooze() {
             :is="Component"
             v-if="!filPage || !phone || composerKept"
             ref="conversationView"
-            :key="filWorkspace ? '/chats' : route.path"
+            :key="filWorkspace ? '/chats' : skillsPage ? '/skills' : route.path"
           >
             <template #account>
               <slot name="settings-account" />
             </template>
             <template #installation>
               <slot name="settings-installation" />
+            </template>
+            <template #account-action>
+              <slot name="settings-account-action" />
+            </template>
+            <template #account-end>
+              <slot name="settings-account-end" />
             </template>
             <template v-if="$slots['settings-installation-heading']" #installation-heading>
               <slot name="settings-installation-heading" />

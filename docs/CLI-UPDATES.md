@@ -107,7 +107,12 @@ production, the CLIs may still contact their vendors' public endpoints:
   with its `default` alias, offering exactly the effort levels agents may save
   (`EFFORTS` in `claude_session.rs`). An account refresh reads its `auth status` JSON. It
   executes a turn through the adapter against a local Messages API with a
-  synthetic API key, and its session resumes with its history. Sessions created by
+  synthetic API key, and its session resumes with its history. A turn stopped
+  during a shell command, after it received a second message, is
+  [reconciled](RESTART-RECOVERY.md) from the session transcript without sending
+  either input again. A turn whose
+  synthetic access token is refused, for the agent or for its foreground subagent,
+  continues once the adapter replaces it. Sessions created by
   the oldest supported release resume on the resolved one.
 - Codex runs two workspace-write turns through separate app-server processes
   against a scripted local Responses API (`tests/native_codex.rs`). The second
@@ -199,7 +204,7 @@ The native tests leave some Claude Code behavior unverified.
 
 - Without a subscription: the `auth login --claudeai` flow, quota values from
   `get_usage`, token rotation against the endpoint, and subscription inference.
-- The native turn runs with YOLO access and calls no tool. Apart from plan turns,
+- The native turn runs with YOLO access and calls only a shell command. Apart from plan turns,
   how a release applies the sandbox settings of restricted agents (`settings` in
   `crates/installation/src/coding_agent/claude_process/protocol.rs`), the
   `--permission-prompt-tool` approval flow, and MCP tool

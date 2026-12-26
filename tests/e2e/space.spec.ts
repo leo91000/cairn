@@ -463,6 +463,8 @@ test('a sign-in that could not be cancelled keeps its window and says why', asyn
 test('Connections shows the accounts and the tools in use, and what waits for the owner', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  // The server alone would read its usage up to 15 seconds later.
+  await workspace.api('/api/accounts/refresh', 'POST')
   await workspace.api('/api/mcps', 'POST', {
     name: 'Tickets',
     transport: 'http',
@@ -651,6 +653,8 @@ test('servers do not say that no agent uses them when the agents could not be re
 test('an account whose usage was read long ago says so', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await seedCodexAccount(workspace, 'Studio', limits(34, 39))
+  // The server alone would read its usage up to 15 seconds later.
+  await workspace.api('/api/accounts/refresh', 'POST')
   let stale = true
   await page.route(/\/api\/accounts$/, async (route) => {
     const response = await route.fetch()

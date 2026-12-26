@@ -276,12 +276,12 @@ invalidates challenges already issued for it. Removing any sign-in method
 requires the same recent independent proof as registration, checked before and
 after waiting for the account lock. OAuth alone cannot remove recovery methods.
 
-Sign-in methods are managed from the empty installation screen. Concurrent
+Sign-in methods are managed from **Settings → Account** and from the empty installation screen. Concurrent
 removals lock the account and preserve at least one method. Removed email and
 OAuth identities remain recorded so an unauthenticated sign-in cannot silently
 re-enable them. Re-enable email by confirming a code while signed in; re-link
 Google/GitHub while signed in. Removing a method leaves active sessions intact;
-sessions can be revoked separately from Account security. OAuth/passkey requests have
+sessions can be ended separately under **Where you are signed in**. OAuth/passkey requests have
 persisted rate limits, using the same trusted-proxy resolution as email sign-in.
 
 ## Validation
@@ -307,7 +307,7 @@ replay, explicit re-linking and concurrent removal of the final methods. The ins
 
 ## Installation sharing
 
-An owner opens **Installation options → Share installation** to see members and
+An owner opens **Settings → Installation → People** to see members and
 pending invitations, invite a verified email address, cancel an invitation or
 remove a member. The invitation screen warns that members use the owner's
 coding-agent accounts and secrets. Invitations are sent through the existing
@@ -317,9 +317,9 @@ so the owner can retry.
 
 The email links to `/?invitations=1`, where a recipient can sign in or create a
 Cairn account and accept invitations addressed to that verified email. Invitations
-are also available from the installation options menu, including for people who
-already have an installation. A member can choose **Leave installation** and
-confirm; returning requires a new invitation.
+are also listed in **Settings → Installation**, including for people who
+already have an installation. A member can choose **Leave installation** in
+**Settings → Sensitive zone** and confirm; returning requires a new invitation.
 
 The beacon HTTP routes are:
 
@@ -446,9 +446,13 @@ its grant permit until the installation responds, even if the caller disconnects
 
 ## Account security and audit (#59)
 
-**Account security** is available on the welcome screen and in Installation
-options. Active sessions show the browser's unverified device description
-(bounded to 256 characters, with control and Unicode bidi characters removed), sign-in date and expiration. Their public IDs are
+**Settings → Account** and **Account security** on the welcome screen list the active
+sessions under **Where you are signed in** and the account's audit events under **Access
+history**. Each session shows the browser and system named by its unverified device
+description (bounded to 256 characters, with control and Unicode bidi characters removed),
+or the description itself when Cairn does not recognise it, with its sign-in date and
+expiration. The web adds the whole description when two
+devices have the same short name. Their public IDs are
 independent of bearer digests and CSRF tokens. Expired sessions are hidden.
 `GET /api/account/sessions` returns these records; `DELETE
 /api/account/sessions/{id}` revokes one, and `POST
@@ -586,7 +590,7 @@ installation slots for the owner's live views and ordinary requests.
 ## Web push notifications
 
 Devices belong to a Cairn account, not an installation. Open **Notifications** in
-the beacon account screen or the installation options menu to enable or
+the beacon account screen, or **Settings → Account → Notifications**, to enable or
 disable this browser once for all owned and shared installations. Installation
 settings no longer contain device registration. Android native push is handled
 separately in #58.

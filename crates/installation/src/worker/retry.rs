@@ -212,13 +212,21 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         Err(error) => return Err(error),
     }
     let turn = super::checkpoint::antigravity_execution_id(&record.boundary).or(Some(id));
-    let needs_input = saved.is_some_and(|saved| saved.antigravity_replay_refused(turn));
+    let needs_input = saved
+        .as_ref()
+        .is_some_and(|saved| saved.antigravity_replay_refused(turn));
+    let reconciling = saved
+        .as_ref()
+        .is_some_and(|saved| saved.native_history.is_some());
     let message = if quota_expired {
         crate::run_limits::EXCEEDED_MESSAGE
     } else if needs_input {
         crate::antigravity::RETRY_UNCONFIRMED_MESSAGE
     } else {
-        crate::run_retry::CHAT_RECOVERY_EXPIRED
+        let expired = crate::run_retry::CHAT_RECOVERY_EXPIRED;
+        saved
+            .as_ref()
+            .map_or(expired, |saved| saved.native_start_failure(expired))
     };
     let mut retry = run.retry;
     if let Some(retry) = &mut retry {
@@ -234,7 +242,7 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
             account_wait_reason: Some(None),
             recovery_pending: Some(false),
             retry: Some(retry),
-            resume_available: needs_input.then_some(false),
+            resume_available: (needs_input || reconciling).then_some(false),
             ..Default::default()
         },
     )?;

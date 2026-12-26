@@ -489,7 +489,9 @@ without that reserved parameter before starting a fresh authorization.
 A CIMD client sends the public HTTPS document URL as its `client_id`. Beacon
 validates the document and the registered redirect before asking for consent. The
 consent screen shows the document's domain and the redirect destination, which may
-use a different domain. Beacon revalidates the document when refreshing a token,
+use a different domain. When a client asks for several scopes, the owner can turn some off:
+the authorization covers only those left on, and the token response's `scope` lists them.
+Beacon revalidates the document when refreshing a token,
 using a bounded cache. A temporary retrieval failure can be retried. If the
 document's identity no longer matches, the document is withdrawn, or the approved
 redirect is removed, Beacon revokes the affected authorization and requires new
