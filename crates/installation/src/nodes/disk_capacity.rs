@@ -885,21 +885,9 @@ impl PressureSample {
         let mut model = self.model(node, attempts);
         let reuse = reusable_bytes(&self.reclaimable, node, attempts, sample, run);
 
-        // Only a reconciled inventory has a backing bound. Include every live
-        // promise, even a new reservation absent from the controller sample.
-        if self.reflink_pool_verified
-            && let Basis::Reflink {
-                backing: Some(backing),
-                ..
-            } = &mut model.basis
-            && let Some(basis) = &self.exclusive_pool_usage
-            && let Some(bytes) = basis.xfs_start_backing(
-                sample.used_bytes,
-                sample.free_bytes,
-                active_bytes(node, attempts).saturating_add(incoming),
-            )
+        if let Some((backing, basis)) =
+            self.bound_by_grants(&mut model, node, attempts, sample, incoming)
         {
-            backing.bytes = bytes;
             // Never authorize an early retirement from the pool-wide fallback,
             // an unseen reservation or a stale measurement of the resuming run.
             // A zero footprint can also mean the controller found a mount
@@ -920,6 +908,50 @@ impl PressureSample {
                     });
         }
         model.with_reusable_bytes(reuse)
+    }
+
+    /// Growth adds quota to a live grant. It reserves the same new blocks and
+    /// inode chunks as a start of that size, and reuses no retained workspace.
+    fn growth_model(
+        &self,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+        sample: &Observation,
+        increment: u64,
+    ) -> Model {
+        let mut model = self.model(node, attempts);
+        self.bound_by_grants(&mut model, node, attempts, sample, increment);
+        model
+    }
+
+    /// Bound new XFS inode chunks by every live grant plus the incoming bytes.
+    /// Only a reconciled inventory has this bound. Include every live promise,
+    /// even a new reservation absent from the controller sample.
+    fn bound_by_grants<'a>(
+        &'a self,
+        model: &'a mut Model,
+        node: &Value,
+        attempts: &[super::attempts::Attempt],
+        sample: &Observation,
+        incoming: u64,
+    ) -> Option<(&'a mut ReflinkBacking, &'a ExclusivePoolUsage)> {
+        let Basis::Reflink {
+            backing: Some(backing),
+            ..
+        } = &mut model.basis
+        else {
+            return None;
+        };
+        let basis = self
+            .exclusive_pool_usage
+            .as_ref()
+            .filter(|_| self.reflink_pool_verified)?;
+        backing.bytes = basis.xfs_start_backing(
+            sample.used_bytes,
+            sample.free_bytes,
+            active_bytes(node, attempts).saturating_add(incoming),
+        )?;
+        Some((backing, basis))
     }
 }
 
@@ -1437,14 +1469,11 @@ impl AdmissionCapacity<'_> {
     /// The pre-retirement budget must use its own usage and inventory.
     /// A later heartbeat can already reflect partially deleted blocks.
     fn growth_fits(&self, attempts: &[super::attempts::Attempt], increment: u64) -> bool {
-        self.pressure.as_ref().is_some_and(|pressure| {
-            fits(
-                &self.node,
-                attempts,
-                increment,
-                pressure.model(&self.node, attempts),
-            )
-        })
+        let Some((sample, pressure)) = observation(&self.node).zip(self.pressure.as_ref()) else {
+            return false;
+        };
+        let model = pressure.growth_model(&self.node, attempts, &sample, increment);
+        shortfall(&self.node, attempts, &sample, increment, increment, model).bytes() == 0
     }
 }
 
@@ -1682,6 +1711,7 @@ fn unused_with_credit(
     (promised, credit_left)
 }
 
+#[cfg(test)]
 fn fits(
     node: &Value,
     attempts: &[super::attempts::Attempt],
@@ -2735,6 +2765,99 @@ mod tests {
             assert_eq!(capacity.growth_step(&attempts, 4096, STEP_MIB), 5 * 1024);
             Ok(())
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_grant_grows_wherever_a_start_of_the_same_size_fits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let gb = 1_000_000_000_u64;
+                let id = crate::config::id();
+                let attempts = [("busy", 143_360), ("live", 337_920)]
+                    .map(|(name, mib)| {
+                        crate::attempt_fixture::attempt(&json!({
+                            "id": name, "nodeId": id, "createdAt": 1,
+                            "resources": { "diskMiB": mib },
+                        }))
+                    })
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?;
+                // A 700 GiB pool with the default 25 % inode ceiling. Other projects and
+                // fixed overhead use 90 GB. Inode chunks for the whole pool could need
+                // 149 GB more, but only 125 GB for the 505 GB granted here.
+                let (pool, inodes) = (751_350_841_344_u64, 186_025_771_008_u64);
+                let capacity = |free: u64, verified: bool, start: bool| {
+                    let mut node = json!({
+                        "id": id, "capabilities": {"backend": "native"},
+                        "limits": {"diskMiB": 700 * 1024},
+                    });
+                    let mut usage = json!({
+                        "matchedAttempts": ["busy", "live"], "outsidePoolBytes": 0,
+                        "usablePoolBytes": pool, "unownedPoolBytes": 239 * gb,
+                    });
+                    if start {
+                        usage["xfsStart"] = json!({
+                            "fixedBytes": 90 * gb, "poolBytes": pool, "inodeBytes": inodes,
+                        });
+                    }
+                    report(
+                        db,
+                        &mut node,
+                        &json!({
+                            "capturedAt": now(), "usedBytes": pool - free, "freeBytes": free,
+                            "ownedBytes": {"busy": 90 * gb, "live": 140 * gb}, "requests": [],
+                            "stamp": {"bootId": "node", "bootMs": 1},
+                            "independentStorageGeneration": "", "reflinkPool": true,
+                            "reflinkPoolVerified": verified, "exclusivePoolUsage": usage,
+                        }),
+                    )?;
+                    Ok::<_, crate::error::Error>(node)
+                };
+                let step = |node: &Value, attempts: &[_]| {
+                    let capacity = admission_capacity(db, node)?.unwrap();
+                    Ok::<_, crate::error::Error>(capacity.growth_step(
+                        attempts,
+                        attempts[1].resources.disk_mi_b,
+                        STEP_MIB,
+                    ))
+                };
+                let start_fits = |node: &Value, attempts: &[_]| {
+                    let capacity = admission_capacity(db, node)?.unwrap();
+                    let sample = observation(node).unwrap();
+                    let bytes = STEP_MIB * MIB;
+                    let model = capacity
+                        .pressure
+                        .unwrap()
+                        .admission_model(node, attempts, &sample, "", bytes);
+                    let short =
+                        admission_shortfall(node, attempts, &sample, "", bytes, false, model);
+                    Ok::<_, crate::error::Error>(short == 0)
+                };
+
+                let node = capacity(400 * gb, true, true)?;
+                assert!(start_fits(&node, &attempts)?);
+                assert_eq!(step(&node, &attempts)?, STEP_MIB);
+
+                // Every granted step is a promise that the next one must respect.
+                let mut grown = attempts.clone();
+                let mut steps = 0;
+                while step(&node, &grown)? == STEP_MIB {
+                    assert!(start_fits(&node, &grown)?);
+                    grown[1].resources.disk_mi_b += STEP_MIB;
+                    steps += 1;
+                }
+                assert_eq!(steps, 2);
+                assert!(!start_fits(&node, &grown)?);
+
+                // Reports without a verified split keep the pool-wide bound.
+                assert_eq!(step(&capacity(400 * gb, true, false)?, &attempts)?, 0);
+                assert_eq!(step(&capacity(400 * gb, false, true)?, &attempts)?, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
