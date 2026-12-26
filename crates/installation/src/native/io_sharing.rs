@@ -2,7 +2,8 @@
 //! split the protected slice among sustained bulk transfers, or give one of them
 //! what its light peers leave unused.
 //! systemd retains the conservative configuration on both units. Only the
-//! running kernel cgroups change, never the loop or backing disk's queue.
+//! running kernel cgroups change, never the loop or backing disk's queue. The
+//! optional proportional mode also configures `io.cost` on the backing disk.
 use std::{
     collections::HashMap,
     fs,
@@ -17,8 +18,11 @@ use std::{
 mod group;
 mod mixed;
 mod pair;
+mod share;
 pub(super) mod stale;
 mod tuning;
+
+pub(super) use share::RECORD as SHARE_RECORD;
 
 const MIB: u64 = 1 << 20;
 pub(super) const ATTEMPT: u64 = 64 * MIB;
@@ -768,6 +772,8 @@ struct Governor {
     // Track these separately. A failure updating the parent must undo
     // both the new child limit and the previous parent limit.
     parent: Pair,
+    paths: share::Paths,
+    share: share::State,
 }
 
 impl Governor {
@@ -792,12 +798,21 @@ impl Governor {
         // Try every child even when a sibling or the parent could not be reset.
         let mut result = reset(&self.slice, self.parent, SLICE);
         for (path, rates) in &self.loans {
-            result = result.and(reset(path, *rates, ATTEMPT));
+            // A service can stop while its caps are being restored.
+            let restored = match reset(path, *rates, ATTEMPT) {
+                Err(_) if !path.try_exists()? => Ok(()),
+                other => other,
+            };
+            result = result.and(restored);
         }
         result?;
         self.release_guards()?;
         self.parent = [SLICE; 2];
         self.loans.clear();
+        // The caps protect every service again, so the kernel policy can end.
+        if matches!(self.share, share::State::On(_)) {
+            self.share = share::State::Off;
+        }
         Ok(())
     }
 
@@ -833,6 +848,11 @@ impl Drop for Governor {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             tracing::warn!(%error, "Cannot restore native IO caps");
+            // A lifted cap still needs the kernel policy. The next startup
+            // lowers it, then turns the policy off.
+            if let share::State::On(share) = std::mem::take(&mut self.share) {
+                std::mem::forget(share);
+            }
         }
     }
 }
@@ -846,6 +866,12 @@ impl Drop for Monitor {
             let _ = worker.join();
         }
     }
+}
+
+/// Turns off proportional sharing left by a controller that stopped uncleanly.
+/// Call it before `start`, which may not support the current pool.
+pub(super) fn release_stale(slice: &Path) -> Result<()> {
+    share::release_stale(&share::Paths::system(), slice)
 }
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {
@@ -864,6 +890,8 @@ fn start_with_settings(
         slice,
         loans: Loans::new(),
         parent: [SLICE; 2],
+        paths: share::Paths::system(),
+        share: share::State::Off,
     };
     let (stop, receiver) = mpsc::channel();
     let worker = thread::Builder::new()
@@ -1261,6 +1289,8 @@ mod tests {
                 (other.clone(), [SLICE / 2, ATTEMPT]),
             ]),
             parent: [SLICE; 2],
+            paths: share::Paths::default(),
+            share: share::State::Off,
         };
         caps(&other, SLICE / 2, ATTEMPT);
         assert!(governor.restore().is_err());
@@ -1756,6 +1786,8 @@ mod tests {
             slice: slice.to_owned(),
             loans: Loans::from([(path.clone(), [old, ATTEMPT])]),
             parent: [old, SLICE],
+            paths: share::Paths::default(),
+            share: share::State::Off,
         };
         caps(&path, old, ATTEMPT);
         // Model a failed parent write after the child has been raised.

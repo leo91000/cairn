@@ -273,7 +273,7 @@ impl Watch {
         let remaining = self
             .last
             .map_or(SAMPLE, |last| SAMPLE.saturating_sub(last.elapsed()));
-        if governor.loans.len() > 1 {
+        if governor.loans.len() > 1 && !matches!(governor.share, share::State::On(_)) {
             remaining.min(WATCH)
         } else {
             remaining
@@ -282,7 +282,8 @@ impl Watch {
 
     pub(super) fn poll(&mut self, governor: &mut Governor, policy: &mut Policy) -> Result<()> {
         let now = Instant::now();
-        if governor.loans.len() > 1 {
+        let shared = matches!(governor.share, share::State::On(_));
+        if governor.loans.len() > 1 && !shared {
             let stats = governor.pool.stats()?;
             let (timely, saturated) = self.previous.map_or((false, false), |(old, time)| {
                 let elapsed = now.duration_since(time);
@@ -318,6 +319,11 @@ impl Watch {
             return governor.pace();
         }
         self.last = Some(now);
+        if governor.share(policy.tuning.disk_share, now)? {
+            // Start observing afresh if the fixed caps return.
+            policy.discard_samples();
+            return Ok(());
+        }
         governor.tick(policy)
     }
 }
@@ -502,6 +508,8 @@ mod tests {
             parent: [SLICE; 2],
             loans: Loans::new(),
             guards: Loans::new(),
+            paths: share::Paths::default(),
+            share: share::State::Off,
         };
         let pair = Loans::from([
             (reader.clone(), [SLICE, ATTEMPT]),
