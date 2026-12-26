@@ -950,6 +950,13 @@ class SignalJourneyTest {
             waitDescription("Fil · Tous les projets")
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitDescription("Agent : Agent")
+
+            // A list never read is not an empty one.
+            compose.onNodeWithContentDescription("Projet : Projet").performClick()
+            waitTag("new-conversation-target")
+            waitText("Projets indisponibles. Nouvel essai dans quelques instants.")
+            compose.onNodeWithContentDescription("Projet : Projet").performClick()
+
             compose.onNode(hasSetTextAction()).performTextInput("Refaire la page d’accueil")
             compose.onNodeWithContentDescription("Fermer").performClick()
             waitTag("fil")

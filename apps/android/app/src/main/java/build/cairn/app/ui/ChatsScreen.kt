@@ -232,7 +232,7 @@ internal fun ChatPage(
                 savedTarget == null && composer.agent.isNotEmpty() && composer.agent == initialAgent
             )
                 vm.notify("Cet agent n’est plus accessible.")
-            composer.agent = proposedAgent(state, composer.project)
+            composer.changeAgent(proposedAgent(state, composer.project), state.agents)
             // The conversation already created belongs to the agent that is gone.
             composer.createdId = null
         }
@@ -253,7 +253,7 @@ internal fun ChatPage(
                 ) != composer.project
             // A conversation already created keeps its agent.
             if (composer.agentProposed && refused && composer.createdId == null)
-                composer.agent = proposedAgent(state, composer.project)
+                composer.changeAgent(proposedAgent(state, composer.project), state.agents)
             composer.agentProposed = false
             composer.project =
                 allowedProject(state.agents, state.knownProjects, composer.agent, composer.project)
@@ -432,6 +432,12 @@ internal fun ChatPage(
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
     var choosingTarget by rememberSaveable(id) { mutableStateOf<TargetChoice?>(null) }
+    val targetFocus = remember { TargetChoice.entries.associateWith { FocusRequester() } }
+    // The choice leaves with the row a keyboard was on, which goes back to its chip.
+    fun targetChosen() {
+        choosingTarget?.let { targetFocus.getValue(it).requestFocus() }
+        choosingTarget = null
+    }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     val currentTimeline by rememberUpdatedState(timeline)
@@ -1810,13 +1816,16 @@ internal fun ChatPage(
                                                 recents,
                                                 otherDrafts,
                                                 choosing = choosingTarget,
+                                                agentsKnown = state.agentsLoaded,
+                                                projectsKnown = state.knownProjects != null,
+                                                unavailable = { rememberProjectsFailure(vm) },
                                                 enabled = composer.createdId == null && !state.busy,
                                                 canOpenDraft = !state.busy,
                                                 chooseAgent = {
-                                                    choosingTarget = null
+                                                    targetChosen()
                                                     composer.agentProposed = false
                                                     if (composer.agent != it) {
-                                                        composer.agent = it
+                                                        composer.changeAgent(it, state.agents)
                                                         composer.project =
                                                             allowedProject(
                                                                 state.agents,
@@ -1828,11 +1837,11 @@ internal fun ChatPage(
                                                 },
                                                 chooseProject = {
                                                     composer.project = it
-                                                    choosingTarget = null
+                                                    targetChosen()
                                                 },
                                                 chooseRecent = {
                                                     composer.agentProposed = false
-                                                    composer.agent = it.agent
+                                                    composer.changeAgent(it.agent, state.agents)
                                                     composer.project = it.project
                                                 },
                                                 openDraft = {
@@ -2297,6 +2306,7 @@ internal fun ChatPage(
                                         composer.project,
                                         open = choosingTarget,
                                         enabled = composer.createdId == null && !state.busy,
+                                        focus = targetFocus::getValue,
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }

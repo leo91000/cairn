@@ -1153,6 +1153,17 @@ watch([draft, planning], () => {
   }
 }, { flush: 'sync' })
 watch(agentId, validateProject, { flush: 'sync' })
+// A model belongs to its coding agent: another agent's starts on its own.
+watch(agentId, (next, before) => {
+  const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
+  if (route.params.id || provider.value || codingAgent(next) === codingAgent(before))
+    return
+
+  model.value = ''
+  reasoning.value = ''
+  speed.value = ''
+  resumeReasoningIntent.value = { kind: 'untouched' }
+}, { flush: 'sync' })
 watch([agentId, projectId], () => {
   if (!applyingTarget && !restoringDraft)
     saveTarget()

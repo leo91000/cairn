@@ -37,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
@@ -222,6 +224,10 @@ internal fun NewConversationIntro(
     recents: List<ConversationTarget>,
     drafts: List<NewDraft>,
     choosing: TargetChoice?,
+    agentsKnown: Boolean,
+    projectsKnown: Boolean,
+    /** Reads again a list never read; true while the server cannot give it. */
+    unavailable: @Composable () -> Boolean,
     enabled: Boolean,
     /** Another draft stays within reach even once this one has its conversation. */
     canOpenDraft: Boolean,
@@ -238,7 +244,7 @@ internal fun NewConversationIntro(
         choosing,
         Modifier.fillMaxWidth().testTag("new-conversation"),
         transitionSpec = {
-            // A choice rises from its chip, and gives way downwards.
+            // A choice rises from its chip, and fades away in place.
             val opens = fadeIn(settle(moving)) + slideInVertically(settle(moving)) { it / 6 }
             val closes = fadeOut(settle(moving, QUICK_MS))
             opens togetherWith closes using SizeTransform(clip = false) { _, _ -> settle(moving) }
@@ -262,6 +268,8 @@ internal fun NewConversationIntro(
                     Column(Modifier.padding(16.dp)) {
                         if (choice == TargetChoice.AGENT) {
                             IntroTitle("À qui")
+                            if (agents.isEmpty() && !agentsKnown)
+                                Unlisted("Agents indisponibles.", unavailable())
                             LazyRow(
                                 Modifier.padding(top = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -274,6 +282,7 @@ internal fun NewConversationIntro(
                             }
                         } else {
                             IntroTitle("Dans quel projet", Modifier.padding(bottom = 4.dp))
+                            if (!projectsKnown) Unlisted("Projets indisponibles.", unavailable())
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SignalChip(ALL_PROJECTS, project.isEmpty()) {
                                     if (enabled) chooseProject("")
@@ -406,6 +415,8 @@ internal fun ComposerTarget(
     chosen: String,
     open: TargetChoice?,
     enabled: Boolean,
+    /** Where a keyboard goes back once a choice is made. */
+    focus: (TargetChoice) -> FocusRequester,
     toggle: (TargetChoice) -> Unit,
 ) {
     Row(
@@ -420,6 +431,7 @@ internal fun ComposerTarget(
             enabled,
             open == TargetChoice.AGENT,
             { toggle(TargetChoice.AGENT) },
+            Modifier.focusRequester(focus(TargetChoice.AGENT)),
         ) {
             Chosen(agent to agentName) { (id, name) ->
                 AgentAvatar(name, id, 24.dp)
@@ -440,6 +452,7 @@ internal fun ComposerTarget(
             enabled,
             open == TargetChoice.PROJECT,
             { toggle(TargetChoice.PROJECT) },
+            Modifier.focusRequester(focus(TargetChoice.PROJECT)),
         ) {
             Chosen(Triple(place, project?.id, projectName)) { (place, known, name) ->
                 Icon(
@@ -492,6 +505,7 @@ private fun TargetChip(
     /** Null for a chip that applies its value instead of opening the choice. */
     open: Boolean?,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -501,7 +515,7 @@ private fun TargetChip(
         shape = CircleShape,
         color = androidx.compose.ui.graphics.Color.Transparent,
         modifier =
-            Modifier.heightIn(min = 48.dp).semantics {
+            modifier.heightIn(min = 48.dp).semantics {
                 contentDescription = description
                 if (open != null) stateDescription = if (open) "Choix ouvert" else "Choix fermé"
             },

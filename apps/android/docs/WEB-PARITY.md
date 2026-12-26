@@ -471,12 +471,13 @@ button opens the conversation panel. On mobile web, a swipe from the
 corresponding edge also opens each of these drawers.
 
 On Android, the right edge remains completely available for the Back gesture.
-In the thread, a right swipe opens the conversations from wherever it starts, except
-on a running interactive page, which keeps its own drags. The
+In the thread, a right swipe opens the conversations from almost wherever it starts.
+The
 drawer follows the finger and stays open if the finger is at least 58 dp to the
 right of the starting point on release. Only the middle of the left edge is
 reserved for this gesture. Beyond the first 32 dp, tables and other
-horizontally scrollable elements take priority. A horizontal gesture never
+horizontally scrollable elements take priority, and a running interactive page
+keeps its own drags. A horizontal gesture never
 switches conversations. Explicitly selecting a row
 opens the corresponding thread.
 

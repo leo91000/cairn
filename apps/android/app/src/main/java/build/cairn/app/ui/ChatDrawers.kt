@@ -48,7 +48,10 @@ internal class NavigationPull {
     var settleOpen by mutableStateOf<Boolean?>(null)
 }
 
-/** Whether the finger went down on a running page, which keeps every drag that starts there. */
+/**
+ * Whether the finger went down on a running page, which keeps the drags that start there, except
+ * from the left edge.
+ */
 internal class PageTouch {
     var held = false
 }
@@ -77,7 +80,7 @@ internal fun Modifier.keepsItsDrags(): Modifier {
     }
 }
 
-/** A swipe to the right, from anywhere in the history, pulls the conversations in. */
+/** A swipe to the right, from almost anywhere in the history, pulls the conversations in. */
 @Composable
 internal fun Modifier.conversationNavigation(
     onPull: (NavigationPull) -> Unit,

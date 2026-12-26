@@ -141,6 +141,28 @@ test('the home page says when all is balanced and starts again with a recent pai
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
 })
 
+test('a chosen model stays with its coding agent when a new conversation changes agent', async ({ page, workspace }) => {
+  workspace.service.agent({ name: 'Codex reviewer', provider: 'codex' })
+  workspace.service.agent({ name: 'Claude reviewer', provider: 'claude' })
+  await openHome(page)
+  await page.getByRole('link', { name: 'New conversation' }).first().click()
+  await expect(page).toHaveURL(/\/chats$/)
+  await chooseTarget(page, 'Agent', 'Codex reviewer')
+
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  await picker.click()
+  await page.getByRole('dialog', { name: 'Agent & model' }).getByRole('radio', { name: 'Deep thinker', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(picker).toHaveAccessibleName(/Codex · Deep thinker/)
+
+  await chooseTarget(page, 'Agent', 'Main agent')
+  await expect(picker).toHaveAccessibleName(/Codex · Deep thinker/)
+
+  await chooseTarget(page, 'Agent', 'Claude reviewer')
+  await expect(picker).toHaveAccessibleName(/Claude Code/)
+  await expect(picker).not.toHaveAccessibleName(/Deep thinker/)
+})
+
 test('home keeps its message and choices across a narrow window and adds the words given from the palette', async ({ page, workspace }) => {
   workspace.service.agent({ name: 'Ops' })
   await page.setViewportSize({ width: 1280, height: 800 })

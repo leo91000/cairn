@@ -96,6 +96,17 @@ private constructor(
     var speed by mutableStateOf(draft.speed)
     var planning by mutableStateOf(draft.plan)
 
+    /** A model belongs to its coding agent: another agent's starts on its own. */
+    fun changeAgent(next: String, agents: List<Agent>) {
+        fun codingAgent(id: String) = agents.find { it.id == id }?.provider
+        val kept = provider.isNotEmpty() || codingAgent(agent) == codingAgent(next)
+        agent = next
+        if (kept) return
+        model = ""
+        reasoning = ""
+        speed = ""
+    }
+
     // Per-file states: refused before upload, uploading, or failed to upload.
     var attachments by mutableStateOf(draft.attachments)
     var rejected by mutableStateOf(draft.rejected)

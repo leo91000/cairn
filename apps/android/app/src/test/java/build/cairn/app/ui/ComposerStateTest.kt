@@ -174,6 +174,52 @@ class ComposerStateTest {
         posts("/chats/$CREATED/messages").map { it["id"]!!.jsonPrimitive.content }
 
     @Test
+    fun `a chosen model follows the agent only within its coding agent`() {
+        val (first, second, claude) = List(3) { java.util.UUID.randomUUID().toString() }
+        fun agent(id: String, provider: String) =
+            Agent(
+                id = id,
+                name = "Agent",
+                provider = provider,
+                access =
+                    AccessPolicy(
+                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                        skills = null,
+                        mcps = null,
+                        projects = null,
+                    ),
+                createdAt = 0,
+                exclusiveNodes = emptyList(),
+                plugins = emptyList(),
+                revision = "",
+            )
+        val agents = listOf(agent(first, "codex"), agent(second, "codex"), agent(claude, "claude"))
+        val composer =
+            ComposerState(
+                ChatDraft(
+                    model = "gpt-5.5",
+                    reasoning = "high",
+                    speed = "fast",
+                    target = ConversationTarget(first, ""),
+                )
+            )
+
+        composer.changeAgent(second, agents)
+        assertEquals("gpt-5.5", composer.model)
+
+        composer.changeAgent(claude, agents)
+        assertEquals(claude, composer.agent)
+        assertEquals(listOf("", "", ""), composer.run { listOf(model, reasoning, speed) })
+
+        // A coding agent chosen for the message stays with its model.
+        composer.provider = "codex"
+        composer.model = "gpt-5.5"
+        composer.changeAgent(first, agents)
+        composer.changeAgent(claude, agents)
+        assertEquals("gpt-5.5", composer.model)
+    }
+
+    @Test
     fun `a first message creates its conversation, then opens it on the message`() {
         val composer = composer()
 
