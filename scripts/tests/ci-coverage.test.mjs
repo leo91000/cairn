@@ -66,15 +66,13 @@ describe('parallel CI coverage', () => {
     expect(quality.jobs.publish.if).toContain('inputs.validation-only != true')
   })
 
-  it('runs the native controller preflight in the full workspace graph with the same installation test selection', () => {
+  it('runs the full backend suite in one nextest pass without a duplicate preflight compile', () => {
     const steps = quality.jobs.backend.steps
-    const preflight = steps.find(step => step.name === 'Qualify native controller concurrency before building every test binary')
+    const nextestSteps = steps.filter(step => step.run?.includes('--nextest'))
+    expect(nextestSteps).toHaveLength(1)
     const suite = steps.find(step => step.name === 'Run backend tests across binaries with isolated credentials')
-
-    expect(preflight.run).toBe('node scripts/dev/test-backend.mjs --nextest --workspace --lib -E \'package(=cairn-installation) & (test(native::service::tests::) | test(nodes::files::tests::))\' --no-capture')
-    expect(preflight.if).toBe(suite.if)
-    expect(preflight['continue-on-error']).toBeUndefined()
-    expect(steps.indexOf(preflight)).toBeLessThan(steps.indexOf(suite))
+    expect(nextestSteps[0]).toBe(suite)
+    expect(suite.run).toContain('node scripts/dev/test-backend.mjs --nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
   it('keeps both post-suite measurements in the workspace test graph with exact case selection', () => {
@@ -254,10 +252,10 @@ describe('parallel CI coverage', () => {
     expect(step.run).not.toContain('--archive-file')
   })
 
-  it('qualifies the exact resolved CLIs in their own bounded job after the normal backend', () => {
+  it('qualifies the exact resolved CLIs in their own bounded job in parallel with backend', () => {
     const job = quality.jobs['cli-qualification']
     expect(job).toBeDefined()
-    expect(job.needs).toEqual(['resolve', 'backend'])
+    expect(job.needs).toBe('resolve')
     expect(job['timeout-minutes']).toBe(30)
     expect(job.env).toEqual({ CARGO_PROFILE_DEV_DEBUG: '0', CARGO_INCREMENTAL: '0' })
     expect(job.steps[0]).toEqual({ uses: 'actions/checkout@v7.0.1' })
@@ -343,7 +341,7 @@ describe('parallel CI coverage', () => {
             'validation-only': validationOnly,
             'backend-qualification': 'backend-migration',
           }
-          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success')
+          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(true)
           expect(runs('backend-migration-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success' && cliResult === 'success')
           const backendOnly = { ...full, 'backend-only': true }
           expect(runs('cli-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(false)
@@ -352,7 +350,7 @@ describe('parallel CI coverage', () => {
       }
     }
 
-    for (const diagnostic of ['backend', 'native']) {
+    for (const diagnostic of ['backend', 'native', 'storage']) {
       for (const backendOnly of [false, true]) {
         for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
           const inputs = { 'ci-diagnostic': diagnostic, 'backend-only': backendOnly }
@@ -637,7 +635,25 @@ describe('parallel CI coverage', () => {
     const containers = job.steps.findIndex(step => step.run?.includes('python3 tests/installation_update_containers.py'))
     expect(web).toBeGreaterThan(-1)
     expect(containers).toBeGreaterThan(web)
-    expect(job.steps[containers].run).toContain('pnpm test:backend --workspace --example native_storage_qualifier')
+    const nodeRuns = job.steps.map(step => step.run ?? '').join('\n')
+    for (const required of [
+      'pnpm validate:pr deploy',
+      'python3 scripts/tests/guest_projects_test.py',
+      'bash tests/installation-installer-container.sh',
+      'python3 tests/installation_update_containers.py',
+      'pnpm test:backend --workspace --example native_storage_qualifier',
+      'node scripts/ci/qualify-native-quota.mjs',
+    ]) {
+      expect(nodeRuns, required).toContain(required)
+    }
+
+    // Unit/integration tests already executed by the backend job must not be duplicated in node-checks.
+    for (const duplicate of ['--lib', '--test worker', 'storage::', 'native::directory::', 'microvm::pool::', 'runner::'])
+      expect(nodeRuns, duplicate).not.toContain(duplicate)
+
+    const quotaScript = readFileSync(new URL('../ci/qualify-native-quota.mjs', import.meta.url), 'utf8')
+    expect(quotaScript).toContain('\'--workspace\', \'--lib\', \'--no-run\'')
+    expect(quotaScript).toContain('\'--workspace\', \'--bin\', \'cairn\'')
   })
 
   it('runs every network topology exactly once on independent hosts', () => {
