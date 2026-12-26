@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { stripVTControlCharacters } from 'node:util'
 
 function escapeCommandValue(value) {
   return String(value)
@@ -17,6 +18,9 @@ function escapeCommandProperty(value) {
 
 function escapeMarkdownCell(value) {
   return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
     .replaceAll('|', '\\|')
     .replaceAll('\r', ' ')
     .replaceAll('\n', ' ')
@@ -25,7 +29,7 @@ function escapeMarkdownCell(value) {
 function firstErrorLine(message) {
   if (!message)
     return ''
-  return String(message)
+  return stripVTControlCharacters(String(message))
     .split(/\r?\n/)
     .map(line => line.trim())
     .find(Boolean) ?? ''
@@ -47,9 +51,10 @@ export default class FlakyTestReporter {
       ? path.relative(process.cwd(), test.location.file)
       : ''
     const line = test.location?.line ?? 0
-    const title = test.titlePath().filter(Boolean).join(' › ')
+    // titlePath() is ["", projectName, fileTitle, ...describeTitles, testTitle].
+    const title = test.titlePath().slice(3).filter(Boolean).join(' › ') || test.title
     const failedAttempt = test.results.find(entry => entry.status !== 'passed')
-    const firstError = firstErrorLine(failedAttempt?.error?.message)
+    const firstError = firstErrorLine(failedAttempt?.error?.message ?? failedAttempt?.error?.value)
 
     this.flaky.set(test.id, {
       project,
@@ -100,10 +105,10 @@ export default class FlakyTestReporter {
         '',
         'Passed on retry without failing the shard:',
         '',
-        '| Project | Test | Retry | First failure |',
-        '| --- | --- | ---: | --- |',
+        '| Project | File | Test | Retry | First failure |',
+        '| --- | --- | --- | ---: | --- |',
         ...entries.map(entry =>
-          `| ${escapeMarkdownCell(entry.project)} | ${escapeMarkdownCell(entry.title)} | ${entry.retry} | ${escapeMarkdownCell(entry.firstError)} |`,
+          `| ${escapeMarkdownCell(entry.project)} | ${escapeMarkdownCell(entry.file)} | ${escapeMarkdownCell(entry.title)} | ${entry.retry} | ${escapeMarkdownCell(entry.firstError)} |`,
         ),
         '',
       ]
