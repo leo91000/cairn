@@ -1265,7 +1265,9 @@ pub(super) fn foreseen(
             ))
         }
         RuleAction::AnswerQuestion { .. } => {
-            pending_answer(db, &chat.id, &input["answer"]).map(|_| None)
+            let (question, reply) = pending_answer(db, &chat.id, &input["answer"])?;
+            crate::chats::questions::validate_answers(&question, &reply)?;
+            Ok(None)
         }
         RuleAction::StoreValue { name, .. } => {
             storable(db, &chat.id, name, &input["value"]).map(|_| None)

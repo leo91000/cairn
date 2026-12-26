@@ -162,7 +162,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
               </p>
               <ol v-if="trial.actions.length" class="grid grid-cols-1 gap-2.5">
                 <li v-for="(action, step) in trial.actions" :key="step" class="min-w-0">
-                  <p v-if="trial.actions.length > 1" class="font-semibold wrap-anywhere">
+                  <p v-if="trial.actions.length > 1 || trial.outcome === 'failed'" class="font-semibold wrap-anywhere">
                     {{ action.label && action.label !== action.kind ? action.label : trialAction(action, names).title }}
                   </p>
                   <p v-if="trialAction(action, names).detail" class="mt-0.5 max-h-60 overflow-y-auto wrap-anywhere whitespace-pre-wrap text-muted">

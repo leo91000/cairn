@@ -558,6 +558,17 @@ test('a new rule is tried on recent events before it exists', async ({ page, wor
   await attempt.click()
   await expect(results.first()).toContainText('It would do nothing')
 
+  // One that fails still tells what it would have done before.
+  await editor.fill(`await cairn.startAgent({ prompt: 'Go' }); throw new Error('Nobody is on call')`)
+  await expect(results).toHaveCount(0)
+  await attempt.click()
+  await expect(results.first()).toContainText('It would fail')
+  await results.first().locator('summary').first().click()
+  await expect(results.first()).toContainText('Nobody is on call')
+  await expect(results.first()).toContainText('Start a conversation with Support assistant')
+  await editor.fill(`if (payload.author === 'nobody') await cairn.startAgent({ prompt: 'Go' })`)
+  await expect(results).toHaveCount(0)
+
   // Also from the page of a rule, a disabled one included.
   await page.getByRole('button', { name: 'Create rule', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Triage', exact: true })).toBeVisible()

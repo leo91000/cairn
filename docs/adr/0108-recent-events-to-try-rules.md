@@ -10,7 +10,8 @@ had nothing to be tried on.
 
 Cairn keeps the latest events of each plugin instance: 20 at most, for seven days,
 64 KiB each. Disabling the instance, or changing its account or settings, forgets them;
-GitHub and Gmail keep those their new settings still cover. The hook
+new settings leave Gmail its events, and GitHub those of the repositories it still watches,
+without its notifications, as for events a rule waits for. The hook
 with the most of them gives up its oldest one, so a busy channel does not push out a
 rare event. We considered keeping only the events that
 rules already received. That stores nothing more, but it helps to change a rule and

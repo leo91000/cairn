@@ -937,7 +937,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                         params![row.id, name], |row| row.get(0),
                     )?;
                     if state_bytes as usize + input.to_string().len() > MAX_RULE_VALUES_BYTES {
-                        return refuse(db, &triggering, "This rule's remembered values exceed 1 MiB.");
+                        return refuse(db, &triggering, TOO_MANY_VALUES);
                     }
                     let mut stored = triggering.clone();
                     stored.cursor = cursor;
@@ -1023,6 +1023,24 @@ pub(super) fn wait_seconds(node: &RuleNode, input: &Json) -> std::result::Result
         .as_f64()
         .filter(|seconds| (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds))
         .ok_or_else(|| format!("{}: wait from 1 second to 7 days.", node.id()))
+}
+
+const TOO_MANY_VALUES: &str = "This rule's remembered values exceed 1 MiB.";
+
+/// Why a rule could not remember these values together.
+pub(super) fn values_problem(
+    values: &Map<String, Json>,
+    handler: bool,
+) -> Result<std::result::Result<(), String>> {
+    if handler && let Some(problem) = snapshot_problem(values)? {
+        return Ok(Err(problem.message));
+    }
+    let bytes: usize = values.values().map(|value| value.to_string().len()).sum();
+    Ok(if bytes > MAX_RULE_VALUES_BYTES {
+        Err(TOO_MANY_VALUES.into())
+    } else {
+        Ok(())
+    })
 }
 
 pub(super) fn rememberable(node: &RuleNode, input: &Json) -> std::result::Result<(), String> {

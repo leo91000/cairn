@@ -304,21 +304,27 @@ pub(super) fn handler_snapshot_problem(
     rule: &str,
     update: Option<(&str, &Json)>,
 ) -> Result<Option<cairn_contracts::HookRuleProblem>> {
-    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
-    // Keep the existing allowance, including 524 bytes for the cursor envelope.
-    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
-
     let mut values = db.hook_rule_values(rule)?;
     if let Some((name, value)) = update {
         values.insert(name.to_owned(), value.clone());
     }
+    snapshot_problem(&values)
+}
+
+fn snapshot_problem(
+    values: &Map<String, Json>,
+) -> Result<Option<cairn_contracts::HookRuleProblem>> {
+    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
+    // Keep the existing allowance, including 524 bytes for the cursor envelope.
+    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
+
     let problem = |message: &str| {
         Some(cairn_contracts::HookRuleProblem {
             path: "/handler".into(),
             message: message.into(),
         })
     };
-    if serde_json::to_vec(&values)?.len() + JOURNAL_RESERVE > MAX_CURSOR_BYTES {
+    if serde_json::to_vec(values)?.len() + JOURNAL_RESERVE > MAX_CURSOR_BYTES {
         return Ok(problem(
             "The remembered values leave too little room for the handler's replay journal. Store smaller values.",
         ));

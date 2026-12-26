@@ -332,7 +332,7 @@ private fun Trial(
             trial.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             trial.actions.forEach { action ->
                 val (title, detail) = trialAction(action, names)
-                if (trial.actions.size > 1)
+                if (trial.actions.size > 1 || trial.outcome == "failed")
                     Text(
                         action.label.takeUnless { it.isBlank() || it == action.kind } ?: title,
                         style = MaterialTheme.typography.labelLarge,

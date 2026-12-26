@@ -272,8 +272,9 @@ Up to 20 events are tried, newest first:
 
 - `recent`: the latest events of the plugin instance. Cairn keeps 20 of them for each
   instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
-  when the instance is disabled or its account changes, and when its settings change, except
-  those of GitHub and Gmail that leave the event within what the instance watches. A GitHub webhook event no rule
+  when the instance is disabled or its account changes, and when its settings change. Gmail
+  then keeps its events, and GitHub those of the repositories it still watches, but not its
+  notifications. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events of the triggerings that the creator's rules retain, or those of every
   rule for a definition without `ruleId` through `cairn_installation`. An event that led to
@@ -284,7 +285,7 @@ Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`
 with their evaluated inputs, supposing that each one succeeds. For a creator, an action the
 conversation of its key would refuse now is `failed`: none is bound to the key, or one
 already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
-question. A start that would send nothing, because the conversation already received its
+question. A value the rule could not remember with the others fails too. A start that would send nothing, because the conversation already received its
 `deduplicationKey` or waits for a person, is not an action. This is not known anymore after
 an action that would change conversations, which are then supposed to accept the next ones.
 The trial stops where an

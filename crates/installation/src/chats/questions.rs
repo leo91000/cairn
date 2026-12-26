@@ -72,6 +72,24 @@ fn validate_answer(field: &QuestionField, answer: &FieldAnswer) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_answers(
+    question: &Question,
+    input: &cairn_contracts::QuestionAnswerInput,
+) -> Result<()> {
+    let complete = input.answers.len() == question.fields.len()
+        && question
+            .fields
+            .iter()
+            .all(|field| input.answers.contains_key(&field.id));
+    if !complete {
+        return Err(Error::bad("Answer each question before sending."));
+    }
+    for field in &question.fields {
+        validate_answer(field, &input.answers[&field.id])?;
+    }
+    Ok(())
+}
+
 fn receive(db: &Db<'_>, mut question: Question) -> Result<()> {
     let Some(chat) = db.conversation(&question.chat_id)? else {
         return Ok(());
@@ -341,17 +359,7 @@ pub(crate) fn answer(
             "This question is no longer awaiting an answer.",
         ));
     }
-    let complete = input.answers.len() == question.fields.len()
-        && question
-            .fields
-            .iter()
-            .all(|field| input.answers.contains_key(&field.id));
-    if !complete {
-        return Err(Error::bad("Answer each question before sending."));
-    }
-    for field in &question.fields {
-        validate_answer(field, &input.answers[&field.id])?;
-    }
+    validate_answers(&question, input)?;
     // The answer to a plan turn's question is a plan request: it joins a running plan
     // turn, and otherwise waits for its own rather than joining a turn that can write.
     let plan = db.plan_question(chat_id, &question.id)?;

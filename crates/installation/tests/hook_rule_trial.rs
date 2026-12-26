@@ -646,6 +646,31 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
         assert!(text(trial, "error").contains(error), "{first}: {output}");
     }
 
+    // An answer the question would refuse fails, another one is given.
+    let question = json!({
+        "id": "a".repeat(64), "blocking": false,
+        "fields": [{
+            "id": "color", "title": "Which color?",
+            "options": [{ "id": "red", "label": "Red" }, { "id": "blue", "label": "Blue" }],
+        }],
+    });
+    f.s.question_receive(&open, question).await.unwrap();
+    let answer = |answer: Value| {
+        json!([action(
+            "first",
+            json!({ "type": "answerQuestion", "key": literal(json!("open")), "answer": literal(answer) })
+        )])
+    };
+    for (given, outcome) in [
+        (json!(" "), "failed"),
+        (json!({ "color": { "selected": ["green"] } }), "failed"),
+        (json!({ "color": { "selected": ["blue"] } }), "acts"),
+        (json!("Blue"), "acts"),
+    ] {
+        let output = tried(&f, definition(&f, answer(given.clone()))).await;
+        assert_eq!(output["trials"][0]["outcome"], outcome, "{given}: {output}");
+    }
+
     let steer = json!("steer");
     for first in [
         begin("free", json!({})),
@@ -687,4 +712,49 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     let output = tried(&f, definition(&f, steps)).await;
     assert_eq!(kinds(&output["trials"][0]).len(), 2, "{output}");
     assert_eq!(output["trials"][0]["outcome"], "acts");
+}
+
+#[tokio::test]
+async fn a_value_the_rule_has_no_room_for_fails_in_a_trial_too() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition(&f, json!([action("post", post(&f))])), "enabled": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let id = text(&rule, "id").to_owned();
+    f.s.store
+        .transaction(move |db| {
+            for index in 0..16 {
+                db.0.execute(
+                    "INSERT INTO hook_rule_values VALUES(?1,?2,?3,0)",
+                    rusqlite::params![
+                        id,
+                        format!("value{index}"),
+                        json!("x".repeat(65_000)).to_string()
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for (name, outcome) in [("another", "failed"), ("value0", "acts")] {
+        let store = json!({
+            "type": "storeValue", "scope": "rule", "name": name,
+            "value": literal(json!("y".repeat(10_000))),
+        });
+        let body = json!({
+            "ruleId": rule["id"],
+            "definition": definition(&f, json!([action("remember", store)])),
+        });
+        let (status, output) = attempt(&f, OWNER, body).await;
+        assert_eq!(status, StatusCode::OK, "{output}");
+        assert_eq!(output["trials"][0]["outcome"], outcome, "{name}");
+    }
 }

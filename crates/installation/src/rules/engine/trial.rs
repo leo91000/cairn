@@ -354,10 +354,14 @@ async fn attempt(
                 scope: RuleValueScope::Rule,
                 name,
                 ..
-            } => steps::rememberable(&acting.node, &acting.input).map(|()| {
-                values.insert(name.clone(), acting.input.clone());
-                acting.input.clone()
-            }),
+            } => match steps::rememberable(&acting.node, &acting.input) {
+                Ok(()) => {
+                    values.insert(name.clone(), acting.input.clone());
+                    steps::values_problem(&values, trying.definition.handler.is_some())?
+                        .map(|()| acting.input.clone())
+                }
+                Err(error) => Err(error),
+            },
             RuleAction::Wait { .. } => steps::wait_seconds(&acting.node, &acting.input).map(
                 |seconds| json!({ "resumesAt": triggering.created_at + (seconds * 1000.0) as i64 }),
             ),
