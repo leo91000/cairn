@@ -560,8 +560,8 @@ async fn record_failure_for_revision(
     let id = run_id.to_owned();
     let summary = run_output::redact(&error.message, sensitive);
     let unavailable = error.is_unavailable();
-    // Only a lost or unreadable answer leaves the delivery to be checked. A refusal
-    // or a revoked access ends the turn.
+    // A lost or unreadable answer proves nothing about the delivery. A recognized
+    // refusal or a revoked access ends the turn.
     let answer_lost = matches!(error.status, 502..=504);
     let capacity = crate::nodes::placement::is_no_capacity(error);
     let capacity_retry_ms = if error.code.as_deref()
@@ -704,7 +704,11 @@ async fn record_failure_for_revision(
                 "Native turn paused. The saved conversation will resume automatically."
             } else if native_uncertain && shutdown.is_cancelled() {
                 "Recovering after worker restart."
-            } else if native_uncertain && !reconcile_wakeup {
+            } else if reconcile_wakeup {
+                // The transport error can advise against a restart that Cairn now prepares.
+                tracing::warn!(run_id = id, reason = %summary, "Lost the answer to a Codex wakeup");
+                super::schedule::RETRY_AFTER_STOP
+            } else if native_uncertain {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else if status == RunStatus::Failed {
                 let message = saved.native_start_failure(&summary);

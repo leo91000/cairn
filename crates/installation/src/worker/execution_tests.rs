@@ -2601,12 +2601,14 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
     enum Case {
         Lost,
         LostAgain,
+        Unreadable,
         StoppedAfterwards,
         RefusedByController,
         RefusedDuringFence,
         CapacityRefusedDuringFence,
         Stopped,
         Expired,
+        DispatchExpired,
         RecoveriesSpent,
         Acknowledged,
         AccessRevoked,
@@ -2620,12 +2622,14 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
     for case in [
         Case::Lost,
         Case::LostAgain,
+        Case::Unreadable,
         Case::StoppedAfterwards,
         Case::RefusedByController,
         Case::RefusedDuringFence,
         Case::CapacityRefusedDuringFence,
         Case::Stopped,
         Case::Expired,
+        Case::DispatchExpired,
         Case::RecoveriesSpent,
         Case::Acknowledged,
         Case::AccessRevoked,
@@ -2665,7 +2669,12 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
         let (_root, service, server) = fence_service(app).await;
         let id = crate::config::id();
         let run_id = id.clone();
-        let deadline = now() + if case == Case::Expired { -1 } else { 120_000 };
+        let held_until = now() + if case == Case::Expired { -1 } else { 120_000 };
+        let deadline = if case == Case::DispatchExpired {
+            now() - 1
+        } else {
+            held_until
+        };
         let saved = service
             .store
             .transaction(move |db| {
@@ -2704,6 +2713,7 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
                     "launchedTurnBefore": "previous",
                     "nativeResume": { "state": "dispatched", "deadline": deadline },
                     "nativeRecoveryTurn": "wire-turn",
+                    "turnPending": true,
                     "nativeSteeringReady": (case == Case::Acknowledged).then_some(true),
                     "nativeHistory": history,
                     "providerFailed": (case == Case::ProviderFailed).then_some(true),
@@ -2712,7 +2722,7 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
                     "heldEnvironment": {
                         "attempt": "attempt",
                         "generation": "generation",
-                        "expiresAt": deadline,
+                        "expiresAt": held_until,
                     },
                 }))?;
                 saved.store_in(db, &run_id)?;
@@ -2725,17 +2735,20 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
         if case == Case::Stopped {
             cancel.cancel();
         }
-        let error = if case == Case::AccessRevoked {
-            Error::forbidden("Native admission revoked")
-        } else {
-            Error::unavailable("Environment request outcome is unknown.")
+        let error = match case {
+            Case::AccessRevoked => Error::forbidden("Native admission revoked"),
+            Case::Unreadable => Error::bad_gateway("Invalid control frame."),
+            _ => Error::unavailable("Environment request outcome is unknown."),
         };
 
         record_failure(&service, &checkpoint, &cancel, &error, &[])
             .await
             .unwrap();
         let reconciles = refused_during_fence
-            || matches!(case, Case::Lost | Case::LostAgain | Case::StoppedAfterwards);
+            || matches!(
+                case,
+                Case::Lost | Case::LostAgain | Case::Unreadable | Case::StoppedAfterwards
+            );
         let saved = checkpoint.snapshot().await;
         assert_eq!(saved.settled().is_none(), reconciles, "{case:?}");
         if reconciles {
@@ -2745,6 +2758,7 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
             assert!(waiting.recovery_pending, "{case:?}");
             assert!(!waiting.resume_available, "{case:?}");
             assert!(saved.held_environment.is_none(), "{case:?}");
+            assert_eq!(saved.retired_environment_deadline, Some(held_until));
             assert!(saved.native_replay_refused(), "{case:?}");
             assert_eq!(
                 saved.controller_recoveries(),
@@ -2795,13 +2809,19 @@ async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
             .await
             .unwrap();
         let reported = events.iter().any(|event| event["type"] == "error");
-        let checks_history = matches!(case, Case::Lost | Case::LostAgain);
+        let checks_history = matches!(case, Case::Lost | Case::LostAgain | Case::Unreadable);
         assert_eq!(saved.preparing_native_history(), checks_history, "{case:?}");
         if reconciles {
             assert!(!reported, "{case:?}: {events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["text"] == crate::worker::schedule::RETRY_AFTER_STOP),
+                "{case:?}: {events:?}"
+            );
         }
         match case {
-            Case::Lost | Case::LostAgain => {
+            Case::Lost | Case::LostAgain | Case::Unreadable => {
                 assert_eq!(state.status, RunStatus::Queued, "{case:?}");
                 assert!(!state.recovery_pending, "{case:?}");
                 assert_eq!(

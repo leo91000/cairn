@@ -419,6 +419,13 @@ impl NativeResume {
         }
     }
 
+    pub(super) fn dispatched_until(self) -> Option<i64> {
+        match self {
+            Self::Dispatched { deadline } => deadline,
+            _ => None,
+        }
+    }
+
     pub(super) fn preparation_expired(self) -> bool {
         self.preparing_until()
             .is_some_and(|deadline| now() >= deadline)
@@ -1373,10 +1380,10 @@ impl RunCheckpoint {
     /// The answer to a Codex wakeup was lost while its manager kept running. Once the
     /// environment is fenced, the saved thread can tell whether Codex received it.
     pub(super) fn reconciles_lost_wakeup(&self, run: &Value) -> bool {
-        let within_deadline = matches!(
-            self.native_resume,
-            Some(NativeResume::Dispatched { deadline: Some(deadline) }) if now() < deadline
-        );
+        let within_deadline = self
+            .native_resume
+            .and_then(NativeResume::dispatched_until)
+            .is_some_and(|deadline| now() < deadline);
 
         within_deadline
             && self.wait_launch_claimed(run)
