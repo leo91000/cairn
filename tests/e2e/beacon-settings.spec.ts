@@ -1980,6 +1980,8 @@ isolatedWorkspaceTest('a part whose page cannot be read leaves the keyboard on t
     await fail.promise
     await route.fulfill({ status: 503, json: { error: 'The installation is restarting.' } })
   })
+  // The menu ignores keys while the installation is still opening.
+  await expect(sectionLink(page, 'Access tokens')).toBeEnabled()
   await sectionLink(page, 'Access tokens').focus()
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/settings\/installation#tokens$/)

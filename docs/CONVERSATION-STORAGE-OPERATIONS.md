@@ -28,20 +28,14 @@ This conservative reservation can refuse an oversized sparse image even when
 its current data would fit. Closing the confirmed VMM releases the unused promise,
 while retained image bytes continue to count. Retained live VMMs keep their promise.
 
-CPU, memory, process count and IO throughput use cgroup controls; cgroups do not
-limit occupied storage bytes. Systemd sets native read and write limits of
-64 MiB/s per attempt and 256 MiB/s in aggregate. On a dedicated non-rotating disk
-or a direct loop backed by one, [automatic sharing](adr/0100-native-io-sharing.md) can temporarily
-raise either or both limits for a single busy attempt. Two or three sustained
-bulk transfers can split the existing slice budget. With recent evidence of
-fast storage, two busy attempts can reach 1 GiB/s each, or one can use up to
-512 MiB/s alongside a light peer. Disk pressure or missing observations
-restore conservative limits. Project
-quotas enforce native allocated bytes and inodes for ordinary protected workloads.
-An unrestricted administrator can change or bypass kernel limits; in particular
-`CAP_SYS_RESOURCE` bypasses ext4 project hard limits. Controller pressure accounting
-and cancellation remain cooperative in that mode. Controller receipts stay
-writable if the separate data filesystem exhausts its inodes.
+CPU, memory and process count use cgroup controls; cgroups do not limit occupied
+storage bytes. Native attempts have [no bandwidth
+limit](adr/0106-unlimited-native-disk-throughput.md). Project quotas enforce
+native allocated bytes and inodes for ordinary protected workloads. An
+unrestricted administrator can change or bypass kernel limits; in particular
+`CAP_SYS_RESOURCE` bypasses ext4 project hard limits. Controller pressure
+accounting and cancellation remain cooperative in that mode. Controller receipts
+stay writable if the separate data filesystem exhausts its inodes.
 
 ## Stop, failure and cleanup
 

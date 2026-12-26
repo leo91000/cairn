@@ -1,5 +1,7 @@
 # Automatically share native pool throughput
 
+Superseded by [ADR-0106](0106-unlimited-native-disk-throughput.md), which removes the caps.
+
 This decision supersedes only the fixed rates of
 [ADR-0088 on native directories](0088-native-directories-and-direct-vm-images.md).
 A single execution on a fast pool can use free throughput. Several sustained

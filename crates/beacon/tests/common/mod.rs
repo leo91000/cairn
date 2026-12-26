@@ -376,10 +376,19 @@ impl Fixture {
         // Relay jobs can still hold installation locks in the separate push pool.
         tokio::join!(self.pool.close(), self.push_pool.close());
 
-        query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
+        // Postgres can still be finishing a statement of the aborted server. If it
+        // cancels the drop to break a deadlock, only the drop has to run again.
+        for attempt in 1.. {
+            let dropped = query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+                .execute(&self.admin)
+                .await;
+            let deadlock = matches!(&dropped, Err(sqlx_core::Error::Database(error))
+                if error.code().as_deref() == Some("40P01"));
+            if !deadlock || attempt == 5 {
+                dropped.unwrap();
+                break;
+            }
+        }
         self.admin.close().await;
     }
 }

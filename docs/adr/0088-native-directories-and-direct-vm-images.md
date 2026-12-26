@@ -1,6 +1,6 @@
 # Native directories and local VM images without application-level transport
 
-[ADR-0100 on automatic throughput sharing](0100-native-io-sharing.md) supersedes only the fixed IO caps of native executions.
+[ADR-0106 on disk throughput](0106-unlimited-native-disk-throughput.md) supersedes only the fixed IO caps of native executions.
 
 Decision requested by Léo on November 14, 2026. This decision supersedes the
 format/transport part of [ADR-0083](0083-local-conversation-disks-without-s3.md),

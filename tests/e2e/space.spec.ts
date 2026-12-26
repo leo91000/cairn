@@ -866,8 +866,12 @@ test('removing an account leaves the keyboard on the page', async ({ page, works
   await removal.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
   await expect(remove).toBeFocused()
   await page.keyboard.press('Enter')
-  await removal.getByRole('button', { name: 'Remove account', exact: true }).press('Enter')
-  await expect(page.getByRole('dialog')).toHaveCount(0)
+  // The server refuses while it reads the usage of the account, which it starts on its own.
+  await expect(async () => {
+    if (await removal.isVisible())
+      await removal.getByRole('button', { name: 'Remove account', exact: true }).press('Enter')
+    await expect(page.getByRole('dialog')).toHaveCount(0, { timeout: 1500 })
+  }).toPass({ timeout: 20000 })
   await expect(studio).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeFocused()
 })

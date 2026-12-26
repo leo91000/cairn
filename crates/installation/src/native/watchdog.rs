@@ -80,7 +80,7 @@ async fn record_lease_stop(path: &Path, attempt: &str, reason: &str) {
 }
 
 // The installed Python supervisor can stay active while its node-daemon
-// child is already dead. Don't leave a workload with an unmonitored IO burst
+// child is already dead. Don't leave a workload without a controller
 // until the next supervisor poll. Transient services cannot outlive this boot.
 async fn controller_alive(owner: &str) -> Result<bool> {
     let (pid, start) = owner
