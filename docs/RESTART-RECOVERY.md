@@ -36,6 +36,14 @@ session on that node before sending input. Stop cancels recovery and queue
 pause holds it. A wakeup retains its claim and the worker reauthorizes its
 private observation at launch.
 
+The same check applies when the manager keeps running but loses the answer to a
+scheduled Codex wakeup sent into a retained environment. The run stays queued
+while the previous attempt is fenced, spends one controller recovery and keeps
+its original deadline. If its node stays unavailable past that deadline, the
+turn fails as uncertain. Stop, a proven refusal, a provider failure or an
+acknowledged input follow their own rules. Another message or provider whose
+answer is lost this way stays uncertain.
+
 Codex reads every page of the saved thread at a stable revision. One exact
 user-message client ID lets it restore a finished reply or continue from
 history without resending the request or attachments. An identified history

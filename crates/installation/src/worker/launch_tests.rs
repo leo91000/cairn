@@ -778,6 +778,7 @@ enum RetainedResume {
     AcknowledgementLostAfterQuotaGrowth,
     AttachmentRefused,
     FirstAcknowledgementLost,
+    WakeupAcknowledgementLost,
     ShutdownDuringQuotaWait,
     ShutdownDuringFreeze,
     ShutdownDuringDispatchCommit,
@@ -813,6 +814,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         RetainedResume::AcknowledgementLostAfterQuotaGrowth,
         RetainedResume::AttachmentRefused,
         RetainedResume::FirstAcknowledgementLost,
+        RetainedResume::WakeupAcknowledgementLost,
         RetainedResume::ShutdownDuringQuotaWait,
         RetainedResume::ShutdownDuringFreeze,
         RetainedResume::ShutdownDuringDispatchCommit,
@@ -849,6 +851,37 @@ async fn retained_storage_wait_ends_with_its_environment_while_readiness_is_unkn
 #[tokio::test]
 async fn retained_storage_wait_gives_up_on_an_unreachable_node_before_its_environment_expires() {
     check_retained_resume([RetainedResume::ReadinessLostBeyondGrace]).await;
+}
+
+/// The manager is still running, so only the fence separates a lost wakeup from the
+/// check of its saved Codex thread.
+async fn assert_wakeup_reconciles(service: &Service, checkpoint: &Checkpoint) {
+    let saved = checkpoint.snapshot().await;
+    assert!(saved.settled().is_none());
+    assert!(saved.held_environment.is_none());
+    assert_eq!(saved.controller_recoveries(), 1);
+
+    let id = checkpoint.id.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let waiting = db.run_state(&id)?.unwrap();
+            assert_eq!(waiting.status, RunStatus::Queued);
+            assert!(waiting.recovery_pending);
+
+            let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert!(super::super::schedule::finish_recovery(
+                db,
+                &id,
+                Some(&saved)
+            )?);
+            let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert!(next.preparing_native_history());
+            assert_eq!(next.launched_turn.as_deref(), Some("message"));
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResume>) {
@@ -892,6 +925,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                 | Scenario::AcknowledgementLostAfterQuotaGrowth
                 | Scenario::AttachmentRefused
                 | Scenario::FirstAcknowledgementLost
+                | Scenario::WakeupAcknowledgementLost
                 | Scenario::ShutdownDuringQuotaWait
                 | Scenario::ShutdownDuringFreeze
                 | Scenario::ShutdownDuringDispatchCommit
@@ -924,7 +958,9 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
         let readiness_lost = matches!(scenario, Scenario::ReadinessLostUntilExpiry);
         let readiness_refused = matches!(scenario, Scenario::ReadinessRefused);
         let attachment_refused = matches!(scenario, Scenario::AttachmentRefused);
-        let first_ack_lost = matches!(scenario, Scenario::FirstAcknowledgementLost);
+        let wakeup_ack_lost = matches!(scenario, Scenario::WakeupAcknowledgementLost);
+        let first_ack_lost =
+            wakeup_ack_lost || matches!(scenario, Scenario::FirstAcknowledgementLost);
         let ack_lost =
             first_ack_lost || matches!(scenario, Scenario::AcknowledgementLostAfterQuotaGrowth);
         let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
@@ -934,7 +970,8 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
             matches!(scenario, Scenario::ShutdownDuringWaitDispatchCommit);
         let wait_commit_after_deadline =
             matches!(scenario, Scenario::WaitDispatchCommitAfterDeadline);
-        let dispatches_wait = shutdown_during_wait_commit || wait_commit_after_deadline;
+        let dispatches_wait =
+            shutdown_during_wait_commit || wait_commit_after_deadline || wakeup_ack_lost;
         let shutdown_during_commit = shutdown_during_wait_commit
             || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(
@@ -1535,6 +1572,11 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                 )
                 .await
                 .unwrap();
+                if wakeup_ack_lost {
+                    assert_wakeup_reconciles(&service, &checkpoint).await;
+                    server.abort();
+                    continue;
+                }
                 let settled = checkpoint.snapshot().await;
                 assert_eq!(settled.controller_recoveries(), 0);
                 assert_eq!(settled.settled().unwrap().status, RunStatus::Failed);
