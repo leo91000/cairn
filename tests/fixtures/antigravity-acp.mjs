@@ -325,6 +325,7 @@ async function main() {
             file: text.includes('fixture:late-acp-file-effects'),
             replaceFile: text.includes('fixture:initially-finished-file'),
             nativeWarning: text.includes('fixture:late-acp-native-warning'),
+            afterStopBudget: text.includes('fixture:late-acp-after-stop-budget'),
             warning: ['fixture:late-acp-warning', 'fixture:late-acp-literal', 'fixture:late-acp-native-warning']
               .some(marker => text.includes(marker)),
           }
@@ -1068,6 +1069,9 @@ async function main() {
 
         await new Promise(resolve => setTimeout(resolve, 50))
         writeFileSync('acp-cancellation-reply', '')
+        // Evidence that arrives after Stop's bounded drain cannot prove admission.
+        if (interruptedPrompt.afterStopBudget)
+          await delay(10_000)
         if (interruptedPrompt.warning) {
           if (interruptedPrompt.nativeWarning)
             process.stderr.write(record)
@@ -1207,7 +1211,19 @@ async function main() {
           })
         }
 
-        if (!interruptedPrompt.wait) {
+        if (interruptedPrompt.wait) {
+          // Visible output after the step shows that Stop's drain read the step.
+          // This answer is admission evidence too; fixture:late-acp-step still
+          // covers a lone step, since its cancelled reply proves nothing.
+          send({
+            method: 'session/update',
+            params: {
+              sessionId,
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Late answer without a reply' } },
+            },
+          })
+        }
+        else {
           send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.stopReason } })
         }
 
