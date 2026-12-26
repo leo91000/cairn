@@ -859,27 +859,51 @@ describe('parallel CI coverage', () => {
 
   it('keeps release Cargo compilation parallel and caches heavy Docker layers before application copies', () => {
     const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8')
-    const releaseSection = cargoToml.slice(cargoToml.indexOf('[profile.release]'))
+    const releaseStart = cargoToml.indexOf('[profile.release]')
+    expect(releaseStart).toBeGreaterThan(-1)
+    const nextSection = cargoToml.indexOf('\n[', releaseStart + 1)
+    const releaseSection = nextSection === -1 ? cargoToml.slice(releaseStart) : cargoToml.slice(releaseStart, nextSection)
     expect(releaseSection).toMatch(/^\s*lto\s*=\s*"thin"/m)
     expect(releaseSection).toMatch(/^\s*codegen-units\s*=\s*16/m)
 
     const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
-    // Exclude Rust integration tests and examples from Docker application builds.
-    expect(dockerfile).not.toMatch(/^COPY crates\/installation \.\/crates\/installation$/m)
-    expect(dockerfile).not.toMatch(/^COPY crates\/beacon \.\/crates\/beacon$/m)
+    // Exclude Rust integration tests and examples from every workspace crate in Docker builds.
+    expect(dockerfile).not.toMatch(/^COPY crates\/[^/\s]+ \.\/crates\/[^/\s]+$/m)
     expect(dockerfile).toContain('COPY crates/installation/src ./crates/installation/src')
     expect(dockerfile).toContain('COPY crates/beacon/src ./crates/beacon/src')
 
+    // runtime-base stays independent of the compiled application binary and web bundle.
+    const runtimeBaseStart = dockerfile.indexOf('FROM base AS runtime-base')
+    const runtimeStart = dockerfile.indexOf('FROM runtime-base AS runtime')
+    expect(runtimeBaseStart).toBeGreaterThan(-1)
+    expect(runtimeStart).toBeGreaterThan(runtimeBaseStart)
+    const runtimeBaseStage = dockerfile.slice(runtimeBaseStart, runtimeStart)
+    expect(runtimeBaseStage).not.toContain('COPY --from=backend /usr/local/bin/cairn')
+    expect(runtimeBaseStage).not.toContain('/app/dist')
+
     // Guest Docker installation stays independent of web assets and runs before copying the cairn binary.
-    const guestStage = dockerfile.slice(dockerfile.indexOf('FROM runtime-base AS guest'), dockerfile.indexOf('FROM debian:bookworm-slim AS guest-disk'))
+    const guestStart = dockerfile.indexOf('FROM runtime-base AS guest')
+    const guestDiskStart = dockerfile.indexOf('FROM debian:bookworm-slim AS guest-disk')
+    expect(guestStart).toBeGreaterThan(-1)
+    expect(guestDiskStart).toBeGreaterThan(guestStart)
+    const guestStage = dockerfile.slice(guestStart, guestDiskStart)
     expect(guestStage).not.toContain('/app/dist')
-    expect(guestStage.indexOf('RUN /opt/cairn-vm/install-docker')).toBeLessThan(guestStage.indexOf('COPY --from=backend /usr/local/bin/cairn'))
+    const installDockerStep = guestStage.indexOf('RUN /opt/cairn-vm/install-docker')
+    const guestCairnCopy = guestStage.indexOf('COPY --from=backend /usr/local/bin/cairn')
+    expect(installDockerStep).toBeGreaterThan(-1)
+    expect(guestCairnCopy).toBeGreaterThan(installDockerStep)
 
     // Native tool/browser archiving runs before application binary and web bundle copies in final.
-    const finalStage = dockerfile.slice(dockerfile.indexOf('FROM runtime-base AS final'))
-    const bundleStep = finalStage.indexOf('bundle-native-tools.mjs')
-    expect(bundleStep).toBeGreaterThan(-1)
-    expect(bundleStep).toBeLessThan(finalStage.indexOf('COPY --from=backend /usr/local/bin/cairn'))
-    expect(bundleStep).toBeLessThan(finalStage.indexOf('COPY --from=build --chown=node:node /app/dist ./dist'))
+    const finalStart = dockerfile.indexOf('FROM runtime-base AS final')
+    expect(finalStart).toBeGreaterThan(-1)
+    const finalStage = dockerfile.slice(finalStart)
+    const bundleToolsRun = finalStage.indexOf('RUN node /opt/cairn-node/bundle-native-tools.mjs')
+    const bundleBrowserRun = finalStage.indexOf('node /opt/cairn-node/bundle-native-browser.mjs')
+    const finalCairnCopy = finalStage.indexOf('COPY --from=backend /usr/local/bin/cairn')
+    const finalDistCopy = finalStage.indexOf('COPY --from=build --chown=node:node /app/dist ./dist')
+    expect(bundleToolsRun).toBeGreaterThan(-1)
+    expect(bundleBrowserRun).toBeGreaterThan(bundleToolsRun)
+    expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
+    expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
   })
 })

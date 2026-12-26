@@ -50,18 +50,18 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && printf '' > crates/beacon/src/lib.rs && cargo build --locked --release --bin cairn
-COPY crates/code-mode ./crates/code-mode
-COPY crates/contracts ./crates/contracts
-COPY crates/plugin-api ./crates/plugin-api
-COPY crates/plugin-host ./crates/plugin-host
-COPY crates/plugin-runtime ./crates/plugin-runtime
-COPY crates/rules-eval ./crates/rules-eval
+COPY crates/code-mode/src ./crates/code-mode/src
+COPY crates/contracts/src ./crates/contracts/src
+COPY crates/plugin-api/src ./crates/plugin-api/src
+COPY crates/plugin-host/src ./crates/plugin-host/src
+COPY crates/plugin-runtime/src ./crates/plugin-runtime/src
+COPY crates/rules-eval/src ./crates/rules-eval/src
 COPY plugins ./plugins
 COPY crates/installation/build.rs ./crates/installation/build.rs
 COPY crates/installation/schemas ./crates/installation/schemas
 COPY crates/installation/src ./crates/installation/src
 COPY live/browser.py ./live/browser.py
-COPY crates/node-transport ./crates/node-transport
+COPY crates/node-transport/src ./crates/node-transport/src
 COPY crates/protocol/src ./crates/protocol/src
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
