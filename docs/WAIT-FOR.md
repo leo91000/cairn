@@ -63,7 +63,7 @@ ends. Verify any files produced before restarting the work.
 Running containers do not keep the environment after a turn on their own. Without
 a running job, or running containers while a wait is pending, Cairn closes the environment shortly after the
 turn ends (after the idle window of
-[ADR-0105: idle native environments](adr/0105-idle-native-environments.md) when it applies, otherwise at
+[ADR-0105: Idle native environments between two messages](adr/0105-idle-native-environments.md) when it applies, otherwise at
 once). Closing stops running containers and processes; workspace files, the
 managed home and Docker images, named volumes and stopped containers remain, and
 the next turn can start them again. Containers started with `--rm`, and their

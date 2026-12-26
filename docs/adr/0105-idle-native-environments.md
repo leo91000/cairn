@@ -2,7 +2,7 @@
 
 Date: 2026-12-24. Extends the lifecycle of [ADR-0089](0089-background-jobs-and-live-environment-waits.md)
 to finished turns without background work. Paused VMs keep the policy of
-[ADR-0020: paused conversation retention](0020-paused-conversation-retention.md). The
+[ADR-0020: Bounded CPU-paused conversation retention](0020-paused-conversation-retention.md). The
 [ADR-0089: background jobs and live environment waits, addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)
 replaces "only while a job or container runs" and "a job or container found later"
 below: containers hold the environment only while a wait is pending, a keep holds it

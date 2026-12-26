@@ -110,7 +110,7 @@ Running containers alone no longer keep an environment. After a turn with no
 running managed job (`start_job`), and no running containers while a wait is
 pending, the environment follows
 the ordinary end of a turn: the idle window of
-[ADR-0105: idle native environments](0105-idle-native-environments.md) when it applies, then closure,
+[ADR-0105: Idle native environments between two messages](0105-idle-native-environments.md) when it applies, then closure,
 which stops its containers and processes. Jobs keep their meaning. Running
 containers still hold the environment while a wait is pending, so a wait can
 still observe a service it started.
@@ -137,14 +137,14 @@ with the `cairn_workspace` tool `keep_environment`:
   first answer without changing the current keep; the same identity with other
   arguments is refused. Each applied call is remembered until an hour after
   the environment's deadline, and deleted with the environment's keep. Like
-  managed jobs, an environment takes at most 64 keeps; a release is always
-  accepted.
+  managed jobs, an environment takes at most 64 keeps; that limit never
+  blocks a release.
 - Planning and read-only turns cannot keep an environment, as they cannot
   start jobs: plan turns are not offered the tool and read-only turns are
   refused, so a keep set earlier runs on through them until it ends or the
   person ends it.
 - While it lasts, the keep holds the environment whether or not anything runs
-  in it, and the environment is not idle in the sense of [ADR-0105: idle native environments](0105-idle-native-environments.md): node pressure on
+  in it, and the environment is not idle in the sense of [ADR-0105: Idle native environments between two messages](0105-idle-native-environments.md): node pressure on
   idle environments does not close it.
 
 The keep belongs to one environment attempt and lasts across the later turns
@@ -175,7 +175,7 @@ the turn during which the person ended it; it may in a later turn, and the
 person sees that new keep and can end it too.
 
 The timeline shows each keep and its end through the shared reducer
-([ADR-0078: Cairn timeline](0078-cairn-timeline.md)) as an `environmentKeep` notice: until when, the agent's reason, and
+([ADR-0078: Timeline semantics belong to Cairn](0078-cairn-timeline.md)) as an `environmentKeep` notice: until when, the agent's reason, and
 whether the agent, the person or its own end time ended it. When the
 environment itself ends first, no separate keep end is written and the
 conversation no longer shows the keep; a keep that lasted to the fixed deadline
@@ -205,7 +205,7 @@ Closing an environment never deletes its durable storage:
   fence. Closure does not stop those, as for any other administrator change.
 
 A successful Codex VM conversation can still be CPU-paused and retained for a
-short time ([ADR-0020: paused conversation retention](0020-paused-conversation-retention.md)), so its frozen processes may resume when the next message
+short time ([ADR-0020: Bounded CPU-paused conversation retention](0020-paused-conversation-retention.md)), so its frozen processes may resume when the next message
 comes within that window. Agents must not rely on it.
 
 ### Security
@@ -220,7 +220,7 @@ reason is untrusted text: it is bounded, shown as plain text and kept out of
 the stored projection.
 
 Like a running job, an active keep means the environment is not idle, so the
-idle-only checks of [ADR-0105: idle native environments](0105-idle-native-environments.md) (a removed connection, a paused or moved
+idle-only checks of [ADR-0105: Idle native environments between two messages](0105-idle-native-environments.md) (a removed connection, a paused or moved
 conversation, node pressure) do not close it while the keep lasts. Access
 reductions are still enforced as for any held environment, the keep is visible,
 and the person can end it at any time.
@@ -238,6 +238,7 @@ No database migration is needed and the node protocol does not change.
 Rolling back to an earlier manager ignores the key, so running containers hold
 environments again. An earlier manager decodes stored timeline cards strictly
 and fails to read the timeline of a conversation that has an
-`environmentKeep` card; Android apps older than this release reject that
-notice code when they decode that timeline: update apps and installation together, and
-prefer a forward fix over a rollback once keeps have been recorded.
+`environmentKeep` card. Android apps older than this release decode strictly:
+they reject every conversation, which now carries `environmentKeep` (null when
+there is no keep), and the new notice code. Update apps and installation
+together, and prefer a forward fix over a rollback once keeps have been recorded.
