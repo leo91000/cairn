@@ -953,13 +953,19 @@ async fn a_start_continues_alone_when_its_archive_is_damaged_or_gone() {
 async fn the_base_of_a_waiting_start_replaces_one_of_a_recently_used_project() {
     let shared = SharedBuild::new(|_| BuildFixture::DirectorySync).await;
     let used = varied_archive(&shared.bases);
+    // This records the use of the project, without room to prepare anything for it.
+    // With room, the background would also prepare a spare where blocks are shared.
+    // That fails here without a separate data filesystem, and the base stays pinned
+    // when the directory inherits a quota project.
     let request = json!({ "archives": [&used], "diskMiB": 128 });
-    let (bases, budget) = (shared.bases.clone(), warm_budget());
+    let (bases, budget) = (shared.bases.clone(), disk_budget(1));
     let enqueued = shared
         .warmer
         .enqueue(bases, request, budget, shared.stop.clone());
     enqueued.await.unwrap();
     within(shared.warmer.wait_idle()).await;
+    let start = shared.start_with(used.clone(), 128, 16384);
+    within(start).await.unwrap().unwrap();
     let used = [used];
     assert!(shared.bases.lookup(&used, 128).await.unwrap().is_some());
 
