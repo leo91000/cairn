@@ -1992,6 +1992,22 @@ impl Execution<'_> {
                     Some(&retry),
                 )
                 .await;
+                // Only the container probe refuses an activity request, and only while
+                // no job runs. Its answer matters only for a pending wait without a keep
+                // (ADR-0089); otherwise the environment is observed as having none.
+                let activity = match activity {
+                    Ok(crate::background_jobs::protocol::Event::Refused { request_id, .. })
+                        if kept || !waiting =>
+                    {
+                        Ok(crate::background_jobs::protocol::Event::Activity {
+                            request_id,
+                            jobs: false,
+                            containers: false,
+                            disk: None,
+                        })
+                    }
+                    activity => activity,
+                };
                 if expired()
                     && (matches!(
                         activity,
@@ -2041,9 +2057,6 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                     }
-                    // Only the container probe refuses an activity request. A keep
-                    // holds whatever it reports, so the next poll retries it.
-                    Ok(crate::background_jobs::protocol::Event::Refused { .. }) if kept => {}
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
                         return Err(Error::unavailable(message));
                     }

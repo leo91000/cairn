@@ -2366,6 +2366,28 @@ async fn a_failed_container_probe_does_not_close_a_kept_environment() {
 }
 
 #[tokio::test]
+async fn a_failed_container_probe_without_a_wait_ends_the_turn_normally() {
+    for window in [Duration::from_millis(300), Duration::ZERO] {
+        let fixture = fixture(Provider::Codex, window).await;
+        fixture
+            .controller
+            .probe_refused
+            .store(true, Ordering::SeqCst);
+        let rests = !window.is_zero();
+        assert!(
+            !fixture
+                .hold(async {
+                    if rests {
+                        fixture.idle().await;
+                    }
+                })
+                .await
+        );
+        fixture.assert_closed_quietly().await;
+    }
+}
+
+#[tokio::test]
 async fn a_kept_environment_with_containers_takes_the_next_message() {
     let fixture = fixture(Provider::Claude, WINDOW).await;
     fixture.controller.containers.store(true, Ordering::SeqCst);
