@@ -25,6 +25,7 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
 import NewConversationLink from './NewConversationLink.vue'
+import WorkspaceLink from './WorkspaceLink.vue'
 
 // One project: what is happening in it now, who may work there and where its code comes from.
 const props = defineProps<{ project: Project }>()
@@ -75,16 +76,13 @@ const repository = computed(() => repositoryLabel(props.project.origin))
       <span class="project-mark grid size-10.5 shrink-0 place-items-center rounded-[13px]"><Icon :name="FolderGit2" :size="20" /></span>
       <div class="min-w-0 flex-1">
         <h2 class="text-base! leading-snug! font-bold!">
-          <button
-            v-if="owner"
-            type="button"
-            class="block max-w-full truncate text-left hover:text-accent phone:-my-3.5 phone:py-3.5 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          <WorkspaceLink
+            :to="`/projects/${project.id}`"
+            class="block max-w-full truncate hover:text-accent phone:-my-3.5 phone:py-3.5 focus-visible:rounded focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             :title="project.name"
-            @click="$emit('edit')"
           >
             {{ project.name }}
-          </button>
-          <span v-else class="block truncate" :title="project.name">{{ project.name }}</span>
+          </WorkspaceLink>
         </h2>
         <p class="text-[13px] leading-snug text-muted" :class="project.description ? 'truncate' : 'wrap-anywhere'" :title="project.description || undefined">
           {{ project.description || repository }}

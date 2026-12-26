@@ -269,15 +269,15 @@ export function filOf(
 
 /** The conversations of one project, or all of them without one. */
 export function filOfProject(fil: Fil, projectId: string | undefined): Fil {
-  if (!projectId)
-    return fil
+  return projectId ? filWhere(fil, item => item.projectId === projectId) : fil
+}
 
-  const mine = (items: FilItem[]) => items.filter(item => item.projectId === projectId)
+function filWhere(fil: Fil, keep: (item: FilItem) => boolean): Fil {
   return {
-    forYou: mine(fil.forYou),
-    live: mine(fil.live),
-    waiting: mine(fil.waiting),
-    recent: mine(fil.recent),
+    forYou: fil.forYou.filter(keep),
+    live: fil.live.filter(keep),
+    waiting: fil.waiting.filter(keep),
+    recent: fil.recent.filter(keep),
   }
 }
 
@@ -301,10 +301,24 @@ export function filViews(fil: Fil) {
  * An unread result is finished work, so it opens the second part.
  */
 export function agentActivity(fil: Fil, agentKey: string) {
-  const mine = (items: FilItem[]) => items.filter(item => item.agentKey === agentKey)
-  const forYou = mine(fil.forYou)
-  const now = [...forYou.filter(item => item.kind !== 'unread'), ...mine(fil.live), ...mine(fil.waiting)]
-  const recent = [...forYou.filter(item => item.kind === 'unread'), ...mine(fil.recent)].sort((a, b) => b.at - a.at)
+  return activity(filWhere(fil, item => item.agentKey === agentKey))
+}
+
+/** The same for the page of one project. */
+export function projectActivity(fil: Fil, projectId: string) {
+  return activity(filOfProject(fil, projectId))
+}
+
+export type Activity = ReturnType<typeof activity>
+
+function activity({
+  forYou,
+  live,
+  waiting,
+  recent: finished,
+}: Fil) {
+  const now = [...forYou.filter(item => item.kind !== 'unread'), ...live, ...waiting]
+  const recent = [...forYou.filter(item => item.kind === 'unread'), ...finished].sort((a, b) => b.at - a.at)
   return { now, recent, total: now.length + recent.length }
 }
 

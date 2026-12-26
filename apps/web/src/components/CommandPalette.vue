@@ -257,7 +257,7 @@ const commands = computed<Command[]>(() => {
       label: project.name,
       hint: 'Project',
       icon: FolderGit2,
-      to: '/projects',
+      to: `/projects/${project.id}`,
     })
   }
 

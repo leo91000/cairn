@@ -942,7 +942,14 @@ for (const kind of ['projects'] as const) {
 
       if (failure === 'refresh') {
         rejectUpdate = true
-        await page.getByRole('button', { name: `${name} edited`, exact: true }).click()
+        if (label === 'project') {
+          await page.getByRole('button', { name: `More for ${name} edited`, exact: true }).click()
+          await page.getByRole('menuitem', { name: `Edit ${name} edited`, exact: true }).click()
+        }
+        else {
+          await page.getByRole('button', { name: `${name} edited`, exact: true }).click()
+        }
+
         await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
         await expect(dialog.getByRole('alert')).toHaveText(`Could not save the ${label}. Update temporarily rejected`)
       }
