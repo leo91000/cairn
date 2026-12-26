@@ -798,7 +798,12 @@ impl Governor {
         // Try every child even when a sibling or the parent could not be reset.
         let mut result = reset(&self.slice, self.parent, SLICE);
         for (path, rates) in &self.loans {
-            result = result.and(reset(path, *rates, ATTEMPT));
+            // A service can stop while its caps are being restored.
+            let restored = match reset(path, *rates, ATTEMPT) {
+                Err(_) if !path.try_exists()? => Ok(()),
+                other => other,
+            };
+            result = result.and(restored);
         }
         result?;
         self.release_guards()?;
@@ -843,8 +848,8 @@ impl Drop for Governor {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             tracing::warn!(%error, "Cannot restore native IO caps");
-            // A lifted cap still needs the kernel policy. The next startup,
-            // which reapplies every cap, turns it off.
+            // A lifted cap still needs the kernel policy. The next startup
+            // lowers it, then turns the policy off.
             if let share::State::On(share) = std::mem::take(&mut self.share) {
                 std::mem::forget(share);
             }
@@ -865,8 +870,8 @@ impl Drop for Monitor {
 
 /// Turns off proportional sharing left by a controller that stopped uncleanly.
 /// Call it before `start`, which may not support the current pool.
-pub(super) fn release_stale() -> Result<()> {
-    share::Paths::system().release()
+pub(super) fn release_stale(slice: &Path) -> Result<()> {
+    share::release_stale(&share::Paths::system(), slice)
 }
 
 pub(super) fn start(mount: &fs::File, slice: PathBuf, ratio: u64) -> Result<Monitor> {

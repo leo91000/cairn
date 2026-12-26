@@ -598,7 +598,8 @@ The command loads the disk for about 40 seconds and needs 16 GiB of free space. 
 writes at full speed for 20 of them, so up to about 100 GiB on a fast disk. Many
 SSDs absorb such a burst in a cache and then slow down. A second argument
 extends the bulk write phase to up to 600 seconds to get past that cache, at the
-cost of wear. Otherwise set `writeMibS` to the rate the disk keeps afterwards.
+cost of wear. The cache can inflate both `writeMibS` and `writeIops`. Without a
+long run, lower both to the rates the disk keeps afterwards.
 Remove `diskShare` before measuring again. Merge the printed object into
 `/etc/cairn/native-io.json`:
 
@@ -626,7 +627,12 @@ to the ordinary limits. It tries again when `diskShare` changes, or after five
 minutes. Removing the key or stopping
 the controller restores the limits first and then disables `io.cost` on the
 disk. `/run/cairn-native-io-cost.json` records the policy, so the next startup
-disables it after an unclean stop, even if the pool has moved to another disk.
+disables it after an unclean stop, even if the pool has moved to another disk. It
+first restores the limits of any service that survived.
+
+An invalid settings file also ends proportional sharing until it is fixed.
+Settings prepared for `io.cost` on this disk with `ctrl=user` count as another
+policy even while disabled.
 
 ### Migration and updates
 

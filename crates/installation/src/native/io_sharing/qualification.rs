@@ -330,7 +330,7 @@ fn proportional_sharing_uses_the_disk_and_protects_a_light_reader() {
     let paths = share::Paths::system();
     std::mem::forget(share::Share::enable(&disk, &paths, capacity.unwrap()).unwrap());
     assert!(qos().contains("enable=1"));
-    release_stale().unwrap();
+    release_stale("/nonexistent".as_ref()).unwrap();
     assert!(!qos().contains("enable=1"));
 }
 
@@ -477,6 +477,20 @@ for values in samples:
         wait_for(Duration::from_secs(1), || {
             assert!(shared(), "a budget change interrupted sharing");
             limits() == [MAX; 2]
+        });
+
+        // A new capacity replaces the kernel model, then the original returns.
+        let model = || fs::read_to_string("/sys/fs/cgroup/io.cost.model").unwrap();
+        let (original, before) = (fs::read_to_string(settings).unwrap(), model());
+        let mut smaller: serde_json::Value = serde_json::from_str(&original).unwrap();
+        smaller["diskShare"]["writeIops"] = 4000.into();
+        fs::write(settings, smaller.to_string()).unwrap();
+        wait_for(Duration::from_secs(10), || {
+            model().contains("wrandiops=3000") && shared() && limits() == [MAX; 2]
+        });
+        fs::write(settings, original).unwrap();
+        wait_for(Duration::from_secs(10), || {
+            model() == before && shared() && limits() == [MAX; 2]
         });
     }
     eprintln!("{flags} fixed: writer {fixed_rate:.0} MiB/s, peer {fixed:?} us, {fixed_cpu}");

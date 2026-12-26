@@ -3163,8 +3163,8 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     systemd::apply_startup_budget(&budget, &pool).await?;
     let slice =
         Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
-    // The caps are back in place, whether or not sharing can start again.
-    if let Err(error) = super::io_sharing::release_stale() {
+    // Do this whether or not sharing can start again.
+    if let Err(error) = super::io_sharing::release_stale(&slice) {
         tracing::warn!(%error, "Cannot turn off earlier proportional disk sharing");
     }
     let _sharing = writeback.as_ref().and_then(|bound| {

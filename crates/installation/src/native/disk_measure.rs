@@ -195,8 +195,9 @@ pub fn command(args: &[String]) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&capacity)?);
     eprintln!(
-        "Many SSDs slow down once their write cache is full. If writeMibS is above the rate \
-         the disk keeps after hundreds of GiB, lower it or measure writes for longer."
+        "Many SSDs slow down once their write cache is full, so writeMibS and writeIops can \
+         both be too high. Lower them to the rates the disk keeps after hundreds of GiB. A \
+         longer bulk write phase before the small writes also gets closer to those rates."
     );
     Ok(())
 }

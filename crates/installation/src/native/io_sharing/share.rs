@@ -75,6 +75,10 @@ fn matches(entry: &HashMap<String, String>, expected: &[(&str, u64)]) -> bool {
         })
 }
 
+fn enabled(qos: &HashMap<String, String>) -> bool {
+    qos.get("enable").is_none_or(|enabled| enabled != "0")
+}
+
 fn write(file: &Path, command: &str) -> Result<()> {
     fs::OpenOptions::new()
         .write(true)
@@ -131,17 +135,37 @@ impl Paths {
             && model.is_some_and(|model| matches(&model, &record.capacity.model())))
     }
 
-    /// Turns off the recorded policy, unless someone changed it since.
+    /// Replaces the record in one step, so that a crash or a full filesystem
+    /// never leaves a truncated one behind.
+    fn save(&self, record: &Record) -> Result<()> {
+        let draft = self.record.with_extension("tmp");
+        fs::write(&draft, serde_json::to_vec(record)?)
+            .and_then(|()| fs::rename(&draft, &self.record))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&draft);
+            })
+    }
+
+    /// Turns off the recorded policy, unless someone changed it since. Also
+    /// undoes a setup or a cleanup that stopped halfway.
     pub(super) fn release(&self) -> Result<()> {
         let bytes = match fs::read(&self.record) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let record: Record = serde_json::from_slice(&bytes)?;
-        if self.owned(&record)? {
-            write(&self.qos(), &format!("{} enable=0 ctrl=auto", record.id))?;
-            write(&self.model(), &format!("{} ctrl=auto", record.id))?;
+        // Cairn completes the record before it configures the kernel, so an
+        // unreadable one describes nothing to undo.
+        if let Ok(record) = serde_json::from_slice::<Record>(&bytes) {
+            if self.owned(&record)? {
+                write(&self.qos(), &format!("{} enable=0 ctrl=auto", record.id))?;
+            }
+            let ours = entry(&self.model(), &record.id)?
+                .is_some_and(|model| matches(&model, &record.capacity.model()));
+            // An active policy that is not Cairn's may rely on this model.
+            if ours && !entry(&self.qos(), &record.id)?.is_some_and(|qos| enabled(&qos)) {
+                write(&self.model(), &format!("{} ctrl=auto", record.id))?;
+            }
         }
         fs::remove_file(&self.record)
     }
@@ -157,13 +181,15 @@ impl Share {
     pub(super) fn enable(disk: &Path, paths: &Paths, capacity: Capacity) -> Result<Self> {
         paths.release()?;
         let id = fs::read_to_string(disk.join("dev"))?.trim().to_owned();
-        if entry(&paths.qos(), &id)?
-            .is_some_and(|qos| qos.get("enable").is_none_or(|enabled| enabled != "0"))
+        // Settings someone prepared without enabling them are theirs too.
+        let custom = |entry: &HashMap<_, _>| entry.get("ctrl").is_some_and(|by| by == "user");
+        if entry(&paths.qos(), &id)?.is_some_and(|qos| enabled(&qos) || custom(&qos))
+            || entry(&paths.model(), &id)?.is_some_and(|model| custom(&model))
         {
             return Err(Error::other("another io.cost policy owns the disk"));
         }
         let record = Record { id, capacity };
-        fs::write(&paths.record, serde_json::to_vec(&record)?)?;
+        paths.save(&record)?;
         // From here on, dropping the value undoes a partial setup.
         let share = Self {
             record,
@@ -256,6 +282,8 @@ impl Governor {
                 "unexpected bandwidth limit on the shared slice",
             ));
         }
+        // Enabling turns an earlier policy off first.
+        lower_survivors(&self.slice)?;
         self.share = State::On(Share::enable(&self.pool.disk, &self.paths, wanted)?);
         self.lift()?;
         tracing::info!("Sharing the native disk proportionally");
@@ -266,15 +294,7 @@ impl Governor {
     fn lift(&mut self) -> Result<()> {
         // Also checks direct IO and the dirty-page bound.
         self.pool.stats()?;
-        let mut services = Vec::new();
-        for group in self.slice.read_dir()? {
-            let group = group?;
-            if group.file_type()?.is_dir()
-                && let Some(path) = gone(service_path(&self.slice, &group.path()))?.flatten()
-            {
-                services.push(path);
-            }
-        }
+        let services = services(&self.slice)?;
         self.loans.retain(|path, _| services.contains(path));
         for path in services {
             let Some(limits) = gone(counters(&path.join("io.max"), &self.pool.id, BANDWIDTH))?
@@ -305,6 +325,49 @@ impl Governor {
             "unexpected bandwidth limit on the shared slice",
         ))
     }
+}
+
+fn services(slice: &Path) -> Result<Vec<PathBuf>> {
+    let mut services = Vec::new();
+    for group in slice.read_dir()? {
+        let group = group?;
+        if group.file_type()?.is_dir()
+            && let Some(path) = gone(service_path(slice, &group.path()))?.flatten()
+        {
+            services.push(path);
+        }
+    }
+    Ok(services)
+}
+
+/// Restores the caps of services that outlived the controller that lifted them.
+/// The pool may have moved to another device since, so check every one.
+fn lower_survivors(slice: &Path) -> Result<()> {
+    for path in gone(services(slice))?.unwrap_or_default() {
+        let file = path.join("io.max");
+        let Some(text) = gone(fs::read_to_string(&file))? else {
+            continue;
+        };
+        for id in text
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+        {
+            if gone(counters(&file, id, BANDWIDTH))?.flatten() == Some([MAX; 2]) {
+                gone(set(&path, id, [MAX; 2], [ATTEMPT; 2]))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Turns off sharing left by an earlier controller, once every service has its
+/// caps again. Otherwise the kernel policy and its record stay.
+pub(super) fn release_stale(paths: &Paths, slice: &Path) -> Result<()> {
+    if !paths.record.try_exists()? {
+        return Ok(());
+    }
+    lower_survivors(slice)?;
+    paths.release()
 }
 
 /// A service can stop between listing and reading it.
@@ -493,6 +556,7 @@ mod tests {
         // Removing the setting forgets the refusal and later turns sharing off.
         let reset = || {
             fs::write(root.path().join("io.cost.qos"), "").unwrap();
+            fs::write(root.path().join("io.cost.model"), "").unwrap();
             fs::write(first.join("io.max"), caps(ATTEMPT)).unwrap();
             fs::write(slice.join("io.max"), caps(SLICE)).unwrap();
         };
@@ -511,8 +575,76 @@ mod tests {
         fs::create_dir(first.join("io.max")).unwrap();
         drop(governor);
         assert!(qos().contains("enable=1"));
-        paths(root.path()).release().unwrap();
+        let paths = paths(root.path());
+        assert!(release_stale(&paths, &slice).is_err());
+        assert!(qos().contains("enable=1"));
+        assert!(paths.record.exists());
+
+        // The next startup lowers a surviving service first.
+        fs::remove_dir(first.join("io.max")).unwrap();
+        fs::write(
+            first.join("io.max"),
+            format!("8:0 rbps=max wbps=max\n{}", caps(MAX)),
+        )
+        .unwrap();
+        release_stale(&paths, &slice).unwrap();
+        assert!(limits(&first).starts_with(&caps(ATTEMPT)));
         assert!(qos().starts_with("259:0 enable=0"));
+
+        // Without a record there is nothing to lower or turn off.
+        fs::write(first.join("io.max"), caps(MAX)).unwrap();
+        release_stale(&paths, &slice).unwrap();
+        assert_eq!(limits(&first), caps(MAX));
+    }
+
+    #[test]
+    fn a_partial_setup_is_undone_and_a_damaged_record_does_not_block_sharing() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = disk(root.path());
+        let paths = paths(root.path());
+        let model = || fs::read_to_string(paths.model()).unwrap();
+
+        // The model is written, then the policy cannot be read or written.
+        fs::remove_file(paths.qos()).unwrap();
+        paths
+            .save(&Record {
+                id: "259:0".into(),
+                capacity: CAPACITY,
+            })
+            .unwrap();
+        let ours = format!(
+            "259:0 ctrl=user model=linear{}",
+            assignments(&CAPACITY.model())
+        );
+        fs::write(paths.model(), &ours).unwrap();
+        assert!(paths.release().is_err());
+        assert!(paths.record.exists());
+        fs::write(paths.qos(), "").unwrap();
+        paths.release().unwrap();
+        assert!(model().starts_with("259:0 ctrl=auto"));
+        assert!(!paths.record.exists());
+
+        // An active policy of someone else keeps the model it uses.
+        paths
+            .save(&Record {
+                id: "259:0".into(),
+                capacity: CAPACITY,
+            })
+            .unwrap();
+        fs::write(paths.model(), &ours).unwrap();
+        fs::write(paths.qos(), "259:0 enable=1 ctrl=user rpct=50.00").unwrap();
+        paths.release().unwrap();
+        assert_eq!(model(), ours);
+
+        // Prepared settings are not replaced, even while disabled.
+        fs::write(paths.qos(), "259:0 enable=0 ctrl=auto").unwrap();
+        assert!(Share::enable(&disk, &paths, CAPACITY).is_err());
+        assert_eq!(model(), ours);
+
+        fs::write(paths.model(), "").unwrap();
+        fs::write(&paths.record, "{\"id\":").unwrap();
+        drop(Share::enable(&disk, &paths, CAPACITY).unwrap());
+        assert!(!paths.record.exists());
     }
 
     #[test]
