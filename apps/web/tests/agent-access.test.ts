@@ -488,7 +488,7 @@ it('lists every addition and removal of powers and grants', () => {
   granted.access.installation = true
   expect(reviewLines(saved, granted, context).map(line => line.text)).toEqual([
     'Added: exclusive reservation on gpu-box. This agent will be able to suspend other agents’ conversations on this machine.',
-    'Added: installation management. This agent will be able to create and change agents, projects, skills, MCP connections and conversations on your behalf.',
+    'Added: installation management. This agent can manage projects, skills, MCP connections and conversations. In direct owner chats it can create agents and grant its own permissions, including plugin credentials, to agents used only by the owner and their rules.',
     'Added: 1Password “Production” — effective immediately, including in running conversations.',
   ])
   const revoked = structuredClone(granted)

@@ -471,8 +471,29 @@ pub(crate) async fn replace(
             ));
         }
     }
+    let may_expand = input
+        .run_credential_instances
+        .iter()
+        .any(|id| !before.run_credential_instances.contains(id))
+        || input.grants.iter().any(|next| {
+            !before.grants.iter().any(|held| {
+                held.instance_id == next.instance_id && access_covers(&held.access, &next.access)
+            })
+        });
     let administrating = installation
-        && crate::agent_administration::requested(s, authority.bearer.as_deref()).await?;
+        && (crate::agent_administration::requested(s, authority.bearer.as_deref()).await?
+            || may_expand
+                && crate::agent_administration::can_grant_plugins(
+                    s,
+                    authority.bearer.as_deref(),
+                    &input,
+                )
+                .await?);
+    let writer = if administrating {
+        crate::conversation_writers::EntryWriter::AdministeringAgent
+    } else {
+        writer
+    };
     let reduce_only = installation && !administrating;
     let mut reduction_snapshots = Vec::new();
     let mut resource_reductions = Vec::new();

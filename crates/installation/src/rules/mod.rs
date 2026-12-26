@@ -1297,14 +1297,25 @@ fn pending_rule_reaches(db: &Db<'_>, row: &RuleRow, agent_id: &str) -> Result<bo
 /// (including rules directing conversations by key, per ADR-0075). Preserves distinct rule
 /// entries even when two rules share a display name.
 pub(crate) fn agent_audience_names(db: &Db<'_>, agent_id: &str) -> Result<Vec<String>> {
+    other_agent_audience_names(db, agent_id, None)
+}
+
+/// Existing profiles may be maintained by the owner of their current rules.
+/// Retained work on older versions and reused identities remain protected.
+pub(crate) fn other_agent_audience_names(
+    db: &Db<'_>,
+    agent_id: &str,
+    except_owner: Option<&str>,
+) -> Result<Vec<String>> {
     let direct_ids = db.hook_rules_using(Some(agent_id), None)?;
     let mut entries: Vec<(String, String)> = Vec::new();
     for row in db.hook_rules()? {
         if row.membership_ended_at.is_some() {
             continue;
         }
-        if !direct_ids.contains(&row.id)
-            && !directs_by_key_for_agent(db, &row, agent_id)?
+        let exempt = except_owner == Some(row.creator_account_id.as_str());
+        if (exempt
+            || !direct_ids.contains(&row.id) && !directs_by_key_for_agent(db, &row, agent_id)?)
             && !pending_rule_reaches(db, &row, agent_id)?
         {
             continue;
