@@ -287,7 +287,8 @@ with their evaluated inputs, supposing that each one succeeds. For a creator, an
 conversation of its key would refuse now is `failed`: none is bound to the key, or one
 already is without `ifBound: steer`, it is paused, its last turn failed, or it has no pending
 question. A value the rule could not remember with the others fails too, as does an input its
-tool does not take, or a tool whose instance is disabled. A start that would send nothing,
+tool does not take, a tool whose instance is disabled, or any action once more than 20 authors
+were examined. A start that would send nothing,
 because the conversation already received its `deduplicationKey` or waits for a person, is not
 an action. This is not known anymore after an action that would change conversations, which are
 then supposed to accept the next ones.

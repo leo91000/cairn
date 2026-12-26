@@ -366,6 +366,9 @@ async fn attempt(
                 skipped = true;
                 Ok(json!({ "started": false, "skipped": true }))
             }
+            _ if let Some(problem) = conversations::too_many_authors(&acting.cursor) => {
+                Err(problem)
+            }
             RuleAction::StoreValue {
                 scope: RuleValueScope::Rule,
                 name,

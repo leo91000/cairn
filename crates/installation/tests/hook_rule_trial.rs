@@ -259,6 +259,39 @@ async fn an_input_its_tool_does_not_take_fails_in_a_trial_too() {
 }
 
 #[tokio::test]
+async fn a_rule_that_examines_too_many_authors_fails_in_a_trial_too() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    for (count, outcome) in [(20, "acts"), (21, "failed")] {
+        let authors: Vec<_> = (1..=count).collect();
+        let steps = json!([
+            {
+                "type": "forEach", "id": "each", "itemName": "person",
+                "items": { "type": "formula", "expression": format!("{authors:?}") },
+                "body": [{
+                    "type": "if", "id": "allowed",
+                    "condition": {
+                        "type": "authorQuota",
+                        "author": { "type": "formula", "expression": "person" },
+                        "limit": 2, "windowMinutes": 60,
+                    },
+                    "then": [], "otherwise": [],
+                }],
+            },
+            action("post", post(&f)),
+        ]);
+        let output = tried(&f, definition(&f, steps)).await;
+        let trial = &output["trials"][0];
+        assert_eq!(trial["outcome"], outcome, "{output}");
+        assert_eq!(
+            text(trial, "error").contains("more than 20 authors"),
+            count > 20,
+            "{output}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_rule_written_as_code_is_tried_with_its_real_values() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());

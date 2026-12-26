@@ -203,13 +203,21 @@ pub(super) fn author_triggerings(
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
+/// Why a triggering that examined these authors may not act.
+pub(super) fn too_many_authors(cursor: &Cursor) -> Option<String> {
+    (cursor.authors.len() > MAX_QUOTA_AUTHORS).then(|| {
+        format!(
+            "Quota conditions examined more than {MAX_QUOTA_AUTHORS} authors in one triggering."
+        )
+    })
+}
+
 /// Attributes an acting triggering to the authors its quota conditions examined.
 pub(super) fn record_authors(db: &Db<'_>, t: &Triggering) -> Result<()> {
-    if t.cursor.authors.len() > MAX_QUOTA_AUTHORS {
-        return Err(Error::bad(format!(
-            "Quota conditions examined more than {MAX_QUOTA_AUTHORS} authors in one triggering."
-        )));
+    if let Some(problem) = too_many_authors(&t.cursor) {
+        return Err(Error::bad(problem));
     }
+
     for author in &t.cursor.authors {
         db.0.prepare_cached(
             "INSERT OR IGNORE INTO hook_rule_author_triggerings VALUES(?1,?2,?3,?4)",
