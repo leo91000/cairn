@@ -83,6 +83,7 @@ export class NativeFixture {
     addRun: (value: unknown) => this.call('addRun', value),
     updateRun: (id: string, patch: unknown) => this.call('updateRun', id, patch),
     deferNativeCleanup: (id: string) => this.call('deferNativeCleanup', id),
+    environmentKeep: (id: string, seconds: number, reason: string) => this.call('environmentKeep', id, seconds, reason),
     event: (id: string, type: string, text: string, payload?: unknown) => this.call('event', id, type, text, payload),
     waitObservationSource: (run: string, wakeup: string, condition: unknown, evidence: unknown) =>
       this.call('waitObservationSource', run, wakeup, condition, evidence),

@@ -25,8 +25,18 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     conditions. A single time condition takes no timeoutSeconds. Other waits require a timeout; \
     combine a time condition with job_finished in mode any to resume at the first result. \
     If deferred=false, inspect the observation and continue this turn. If deferred=true, end \
-    this turn; Cairn owns the wakeup. Useful managed jobs and containers keep their environment \
-    alive within its original duration budget. Without active work it can stop. Expiration, \
+    this turn; Cairn owns the wakeup. Running managed jobs keep their environment alive within \
+    its original duration budget, and so do running containers while a wait is pending. \
+    Otherwise Cairn closes the environment shortly after the turn ends (after the idle window, 120 seconds by default, or \
+    at once when it cannot wait for the next message) and stops its containers and processes \
+    (Native administrator mode's host services excepted); \
+    workspace files, the managed home and Docker images, named volumes and stopped containers \
+    remain, while containers started with --rm and their anonymous volumes are deleted. \
+    When the next message needs a service such as a database still running, run it as a container \
+    (commands launched from the turn's shell stop with the turn) and call \
+    cairn_workspace.keep_environment({durationSeconds, reason}) before ending the turn; it lasts \
+    across later turns until it ends, so release it with durationSeconds 0 when done; a failed or \
+    stopped turn, or a message that needs a new environment, still closes the environment. Start services again in a later turn otherwise. Expiration, \
     cancellation or lost supervision stops the environment and is reported; jobs are never \
     restarted implicitly. This wait continues the original task, not a request for more \
     authorization. New user input replaces the wait; pause holds it, stop or deletion cancels it. \
@@ -111,7 +121,7 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
             A time condition alone takes no timeoutSeconds. Groups may combine time and job conditions; external conditions and groups require \
             it (1 to 86400 seconds), as the deadline of the whole group. \
             If already complete, returns deferred=false and the observation: continue this turn. \
-            Otherwise saves a wakeup and returns deferred=true: end this agent turn. Managed jobs and useful containers keep the environment alive within its original deadline. Cairn checks the conditions without waking the LLM and resumes this \
+            Otherwise saves a wakeup and returns deferred=true: end this agent turn. Managed jobs, and running containers while this wait is pending, keep the environment alive within its original deadline. Cairn checks the conditions without waking the LLM and resumes this \
             conversation when the time or result arrives or the timeout expires, subject to capacity. \
             A time reached is completed, not timed_out. External completion includes failure and \
             cancellation; a group result lists each condition with its result, or null when it has none yet. Plugin-owned result fields are preserved in pluginResult. \

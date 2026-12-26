@@ -292,6 +292,24 @@ pub struct ChatWaitResume {
     pub requested_at: Option<i64>,
 }
 
+/// The agent asked Cairn to keep the conversation's live environment after its turns
+/// (ADR-0089). Without it, running containers stop shortly after a turn ends unless a
+/// managed job or a pending wait still holds the environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatEnvironmentKeep {
+    /// When the keep ends. It never passes the environment's fixed deadline.
+    #[ts(type = "number")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    pub until: i64,
+    /// The agent's short reason, such as the services the next step needs.
+    pub reason: String,
+    /// When the agent set or last changed the keep.
+    #[ts(type = "number")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    pub kept_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -513,6 +531,10 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub goal: Option<ChatGoal>,
+    /// The live environment the agent asked to keep, while the keep lasts.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub environment_keep: Option<ChatEnvironmentKeep>,
     #[serde(default)]
     pub questions: Vec<ChatQuestion>,
     /// Explanations asked beside the running reply, oldest first.

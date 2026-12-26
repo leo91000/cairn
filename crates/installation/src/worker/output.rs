@@ -576,7 +576,7 @@ pub(super) async fn record(
         return Ok(false);
     }
     if event["type"] == "runtime.disk_notice" {
-        let event = run_output::payload(&event, secrets);
+        let event = runtime_status(&event, secrets);
         let message = text(&event, "text").to_owned();
         // Capacity is runtime diagnostic state, separate from the controller's
         // authoritative storage document refreshed by the publication monitor.
@@ -590,7 +590,7 @@ pub(super) async fn record(
         return Ok(false);
     }
     if event["type"] == "turn.speed" {
-        let event = run_output::payload(&event, secrets);
+        let event = runtime_status(&event, secrets);
         let (message, outcome) = speed_notice(s, id, &event).await?;
         let id = id.to_owned();
         s.store
@@ -799,6 +799,8 @@ pub(super) async fn record(
         };
         let tool_structure_lost = crate::chats::wait_activity::tool_structure_lost(&event, &stored);
         if let Some(fields) = stored.as_object_mut() {
+            // Only Cairn writes keep notices (ADR-0089).
+            fields.remove("environmentKeep");
             fields.remove("waitToolStructureLost");
             if tool_structure_lost {
                 fields.insert("waitToolStructureLost".into(), true.into());
@@ -859,6 +861,16 @@ async fn mark_output_interrupted(checkpoint: &Checkpoint) -> Result<()> {
             )
         })
         .await
+}
+
+/// A runtime event stored as a status event. Only Cairn writes keep notices
+/// (ADR-0089), so the runtime cannot add one to the timeline.
+fn runtime_status(event: &Value, secrets: &[String]) -> Value {
+    let mut event = run_output::payload(event, secrets);
+    if let Some(fields) = event.as_object_mut() {
+        fields.remove("environmentKeep");
+    }
+    event
 }
 
 async fn record_raw(

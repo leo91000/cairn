@@ -1765,6 +1765,8 @@ impl Execution<'_> {
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // A resting environment whose containers Cairn could not observe.
+            let mut unavailable = false;
             loop {
                 tokio::select! {
                     biased;
@@ -1777,7 +1779,9 @@ impl Execution<'_> {
                     _ = timer.tick() => {}
                 }
                 if let Some(idle) = &mut resting {
-                    let rest = if hold.release.is_cancelled() {
+                    let rest = if unavailable {
+                        Rest::Release("unavailable")
+                    } else if hold.release.is_cancelled() {
                         Rest::Release("pressure")
                     } else {
                         let supplied = workspace.authorization.supplied();
@@ -1891,6 +1895,10 @@ impl Execution<'_> {
                         continue;
                     }
                     self.checkpoint.adopt_continuation().await?;
+                    let (id, attempt) = (self.id.clone(), held.attempt.clone());
+                    s.store
+                        .transaction(move |db| super::keep::turn_started(db, &id, &attempt, now()))
+                        .await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();
                     if !can_reuse_environment(self.provider, self.run)? {
                         // Keep the accepted fresh-session turn queued while this
@@ -1955,15 +1963,30 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Resume);
                 }
                 let id = self.id.clone();
-                let (pending, recovering) = s
+                let attempt = held.attempt.clone();
+                let (pending, recovering, keep, waiting) = s
                     .store
                     .read(move |db| {
                         Ok((
                             super::jobs::has_pending_job(db, &id, None)?,
                             super::jobs::has_recovering_job(db, &id)?,
+                            super::keep::hold(db, &id, &attempt, now())?,
+                            // A goal's next turn starts like one for a new message: it is
+                            // not a wait (ADR-0107).
+                            db.conversation(&id)?.is_some_and(|chat| {
+                                chat.wakeup
+                                    .is_some_and(|wakeup| !crate::chats::goals::owns(&wakeup.id))
+                            }),
                         ))
                     })
                     .await?;
+                let kept = keep == super::keep::Hold::Kept;
+                if keep == super::keep::Hold::Lapsed {
+                    let (id, attempt) = (self.id.clone(), held.attempt.clone());
+                    s.store
+                        .transaction(move |db| super::keep::expire(db, &id, &attempt, now()))
+                        .await?;
+                }
                 if recovering {
                     // The node already received a settled receipt. Its guest may
                     // be frozen at the shared disk reserve during classification.
@@ -1977,6 +2000,24 @@ impl Execution<'_> {
                     Some(&retry),
                 )
                 .await;
+                // Only the container probe refuses an activity request, and only while
+                // no job runs. Its answer matters only for a pending wait without a keep
+                // (ADR-0089); otherwise the environment is observed as having none.
+                let mut unobserved = false;
+                let activity = match activity {
+                    Ok(crate::background_jobs::protocol::Event::Refused { request_id, .. })
+                        if kept || !waiting =>
+                    {
+                        unobserved = !kept;
+                        Ok(crate::background_jobs::protocol::Event::Activity {
+                            request_id,
+                            jobs: false,
+                            containers: false,
+                            disk: None,
+                        })
+                    }
+                    activity => activity,
+                };
                 if expired()
                     && (matches!(
                         activity,
@@ -2006,11 +2047,18 @@ impl Execution<'_> {
                                 continue;
                             }
                         }
-                        if pending || jobs || containers {
+                        // Running containers alone hold the environment only for a
+                        // pending wait; an agent's keep holds it, containers or not (ADR-0089).
+                        let waited_on = containers && waiting;
+                        if pending || jobs || kept || waited_on {
                             // Something in the environment started work after the turn.
                             self.end_rest(&mut resting, &hold, "working").await?;
                         } else if resting.is_none() {
-                            resting = self.rest_environment(&held, &hold).await?;
+                            // A person who ended the keep asked for its work to stop now.
+                            // An environment Cairn cannot observe takes no message.
+                            if keep != super::keep::Hold::EndedByPerson && !unobserved {
+                                resting = self.rest_environment(&held, &hold).await?;
+                            }
                             if resting.is_some() {
                                 continue;
                             }
@@ -2018,6 +2066,9 @@ impl Execution<'_> {
                                 return Ok(retirement);
                             }
                             s.worker.notify();
+                        } else if unobserved {
+                            // The resting environment can no longer take a message.
+                            unavailable = true;
                         }
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
@@ -2288,15 +2339,13 @@ impl Execution<'_> {
         )
         .await?;
         Ok(match activity {
-            crate::background_jobs::protocol::Event::Activity {
-                jobs,
-                containers,
-                disk,
-                ..
-            } => {
+            // A refused probe (`_` below) means the container probe failed: a message
+            // is not dispatched to an environment Cairn could not observe.
+            crate::background_jobs::protocol::Event::Activity { jobs, disk, .. } => {
                 if disk.is_some_and(|disk| disk.pending) {
                     Answer::Refused
-                } else if jobs || containers {
+                } else if jobs {
+                    // Containers alone no longer hold the environment (ADR-0089).
                     Answer::Working
                 } else {
                     Answer::Ready

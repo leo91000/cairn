@@ -11,6 +11,7 @@ mod execution;
 pub(crate) mod held;
 pub(crate) mod idle;
 pub(crate) mod jobs;
+pub(crate) mod keep;
 mod launch;
 mod output;
 pub(crate) mod progress;
@@ -321,6 +322,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
         let mut saved: checkpoint::RunCheckpoint = serde_json::from_str(&state)?;
         idle::undo_hand_over(db, &id, &saved)?;
         if let Some(held) = saved.held_environment.take() {
+            // The restarted manager fences this environment: its keep ends with it,
+            // recorded as run out if its time passed meanwhile.
+            keep::expire(db, &id, &held.attempt, crate::config::now())?;
+            keep::forget(db, &id)?;
             let closing =
                 saved.closing_held_generation.take().as_deref() == Some(held.generation.as_str());
             saved.retired_environment_deadline = Some(held.expires_at);
@@ -803,6 +808,11 @@ mod tests {
                     "runnerId": "attempt", "completed": true,
                     "heldEnvironment": { "attempt": "attempt", "generation": "generation", "expiresAt": deadline },
                 }))?;
+                db.set(
+                    &keep::key("chat"),
+                    &json!({ "attempt": "attempt", "until": deadline, "reason": "Postgres", "keptAt": at }),
+                    None,
+                )?;
 
                 if restarting {
                     restore_after_restart(db)?;
@@ -814,6 +824,14 @@ mod tests {
                 }
                 let saved = checkpoint::RunCheckpoint::load_in(db, "chat")?.unwrap();
                 assert!(saved.held_environment.is_none());
+                assert!(db.kv(&keep::key("chat"))?.is_none(), "the retired environment keeps nothing");
+                let ran_out: i64 = db.0.query_row(
+                    "SELECT count(*) FROM events WHERE chat_id='chat'
+                     AND json_extract(payload,'$.environmentKeep.ended')='expired'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(ran_out, i64::from(restarting && expired), "a keep that ran out meanwhile is recorded");
                 assert_eq!(
                     saved.retired_native_wake,
                     Some(checkpoint::RetiredNativeWake { id: wake.into(), deadline: (!deferred && !goal).then_some(deadline) }),

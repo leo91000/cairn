@@ -1359,3 +1359,68 @@ fn a_requested_stop_echoed_by_any_adapter_is_not_a_failure_card() {
         assert!(!notice(&cards[0]).prominent, "{message}");
     }
 }
+
+#[tokio::test]
+async fn an_environment_keep_is_a_notice_with_its_reason_read_from_the_source() {
+    let replayed = replay(&[
+        (
+            EventKind::Status,
+            "Environment kept until 2026-12-25T15:30:00Z.",
+            serde_json::json!({ "environmentKeep": { "until": 1_798_212_600_000_i64, "reason": "Postgres for the next step" } }),
+        ),
+        (
+            EventKind::Status,
+            "Environment keep ended.",
+            serde_json::json!({ "environmentKeep": { "ended": "person" } }),
+        ),
+    ]);
+    let notices: Vec<_> = replayed.iter().map(notice).collect();
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.code == NoticeCode::EnvironmentKeep
+                && notice.prominent
+                && notice.state == TimelineState::Info)
+    );
+    let kept = notices[0].environment_keep.as_ref().unwrap();
+    assert_eq!(kept.until, Some(1_798_212_600_000));
+    assert_eq!(kept.reason.as_deref(), Some("Postgres for the next step"));
+    assert_eq!(kept.ended, None);
+    assert_eq!(
+        notices[1].environment_keep.as_ref().unwrap().ended,
+        Some(cairn_contracts::EnvironmentKeepEnd::Person)
+    );
+
+    // The stored card keeps no agent text: hydration reads it from the event again.
+    let root = tempfile::tempdir().unwrap();
+    let store = seeded_store(root.path()).await;
+    store
+        .event(
+            CODEX,
+            &EventKind::Status,
+            "Environment kept until 2026-12-25T15:30:00Z.",
+            Some(serde_json::json!({ "environmentKeep": { "until": 1_798_212_600_000_i64, "reason": "private reason text" } })),
+        )
+        .await
+        .unwrap();
+    let stored = store
+        .read(|db| {
+            Ok(db
+                .0
+                .query_row(
+                    "SELECT content FROM timeline_entries WHERE chat_id=? ORDER BY position DESC LIMIT 1",
+                    [CODEX],
+                    |row| row.get::<_, String>(0),
+                )?)
+        })
+        .await
+        .unwrap();
+    assert!(stored.contains("environmentKeep") && !stored.contains("private reason text"));
+    let live = cards(&store, CODEX).await;
+    let last = notice(live.last().unwrap());
+    assert_eq!(
+        last.environment_keep.as_ref().unwrap().reason.as_deref(),
+        Some("private reason text")
+    );
+}

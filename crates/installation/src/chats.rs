@@ -121,6 +121,11 @@ pub(crate) fn chat_for_run(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> 
         .map_err(Into::into)
 }
 
+/// Refuse a change to a conversation that is being deleted.
+pub(crate) fn require_live_in(db: &Db<'_>, id: &str) -> Result<()> {
+    require_live(&conversation(db, id)?)
+}
+
 fn require_live(chat: &Conversation) -> Result<()> {
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Err(Error::conflict("This conversation has been deleted."));
@@ -339,6 +344,10 @@ fn conversation_view_with_run(
         }
     }
     let goal = goals::view(db, &chat.id)?;
+    let environment_keep = crate::worker::keep::view(db, &chat.id, now()).unwrap_or_else(|error| {
+        tracing::warn!(chat_id = %chat.id, error = %error, "Environment keep unavailable");
+        None
+    });
     let mut view = Chat {
         next_selection: None,
         answers_held: None,
@@ -378,6 +387,7 @@ fn conversation_view_with_run(
         wakeup,
         wait_resume,
         goal,
+        environment_keep,
         requester,
         origin_rule,
         person_participated,

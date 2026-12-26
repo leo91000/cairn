@@ -91,6 +91,7 @@ export type AnalyticsEventName
     | 'conversation_wait_resumed'
     | 'conversation_goal_set'
     | 'conversation_goal_updated'
+    | 'conversation_environment_keep_ended'
     | 'artifact_opened'
     | 'artifact_visibility_changed'
     | 'model_picker_opened'

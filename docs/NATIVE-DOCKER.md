@@ -122,7 +122,11 @@ timeout. These fields contain no
 unit names, process IDs, commands, paths or conversation identifiers. A positive
 task count does not distinguish kernel-blocked tasks from other remaining work.
 Container restart policies are refused: recreate/start development services in
-each new turn, after its current policy is checked. No daemon runs between turns.
+a new environment, after its current policy is checked. Between turns the daemon
+and its containers keep running only during the idle window
+([ADR-0105: Idle native environments between two messages](adr/0105-idle-native-environments.md)) or while the environment is
+held (a job, containers with a pending wait, or an agent's `keep_environment`,
+[ADR-0089: background jobs and live environment waits](adr/0089-background-jobs-and-live-environment-waits.md)).
 
 ## Persistence and compatibility
 

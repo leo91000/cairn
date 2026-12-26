@@ -882,7 +882,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
     }
     let reduces_execution = input.method == "POST"
         && match parts.as_slice() {
-            ["chats", _, "stop"] => true,
+            ["chats", _, "stop"] | ["chats", _, "environment-keep", "end"] => true,
             ["chats", _, "pause"] => input.body["paused"] == true,
             ["chats", _, "goal"] => {
                 input.body["action"] == "pause" || input.body["action"] == "clear"

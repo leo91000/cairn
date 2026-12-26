@@ -501,6 +501,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["chats", id, "stop"]) => {
             chat_command(s, input, "stop_chat", json!({ "chatId": id })).await?
         }
+        ("POST", ["chats", id, "environment-keep", "end"]) => {
+            chat_command(
+                s,
+                input,
+                "end_chat_environment_keep",
+                json!({ "chatId": id }),
+            )
+            .await?
+        }
         ("POST", ["chats", id, "wait", "resume"]) => {
             chat_command(
                 s,

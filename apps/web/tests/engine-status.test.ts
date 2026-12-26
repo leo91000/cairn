@@ -11,6 +11,7 @@ import {
   usageLimitTitle,
 } from '../src/engine-status'
 import { noticeArtifact, noticeShown } from '../src/notices'
+import { upcomingTime } from '../src/time'
 
 const retry = {
   attempt: 2,
@@ -146,5 +147,22 @@ describe('engine status', () => {
     // A limit from a turn the conversation moved past lends nothing to a later wait.
     const past = card(3, { code: 'failure', state: 'error', quota: { message, resetsAt, current: false } })
     expect(chatQuota(run, [past])).toMatchObject({ message: '', reset: null })
+  })
+
+  it('shows an environment keep and how it ended', () => {
+    const until = new Date(2026, 11, 25, 15, 30).getTime()
+    const kept = present({ code: 'environmentKeep', prominent: true, environmentKeep: { until, reason: 'Postgres for the next step' } })
+    expect(kept.title).toMatch(/^Environment kept until .*15:30$/)
+    expect(kept.subtitle).toBe('Postgres for the next step')
+    expect(kept.attention).toBe(true)
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'person' } }).title).toBe('Environment keep ended')
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'expired' } }).title).toBe('Environment keep expired')
+    expect(present({ code: 'environmentKeep', environmentKeep: { ended: 'agent' } }).title).toBe('The agent ended its environment keep')
+  })
+
+  it('dates a keep from an earlier day instead of naming a weekday', () => {
+    const now = new Date(2026, 11, 25, 12, 0).getTime()
+    expect(upcomingTime(new Date(2026, 11, 26, 15, 30).getTime(), now)).toMatch(/^Sat 15.30$/)
+    expect(upcomingTime(new Date(2026, 11, 4, 15, 30).getTime(), now)).toMatch(/^(Dec 4|4 Dec) 15.30$/)
   })
 })

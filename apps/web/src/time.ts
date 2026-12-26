@@ -83,10 +83,11 @@ const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-di
 const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' })
 const dayOfMonth = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short' })
 
-/** When something comes up: "14:30" today, "Tue 14:30" within the week, then "3 Nov 14:30". */
+/** When something comes up: "14:30" today, "Tue 14:30" within the week, otherwise "3 Nov 14:30" (also for an earlier day). */
 export function upcomingTime(at: number, now = Date.now()) {
   const target = new Date(at)
   if (target.toDateString() === new Date(now).toDateString())
     return time.format(target)
-  return `${at - now < 6 * 86_400_000 ? weekday.format(target) : dayOfMonth.format(target)} ${time.format(target)}`
+  const thisWeek = at > now && at - now < 6 * 86_400_000
+  return `${thisWeek ? weekday.format(target) : dayOfMonth.format(target)} ${time.format(target)}`
 }

@@ -7,8 +7,9 @@ mod timing;
 
 use crate::{coding_agent, error::Result, validation::text};
 use cairn_contracts::{
-    AccountNotice, EngineRetry, EventKind, FailureOrigin, NoticeCode, QuotaFailure, SpeedNotice,
-    TimelineContent, TimelineNotice, TimelineRetry, TimelineState, TokenUsage, UsageLimit,
+    AccountNotice, EngineRetry, EnvironmentKeepNotice, EventKind, FailureOrigin, NoticeCode,
+    QuotaFailure, SpeedNotice, TimelineContent, TimelineNotice, TimelineRetry, TimelineState,
+    TokenUsage, UsageLimit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -430,6 +431,12 @@ pub(crate) fn source_notice_fields(notice: &mut TimelineNotice, event: &Event<'_
     }
     if notice.level.is_some() {
         notice.level = data["level"].as_str().map(str::to_owned);
+    }
+    if let Some(keep) = &mut notice.environment_keep {
+        let source = &data["environmentKeep"];
+        keep.until = wire_timestamp(&source["until"]);
+        keep.reason = source["reason"].as_str().map(str::to_owned);
+        keep.ended = serde_json::from_value(source["ended"].clone()).ok();
     }
 }
 
@@ -1069,6 +1076,12 @@ impl<C: Cards> Reducer<'_, C> {
                 NoticeCode::Failure
             }
             EventKind::Error => NoticeCode::Error,
+            EventKind::Status if data["environmentKeep"].is_object() => {
+                notice.state = TimelineState::Info;
+                notice.prominent = true;
+                notice.environment_keep = Some(EnvironmentKeepNotice::default());
+                NoticeCode::EnvironmentKeep
+            }
             EventKind::Status if event.text == "failed" => {
                 notice.origin = Some(FailureOrigin::Run);
                 NoticeCode::Failure

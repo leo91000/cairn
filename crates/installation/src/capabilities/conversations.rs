@@ -40,9 +40,9 @@ crate::capabilities::operations! {
     SwitchChatCodingAgent = "switch_chat_coding_agent", "run", SwitchChatCodingAgentInput => Chat,
         "Recover the same turn after a quota block or an Antigravity model capacity, rate limit or request refusal, retaining its workspace, history and current authorization.";
     ListChats = "list_chats", "read", ListChatsInput => ListChatsOutput,
-        "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
+        "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt, environmentError and environmentKeep (until, reason, keptAt: the agent's keep_environment, ended with end_chat_environment_keep); after expiration, a new message starts a fresh environment using preserved history.";
     GetChat = "get_chat", "read", GetChatInput => GetChatOutput,
-        "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Read current wait labels in chat.execution.wakeup.display or members[].display. For GitHub waits, display.details includes owner/repo for the condition input prNumber (/pull/N) or runId (/actions/runs/N) on github.com. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
+        "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Read current wait labels in chat.execution.wakeup.display or members[].display. For GitHub waits, display.details includes owner/repo for the condition input prNumber (/pull/N) or runId (/actions/runs/N) on github.com. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt, environmentError and environmentKeep (until, reason, keptAt: the agent's keep_environment, ended with end_chat_environment_keep); after expiration, a new message starts a fresh environment using preserved history.";
     ForkChat = "fork_chat", "manage", ForkChatInput => Chat,
         "Create an independent conversation with the same agent and project. Copy delivered user text and finished replies through eventId (a timeline card's source, inclusive), defaulting to the latest. Supply a stable UUID requestId for retries. Fresh session, workspace and agent defaults. No files, access grants, queues or scheduled work. Send separately to continue.";
     CreateChat = "create_chat", "manage" [outside], CreateChatInput => Chat,
@@ -61,6 +61,8 @@ crate::capabilities::operations! {
         "Pause or resume the follow-up queue. Pausing lets the current turn finish; resuming permits queued agent work. Resuming a stopped or failed turn replays it, unless its message was returned to its author, or a message was written since it ended while the turn holds nothing (no message from before it ended, and no steering or answer it claimed after Stop): that message is sent instead. When Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Use stop_chat to interrupt the current turn.";
     StopChat = "stop_chat", "run", ChatInput => Chat,
         "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. This also stops all working delegated descendants. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.";
+    EndChatEnvironmentKeep = "end_chat_environment_keep", "run", ChatInput => Chat,
+        "End the environment keep an agent set with keep_environment (chat.environmentKeep). Its running containers and processes then stop: the environment closes at once (when the current turn ends, if one runs) unless a managed job, or a pending wait with running containers, still holds it, or a queued message continues in it; use stop_chat to stop those. Workspace files, the managed home and Docker images, named volumes and stopped containers remain; containers started with --rm and their anonymous volumes are deleted. The conversation is not paused and its finished turn keeps its result. Repeated calls are safe and change nothing once no keep is active.";
     CompactChat = "compact_chat", "run", ChatInput => Chat,
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Supports Codex, Claude Code and Antigravity with ACP. Check get_chat for chat.compaction availability and chat.contextUsage.";
     UpdateChatGoal = "update_chat_goal", "run", UpdateChatGoalInput => Chat,
@@ -256,7 +258,7 @@ impl ChatOperation {
                 let input: SetChatPausedInput = decode(input)?;
                 serde_json::to_value(input)?
             }
-            ChatOperationId::StopChat => {
+            ChatOperationId::StopChat | ChatOperationId::EndChatEnvironmentKeep => {
                 let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
@@ -382,6 +384,7 @@ impl ChatOperation {
                 | ChatOperationId::RenameChat
                 | ChatOperationId::SetChatPaused
                 | ChatOperationId::StopChat
+                | ChatOperationId::EndChatEnvironmentKeep
                 | ChatOperationId::CompactChat
                 | ChatOperationId::UpdateChatGoal
                 | ChatOperationId::DeleteChat

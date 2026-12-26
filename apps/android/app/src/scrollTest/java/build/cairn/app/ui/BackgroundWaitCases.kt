@@ -53,6 +53,37 @@ abstract class BackgroundWaitCases {
         }
 
     @Test
+    fun endingAnEnvironmentKeepUsesTheConversationAction() =
+        conversation("succeeded", kept = true) { server, _ ->
+            val notice = compose.onNodeWithTag("environment-keep")
+            compose.waitUntil(5000) { notice.isDisplayed() }
+            compose.onNodeWithText("Postgres pour la suite").assertIsDisplayed()
+            compose.onNodeWithText("Arrêter le maintien").performClick()
+            val request = generateSequence {
+                server.takeRequest(2, TimeUnit.SECONDS)
+            }
+                .firstOrNull {
+                    it.method == "POST" && it.path?.endsWith("/environment-keep/end") == true
+                }
+            assertTrue(request?.path?.contains("/api/chats/") == true)
+        }
+
+    @Test
+    fun aReadOnlyMemberEndsTheEnvironmentKeepLikeStop() =
+        conversation("succeeded", kept = true, readOnly = true) { server, _ ->
+            val notice = compose.onNodeWithTag("environment-keep")
+            compose.waitUntil(5000) { notice.isDisplayed() }
+            compose.onNodeWithText("Arrêter le maintien").performClick()
+            val request = generateSequence {
+                server.takeRequest(2, TimeUnit.SECONDS)
+            }
+                .firstOrNull {
+                    it.method == "POST" && it.path?.endsWith("/environment-keep/end") == true
+                }
+            assertTrue(request?.path?.contains("/api/chats/") == true)
+        }
+
+    @Test
     fun rejectedQuotaSwitchRemainsVisibleAfterOptionsRefresh() =
         conversation("running", quota = true, codingAgentChoices = true, rejectSwitch = true) { _, _
             ->
@@ -1401,6 +1432,8 @@ abstract class BackgroundWaitCases {
         reason: String = "Attendre la CI",
         history: ((ChatWakeup?, Long) -> List<ChatEvent>)? = null,
         recoveryPending: Boolean = false,
+        // The agent kept its environment after the turn.
+        kept: Boolean = false,
         check: (MockWebServer, CairnViewModel) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -1425,6 +1458,14 @@ abstract class BackgroundWaitCases {
                     agentName = "Agent principal",
                     paused = paused,
                     questions = questions,
+                    environmentKeep =
+                        if (kept)
+                            build.cairn.contracts.ChatEnvironmentKeep(
+                                until = now + 3_600_000,
+                                reason = "Postgres pour la suite",
+                                keptAt = now,
+                            )
+                        else null,
                     execution =
                         ConversationExecution(
                             chatId = SAVED_CHAT_ID,
@@ -1580,6 +1621,10 @@ abstract class BackgroundWaitCases {
 
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
+                        if (kept && path.endsWith("/environment-keep/end"))
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(wireJson.encodeToString(chat))
                         if (recoveryPending && path.endsWith("/stop"))
                             return MockResponse()
                                 .setHeader("Content-Type", "application/json")

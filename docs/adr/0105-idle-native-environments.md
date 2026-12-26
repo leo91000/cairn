@@ -2,7 +2,12 @@
 
 Date: 2026-12-24. Extends the lifecycle of [ADR-0089](0089-background-jobs-and-live-environment-waits.md)
 to finished turns without background work. Paused VMs keep the policy of
-[ADR-0020](0020-paused-conversation-retention.md).
+[ADR-0020: Bounded CPU-paused conversation retention](0020-paused-conversation-retention.md). The
+[ADR-0089: background jobs and live environment waits, addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)
+replaces "only while a job or container runs" and "a job or container found later"
+below: containers hold the environment only while a wait is pending, a keep holds it
+with nothing running, so containers left behind stop when the
+window ends. A kept environment is held from its turn and never becomes idle.
 
 ## Context
 
@@ -103,3 +108,11 @@ environment stops it as before.
 Claude Code on a VM still starts cold. Extending the VM retention pool needs
 its own memory measurements. Keeping the engine process itself was rejected:
 it saves less than 100 ms and would retain account credentials between turns.
+
+## Addendum (2026-12-25): the end of a keep
+
+When a person ends an agent's environment keep, the environment closes without
+this window as soon as no job (or containers with a pending wait) holds it, including after a turn that was
+still running when the keep ended: the person asked for its running work to stop.
+A keep that runs out leaves the environment to this decision like any finished
+turn.

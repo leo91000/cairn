@@ -218,6 +218,41 @@ class ActivityPresentationTest {
     }
 
     @Test
+    fun `an environment keep shows its end time, its reason and how it ended`() {
+        fun keep(value: build.cairn.contracts.EnvironmentKeepNotice) =
+            presentNotice(
+                TimelineNotice(
+                    code = "environmentKeep",
+                    prominent = true,
+                    state = "info",
+                    environmentKeep = value,
+                )
+            )
+        val until = System.currentTimeMillis() + 3_600_000
+        val kept =
+            keep(
+                build.cairn.contracts.EnvironmentKeepNotice(
+                    until = until,
+                    reason = "Postgres pour la suite",
+                )
+            )
+        assertEquals("Environnement maintenu jusqu’à ${upcomingStamp(until)}", kept.title)
+        assertEquals("Postgres pour la suite", kept.subtitle)
+        assertEquals(
+            "Maintien de l’environnement arrêté",
+            keep(build.cairn.contracts.EnvironmentKeepNotice(ended = "person")).title,
+        )
+        assertEquals(
+            "Maintien de l’environnement expiré",
+            keep(build.cairn.contracts.EnvironmentKeepNotice(ended = "expired")).title,
+        )
+        assertEquals(
+            "L’agent a arrêté le maintien de son environnement",
+            keep(build.cairn.contracts.EnvironmentKeepNotice(ended = "agent")).title,
+        )
+    }
+
+    @Test
     fun `quoted file reads are identified but compound shells stay commands`() {
         assertEquals(listOf("docs/my file.md"), commandView("cat 'docs/my file.md'").paths)
         assertEquals(ActivityKind.READ, commandView("bash -lc 'sed -n 1,40p README.md'").kind)

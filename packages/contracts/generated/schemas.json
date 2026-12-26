@@ -1253,6 +1253,18 @@
             "null"
           ]
         },
+        "environmentKeep": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatEnvironmentKeep"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The live environment the agent asked to keep, while the keep lasts."
+        },
         "error": {
           "default": null,
           "type": [
@@ -1743,6 +1755,35 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ChatEnvironmentKeep": {
+      "description": "The agent asked Cairn to keep the conversation's live environment after its turns\n(ADR-0089). Without it, running containers stop shortly after a turn ends unless a\nmanaged job or a pending wait still holds the environment.",
+      "properties": {
+        "keptAt": {
+          "description": "When the agent set or last changed the keep.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "description": "The agent's short reason, such as the services the next step needs.",
+          "type": "string"
+        },
+        "until": {
+          "description": "When the keep ends. It never passes the environment's fixed deadline.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "until",
+        "reason",
+        "keptAt"
+      ],
       "type": "object"
     },
     "ChatEvent": {
@@ -4611,6 +4652,34 @@
       "required": [
         "noResponse"
       ],
+      "type": "object"
+    },
+    "EnvironmentKeepNotice": {
+      "description": "An `environmentKeep` card: the agent kept the environment until `until`, or the keep\nended as `ended` says. `reason` is the agent's own words, read from the source event.",
+      "properties": {
+        "ended": {
+          "pattern": "^(agent|person|expired)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "ExclusiveReservation": {
@@ -11419,7 +11488,7 @@
           ]
         },
         "code": {
-          "pattern": "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic)$",
+          "pattern": "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic|environmentKeep)$",
           "type": "string"
         },
         "detail": {
@@ -11438,6 +11507,17 @@
               "type": "null"
             }
           ]
+        },
+        "environmentKeep": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentKeepNotice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent kept the live environment, or its keep ended."
         },
         "level": {
           "description": "An engine notice's level, as the engine reports it.",
@@ -14799,6 +14879,34 @@
         "delayMs",
         "noResponse"
       ],
+      "type": "object"
+    },
+    "EnvironmentKeepNotice": {
+      "description": "An `environmentKeep` card: the agent kept the environment until `until`, or the keep\nended as `ended` says. `reason` is the agent's own words, read from the source event.",
+      "properties": {
+        "ended": {
+          "pattern": "^(agent|person|expired)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "EventPreview": {
@@ -22179,7 +22287,7 @@
           ]
         },
         "code": {
-          "pattern": "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic)$",
+          "pattern": "^(sessionStarted|turnStarted|turnCompleted|backgroundTasks|runStatus|accountSelected|speed|failure|error|connection|retryScheduled|engineRetry|usageLimit|engineNotice|diagnostic|environmentKeep)$",
           "type": "string"
         },
         "detail": {
@@ -22198,6 +22306,17 @@
               "type": "null"
             }
           ]
+        },
+        "environmentKeep": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentKeepNotice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent kept the live environment, or its keep ended."
         },
         "level": {
           "description": "An engine notice's level, as the engine reports it.",
