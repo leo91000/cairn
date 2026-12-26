@@ -131,9 +131,8 @@ test('a person ends the environment an agent kept', async ({ page, workspace }) 
   await expect(notice).toContainText('Postgres for the review')
   await expect(page.getByText(/^Environment kept until/).first()).toBeVisible()
 
-  const ended = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith(`/chats/${chat.id}/environment-keep/end`))
+  // WebKit does not report every API request to the page, so the result is read instead.
   await notice.getByRole('button', { name: 'End keep' }).click()
-  await ended
   await expect(notice).toHaveCount(0)
   await expect(page.getByText('Environment keep ended', { exact: true })).toBeVisible()
   const detail = await workspace.api(`/api/chats/${chat.id}`)
