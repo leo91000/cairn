@@ -1,6 +1,8 @@
 //! Owns upload I/O and cancellation. SQL tokens fence expired writers; distinct
 //! conversations and files never hold a common lock over their I/O.
 use super::{sql::Reservation, *};
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
 use crate::store::Store;
 use cairn_contracts::ChatAttachment;
 use rusqlite::OptionalExtension;
@@ -132,8 +134,8 @@ impl Attachments {
                 }
                 file.sync_all().await?;
                 drop(file);
-                tokio::fs::File::open(&directory).await?.sync_all().await?;
-                tokio::fs::File::open(&root).await?.sync_all().await?;
+                crate::platform::fs::sync_directory_async(&directory).await?;
+                crate::platform::fs::sync_directory_async(&root).await?;
                 let a = attachment.clone();
                 let claim = token.clone();
                 authorize.recheck().await?;
@@ -213,7 +215,7 @@ fn ensure_live(
 pub(crate) async fn reconcile(store: &Store, root: &Path) -> Result<()> {
     private_dir(root).await?;
     if let Some(parent) = root.parent() {
-        tokio::fs::File::open(parent).await?.sync_all().await?;
+        crate::platform::fs::sync_directory_async(parent).await?;
     }
     expire(store, root).await?;
     let mut chats = match tokio::fs::read_dir(root).await {

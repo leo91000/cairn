@@ -1,5 +1,7 @@
 //! Admission promises for direct VM images. While a VMM can write, its whole
 //! image capacity is charged, including holes released by guest discard.
+use crate::platform::libc;
+use crate::platform::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use crate::{
     error::{Error, Result},
     microvm::budget,
@@ -8,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -160,7 +161,7 @@ fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
         file.write_all(&serde_json::to_vec(value)?)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
+        crate::platform::fs::sync_directory(path.parent().unwrap())?;
         Ok(())
     })();
     if result.is_err() {
@@ -193,7 +194,7 @@ impl Reservation {
                     ));
                 }
                 fs::remove_file(owned.directory.join(RECORD))?;
-                File::open(&owned.directory)?.sync_all()?;
+                crate::platform::fs::sync_directory(&owned.directory)?;
             }
             if records(&owned.state)?.is_empty() {
                 match fs::remove_file(owned.state.join(EPOCH)) {
@@ -201,7 +202,7 @@ impl Reservation {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                File::open(&owned.state)?.sync_all()?;
+                crate::platform::fs::sync_directory(&owned.state)?;
             }
             budget::invalidate_disk_usage(&owned.state)?;
             Ok(())
@@ -317,7 +318,7 @@ pub(crate) async fn recover(state: &Path) -> Result<()> {
         )?;
         for directory in records(&state)? {
             fs::remove_file(directory.join(RECORD))?;
-            File::open(directory)?.sync_all()?;
+            crate::platform::fs::sync_directory(directory)?;
         }
         match fs::remove_file(state.join(EPOCH)) {
             Ok(()) => {}
@@ -325,7 +326,7 @@ pub(crate) async fn recover(state: &Path) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
         budget::invalidate_disk_usage(&state)?;
-        File::open(state)?.sync_all()?;
+        crate::platform::fs::sync_directory(state)?;
         Ok(())
     })
     .await
@@ -363,7 +364,7 @@ pub(crate) fn reserved(directory: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use crate::platform::os::fd::AsRawFd;
 
     #[tokio::test]
     async fn existing_epoch_applies_current_reserve_to_new_promises() {

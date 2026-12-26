@@ -1,14 +1,23 @@
 //! Authenticated execution interface shared by chats, scheduled tasks and recovery.
+#[cfg(unix)]
+use crate::platform::{
+    libc,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+};
+#[cfg(unix)]
 use crate::runner::exclusive::Reservations;
 
+#[cfg(unix)]
 mod broker;
 mod client;
+#[cfg(unix)]
 pub(crate) mod exclusive;
 pub(crate) mod logs;
 pub(crate) mod prefix;
+#[cfg(unix)]
 mod routes;
+mod validation;
 
-pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::{
     ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult, DISK_WAIT_ENV,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
@@ -18,6 +27,9 @@ pub(crate) use client::{
 };
 pub use client::{TerminalReason, client};
 pub(crate) use client::{native_cleanup_failure, start_refusal};
+pub(crate) use validation::validate as validate_plan;
+#[cfg(unix)]
+pub(crate) use validation::{normalized, validate};
 
 pub(crate) const NATIVE_CURSOR_QUERY: &str = "waitForCursor=1";
 
@@ -28,16 +40,21 @@ pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =
 
 use crate::{
     error::{Error, Result},
+    skills::atomic_write,
+};
+#[cfg(unix)]
+use crate::{
     microvm::{host, pool::Pool},
-    skills::{atomic_write, private_dir},
+    skills::private_dir,
 };
+#[cfg(unix)]
 use axum::{Router, routing::any};
+#[cfg(unix)]
 use broker::Broker;
-use std::{
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
-    path::PathBuf,
-};
+#[cfg(unix)]
+use std::path::PathBuf;
 use tokio::io::AsyncReadExt;
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 pub const CONTROLLER_INTERRUPTED: i32 = 75;
@@ -98,6 +115,7 @@ pub(crate) fn flush_failure(code: i32, reason: Option<TerminalReason>) -> serde_
 }
 
 /// Publish the final controller result after physical cleanup.
+#[cfg(unix)]
 pub(crate) async fn write_final_result(
     path: &std::path::Path,
     outcome: &[u8],
@@ -130,18 +148,21 @@ pub(crate) async fn write_final_result(
     atomic_write(path, outcome).await
 }
 
+#[cfg(unix)]
 fn router(broker: Broker) -> Router {
     Router::new()
         .fallback(any(routes::handler))
         .with_state(broker)
 }
 
+#[cfg(unix)]
 fn env_path(name: &str, default: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| default.into()))
 }
 
 /// A controller container restart fences its entire PID namespace. Mark interrupted attempts
 /// exited, but retain all guest disks so the manager can launch replacement attempts.
+#[cfg(unix)]
 async fn fence_interrupted_attempts(state: &std::path::Path) -> Result<()> {
     let mut files = tokio::fs::read_dir(state).await?;
     while let Some(file) = files.next_entry().await? {
@@ -156,6 +177,7 @@ async fn fence_interrupted_attempts(state: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub async fn serve(stop: CancellationToken) -> Result<()> {
     let concurrency = crate::config::concurrency()?;
     let data = env_path("DATA_DIR", "/data");
@@ -204,7 +226,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[tokio::test]
     async fn interrupted_restart_preserves_committed_finalization_failure() {
@@ -223,13 +245,13 @@ mod tests {
 
     use super::*;
     use crate::microvm::plan::Plan;
+    use crate::platform::os::unix::fs::MetadataExt;
     use axum::body::Body;
     use broker::Attempt;
     use futures_util::StreamExt;
     use serde_json::{Value, json};
     use std::{
         io::{Seek, SeekFrom, Write},
-        os::unix::fs::MetadataExt,
         path::Path,
         sync::Arc,
         time::Duration,
@@ -609,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn vm_failed_flush_survives_read_only_final_write_after_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let broker = fixture_broker(root.path()).await;
         let id = crate::config::id();
@@ -629,7 +651,7 @@ mod tests {
                 .is_err()
         );
         let other_path = broker.state.join(format!("{}.exit", crate::config::id()));
-        std::os::unix::fs::symlink(&exit, &other_path).unwrap();
+        crate::platform::os::unix::fs::symlink(&exit, &other_path).unwrap();
         std::fs::set_permissions(&broker.state, std::fs::Permissions::from_mode(0o500)).unwrap();
         let written = write_final_result(&exit, record, true).await;
         let other = write_final_result(&other_path, record, true).await;

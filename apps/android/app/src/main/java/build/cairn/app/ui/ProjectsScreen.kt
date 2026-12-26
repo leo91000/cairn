@@ -59,7 +59,7 @@ private fun Project.place() =
  * change elsewhere. True while the server cannot list them.
  */
 @Composable
-private fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
+internal fun rememberProjectsFailure(vm: CairnViewModel): Boolean {
     var failed by remember { mutableStateOf(false) }
     Poll("projects", 30_000) {
         failed =

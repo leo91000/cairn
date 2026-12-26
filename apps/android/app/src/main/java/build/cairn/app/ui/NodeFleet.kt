@@ -267,16 +267,17 @@ internal fun MachinePage(
                 Box {
                     RoundAction("Actions de la machine", CairnIcons.More) { menu = true }
                     DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (node.isNative()) "Passer en VM" else "Passer en natif")
-                            },
-                            leadingIcon = { Icon(CairnIcons.Move, null) },
-                            onClick = {
-                                menu = false
-                                actions.switchBackend()
-                            },
-                        )
+                        if (!node.windows)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (node.isNative()) "Passer en VM" else "Passer en natif")
+                                },
+                                leadingIcon = { Icon(CairnIcons.Move, null) },
+                                onClick = {
+                                    menu = false
+                                    actions.switchBackend()
+                                },
+                            )
                         DropdownMenuItem(
                             text = {
                                 Text("Révoquer", color = MaterialTheme.colorScheme.error)

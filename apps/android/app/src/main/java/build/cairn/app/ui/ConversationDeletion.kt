@@ -100,6 +100,8 @@ private const val COMMIT_FRACTION = 0.4f
 internal fun SwipeToDeleteRow(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** Without it, only the row's accessibility action deletes. */
+    swipes: Boolean = true,
     onDelete: () -> Unit,
     content: @Composable (Modifier) -> Unit,
 ) {
@@ -163,7 +165,7 @@ internal fun SwipeToDeleteRow(
                             offset = (offset + it).coerceIn(-width.toFloat(), 0f)
                         },
                     orientation = Orientation.Horizontal,
-                    enabled = enabled,
+                    enabled = enabled && swipes,
                     onDragStopped = { velocity ->
                         val commit = armed() || (velocity < -fling && offset < -width * 0.1f)
                         animate(

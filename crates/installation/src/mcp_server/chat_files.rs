@@ -1,5 +1,6 @@
 //! Bounded attachment reads: installation access never opens caller-supplied host paths.
 use super::chat_tools::page;
+use crate::platform::libc;
 use crate::{
     authorization::Authorization,
     conversation_lifecycle::require_active,

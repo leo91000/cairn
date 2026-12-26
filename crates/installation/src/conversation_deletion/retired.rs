@@ -10,9 +10,9 @@ pub(crate) async fn mark_manager_namespace(s: &Service, run: &str) -> Result<()>
     crate::skills::private_dir(&root).await?;
     crate::skills::atomic_write(&root.join(MANAGER_NAMESPACE), run.as_bytes()).await?;
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::File::open(&root)?.sync_all()?;
-        std::fs::File::open(root.parent().unwrap())?.sync_all()?;
-        std::fs::File::open(root.parent().unwrap().parent().unwrap())?.sync_all()
+        crate::platform::fs::sync_directory(&root)?;
+        crate::platform::fs::sync_directory(root.parent().unwrap())?;
+        crate::platform::fs::sync_directory(root.parent().unwrap().parent().unwrap())
     })
     .await
     .map_err(Error::internal)??;
@@ -71,9 +71,9 @@ async fn quarantine(source: &Path, target: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        std::fs::File::open(&target_parent)?.sync_all()?;
-        std::fs::File::open(target_parent.parent().unwrap())?.sync_all()?;
-        std::fs::File::open(target_parent.parent().unwrap().parent().unwrap())?.sync_all()
+        crate::platform::fs::sync_directory(&target_parent)?;
+        crate::platform::fs::sync_directory(target_parent.parent().unwrap())?;
+        crate::platform::fs::sync_directory(target_parent.parent().unwrap().parent().unwrap())
     })
     .await
     .map_err(Error::internal)??;
@@ -102,7 +102,7 @@ pub(crate) async fn detach_namespaces(s: &Service, run: &str, retirement: &str) 
         crate::skills::atomic_write(&phase, retirement.as_bytes()).await?;
     }
     // Re-sync even when an interrupted caller left the phase file visible.
-    tokio::fs::File::open(&retired).await?.sync_all().await?;
+    crate::platform::fs::sync_directory_async(&retired).await?;
     Ok(())
 }
 
@@ -188,12 +188,9 @@ async fn detach_worktree(project: &Path, old: &Path, retired: &Path) -> Result<(
     }
     super::remove_worktree(project, retired).await?;
     if common.is_dir() {
-        tokio::fs::File::open(&common).await?.sync_all().await?;
+        crate::platform::fs::sync_directory_async(&common).await?;
     }
-    tokio::fs::File::open(common.parent().unwrap())
-        .await?
-        .sync_all()
-        .await?;
+    crate::platform::fs::sync_directory_async(common.parent().unwrap()).await?;
     Ok(())
 }
 

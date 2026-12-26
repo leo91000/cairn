@@ -2,6 +2,8 @@
 //! socket in the run home (`microvm::mcp::SOCKET`). The VM controller relays
 //! its guest's loopback origin there. The manager serves it for its local
 //! runner; a remote node's connector forwards it over the node's session.
+use crate::platform::net::UnixListener;
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     error::{Error, Result},
     nodes::executor::Session,
@@ -20,14 +22,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 /// Request headers an MCP client needs; the run token travels in `authorization`.
@@ -322,7 +322,10 @@ mod tests {
     /// The first call of a channel being bound: the master holds it in flight.
     async fn in_flight(socket: PathBuf) -> reqwest::Result<reqwest::Response> {
         for _ in 0..100 {
-            if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+            if crate::platform::net::UnixStream::connect(&socket)
+                .await
+                .is_ok()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

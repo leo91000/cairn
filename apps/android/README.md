@@ -16,8 +16,9 @@ Performance reports are available in **Espace → Réglages → Mises à jour et
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
 
-Swipe right from near the left edge of an open conversation to pull the
-conversation list along with your finger. You can also tap the top-left button
+Swipe right almost anywhere in the thread of an open conversation to pull the
+conversation list along with your finger; tables, wide code and running pages
+keep their own horizontal swipes. You can also tap the top-left button
 to search conversations and select another chat. Tap the top-right button for
 messages, files and conversation tools. The right edge stays available for
 Android’s Back gesture. Opening a drawer keeps the current chat in place. Each conversation

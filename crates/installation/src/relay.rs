@@ -1,7 +1,12 @@
 //! The installation owns the outbound connection and dispatches through its real HTTP router.
+use crate::platform::libc;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
+
 pub(crate) mod application;
 pub(crate) mod nodes;
 
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     auth::{InstallationIdentity, InstallationRole},
     error::{Error, Result},
@@ -23,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -398,7 +402,7 @@ async fn read_identity(directory: &Path) -> Result<Option<Identity>> {
 }
 
 fn identity_lock(directory: &Path) -> Result<std::fs::File> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    use crate::platform::os::unix::fs::OpenOptionsExt;
 
     let lock = std::fs::OpenOptions::new()
         .write(true)
@@ -407,7 +411,7 @@ fn identity_lock(directory: &Path) -> Result<std::fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(directory.join("claim.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if lock.try_lock().is_err() {
         return Err(Error::conflict(
             "Another installation identity operation is already running.",
         ));

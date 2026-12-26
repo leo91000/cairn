@@ -10,7 +10,10 @@ rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = [ "raw_value" ] }
 schemars = { workspace = true, features = [ "uuid1" ] }
-ts-rs = { workspace = true, features = [ "uuid-impl" ] }
+ts-rs = { workspace = true, features = [
+  "uuid-impl",
+  "no-serde-warnings"
+] }
 uuid = { workspace = true, features = [
   "serde",
   "v4"

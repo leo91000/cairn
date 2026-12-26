@@ -98,6 +98,55 @@ pub fn gateway_router(origin: &str, gateway: Option<Vec<u8>>) -> Router {
         )
 }
 
+/// The same bootstrap for Windows computers.
+pub fn windows_gateway_router(origin: &str, gateway: Option<Vec<u8>>) -> Router {
+    let Some(gateway) = gateway else {
+        let script = "throw 'This Beacon does not provide the node gateway for Windows. Enter a direct manager address instead.'\n";
+        return Router::new().route(
+            "/install/node.ps1",
+            get(move || async move { text(script.to_owned()) }),
+        );
+    };
+    let script = include_str!("../../../deploy/nodes/bootstrap.ps1")
+        .replace(
+            "__CAIRN_BEACON_ORIGIN__",
+            &format!("'{}'", origin.replace('\'', "''")),
+        )
+        .replace(
+            "__CAIRN_GATEWAY_SHA256__",
+            &hex::encode(Sha256::digest(&gateway)),
+        );
+    let gateway = axum::body::Bytes::from(gateway);
+    Router::new()
+        .route(
+            "/install/node.ps1",
+            get(move || async move { text(script) }),
+        )
+        .route(
+            "/install/node-gateway.exe",
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    gateway,
+                )
+            }),
+        )
+}
+
+/// PowerShell decodes a script by its declared character set.
+fn text(script: String) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        script,
+    )
+}
+
 fn shell_script(script: String) -> impl IntoResponse {
     (
         [

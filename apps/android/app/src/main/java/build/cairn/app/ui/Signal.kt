@@ -17,6 +17,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,6 +32,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -470,28 +476,55 @@ internal fun CairnDock(
     agent: DockAgent? = null,
     showField: Boolean = true,
 ) {
-    DockSurface(modifier, "dock") {
-        AnimatedVisibility(showField) { DockField(agent, create = create) }
-        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
-            DockItems.forEach { item ->
-                DockTab(
-                    item,
-                    item.route == selected,
-                    if (item.route == "fil") attention else FilAttention(),
-                    Modifier.weight(1f),
-                ) {
-                    navigate(item.route)
+    val launcher = LocalComposerLauncher.current
+    val fieldHeight = with(LocalDensity.current) { (DOCK_PADDING + DOCK_FIELD / 2).roundToPx() }
+    var height by remember { mutableIntStateOf(0) }
+    fun open() {
+        val touched =
+            ComposerOrigin(height, height - fieldHeight, dock = true) {
+                Column {
+                    DockField(agent, create = {})
+                    DockTabs(selected, {}, attention)
                 }
+            }
+        launcher.open(touched, create)
+    }
+
+    DockSurface(modifier, "dock", measured = { height = it }) {
+        AnimatedVisibility(showField) { DockField(agent, create = ::open) }
+        DockTabs(selected, navigate, attention)
+    }
+}
+
+@Composable
+private fun DockTabs(
+    selected: String,
+    navigate: (String) -> Unit,
+    attention: FilAttention,
+) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
+        DockItems.forEach { item ->
+            DockTab(
+                item,
+                item.route == selected,
+                if (item.route == "fil") attention else FilAttention(),
+                Modifier.weight(1f),
+            ) {
+                navigate(item.route)
             }
         }
     }
 }
+
+private val DOCK_PADDING = 4.dp
+private val DOCK_FIELD = 52.dp
 
 /** The composer's material, floating at the bottom of a page. */
 @Composable
 internal fun DockSurface(
     modifier: Modifier = Modifier,
     tag: String,
+    measured: (Int) -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -501,13 +534,14 @@ internal fun DockSurface(
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .widthIn(max = 560.dp)
             .fillMaxWidth()
+            .onSizeChanged { measured(it.height) }
             .testTag(tag),
         shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)),
         shadowElevation = 6.dp,
     ) {
-        Column(Modifier.padding(4.dp), content = content)
+        Column(Modifier.padding(DOCK_PADDING), content = content)
     }
 }
 
@@ -521,7 +555,16 @@ internal fun AgentTaskField(
     prompt: String = "Confier une tâche à ${agent.name}…",
     create: () -> Unit,
 ) {
-    DockSurface(tag = "agent-task") { DockField(agent, prompt, create) }
+    val launcher = LocalComposerLauncher.current
+    var height by remember { mutableIntStateOf(0) }
+    fun open() {
+        val touched = ComposerOrigin(height, height / 2) { DockField(agent, prompt, create = {}) }
+        launcher.open(touched, create)
+    }
+
+    DockSurface(tag = "agent-task", measured = { height = it }) {
+        DockField(agent, prompt, ::open)
+    }
 }
 
 @Composable
@@ -532,7 +575,7 @@ private fun DockField(
 ) {
     Row(
         Modifier.fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = DOCK_FIELD)
             .clip(RoundedCornerShape(22.dp))
             .clickable(role = Role.Button, onClick = create)
             .clearAndSetSemantics {

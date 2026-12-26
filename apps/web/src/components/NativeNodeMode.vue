@@ -3,6 +3,7 @@ import type { ExecutionNode, NativeModePreview } from '../../../../packages/cont
 import { computed, ref } from 'vue'
 import { changeNativeNodeMode } from '../../../../packages/contracts/generated/changeNativeNodeMode'
 import { nativeModeLabel } from '../../../../packages/contracts/nodes'
+import { isWindowsNode } from '../agent-access'
 import { api } from '../api'
 import Modal from './Modal.vue'
 import UiAlert from './UiAlert.vue'
@@ -17,7 +18,9 @@ const affectedRules = computed(() => {
 })
 const busy = ref(false)
 const error = ref('')
-const target = computed(() => props.node.nativeModeProposal?.mode ?? (['pending', 'failed'].includes(props.node.nativeModeStatus ?? '') ? props.node.nativeModeRequest?.mode ?? 'protected' : props.node.nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'))
+// Windows machines have no protected mode.
+const windows = computed(() => isWindowsNode(props.node))
+const target = computed(() => windows.value ? 'administrator' : props.node.nativeModeProposal?.mode ?? (['pending', 'failed'].includes(props.node.nativeModeStatus ?? '') ? props.node.nativeModeRequest?.mode ?? 'protected' : props.node.nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'))
 const confirmed = computed(() => {
   const transitioning = ['pending', 'failed'].includes(props.node.nativeModeStatus ?? '')
   return !transitioning && props.node.nativeModeObserved?.status === 'applied'
@@ -83,10 +86,13 @@ async function confirm() {
     <p v-if="node.nativeModeProposal">
       An agent requested {{ nativeModeLabel(node.nativeModeProposal.mode) }}. Owner confirmation required.
     </p>
-    <UiButton :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
-      {{ node.nativeModeProposal ? 'Review requested mode' : `Switch to ${nativeModeLabel(target)}` }}
+    <p v-if="windows && confirmed" class="text-muted">
+      Windows machines have no protected mode. Disable native execution on this machine to stop new conversations.
+    </p>
+    <UiButton v-else :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
+      {{ node.nativeModeProposal ? 'Review requested mode' : windows ? 'Allow administrator access' : `Switch to ${nativeModeLabel(target)}` }}
     </UiButton>
-    <UiButton v-if="node.nativeModeStatus === 'failed' && node.nativeModeRequest?.mode === 'administrator'" :disabled="busy" @click="open('protected')">
+    <UiButton v-if="!windows && node.nativeModeStatus === 'failed' && node.nativeModeRequest?.mode === 'administrator'" :disabled="busy" @click="open('protected')">
       Return to Native protected
     </UiButton>
     <UiAlert v-if="error && !preview">

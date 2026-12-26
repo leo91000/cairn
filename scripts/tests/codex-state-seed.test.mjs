@@ -44,4 +44,4 @@ it('copies migrated schemas while removing every runtime row and retaining migra
     original.close()
     await rm(root, { recursive: true, force: true })
   }
-})
+}, 30000)

@@ -1,10 +1,11 @@
 //! Installation-owned program cache daemons. Cairn never caches command output;
 //! it owns each daemon's private home/socket and lifetime.
 use crate::error::{Error, Result};
+use crate::platform::libc;
+use crate::platform::os::unix::fs::PermissionsExt;
 use cairn_plugin_api::ProgramCache;
 use std::{
     collections::HashMap,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -303,8 +304,8 @@ impl Daemon {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
             .kill_on_drop(true);
+        crate::platform::process::group(&mut command);
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id() as libc::pid_t;
@@ -324,6 +325,7 @@ impl Daemon {
         let child = command
             .spawn()
             .map_err(|_| Error::unavailable("The program cache could not start."))?;
+        crate::platform::process::own(&child)?;
         let daemon = Self {
             child: Mutex::new(child),
             socket,
@@ -336,7 +338,10 @@ impl Daemon {
                         "The program cache exited before it was ready.",
                     ));
                 }
-                if let Ok(stream) = tokio::net::UnixStream::connect(&daemon.socket).await {
+                let connected = crate::platform::net::UnixStream::connect(&daemon.socket).await;
+                if let Ok(stream) = connected {
+                    #[cfg(not(target_os = "linux"))]
+                    drop(stream);
                     #[cfg(target_os = "linux")]
                     if stream
                         .peer_cred()

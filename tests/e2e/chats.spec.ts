@@ -566,6 +566,36 @@ test('new conversation on the same route clears the abandoned attempt’s error'
   await expect(failure).toBeHidden()
 })
 
+test('a message sent again into the turn its first try started is not repeated', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const sent: { id: string, mode: string }[] = []
+  await page.route(`**/api/chats/${chat.id}/messages`, async (route) => {
+    sent.push(route.request().postDataJSON())
+    // The server accepts the first try, whose response is lost.
+    const response = await route.fetch()
+    await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
+  })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const text = 'Review the navigation. fixture:chat-hang'
+  await composer.fill(text)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(1)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('running')
+
+  await expect(composer).toHaveValue(text)
+  await page.getByRole('button', { name: 'Send now', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(2)
+  expect(sent.map(message => message.mode)).toEqual(['queue', 'steer'])
+  expect(sent[1]!.id).toBe(sent[0]!.id)
+  await expect(composer).toHaveValue('')
+  await page.reload()
+  await expect(page.locator('.activity-message').filter({ hasText: text })).toHaveCount(1)
+})
+
 test('identical queued-message edits keep retry identity scoped to the edited message', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})

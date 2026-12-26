@@ -117,8 +117,9 @@ async fn transfer(
     bearer: &str,
     args: &[String],
 ) -> Result<()> {
+    use crate::platform::os::unix::fs::OpenOptionsExt;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
+    use std::{fs::OpenOptions, io::Read};
     let usage = "Use cairn plugin PLUGIN --upload INSTANCE PATH, --download INSTANCE HANDLE PATH, or --delete-file INSTANCE HANDLE.";
     let account = args.get(2).ok_or_else(|| Error::bad(usage))?;
     let name = args.get(3).ok_or_else(|| Error::bad(usage))?;

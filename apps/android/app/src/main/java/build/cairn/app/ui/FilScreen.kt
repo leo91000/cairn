@@ -847,6 +847,7 @@ internal fun FeedRow(
     item: FeedItem,
     onClick: () -> Unit,
     onDelete: (() -> Unit)? = null,
+    swipeToDelete: Boolean = true,
     now: Long,
     nested: Boolean = false,
     depth: Int = if (nested) 1 else 0,
@@ -885,6 +886,7 @@ internal fun FeedRow(
     SwipeToDeleteRow(
         Modifier.widthIn(max = 760.dp),
         enabled = onDelete != null,
+        swipes = swipeToDelete,
         onDelete = { onDelete?.invoke() },
     ) { swipe ->
         Row(

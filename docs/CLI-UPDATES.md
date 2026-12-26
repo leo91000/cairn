@@ -84,6 +84,14 @@ the former 1 GiB budget) and Antigravity 1.5.14, it is 1.26 GiB extracted
 (1,349,142,862 bytes) and 499 MiB compressed, leaving about 249 MiB for later
 releases. Native supervisors install it; see [deployment](DEPLOYMENT.md). MicroVM guests are built from the same
 runtime stage.
+A `windows-tools` build stage prepares the bundle of [Windows nodes](NATIVE-WINDOWS.md),
+`/opt/cairn-windows/tools.zip`, from the official Windows packages of the same Codex,
+Claude Code, OpenCode, GitHub CLI and Node.js versions
+(`deploy/nodes/bundle-windows-tools.mjs`). It checks each download against its
+published digest and pins Git for Windows in the script. The build does not start
+these programs; the Windows service does before it selects a release. The limits are
+2 GiB extracted and 768 MiB downloaded. The first bundle was 1.49 GiB extracted
+(1,603,290,480 bytes) and 640 MiB compressed.
 Direct Docker builds must pass these build arguments too; see
 [deployment setup](DEPLOYMENT.md) and the [agent toolkit](TOOLKIT.md).
 

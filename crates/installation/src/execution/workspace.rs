@@ -69,7 +69,7 @@ pub(super) async fn copy_tree(source: &Path, target: &Path, reject_symlinks: boo
             let link = tokio::fs::read_link(&source)
                 .await
                 .map_err(Error::io_at("read workspace link", &source))?;
-            tokio::fs::symlink(link, &target)
+            crate::platform::fs::symlink_async(link, &target)
                 .await
                 .map_err(Error::io_at("create workspace link", &target))?;
             continue;

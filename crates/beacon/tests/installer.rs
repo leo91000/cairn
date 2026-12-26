@@ -64,3 +64,39 @@ async fn release_is_unavailable_until_the_operator_approves_an_immutable_image()
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn windows_nodes_receive_a_bootstrap_bound_to_the_served_gateway() {
+    let gateway = b"MZ gateway".to_vec();
+    for provided in [Some(gateway.clone()), None] {
+        let router = cairn_beacon::installer::windows_gateway_router(
+            "https://beacon.example",
+            provided.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let script = reqwest::get(format!("{origin}/install/node.ps1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            script.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        let script = script.text().await.unwrap();
+        let binary = reqwest::get(format!("{origin}/install/node-gateway.exe"))
+            .await
+            .unwrap();
+        if provided.is_some() {
+            assert!(script.contains("$beacon = 'https://beacon.example'"));
+            assert!(script.contains(&hex::encode(Sha256::digest(&gateway))));
+            assert!(!script.contains("__CAIRN_"));
+            assert_eq!(binary.bytes().await.unwrap(), gateway);
+        } else {
+            assert!(script.starts_with("throw "));
+            assert_eq!(binary.status(), 404);
+        }
+        server.abort();
+    }
+}

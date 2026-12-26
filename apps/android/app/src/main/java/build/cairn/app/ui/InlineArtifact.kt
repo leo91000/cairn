@@ -379,7 +379,7 @@ internal fun InlineHtmlPreview(
                     onInterrupted = { visible = true },
                 ) { page ->
                     page(
-                        Modifier.padding(top = 48.dp).onFocusChanged { focus ->
+                        Modifier.padding(top = 48.dp).keepsItsDrags().onFocusChanged { focus ->
                             if (focus.hasFocus) pauseFollow()
                         }
                     )

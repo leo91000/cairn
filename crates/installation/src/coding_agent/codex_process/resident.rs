@@ -1,6 +1,8 @@
 //! One guest-private Codex process, leased to one chat attempt at a time.
 //! The controller must retain this service only with its conversation's VM.
 use super::run_session;
+use crate::platform::net::{UnixListener, UnixStream};
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     config::Config,
     error::{Error, Result},
@@ -11,13 +13,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::Path,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
@@ -115,7 +115,7 @@ async fn serve_session(
 }
 
 fn require_owner(stream: &UnixStream) -> Result<()> {
-    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+    if !crate::platform::net::same_owner(stream)? {
         return Err(Error::new(403, "Codex service belongs to another owner."));
     }
     Ok(())

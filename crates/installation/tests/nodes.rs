@@ -645,6 +645,53 @@ async fn enrollment_uses_a_configurable_direct_manager_origin() {
 }
 
 #[tokio::test]
+async fn windows_machines_enroll_natively_and_only_as_administrator() {
+    let owner = Owner::new().await;
+    let invite = async |body: Value| owner.send("POST", "/api/nodes/enrollments", body).await;
+    let (status, refused) = invite(json!({ "name": "Desktop", "os": "windows" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+    let mut linux = capabilities(false, 8, 16384, 65536);
+    linux["backend"] = "native".into();
+    let mut windows = linux.clone();
+    windows["os"] = "windows".into();
+    for (os, other) in [("windows", &linux), ("linux", &windows)] {
+        let (status, invitation) =
+            invite(json!({ "name": "Desktop", "backend": "native", "os": os })).await;
+        assert_eq!(status, StatusCode::OK, "{invitation}");
+        assert_eq!(invitation["os"], os);
+        let request = enrollment(&invitation, "Desktop", other);
+        let (status, body) = owner.call("POST", ENROLL, request, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    let (_, invitation) =
+        invite(json!({ "name": "Desktop", "backend": "native", "os": "windows" })).await;
+    // Each system only receives its own release.
+    let release = json!({ "code": invitation["code"], "os": "linux", "nativeHostProtocol": 4 });
+    let (status, body) = owner
+        .call("POST", "/internal/nodes/native-release", release, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let request = enrollment(&invitation, "Desktop", &windows);
+    let (status, identity) = owner.call("POST", ENROLL, request, None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let node = identity["nodeId"].as_str().unwrap();
+    let path = format!("/api/nodes/{node}/native-mode");
+    let (status, body) = owner
+        .send("POST", &path, json!({ "mode": "protected" }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, review) = owner
+        .send("POST", &path, json!({ "mode": "administrator" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    let warning = review["preview"]["warning"].as_str().unwrap();
+    assert!(warning.contains("Windows") && !warning.contains("sudo"));
+}
+
+#[tokio::test]
 async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_required() {
     let owner = Owner::new().await;
     let (listener, address) = common::bind().await;

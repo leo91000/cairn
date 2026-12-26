@@ -1,5 +1,7 @@
 //! Node-wide disk limits.
 use crate::error::{Error, Result};
+#[cfg(unix)]
+use crate::platform::libc;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
@@ -131,8 +133,20 @@ impl Control {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn filesystem_id(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
-    use std::os::fd::AsRawFd;
+    let volume = crate::platform::os::file_identity(file)?.volume;
+    Ok(volume.to_le_bytes().to_vec())
+}
+
+#[cfg(windows)]
+pub(crate) fn physical_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    crate::platform::fs::space(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn filesystem_id(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    use crate::platform::os::fd::AsRawFd;
     let mut status = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     if unsafe { libc::fstatfs(file.as_raw_fd(), status.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -147,8 +161,9 @@ pub(crate) fn filesystem_id(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
     })
 }
 
+#[cfg(unix)]
 pub(crate) fn physical_space(path: &Path) -> std::io::Result<(u64, u64)> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut status = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     if unsafe { libc::statvfs(name.as_ptr(), status.as_mut_ptr()) } != 0 {

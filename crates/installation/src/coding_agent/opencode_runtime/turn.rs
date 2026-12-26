@@ -1,4 +1,5 @@
 use super::{Server, model_id};
+use crate::platform::libc;
 use crate::{
     accounts::broker,
     chat_inbox::MessageKind,
