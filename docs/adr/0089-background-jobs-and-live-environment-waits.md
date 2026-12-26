@@ -162,7 +162,8 @@ or running containers with a pending wait still hold it. Ended while a turn runs
 environment when that turn ends, also without the idle window: the owner reads
 the end from the stored keep. A message already queued when the keep ends still
 continues in the same environment, like any queued follow-up; that later turn
-ends with the usual idle window. The agent may keep the environment again afterwards; the
+ends with the usual idle window. The agent cannot keep the environment again in
+the turn during which the person ended it; it may in a later turn, and the
 person sees that new keep and can end it too.
 
 The timeline shows each keep and its end through the shared reducer
@@ -208,6 +209,12 @@ sandbox. Ending a keep needs the same `run` scope and conversation authority as
 `stop_chat`, on HTTP, the public MCP and `cairn_installation`. The agent's
 reason is untrusted text: it is bounded, shown as plain text and kept out of
 the stored projection.
+
+Like a running job, an active keep means the environment is not idle, so the
+idle-only checks of [ADR-0105: idle native environments](0105-idle-native-environments.md) (a removed connection, a paused or moved
+conversation, node pressure) do not close it while the keep lasts. Access
+reductions are still enforced as for any held environment, the keep is visible,
+and the person can end it at any time.
 
 ### Consequences
 

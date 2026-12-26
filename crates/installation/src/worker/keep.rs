@@ -349,6 +349,20 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
     if deadline <= at {
         return Err(Error::conflict("The environment reached its deadline."));
     }
+    if request.seconds > 0
+        && previous.as_ref().is_some_and(|record| {
+            record.ended == Some(EnvironmentKeepEnd::Person) && !record.superseded
+        })
+    {
+        // A person's end holds until the next turn in this environment.
+        return Err(Error::conflict(
+            "The person ended this environment's keep. It can be kept again in a later turn.",
+        ));
+    }
+    if request.seconds > 0 {
+        // A keep that ran out during this turn is recorded before it is replaced.
+        expire(db, &chat, &attempt, at)?;
+    }
 
     let mut calls = previous
         .as_ref()
@@ -430,7 +444,7 @@ pub(crate) fn tool() -> Value {
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
             a longer request is shortened to it. An agent time limit can still close the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
-            durationSeconds 0 ends it. A person can end it at any time. Retrying the same call returns its original result. \
+            durationSeconds 0 ends it. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
             but running containers and processes stop; Cairn does not restart them: start them again in a later turn. \
             Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
@@ -661,6 +675,30 @@ mod tests {
                 .filter_map(|event| event["ended"].as_str().map(str::to_owned))
                 .collect();
             assert_eq!(ends, ["expired"]);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_person_end_holds_for_the_rest_of_the_turn_and_a_lapse_is_recorded() {
+        with_store(|db| {
+            let at = now();
+            let deadline = at + 3_600_000;
+            apply(db, call("first", 10, "Postgres", deadline), at)?;
+            // Renewed in the same turn after it ran out: the expiry is still recorded.
+            apply(db, call("second", 600, "Postgres", deadline), at + 20_000)?;
+            assert!(end_in(db, CHAT, at + 21_000)?);
+            let refused = apply(db, call("third", 600, "Postgres", deadline), at + 22_000);
+            assert!(refused.is_err(), "the person's end holds for this turn");
+            turn_started(db, CHAT, ATTEMPT, at + 30_000)?;
+            apply(db, call("fourth", 600, "Postgres", deadline), at + 31_000)?;
+            assert_eq!(hold(db, CHAT, ATTEMPT, at + 31_000)?, Hold::Kept);
+            let ends: Vec<_> = keep_events(db)?
+                .into_iter()
+                .filter_map(|event| event["ended"].as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(ends, ["expired", "person"]);
             Ok(())
         })
         .await;
