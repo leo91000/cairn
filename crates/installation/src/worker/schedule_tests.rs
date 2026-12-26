@@ -3009,6 +3009,65 @@ async fn an_unresolved_antigravity_retry_that_expires_requests_fresh_input() {
 }
 
 #[tokio::test]
+async fn a_reconciliation_past_the_retry_window_stays_uncertain() {
+    for reconciling in [false, true] {
+        let (_root, service, _chat, id, _workspace) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                let cause = crate::run_retry::Cause::classify(&json!({
+                    "code": "server_error", "message": "Provider unavailable",
+                }))
+                .unwrap();
+                let retry = crate::run_retry::Retry::next(
+                    None,
+                    cause,
+                    now() - crate::run_retry::MAX_RECOVERY_MS - 1,
+                );
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        session_id: Some(Some("session".into())),
+                        retry: Some(retry),
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let history = reconciling.then(|| {
+                    json!({
+                        "messageId": "input", "sessionId": "session",
+                        "provider": "claude", "requireSaved": true,
+                    })
+                });
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "launched": true, "launchedTurn": "input",
+                    "nativeResume": { "state": "preparing", "deadline": now() + 60_000 },
+                    "nativeHistory": history,
+                }))?;
+                saved.store_in(db, &id)?;
+                assert!(super::super::retry::expire_in(db, &id)?);
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(state.status, RunStatus::Failed);
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(if reconciling {
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+                    } else {
+                        crate::run_retry::CHAT_RECOVERY_EXPIRED
+                    })
+                );
+                assert_eq!(state.resume_available, !reconciling);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
 async fn native_quota_rotation_survives_restart_before_replacement_placement() {
     let (_root, service, _chat, id, _workspace) = fixture().await;
     service
@@ -6848,6 +6907,66 @@ async fn an_expired_native_dispatch_stays_uncertain() {
                 );
                 assert!(!state.resume_available);
                 assert!(RunCheckpoint::native_replay_refused_in(db, &id)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_without_recoveries_left_stays_uncertain() {
+    // Without a dispatch, nothing was delivered and the exhausted budget is the whole story.
+    for dispatched in [false, true] {
+        let (_root, service, _, id, _) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({ "snapshot": { "agent": { "provider": "claude" } } }),
+                )?;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "input", "recovery": true },
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let resume = json!({
+                    "state": if dispatched { "dispatched" } else { "preparing" },
+                    "deadline": now() + 60_000,
+                });
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                    "nativeResume": resume, "remainingMs": 60_000,
+                    "nativeRecoveryTurn": dispatched.then_some("wire-turn"),
+                    "controllerRecoveries":
+                        crate::worker::execution::MAX_CONTROLLER_RECOVERIES,
+                }))?;
+                saved.store_in(db, &id)?;
+                assert!(!finish_recovery(db, &id, Some(&saved))?);
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(state.status, RunStatus::Failed);
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(if dispatched {
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+                    } else {
+                        "Execution recovery budget exhausted. Working files were preserved."
+                    })
+                );
+                assert_eq!(
+                    RunCheckpoint::native_replay_refused_in(db, &id)?,
+                    dispatched
+                );
                 Ok(())
             })
             .await

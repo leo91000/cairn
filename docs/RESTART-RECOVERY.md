@@ -57,7 +57,10 @@ includes a message still queued behind a running tool, even when a planned pause
 stops a turn that was already reconciling.
 
 A reconciliation keeps the deadline of the environment that held the
-conversation. Once it passes, the turn fails as uncertain.
+conversation. Once it passes, the turn fails as uncertain. A reconciliation that
+fails before it starts has the same outcome, whatever stopped it. An exhausted
+execution budget or an error confirmed about the previous attempt is reported as
+such. None of these outcomes replays the input.
 
 Ambiguous evidence, a missing session or an unsupported adapter leaves the
 input protected against replay. Check partial output before sending a new

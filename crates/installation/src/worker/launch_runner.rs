@@ -2770,12 +2770,7 @@ impl Execution<'_> {
             return error.to_owned();
         }
         if !saved.last_error().is_empty() {
-            let error = saved.last_error();
-            return if saved.start_rejected == Some(true) {
-                saved.native_start_failure(error).to_owned()
-            } else {
-                error.to_owned()
-            };
+            return saved.native_start_failure(saved.last_error()).to_owned();
         }
         // A conversation shows what continues it: its returned message or its held queue (ADR-0091).
         let next = "";

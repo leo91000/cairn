@@ -1379,10 +1379,12 @@ impl RunCheckpoint {
         true
     }
 
-    /// The reason a continuation could not start. A reconciliation follows a delivery
-    /// that may have started work, so it keeps the uncertain outcome instead.
+    /// The reason a continuation failed. A reconciliation that never started follows a
+    /// delivery that may have done work, so it keeps the uncertain outcome instead.
     pub(super) fn native_start_failure<'a>(&self, reason: &'a str) -> &'a str {
-        if self.native_history.is_some() {
+        if self.native_history.is_some()
+            && !matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
+        {
             NativeResume::UNCERTAIN_MESSAGE
         } else {
             reason

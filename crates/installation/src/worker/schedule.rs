@@ -2307,7 +2307,9 @@ fn finish_recovery_in(
             let message = if expired {
                 crate::run_limits::EXCEEDED_MESSAGE
             } else {
-                "Execution recovery budget exhausted. Working files were preserved."
+                checkpoint.native_start_failure(
+                    "Execution recovery budget exhausted. Working files were preserved.",
+                )
             };
             let settled = Settled::failure(RunStatus::Failed, message);
             db.change_run(id, settlement_changes(&settled))?;

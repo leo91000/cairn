@@ -2251,7 +2251,8 @@ async fn native_mode_recovery_retries_pre_session_interruptions_but_not_revocati
 
 #[tokio::test]
 async fn a_live_reconciliation_refusal_stays_uncertain_without_recoveries_left() {
-    for reconciling in [false, true] {
+    // The controller proves nothing was sent, or preparation fails before any launch.
+    for (reconciling, dispatched) in [(false, true), (true, true), (false, false), (true, false)] {
         let root = tempfile::tempdir().unwrap();
         let service = Service::new(crate::config::Config {
             codex_bin: "codex".into(),
@@ -2282,19 +2283,24 @@ async fn a_live_reconciliation_refusal_stays_uncertain_without_recoveries_left()
             "nodeId": crate::config::id(), "runnerId": attempt, "remainingMs": null,
             "controllerRecoveries": MAX_CONTROLLER_RECOVERIES,
             "launched": true, "launchedTurn": "input", "launchedTurnBefore": "input",
-            "nativeResume": { "state": "dispatched", "deadline": now() + 60_000 },
-            "nativeRecoveryTurn": "turn", "nativeHistory": history,
+            "nativeResume": {
+                "state": if dispatched { "dispatched" } else { "preparing" },
+                "deadline": now() + 60_000,
+            },
+            "nativeRecoveryTurn": dispatched.then_some("turn"), "nativeHistory": history,
         }))
         .unwrap();
         let refusal = "The native continuation stopped before sending input to the agent.";
-        assert!(saved.record_native_recovery_refusal(
-            &crate::background_jobs::protocol::NativeRecoveryRefusal {
-                attempt_id: attempt,
-                turn_id: "turn".into(),
-                message: refusal.into(),
-                capacity: false,
-            }
-        ));
+        if dispatched {
+            assert!(saved.record_native_recovery_refusal(
+                &crate::background_jobs::protocol::NativeRecoveryRefusal {
+                    attempt_id: attempt,
+                    turn_id: "turn".into(),
+                    message: refusal.into(),
+                    capacity: false,
+                }
+            ));
+        }
         saved.store(&service.store, &id).await.unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         record_failure(
