@@ -55,6 +55,17 @@ export function defaultAgent(usable: UsableAgents, agents: readonly { id: string
   return agents.find(agent => canUseAgent(usable, agent.id))?.id ?? ''
 }
 
+/** The agent proposed for new work in a project: the default one, otherwise the first that may work there. */
+export function agentForProject(usable: UsableAgents, agents: readonly { id: string, access: { projects: readonly string[] | null } }[], projectId: string) {
+  const main = defaultAgent(usable, agents)
+  const allowed = agents.filter(agent => canUseAgent(usable, agent.id) && worksIn(agent, projectId))
+  return (allowed.find(agent => agent.id === main) ?? allowed[0])?.id ?? main
+}
+
+export function worksIn(agent: { access: { projects: readonly string[] | null } }, projectId: string) {
+  return !agent.access.projects || agent.access.projects.includes(projectId)
+}
+
 export interface Member { id: string, email: string, accessId?: string }
 
 export interface AccessRow {

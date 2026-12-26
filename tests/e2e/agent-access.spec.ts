@@ -431,14 +431,22 @@ isolatedWorkspaceTest('an agent page leads to its older work in the Fil and keep
   for (let index = 0; index < 8; index++)
     await workspace.api('/api/chats', 'POST', { agentId: agent.id })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath(`/agents/${agent.id}`))
+  const website = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
+  await page.getByRole('button', { name: /^Show a project: / }).click()
+  await page.getByRole('menu', { name: 'Show a project' }).getByRole('menuitemradio', { name: new RegExp(`^${website.name}`) }).click()
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Agents', exact: true }).click()
+  await page.getByRole('link', { name: /Busy archivist/ }).first().click()
   await expect(page.getByRole('region', { name: 'Recent work' }).getByText('Not started')).toHaveCount(6)
   await page.getByRole('button', { name: 'Find in the Fil the conversations of Busy archivist', exact: true }).press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
   const filter = page.getByRole('textbox', { name: 'Filter conversations', exact: true })
   await expect(filter).toHaveValue('Busy archivist')
   await expect(filter).toBeFocused()
+  // Its work is in every project, whatever the Fil showed.
+  await expect(page.getByRole('button', { name: 'Show a project: All projects', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Conversations', exact: true }).getByRole('article')).toHaveCount(8)
 
   // The foot of the dock is opaque: nothing behind it answers a press.
   await page.goto(workspacePath(`/agents/${agent.id}?tab=access`))

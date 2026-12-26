@@ -91,6 +91,7 @@ import {
   trackLayoutFocus,
   workspaceShortcutDestination,
 } from './navigation-focus'
+import { nextAgent } from './new-conversation'
 import { localReads } from './reads'
 import { preloadWorkspacePages, startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
@@ -222,6 +223,13 @@ const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 // The agent of the message being prepared on the home page of a wide window.
 const newMessageAgent = computed(() => route.path === '/' && !phone.value ? conversationView.value?.newMessageAgent : undefined)
+
+// Who receives words given from the palette, read as it opens.
+const paletteAgent = computed(() => {
+  if (!paletteOpen.value)
+    return ''
+  return newMessageAgent.value ?? conversationView.value?.nextAgent?.() ?? nextAgent()
+})
 
 async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
   // Until the home page's message has left, words added to it would go to the wrong conversation.
@@ -1232,7 +1240,7 @@ function submitSnooze() {
     v-if="paletteOpen"
     ref="palette"
     :unread="unread"
-    :agent-id="newMessageAgent"
+    :agent-id="paletteAgent"
     :sending="route.path === '/' && conversationView?.sendingFirst"
     @close="closePalette"
     @shortcuts="openShortcuts"
