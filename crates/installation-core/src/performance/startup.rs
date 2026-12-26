@@ -2,6 +2,12 @@
 //! into phases every engine shares. Records hold durations and IDs, no content.
 use crate::validation::text;
 use cairn_contracts::AgentProvider;
+use serde_json::Value;
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 fn provider_name(provider: AgentProvider) -> &'static str {
     match provider {
@@ -11,13 +17,6 @@ fn provider_name(provider: AgentProvider) -> &'static str {
         AgentProvider::Antigravity => "antigravity",
     }
 }
-
-use serde_json::Value;
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
 
 tokio::task_local! {
     static CURRENT: Startup;

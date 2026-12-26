@@ -98,14 +98,14 @@ pub mod service;
 pub mod skills;
 pub mod storage;
 pub mod store;
-pub mod supervisor;
+
+pub use cairn_installation_core::supervisor;
+
 pub(crate) mod task_storage;
 pub mod timeline;
 
 pub use cairn_installation_core::tls;
-
-pub mod toolkit;
-
+pub use cairn_installation_core::toolkit;
 pub use cairn_installation_core::validation;
 
 pub mod vault;
