@@ -1,5 +1,15 @@
+import { execFileSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  diffChangedFiles,
   evaluateAndroidChanges,
   findPreviousAndroidReleaseTag,
   formatSummary,
@@ -15,9 +25,23 @@ function release(tag, { draft = false, prerelease = false, hasManifest = true } 
   }
 }
 
+function withTempGitRepo(callback) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'cairn-android-changes-'))
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' })
+  try {
+    git('init')
+    git('config', 'user.name', 'Cairn Test')
+    git('config', 'user.email', 'test@cairn.invalid')
+    return callback(dir, git)
+  }
+  finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 describe('android release change detection', () => {
   it('matches Android code, shared contracts, fixtures, scripts, and workflow actions', () => {
-    for (const path of [
+    for (const filePath of [
       'apps/android/app/src/main/java/build/cairn/app/MainActivity.kt',
       'apps/android/app/build.gradle.kts',
       'apps/android/device-test-timings.json',
@@ -32,11 +56,11 @@ describe('android release change detection', () => {
       '.github/actions/enable-kvm-emulator/action.yaml',
       '.github/actions/setup-pnpm/action.yaml',
     ])
-      expect(isAndroidRelevantPath(path), path).toBe(true)
+      expect(isAndroidRelevantPath(filePath), filePath).toBe(true)
   })
 
   it('ignores server, web, unrelated workflows, and Android markdown docs', () => {
-    for (const path of [
+    for (const filePath of [
       'crates/installation/src/worker/mod.rs',
       'crates/beacon/src/relay.rs',
       'apps/web/src/App.vue',
@@ -48,7 +72,7 @@ describe('android release change detection', () => {
       'apps/android/VALIDATION.md',
       'docs/agents/pr-validation.md',
     ])
-      expect(isAndroidRelevantPath(path), path).toBe(false)
+      expect(isAndroidRelevantPath(filePath), filePath).toBe(false)
   })
 
   it('selects the highest published stable Android release strictly older than the current tag', () => {
@@ -94,33 +118,39 @@ describe('android release change detection', () => {
     expect(summary).toContain('gh workflow run android.yaml --ref v0.100.0')
   })
 
-  it('runs Android jobs when an Android-relevant path changed since the previous Android release', () => {
+  it('runs Android jobs when an Android-relevant path changed and truncates long summaries', () => {
+    const changedFiles = Array.from({ length: 17 }, (_, index) => `apps/android/app/src/File${index}.kt`)
     const result = evaluateAndroidChanges({
       eventName: 'push',
       ref: 'refs/tags/v0.100.0',
       refName: 'v0.100.0',
       listReleases: () => [release('v0.99.0')],
-      diffFiles: () => [
-        'crates/installation/src/service.rs',
-        'crates/contracts/src/chat.rs',
-        'apps/android/app/src/main/java/build/cairn/app/ui/ChatScreen.kt',
-      ],
+      diffFiles: () => ['crates/installation/src/service.rs', ...changedFiles],
     })
     expect(result.shouldRun).toBe(true)
     expect(result.previousTag).toBe('v0.99.0')
-    expect(result.changedFiles).toEqual([
-      'crates/contracts/src/chat.rs',
-      'apps/android/app/src/main/java/build/cairn/app/ui/ChatScreen.kt',
-    ])
+    expect(result.changedFiles).toEqual(changedFiles)
+    const summary = formatSummary(result, 'v0.100.0')
+    expect(summary).toContain('Running Android validation for `v0.100.0`')
+    expect(summary).toContain('`apps/android/app/src/File0.kt`')
+    expect(summary).toContain('and 2 more')
   })
 
-  it('always runs on workflow_dispatch, prerelease tags, first release, or lookup failures', () => {
+  it('always runs on workflow_dispatch, branches, prerelease tags, first release, or lookup failures', () => {
     expect(evaluateAndroidChanges({
       eventName: 'workflow_dispatch',
       ref: 'refs/tags/v0.100.0',
       refName: 'v0.100.0',
       listReleases: () => { throw new Error('should not query') },
       diffFiles: () => { throw new Error('should not diff') },
+    }).shouldRun).toBe(true)
+
+    expect(evaluateAndroidChanges({
+      eventName: 'push',
+      ref: 'refs/heads/main',
+      refName: 'main',
+      listReleases: () => [release('v0.99.0')],
+      diffFiles: () => [],
     }).shouldRun).toBe(true)
 
     expect(evaluateAndroidChanges({
@@ -154,5 +184,46 @@ describe('android release change detection', () => {
       listReleases: () => [release('v0.99.0')],
       diffFiles: () => { throw new Error('missing tag object') },
     }).shouldRun).toBe(true)
+  })
+
+  it('detects renames out of Android-relevant directories and non-ASCII paths in real git diffs', () => {
+    withTempGitRepo((dir, git) => {
+      mkdirSync(path.join(dir, 'crates', 'contracts', 'src'), { recursive: true })
+      mkdirSync(path.join(dir, 'crates', 'installation', 'src'), { recursive: true })
+      mkdirSync(path.join(dir, 'apps', 'android', 'app'), { recursive: true })
+      writeFileSync(path.join(dir, 'crates', 'contracts', 'src', 'wire.rs'), 'pub struct Wire;\n')
+      git('add', '.')
+      git('commit', '-m', 'base')
+      git('tag', 'v0.99.0')
+
+      // Moving a file out of crates/contracts into a non-Android directory must still trigger Android.
+      git('mv', 'crates/contracts/src/wire.rs', 'crates/installation/src/wire.rs')
+      git('commit', '-m', 'move wire out of contracts')
+      const afterMove = evaluateAndroidChanges({
+        eventName: 'push',
+        ref: 'refs/tags/v0.100.0',
+        refName: 'v0.100.0',
+        listReleases: () => [release('v0.99.0')],
+        diffFiles: tag => diffChangedFiles(tag, { cwd: dir, fetchIfMissing: false }),
+      })
+      expect(afterMove.shouldRun).toBe(true)
+      expect(afterMove.changedFiles).toContain('crates/contracts/src/wire.rs')
+
+      git('tag', 'v0.100.0')
+
+      // Modifying a non-ASCII path under apps/android must not be skipped due to git quotepath.
+      writeFileSync(path.join(dir, 'apps', 'android', 'app', 'café.kt'), 'class Cafe\n')
+      git('add', '.')
+      git('commit', '-m', 'add non-ascii android file')
+      const afterUnicode = evaluateAndroidChanges({
+        eventName: 'push',
+        ref: 'refs/tags/v0.101.0',
+        refName: 'v0.101.0',
+        listReleases: () => [release('v0.100.0')],
+        diffFiles: tag => diffChangedFiles(tag, { cwd: dir, fetchIfMissing: false }),
+      })
+      expect(afterUnicode.shouldRun).toBe(true)
+      expect(afterUnicode.changedFiles).toEqual(['apps/android/app/café.kt'])
+    })
   })
 })

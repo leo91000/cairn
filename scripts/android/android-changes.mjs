@@ -178,10 +178,12 @@ function defaultListReleases(repository) {
   return JSON.parse(raw).flat()
 }
 
-function defaultDiffFiles(previousTag) {
+export function diffChangedFiles(previousTag, { cwd, fetchIfMissing = true } = {}) {
+  const tagCommitRef = `refs/tags/${previousTag}^{commit}`
   let hasTag = false
   try {
-    execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${previousTag}^{commit}`], {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', tagCommitRef], {
+      cwd,
       stdio: 'pipe',
     })
     hasTag = true
@@ -190,17 +192,21 @@ function defaultDiffFiles(previousTag) {
     hasTag = false
   }
 
-  if (!hasTag) {
+  if (!hasTag && fetchIfMissing) {
     execFileSync('git', ['fetch', '--no-tags', '--filter=blob:none', 'origin', `refs/tags/${previousTag}:refs/tags/${previousTag}`], {
+      cwd,
       stdio: 'pipe',
     })
   }
 
-  const output = execFileSync('git', ['diff', '--name-only', `${previousTag}..HEAD`], {
+  // --no-renames reports both the old and new paths without fetching blobs on partial clones,
+  // and -z emits raw NUL-delimited UTF-8 paths without C-quoting non-ASCII filenames.
+  const output = execFileSync('git', ['diff', '--name-only', '--no-renames', '-z', tagCommitRef, 'HEAD'], {
+    cwd,
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
   })
-  return output.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  return output.split('\0').filter(Boolean)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -214,7 +220,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     ref,
     refName,
     listReleases: () => defaultListReleases(repository),
-    diffFiles: defaultDiffFiles,
+    diffFiles: previousTag => diffChangedFiles(previousTag),
   })
 
   console.log(`should_run=${result.shouldRun} previous_tag=${result.previousTag || 'none'} reason=${result.reason}`)
