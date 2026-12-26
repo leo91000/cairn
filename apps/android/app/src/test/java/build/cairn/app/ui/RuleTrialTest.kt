@@ -113,7 +113,7 @@ class RuleTrialTest {
         assertEquals("1 date essayée", trialSummary(answer(1), "clock"))
         assertEquals("Aucun événement essayé", trialSummary(answer(0, withheld = 1), "plugin"))
         assertTrue(trialSummary(answer(0), "plugin").contains("n’a été gardé"))
-        assertTrue(trialSummary(answer(0), "cairn").contains("l’une de vos règles"))
+        assertTrue(trialSummary(answer(0), "cairn").contains("une règle du même créateur"))
         assertEquals("Cette programmation n’a plus de date.", trialSummary(answer(0), "clock"))
     }
 

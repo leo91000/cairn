@@ -138,7 +138,7 @@ internal fun trialSummary(tried: TryHookRuleOutput, trigger: String?): String =
         tried.trials.isNotEmpty() ->
             plural(tried.trials.size, "événement essayé", "événements essayés")
         trigger == "cairn" ->
-            "Aucun événement de ce type pour l’instant. Cairn ne les garde que si l’une de vos règles les écoute."
+            "Aucun événement de ce type n’a été gardé. Cairn ne les garde que si une règle du même créateur en a fait quelque chose."
         else ->
             "Aucun événement de ce type n’a été gardé. Cairn garde les 20 derniers de chaque service connecté, pendant sept jours : envoyez-en un, puis réessayez."
     }

@@ -275,8 +275,9 @@ Up to 20 events are tried, newest first:
   when the instance is disabled or its account changes, and when its settings change, except
   those of GitHub and Gmail that leave the event within what the instance watches. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
-- `history`: events the creator's rules already reacted to, or those of every rule through
-  `cairn_installation`, which reads all triggerings. Cairn hooks only have these.
+- `history`: events of the triggerings that the creator's rules retain, or those of every
+  rule for a definition without `ruleId` through `cairn_installation`. An event that led to
+  no action leaves none. Cairn hooks only have these.
 - `upcoming`: the next three dates of a schedule, or its single one.
 
 Each trial has an `outcome` (`nothing`, `unknown`, `acts`, `overlap` or `failed`) and the actions

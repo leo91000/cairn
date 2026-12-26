@@ -188,6 +188,29 @@ async fn a_trial_goes_on_after_known_results_and_stops_where_a_real_one_decides(
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
     assert_eq!(rows(&f, "hook_rule_values").await, 0);
 
+    // What does not read the result still runs before the trial stops.
+    let decided = |expression: &str| {
+        definition(
+            &f,
+            json!([
+                action("post", post(&f)),
+                action("notify", post(&f)),
+                {
+                    "type": "if", "id": "answered",
+                    "condition": { "type": "formula", "expression": expression },
+                    "then": [action("begin", start(literal(json!("Go"))))],
+                    "otherwise": [],
+                },
+            ]),
+        )
+    };
+    for expression in ["steps.post.ok", "toJson(steps).contains('cairn')"] {
+        let output = tried(&f, decided(expression)).await;
+        let trial = &output["trials"][0];
+        assert_eq!(kinds(trial), ["callTool", "callTool"], "{output}");
+        assert_eq!(trial["continues"], true);
+    }
+
     let broken = json!({ "type": "formula", "expression": "author + 1" });
     let output = tried(&f, definition(&f, json!([action("begin", start(broken))]))).await;
     assert_eq!(output["trials"][0]["outcome"], "failed", "{output}");

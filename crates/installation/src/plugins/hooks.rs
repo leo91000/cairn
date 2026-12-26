@@ -158,8 +158,8 @@ impl Db<'_> {
     }
 
     /// Whether an enabled rule listens to this hook of the instance. A busy service emits
-    /// far more than rules use; nothing is recorded for a hook nobody listens to, so it
-    /// never fills the queue or the receipt ledger.
+    /// far more than rules use; an event nobody listens to is only kept among the latest ones
+    /// to try rules on, so it never fills the queue or the receipt ledger.
     pub(crate) fn plugin_hook_listened(&self, instance: &str, name: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM hook_rule_uses u JOIN hook_rules r ON r.id=u.rule_id \

@@ -766,8 +766,15 @@ impl Evaluator {
                     .and_then(Json::as_object)
                     .map(|steps| steps.keys().cloned().collect())
                     .unwrap_or_default(),
+                ..formula::Scope::default()
             },
         })
+    }
+
+    /// Refuses to read the results of these actions, which a trial did not run.
+    pub fn without_results(mut self, actions: std::collections::BTreeSet<String>) -> Self {
+        self.scope.unknown = actions;
+        self
     }
 
     /// Evaluates one formula. Checking it again guards against a version saved under

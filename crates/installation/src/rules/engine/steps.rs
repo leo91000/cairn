@@ -247,13 +247,14 @@ pub(super) fn actions(nodes: &[RuleNode], ids: &mut Vec<String>) {
 }
 
 /// Walks to the next action and evaluates its input. A pending action keeps the input
-/// it was evaluated with.
+/// it was evaluated with. `unknown` names the actions a trial did not run.
 pub(super) fn plan(
     definition: &cairn_contracts::HookRuleDefinition,
     mut cursor: Cursor,
     pending: Option<Pending>,
     mut base: Variables,
     facts: &dyn Facts,
+    unknown: BTreeSet<String>,
 ) -> Plan {
     if let Err(error) = evaluate::check_deadline() {
         return Plan::Fail(error);
@@ -273,7 +274,7 @@ pub(super) fn plan(
     actions(steps, &mut ids);
     base.insert("steps", cursor.steps(&ids));
     let evaluator = match evaluate::Evaluator::new(&base) {
-        Ok(evaluator) => evaluator,
+        Ok(evaluator) => evaluator.without_results(unknown),
         Err(error) => return Plan::Fail(error),
     };
     let node = match cursor.advance(steps, &evaluator, facts) {
@@ -546,7 +547,12 @@ pub(super) enum Mode {
 }
 
 /// Also thrown by `handler.js`: a trial cannot tell what follows.
-pub(super) const UNKNOWN_RESULT: &str = "The result of an earlier action is not known.";
+pub(super) use super::super::formula::UNKNOWN_RESULT;
+
+/// What a trial records for an action whose result nobody has.
+pub(super) fn unknown_result() -> Json {
+    json!({ "cairnUnknownResult": true })
+}
 
 /// The next action of a triggering, or how it ends. Reads, and never acts.
 pub(super) async fn plan_next(
@@ -570,6 +576,16 @@ pub(super) async fn plan_next(
         triggering.cursor.clone(),
         triggering.pending.clone(),
     );
+    // A real result is never taken for the mark of a trial.
+    let unknown = match mode {
+        Mode::Live => BTreeSet::new(),
+        Mode::Trial { .. } => cursor
+            .steps
+            .iter()
+            .filter(|(_, result)| **result == unknown_result())
+            .map(|(id, _)| id.clone())
+            .collect(),
+    };
     let deadline = std::time::Instant::now() + EVALUATION;
     let facts = EngineFacts {
         working: std::cell::Cell::default(),
@@ -584,7 +600,7 @@ pub(super) async fn plan_next(
         EVALUATION,
         tokio::task::spawn_blocking(move || {
             evaluate::with_deadline(deadline, || {
-                let planned = plan(&definition, cursor, pending, base, &facts);
+                let planned = plan(&definition, cursor, pending, base, &facts, unknown);
                 if matches!(planned, Plan::Done)
                     && let Some(chat) = facts.working.take()
                 {

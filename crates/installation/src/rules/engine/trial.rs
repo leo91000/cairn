@@ -20,8 +20,9 @@ const ACTIONS: usize = 50;
 const PATIENCE: Duration = Duration::from_secs(15);
 /// Trials running at once; live rules keep the other code workers.
 const TRIALS: usize = 2;
-/// The answer stays under the largest tool result.
-const MAX_BYTES: usize = 512 * 1024;
+/// A tool result holds 1 MiB, and `execute` returns the answer twice, once as escaped text
+/// that may double its size.
+const MAX_BYTES: usize = 320 * 1024;
 
 pub(crate) struct Trials(tokio::sync::Semaphore);
 
@@ -358,7 +359,7 @@ async fn attempt(
             ),
             _ => {
                 unsure |= !matches!(action, RuleAction::CallTool { .. });
-                sendable(action, &acting.input).map(|()| json!({ "cairnUnknownResult": true }))
+                sendable(action, &acting.input).map(|()| steps::unknown_result())
             }
         };
         if act {
@@ -374,13 +375,6 @@ async fn attempt(
                 break;
             }
         };
-        // A tree of steps names the results it reads; a handler tells when it reads one.
-        let unknown = result["cairnUnknownResult"] == true;
-        if unknown && trying.definition.handler.is_none() && reads(&trying.definition.steps, id) {
-            trial.continues = true;
-            break;
-        }
-
         triggering.cursor = acting.cursor;
         triggering.cursor.steps.insert(id.clone(), result);
         triggering.actions += 1;
@@ -398,18 +392,6 @@ async fn attempt(
         HookRuleTrialOutcome::Nothing
     };
     Ok(trial)
-}
-
-/// Whether an expression of these steps reads the result of `id`.
-fn reads(steps: &[RuleNode], id: &str) -> bool {
-    let steps = serde_json::to_string(steps).unwrap_or_default();
-    steps.contains("steps[")
-        || steps
-            .match_indices(&format!("steps.{id}"))
-            .any(|(at, found)| {
-                let next = steps[at + found.len()..].chars().next();
-                !next.is_some_and(|next| next.is_alphanumeric() || next == '_')
-            })
 }
 
 /// The checks of the engine on a text it sends.

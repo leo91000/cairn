@@ -808,7 +808,7 @@ pub struct TryHookRuleInput {
 pub enum HookRuleTrialSource {
     /// An event its source sent in the last seven days.
     Recent,
-    /// An event a rule of the same creator already reacted to.
+    /// An event of a retained triggering: of the creator's rules or, without a creator, of any.
     History,
     /// A coming occurrence of a schedule.
     Upcoming,

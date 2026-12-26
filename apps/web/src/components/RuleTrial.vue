@@ -96,7 +96,7 @@ async function run() {
 
 const when = (at: number) => clock.value ? scheduleTimeFormatter(clock.value.timezone)(at) : relativeTime(at)
 const nothing = computed(() => props.definition?.trigger.type === 'cairn'
-  ? 'No such event yet. Cairn keeps this kind only when one of your rules listens to it.'
+  ? 'No such event was kept. Cairn keeps this kind only when a rule of the same creator did something with it.'
   : clock.value ? 'This schedule has no date left.' : 'No such event was kept. Cairn keeps the latest 20 of each connected service, for seven days: send one, then try again.')
 const withheld = computed(() => {
   const count = output.value?.withheld ?? 0
