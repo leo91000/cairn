@@ -210,8 +210,6 @@ class NativeParityPreviewTest {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListProjectsOutput(listOf(project))
                                     )
-                                "/api/installations/fixture/api/schedule/preview" ->
-                                    """{"occurrences":[${now + 86400000},${now + 8 * 86400000}]}"""
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return stream(LiveState(chats = listOf(chat)))
                                 "/api/installations/fixture/api/chats/$chatId/stream" ->

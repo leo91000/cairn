@@ -271,8 +271,6 @@ class SignalJourneyTest {
                                         build.cairn.contracts.UsableAgentsOutput(usableAgents)
                                     )
                                 )
-                            path == "/api/installations/fixture/api/schedule/preview" ->
-                                json("{\"occurrences\":[${now + 3_600_000},${now + 90_000_000}]}")
                             request.method == "DELETE" &&
                                 path == "/api/installations/fixture/api/projects/${manager.id}" -> {
                                 listedProjects = listOf(site)
@@ -345,7 +343,6 @@ class SignalJourneyTest {
                                         (if (claudeConnected) "" else "\"claude\"") +
                                         "]}"
                                 )
-                            path == "/api/installations/fixture/api/onepassword" -> json("[]")
                             path == "/api/installations/fixture/api/hook-rules" ->
                                 if (rulesUnavailable)
                                     json("""{"error":"Indisponible"}""").setResponseCode(500)

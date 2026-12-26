@@ -321,10 +321,6 @@ abstract class AgentPageCases {
             lastUsedAt = 1_700_000_000_000,
         )
 
-    /** The server's refusal of two accounts of a package whose runs use their credentials. */
-    private val oneInstance =
-        "Grant one GitHub instance per agent: its runs use that instance's credentials."
-
     private class Fixture(catalog: PluginCatalog, initialAgents: List<Agent>) {
         val server = MockWebServer()
         val saved = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -555,15 +551,6 @@ abstract class AgentPageCases {
                     if (request.method == "PUT" && path.startsWith("/agents/")) {
                         val body = wireJson.parseToJsonElement(text).jsonObject
                         saved += path to body
-                        // Like the server: runs use one account's credentials per package.
-                        val github =
-                            body["settings"]!!.jsonObject["plugins"]?.jsonArray.orEmpty().count {
-                                it.jsonPrimitive.content.startsWith("gh-")
-                            }
-                        if (github > 1)
-                            return response
-                                .setResponseCode(400)
-                                .setBody("""{"error":"$oneInstance"}""")
                         if (rejectUpdate.getAndSet(false))
                             return response
                                 .setResponseCode(429)

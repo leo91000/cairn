@@ -625,6 +625,10 @@ abstract class SkillWorkbenchCases {
         return scope.children.single { it !in existing }
     }
 
+    // The response resumes the client on the main looper, which Robolectric pauses.
+    private fun waitForClient(condition: () -> Boolean) =
+        compose.waitUntil(15000) { compose.runOnIdle(condition) }
+
     @Test
     fun delayedDeletionDoesNotCloseTheNextSkillDraft() {
         val gate = java.util.concurrent.CountDownLatch(1)
@@ -649,7 +653,7 @@ abstract class SkillWorkbenchCases {
                 // Deletion runs in vm.perform, which clears busy after the close callback.
                 assertTrue(vm.state.value.busy)
                 gate.countDown()
-                compose.waitUntil(15000) { !vm.state.value.busy }
+                waitForClient { !vm.state.value.busy }
                 assertNull(vm.state.value.error)
                 compose
                     .onNodeWithTag("skill-code-editor")
@@ -741,7 +745,7 @@ abstract class SkillWorkbenchCases {
 
                 assertTrue(save.isActive)
                 gate.countDown()
-                compose.waitUntil(15000) { save.isCompleted }
+                waitForClient { save.isCompleted }
                 assertFalse(save.isCancelled)
                 compose
                     .onNodeWithTag("skill-code-editor")
@@ -823,7 +827,7 @@ abstract class SkillWorkbenchCases {
 
                 assertTrue(oldRead.isActive)
                 oldGate.countDown()
-                compose.waitUntil(15000) { oldRead.isCompleted }
+                waitForClient { oldRead.isCompleted }
                 assertFalse(oldRead.isCancelled)
                 compose.onNodeWithTag("skill-editor").assertExists()
                 compose.onNodeWithText("Old reference", substring = true).assertDoesNotExist()

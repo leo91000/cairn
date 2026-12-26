@@ -75,7 +75,7 @@ internal fun parseSequence(source: String): SequenceDiagram {
     val items = mutableListOf<SequenceItem>()
     var autonumber: Long? = null
     var increment = 100L
-    val open = mutableListOf<Boolean>()
+    var openBlocks = 0
 
     fun participant(raw: String): String {
         val id = jsTrim(raw)
@@ -184,18 +184,21 @@ internal fun parseSequence(source: String): SequenceDiagram {
             }
             val block =
                 SequenceBlock(kind, if (kind == BlockKind.RECT) "" else cleanLabel(rest), color)
-            open.add(true)
+            openBlocks++
             push(block)
             continue
         }
 
-        if ((keyword == "else" || keyword == "and" || keyword == "option") && open.contains(true)) {
+        if ((keyword == "else" || keyword == "and" || keyword == "option") && openBlocks > 0) {
             push(SequenceBranch(keyword, cleanLabel(rest)))
             continue
         }
 
         if (line == "end") {
-            if (open.removeLastOrNull() == true) push(SequenceEnd)
+            if (openBlocks > 0) {
+                openBlocks--
+                push(SequenceEnd)
+            }
             continue
         }
 
@@ -242,9 +245,7 @@ internal fun parseSequence(source: String): SequenceDiagram {
         throw DiagramError("Unexpected “$line”.")
     }
 
-    for (block in open) {
-        if (block) push(SequenceEnd)
-    }
+    repeat(openBlocks) { push(SequenceEnd) }
 
     return SequenceDiagram(
         title?.takeIf { it.isNotEmpty() },
