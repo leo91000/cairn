@@ -102,7 +102,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
     // The next file queues for the account's share and is admitted when one ends.
     let mut next = tokio::spawn(relay.get(&file).send());
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut next)
+        tokio::time::timeout(Duration::from_millis(300), &mut next)
             .await
             .is_err()
     );

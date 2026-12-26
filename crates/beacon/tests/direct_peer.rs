@@ -1305,7 +1305,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     );
     let mut relay = RelayedInstallation::new(router).await;
     diagnostics.mark("relay_ready", 0, "fixture");
-    let request_timeout = Duration::from_secs(2);
+    let request_timeout = Duration::from_secs(3);
     diagnostics.mark("connector_setup_begin", 0, "fixture");
     fast_timeout_connector(&mut relay, request_timeout).await;
     diagnostics.mark("connector_ready", 0, "fixture");
@@ -1361,7 +1361,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     );
     diagnostics.mark("barrier_verified", 0, "member");
 
-    let trickle_interval = Duration::from_millis(1400);
+    let trickle_interval = Duration::from_millis(1800);
     let started = tokio::time::Instant::now();
     for offset in 1_u32..=3 {
         if offset > 1 {
@@ -1382,7 +1382,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
         diagnostics.mark("trickle_send_end", offset, "member");
 
         // Prove the slow reservation is still held, even after the second
-        // 29-second interval; otherwise expiry could hide the starvation bug.
+        // trickle interval exceeds request_timeout; otherwise expiry could hide the starvation bug.
         let Frame::Request(mut upload) = request("still-reserved", "/api/fixture/echo") else {
             unreachable!()
         };

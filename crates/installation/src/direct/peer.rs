@@ -481,7 +481,8 @@ async fn serve_peer(
             };
             let budget = reassembly.for_account(&lease.claims.account_id, lease.claims.role);
             let mut decoder = FrameDecoder::with_budget_and_timeout(budget, request_timeout);
-            let mut timeout = tokio::time::interval(expire_interval);
+            let mut timeout =
+                tokio::time::interval(expire_interval.max(std::time::Duration::from_millis(1)));
             loop {
                 tokio::select! {
                     biased;
