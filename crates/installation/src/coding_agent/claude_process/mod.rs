@@ -1,5 +1,6 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
 use crate::platform::libc;
+use super::compacting;
 use crate::{
     accounts::claude::Client,
     chat_inbox::MessageKind,
@@ -201,33 +202,28 @@ impl Turn<'_> {
     }
 
     async fn submit_initial(&mut self) -> Result<()> {
-        if compacting(self.plan) {
+        let empty = json!([]);
+        let (message, attachments) = if compacting(self.plan) {
             // Claude Code runs its own `/compact` command locally: it is never sent to the
             // model as a user request, and a restarted attempt simply compacts again.
-            let command = json!({ "id": self.wire_id, "text": "/compact", "attachments": [] });
-            let command = input(&command, self.inbox).await?;
-            return send(&mut self.stdin, command).await;
-        }
-        if self.plan["reconcileNativeInput"] == true {
+            ("/compact".to_owned(), &empty)
+        } else if self.plan["reconcileNativeInput"] == true {
             // The transcript already holds the request and its attachments.
-            let prompt = json!({
-                "id": self.wire_id,
-                "text": self.plan["nativeHistoryPrompt"],
-                "attachments": [],
-            });
-            let prompt = input(&prompt, self.inbox).await?;
-            return send(&mut self.stdin, prompt).await;
-        }
-        let mut message = crate::chats::execution_text(self.plan);
-        if self.plan["execution"]["recovery"] == true {
-            message = format!(
-                "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
-            );
-        }
+            (text(self.plan, "nativeHistoryPrompt").to_owned(), &empty)
+        } else {
+            let mut message = crate::chats::execution_text(self.plan);
+            if self.plan["execution"]["recovery"] == true {
+                message = format!(
+                    "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
+                );
+            }
+            (message, &self.plan["execution"]["attachments"])
+        };
+
         let initial = json!({
             "id": self.wire_id,
             "text": message,
-            "attachments": self.plan["execution"]["attachments"],
+            "attachments": attachments,
         });
         let initial = input(&initial, self.inbox).await?;
         send(&mut self.stdin, initial).await
@@ -488,13 +484,8 @@ impl Turn<'_> {
     }
 
     async fn withdraw_side(&mut self, question: &str) -> Result<()> {
-        let request = self
-            .sides
-            .iter()
-            .find(|(_, id)| *id == question)
-            .map(|(request, _)| request.clone());
-        if let Some(request) = request {
-            self.sides.remove(&request);
+        let request = format!("side-question-{question}");
+        if self.sides.remove(&request).is_some() {
             cancel_side_request(&mut self.stdin, &request).await;
         }
         Ok(())
@@ -548,7 +539,8 @@ impl Turn<'_> {
                 self.emit(json!({ "type": "thread.started", "thread_id": session }))
                     .await?;
                 let release = text(value, "claude_code_version");
-                self.side_available = answers_side_questions(release);
+                self.side_available =
+                    side_questions::qualified(release, side_questions::CLAUDE_MINIMUM);
                 if self.side_available {
                     self.emit(json!({ "type": "chat.side.available" })).await?;
                 } else {
@@ -584,9 +576,6 @@ impl Turn<'_> {
                     refuses_credentials(&retry["error_status"], &retry["error_category"]);
             }
             "system" if value["subtype"] == "informational" => self.engine_notice(value).await?,
-            // Opt-in (CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS) and not enabled: completion stays
-            // correlated with results, and Cairn answers permission requests itself.
-            "system" if value["subtype"] == "session_state_changed" => {}
             "rate_limit_event" => self.rate_limit(&value["rate_limit_info"]).await?,
             "user" => self.on_user(value).await?,
             "assistant" => self.on_assistant(value).await?,
@@ -1524,9 +1513,6 @@ impl Turn<'_> {
                 ) else {
                     return Ok(());
                 };
-                if !["agent_message", "reasoning"].contains(&text(&item, "type")) {
-                    return Ok(());
-                }
                 self.streams.insert(index, item.clone());
                 let emitted = self
                     .streamed_bytes

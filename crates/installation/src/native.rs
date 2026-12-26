@@ -84,6 +84,7 @@ pub(crate) use service::tests::{
 };
 #[cfg(unix)]
 pub use watchdog::serve as watchdog;
+pub(crate) use layout::data_root as data_path;
 
 #[cfg(windows)]
 pub(crate) use windows::{bases, directory, disk, ingress, limits};
@@ -178,10 +179,6 @@ pub(crate) fn controller_client(path: &std::path::Path) -> crate::error::Result<
         .local_socket(path)
         .build()
         .map_err(crate::error::Error::internal)
-}
-
-pub(crate) fn data_path(state: &std::path::Path) -> std::path::PathBuf {
-    layout::data_root(state)
 }
 
 #[cfg(test)]

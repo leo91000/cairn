@@ -1,5 +1,6 @@
 //! Explicit local metadata qualification; output belongs in the PR, never in git.
 use super::*;
+use crate::test_process::cpu_ms;
 use std::{
     io::{Read, Seek},
     os::fd::AsRawFd,
@@ -33,17 +34,6 @@ fn reads(path: &Path) -> serde_json::Value {
         cold.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     serde_json::json!({ "encodedBytes": size, "warmRead": distribution(warm), "advisoryColdRead": distribution(cold) })
-}
-
-fn cpu_ms() -> f64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    assert_eq!(
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-        0
-    );
-    let usage = unsafe { usage.assume_init() };
-    (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as f64 * 1000.0
-        + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1000.0
 }
 
 #[tokio::test]

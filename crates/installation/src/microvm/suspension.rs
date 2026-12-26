@@ -880,22 +880,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "explicit local suspension metadata benchmark"]
     async fn suspension_metadata_measurements() {
+        use crate::test_process::cpu_ms;
         use std::{
             io::{Read, Seek},
             os::fd::AsRawFd,
             time::Instant,
         };
-
-        fn parent_cpu_ms() -> f64 {
-            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-            assert_eq!(
-                unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-                0
-            );
-            let usage = unsafe { usage.assume_init() };
-            (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as f64 * 1000.0
-                + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 / 1000.0
-        }
 
         fn distribution(mut samples: Vec<f64>) -> serde_json::Value {
             samples.sort_by(f64::total_cmp);
@@ -950,15 +940,15 @@ mod tests {
             run_id: String::new(),
         };
         let mut reference_writes = Vec::new();
-        let reference_cpu_started = parent_cpu_ms();
+        let reference_cpu_started = cpu_ms();
         for _ in 0..100 {
             let started = Instant::now();
             save(&reference_path, &reference).await.unwrap();
             reference_writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let reference_cpu = parent_cpu_ms() - reference_cpu_started;
+        let reference_cpu = cpu_ms() - reference_cpu_started;
         let mut writes = Vec::new();
-        let cpu_started = parent_cpu_ms();
+        let cpu_started = cpu_ms();
         for index in 0..100 {
             let started = Instant::now();
             set_reason(root.path(), "attempt", &exclusive(1), index % 2 == 0)
@@ -966,7 +956,7 @@ mod tests {
                 .unwrap();
             writes.push(started.elapsed().as_secs_f64() * 1000.0);
         }
-        let cpu = parent_cpu_ms() - cpu_started;
+        let cpu = cpu_ms() - cpu_started;
         let reference_reads = reads(&reference_path);
         let suspension_reads = reads(&record_path(root.path(), "attempt").unwrap());
         let private_owner_reads = reads(

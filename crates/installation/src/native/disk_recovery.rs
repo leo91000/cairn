@@ -483,13 +483,9 @@ mod tests {
     #[test]
     fn only_a_failed_job_needs_a_capacity_check_regardless_of_its_logs() {
         let mut receipt = Receipt {
-            exit_code: Some(1),
-            signal: None,
-            elapsed_ms: 10,
-            stopped: false,
-            timed_out: false,
             log_tail: String::new(),
             log_truncated: true,
+            ..failed_receipt()
         };
         let outcome = |receipt| Outcome::Finished {
             receipt,

@@ -90,7 +90,7 @@ pub(super) struct Allowance {
     pub requested: bool,
     deferred_grant: bool,
     pub reason: String,
-    notice: Option<(u64, u8, String)>,
+    notice: Option<(u64, u8, String, u64)>,
     last_notice_at: i64,
     recovery: Recovery,
     job_probes: HashMap<String, Arc<tokio::sync::OnceCell<()>>>,
@@ -585,14 +585,23 @@ impl Capacity {
         // installers. Request growth early without emitting a premature warning.
         let small_start = attempt.bytes == 4096 * MIB || attempt.bytes == 8192 * MIB;
         let early_growth = small_start && used >= attempt.bytes - 2048 * MIB;
+        let needs_growth = pressure || early_growth || inode_pressure;
         let at_task_limit = attempt.bytes >= self.max_task_bytes;
-        if !at_task_limit && attempt.reason == "task-limit" {
+        // A refusal protects preload headroom until usage is sampled again.
+        // A grant describes an expansion only while the filesystem lags it.
+        let expired = match attempt.reason.as_str() {
+            "shared-capacity" => !needs_growth,
+            "granted" => filesystem >= attempt.bytes,
+            "task-limit" => !at_task_limit,
+            _ => false,
+        };
+        if expired {
             attempt.reason.clear();
         }
         if at_task_limit {
             attempt.requested = false;
             attempt.reason = "task-limit".into();
-        } else if (pressure || early_growth || inode_pressure) && filesystem >= attempt.bytes {
+        } else if needs_growth && filesystem >= attempt.bytes {
             attempt.requested = true;
         }
         let tier = if used >= attempt.bytes.saturating_mul(9) / 10 {
@@ -605,11 +614,22 @@ impl Capacity {
         let state = (
             attempt.bytes,
             tier,
-            format!("{}:{}", attempt.reason, self.max_task_bytes),
+            attempt.reason.clone(),
+            self.max_task_bytes,
         );
         let now = crate::config::now();
+        // Expiring a capacity decision below the growth thresholds is a
+        // recovery, even on subsequent samples before the minute has passed.
+        let settled = !needs_growth
+            && attempt.reason.is_empty()
+            && attempt.notice.as_ref().is_some_and(|previous| {
+                matches!(previous.2.as_str(), "shared-capacity" | "granted")
+            });
         let immediate = attempt.notice.as_ref().is_none_or(|previous| {
-            previous.0 != state.0 || previous.2 != state.2 || tier > previous.1
+            previous.0 != state.0
+                || previous.3 != state.3
+                || previous.2 != state.2 && !settled
+                || tier > previous.1
         });
         let recovering = !immediate && now.saturating_sub(attempt.last_notice_at) < 60_000;
         let notice = if attempt.notice.as_ref() == Some(&state)
@@ -635,6 +655,7 @@ impl Capacity {
                 "shared-capacity" => {
                     "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
                 }
+                _ if settled => "Disk usage is below the automatic growth thresholds.".into(),
                 _ => "Cairn is checking shared capacity for automatic growth.".into(),
             };
             let message = format!(
@@ -1487,6 +1508,16 @@ mod tests {
         assert_eq!(proofs["run-16"].attempt_id, "attempt-16");
     }
 
+    fn measured_footprint(started: Instant, bytes: u64, attempt: &str) -> MeasuredFootprint {
+        MeasuredFootprint {
+            started,
+            proof: ReclaimableFootprint {
+                bytes,
+                attempt_id: attempt.into(),
+            },
+        }
+    }
+
     #[tokio::test]
     async fn reclamation_measurements_expire_individually_during_a_scan() {
         let temp = tempfile::tempdir().unwrap();
@@ -1500,24 +1531,9 @@ mod tests {
             footprints: HashMap::from([
                 (
                     "older".into(),
-                    MeasuredFootprint {
-                        started: stamp - FOOTPRINT_AGE,
-                        proof: ReclaimableFootprint {
-                            bytes: 32,
-                            attempt_id: "first".into(),
-                        },
-                    },
+                    measured_footprint(stamp - FOOTPRINT_AGE, 32, "first"),
                 ),
-                (
-                    "newer".into(),
-                    MeasuredFootprint {
-                        started: stamp,
-                        proof: ReclaimableFootprint {
-                            bytes: 64,
-                            attempt_id: "last".into(),
-                        },
-                    },
-                ),
+                ("newer".into(), measured_footprint(stamp, 64, "last")),
             ]),
             ..Default::default()
         }));
@@ -1546,13 +1562,7 @@ mod tests {
             attempted: HashMap::from([("expired".into(), "old".into())]),
             footprints: HashMap::from([(
                 "expired".into(),
-                MeasuredFootprint {
-                    started: Instant::now() - FOOTPRINT_AGE,
-                    proof: ReclaimableFootprint {
-                        bytes: MIB,
-                        attempt_id: "old".into(),
-                    },
-                },
+                measured_footprint(Instant::now() - FOOTPRINT_AGE, MIB, "old"),
             )]),
             ..Default::default()
         }));
@@ -1592,13 +1602,7 @@ mod tests {
             attempted: HashMap::from([("older".into(), "first".into())]),
             footprints: HashMap::from([(
                 "older".into(),
-                MeasuredFootprint {
-                    started,
-                    proof: ReclaimableFootprint {
-                        bytes: MIB,
-                        attempt_id: "first".into(),
-                    },
-                },
+                measured_footprint(started, MIB, "first"),
             )]),
             in_flight: Some(InFlightMeasurement {
                 run: "newer".into(),
@@ -1621,13 +1625,7 @@ mod tests {
             active.in_flight = None;
             active.record_footprint(
                 "newer".into(),
-                MeasuredFootprint {
-                    started: Instant::now() - Duration::from_secs(8),
-                    proof: ReclaimableFootprint {
-                        bytes: MIB,
-                        attempt_id: "last".into(),
-                    },
-                },
+                measured_footprint(Instant::now() - Duration::from_secs(8), MIB, "last"),
             );
             active.report_ready.clone()
         };
@@ -1664,16 +1662,8 @@ mod tests {
                 ("newer", "second", Duration::from_secs(7)),
                 ("already-expired", "third", FOOTPRINT_AGE),
             ] {
-                scan.footprints.insert(
-                    run.into(),
-                    MeasuredFootprint {
-                        started: start - age,
-                        proof: ReclaimableFootprint {
-                            bytes: MIB,
-                            attempt_id: attempt.into(),
-                        },
-                    },
-                );
+                scan.footprints
+                    .insert(run.into(), measured_footprint(start - age, MIB, attempt));
             }
         }
         let captured = capacity.capture_reclamation_footprints().unwrap();
@@ -1686,13 +1676,7 @@ mod tests {
             scan.footprints.get_mut("oldest").unwrap().started = start - FOOTPRINT_AGE;
             scan.footprints.insert(
                 "newer".into(),
-                MeasuredFootprint {
-                    started: Instant::now(),
-                    proof: ReclaimableFootprint {
-                        bytes: 2 * MIB,
-                        attempt_id: "replacement".into(),
-                    },
-                },
+                measured_footprint(Instant::now(), 2 * MIB, "replacement"),
             );
         }
         let targets = HashMap::from([
@@ -1773,13 +1757,7 @@ mod tests {
             measuring: false,
             footprints: HashMap::from([(
                 "run".into(),
-                MeasuredFootprint {
-                    started: Instant::now(),
-                    proof: ReclaimableFootprint {
-                        bytes: 64,
-                        attempt_id: "attempt".into(),
-                    },
-                },
+                measured_footprint(Instant::now(), 64, "attempt"),
             )]),
             ..Default::default()
         }));
@@ -1859,6 +1837,77 @@ mod tests {
     }
 
     #[test]
+    fn refused_growth_preserves_headroom_until_a_sample_needs_no_retry() {
+        let gib = 1024 * MIB;
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 4 * gib);
+        capacity.configured = true;
+        let refusal = json!({
+            "grants": [{
+                "attemptId": "attempt",
+                "allowanceMiB": 4096,
+                "reason": "shared-capacity",
+            }],
+        });
+
+        for _ in 0..2 {
+            capacity.observe("attempt", 2 * gib, 0, 4 * gib).unwrap();
+            assert!(capacity.attempts["attempt"].requested);
+            capacity.apply(&refusal, 100 * gib);
+            assert!(!capacity.attempts["attempt"].requested);
+            assert_eq!(capacity.awaited_growth_bytes(), 8 * gib);
+        }
+
+        let notice = |capacity: &mut Capacity, used| {
+            capacity.observe("attempt", used, 0, 4 * gib).unwrap().1
+        };
+        assert!(notice(&mut capacity, 4 * gib).is_some());
+        capacity.apply(&refusal, 100 * gib);
+
+        // Cleanup releases the headroom immediately but delays the recovery notice.
+        for _ in 0..2 {
+            assert!(notice(&mut capacity, gib).is_none());
+            assert!(!capacity.attempts["attempt"].requested);
+            assert_eq!(capacity.awaited_growth_bytes(), 0);
+        }
+        capacity.attempts.get_mut("attempt").unwrap().last_notice_at -= 60_001;
+        assert!(notice(&mut capacity, gib).is_some());
+    }
+
+    #[test]
+    fn a_completed_early_grant_is_not_announced_as_a_new_expansion() {
+        let gib = 1024 * MIB;
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 4 * gib);
+        capacity.configured = true;
+        capacity.observe("attempt", 2 * gib, 0, 4 * gib).unwrap();
+        capacity.apply(
+            &json!({
+                "grants": [{
+                    "attemptId": "attempt",
+                    "allowanceMiB": 12288,
+                    "reason": "granted",
+                }],
+            }),
+            100 * gib,
+        );
+
+        for filesystem in [4 * gib, 12 * gib] {
+            let (_, notice) = capacity.observe("attempt", 2 * gib, 0, filesystem).unwrap();
+            assert!(notice.is_none());
+            assert!(!capacity.attempts["attempt"].requested);
+        }
+        let (_, notice) = capacity.observe("attempt", 10 * gib, 0, 12 * gib).unwrap();
+        assert!(capacity.attempts["attempt"].requested);
+        assert!(
+            notice.unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("checking shared capacity")
+        );
+    }
+
+    #[test]
     fn small_grants_reconcile_writes_during_transit_without_double_spending_headroom() {
         let mut capacity = Capacity::default();
         for id in ["one", "two"] {
@@ -1905,46 +1954,23 @@ mod tests {
     fn threshold_oscillation_does_not_flood_the_coding_agent() {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 100 * MIB);
+        let notice = |capacity: &mut Capacity, used_mib: u64| {
+            capacity
+                .observe("attempt", used_mib * MIB, 0, 100 * MIB)
+                .unwrap()
+                .1
+        };
+
         // Before the installation's growth reply, nothing is announced.
-        assert!(
-            capacity
-                .observe("attempt", 91 * MIB, 0, 100 * MIB)
-                .unwrap()
-                .1
-                .is_none()
-        );
+        assert!(notice(&mut capacity, 91).is_none());
         capacity.apply(&json!({ "grants": [] }), 100 * MIB);
-        assert!(
-            capacity
-                .observe("attempt", 81 * MIB, 0, 100 * MIB)
-                .unwrap()
-                .1
-                .is_some()
-        );
+        assert!(notice(&mut capacity, 81).is_some());
         for used in [79, 81, 79, 81] {
-            assert!(
-                capacity
-                    .observe("attempt", used * MIB, 0, 100 * MIB)
-                    .unwrap()
-                    .1
-                    .is_none()
-            );
+            assert!(notice(&mut capacity, used).is_none());
         }
-        assert!(
-            capacity
-                .observe("attempt", 91 * MIB, 0, 100 * MIB)
-                .unwrap()
-                .1
-                .is_some()
-        );
+        assert!(notice(&mut capacity, 91).is_some());
         capacity.attempts.get_mut("attempt").unwrap().last_notice_at -= 60_001;
-        assert!(
-            capacity
-                .observe("attempt", 70 * MIB, 0, 100 * MIB)
-                .unwrap()
-                .1
-                .is_some()
-        );
+        assert!(notice(&mut capacity, 70).is_some());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -23,114 +23,76 @@ struct Export {
     forgotten: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Phase {
-    AdmissionWait,
-    Plan,
-    StorageAdmission,
-    WorkspaceOwnership,
-    Mount,
-    IdentityProvision,
-    IdentityMapping,
-    FileAdmission,
-    SeedOwnership,
-    SeedWriteback,
-    BaseRelease,
-    FilesystemInitialize,
-    TemporaryPrepare,
-    IdentityReconcile,
-    HomeRefresh,
-    StagingOwnership,
-    RuntimePrepare,
-    PoolAccounting,
-    WorkloadLaunch,
+macro_rules! observation_enum {
+    ($(#[$attr:meta])* enum $name:ident { $($variant:ident),+ $(,)? }) => {
+        $(#[$attr])*
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            const ALL: &[Self] = &[$(Self::$variant),+];
+        }
+    };
 }
 
-impl Phase {
-    const ALL: [Self; 19] = [
-        Self::AdmissionWait,
-        Self::Plan,
-        Self::StorageAdmission,
-        Self::WorkspaceOwnership,
-        Self::Mount,
-        Self::IdentityProvision,
-        Self::IdentityMapping,
-        Self::FileAdmission,
-        Self::SeedOwnership,
-        Self::SeedWriteback,
-        Self::BaseRelease,
-        Self::FilesystemInitialize,
-        Self::TemporaryPrepare,
-        Self::IdentityReconcile,
-        Self::HomeRefresh,
-        Self::StagingOwnership,
-        Self::RuntimePrepare,
-        Self::PoolAccounting,
-        Self::WorkloadLaunch,
-    ];
+observation_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    enum Phase {
+        AdmissionWait,
+        Plan,
+        StorageAdmission,
+        WorkspaceOwnership,
+        Mount,
+        IdentityProvision,
+        IdentityMapping,
+        FileAdmission,
+        SeedOwnership,
+        SeedWriteback,
+        BaseRelease,
+        FilesystemInitialize,
+        TemporaryPrepare,
+        IdentityReconcile,
+        HomeRefresh,
+        StagingOwnership,
+        RuntimePrepare,
+        PoolAccounting,
+        WorkloadLaunch,
+    }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Counter {
-    SeedAllocations,
-    SeedEntries,
-    MarkerMatch,
-    NewTransition,
-    ReplayTransition,
-    EntriesSeen,
-    EntriesChanged,
-    BatchesPublished,
-    EntriesApplied,
-    PendingBytesWritten,
-    PendingBytesRead,
-    SyncfsCompleted,
-    PendingRetired,
-    DirectorySyncsCompleted,
+observation_enum! {
+    #[derive(Clone, Copy, Debug, Serialize)]
+    enum Counter {
+        SeedAllocations,
+        SeedEntries,
+        MarkerMatch,
+        NewTransition,
+        ReplayTransition,
+        EntriesSeen,
+        EntriesChanged,
+        BatchesPublished,
+        EntriesApplied,
+        PendingBytesWritten,
+        PendingBytesRead,
+        SyncfsCompleted,
+        PendingRetired,
+        DirectorySyncsCompleted,
+    }
 }
 
-impl Counter {
-    const ALL: [Self; 14] = [
-        Self::SeedAllocations,
-        Self::SeedEntries,
-        Self::MarkerMatch,
-        Self::NewTransition,
-        Self::ReplayTransition,
-        Self::EntriesSeen,
-        Self::EntriesChanged,
-        Self::BatchesPublished,
-        Self::EntriesApplied,
-        Self::PendingBytesWritten,
-        Self::PendingBytesRead,
-        Self::SyncfsCompleted,
-        Self::PendingRetired,
-        Self::DirectorySyncsCompleted,
-    ];
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Cost {
-    Scan,
-    Capture,
-    Apply,
-    JournalPublication,
-    PendingReadback,
-    Syncfs,
-    PendingRetire,
-}
-
-impl Cost {
-    const ALL: [Self; 7] = [
-        Self::Scan,
-        Self::Capture,
-        Self::Apply,
-        Self::JournalPublication,
-        Self::PendingReadback,
-        Self::Syncfs,
-        Self::PendingRetire,
-    ];
+observation_enum! {
+    #[derive(Clone, Copy, Debug, Serialize)]
+    enum Cost {
+        Scan,
+        Capture,
+        Apply,
+        JournalPublication,
+        PendingReadback,
+        Syncfs,
+        PendingRetire,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -240,11 +202,14 @@ fn add(counter: &AtomicU64, value: u64) {
 }
 
 impl Observation {
-    fn snapshot(&self) -> Snapshot {
-        let state = self
-            .state
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let state = self.lock_state();
         let mut phases = state.phases;
         let preparing = state.status == Status::Preparing;
         if preparing {
@@ -336,10 +301,7 @@ impl Trace {
             return;
         }
         let export = {
-            let mut state = observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = observation.lock_state();
             if state.status != Status::Preparing || state.phase == phase {
                 return;
             }
@@ -364,21 +326,14 @@ impl Trace {
     /// Whether this phase has already counted as a milestone.
     pub(super) fn reached(&self, phase: Phase) -> bool {
         self.0.as_ref().is_some_and(|observation| {
-            let state = observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = observation.lock_state();
             state.exported_phases & (1 << phase as usize) != 0
         })
     }
 
     pub(super) fn spare(&self, outcome: super::spares::SpareUse) {
         if let Some(observation) = &self.0 {
-            observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .spare = Some(outcome);
+            observation.lock_state().spare = Some(outcome);
         }
     }
 
@@ -437,10 +392,7 @@ impl Scope {
 
     pub(super) fn context(&self, run: &str, runtime: Option<&str>) {
         if let Some(observation) = &self.0.0 {
-            let mut state = observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = observation.lock_state();
             if state.status != Status::Preparing || state.run.is_some() {
                 return;
             }
@@ -454,10 +406,7 @@ impl Scope {
     fn finish(&self, status: Status) {
         let Some(observation) = &self.0.0 else { return };
         let changed = {
-            let mut state = observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = observation.lock_state();
             if state.status != Status::Preparing {
                 false
             } else {
@@ -571,11 +520,7 @@ impl Registry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = history.reports.get(id) {
-            let status = previous
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .status;
+            let status = previous.lock_state().status;
             if matches!(status, Status::Preparing | Status::Submitted) {
                 return Scope::default();
             }
@@ -590,14 +535,7 @@ impl Registry {
             let oldest = history
                 .reports
                 .iter()
-                .filter(|(_, observation)| {
-                    observation
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .status
-                        != Status::Preparing
-                })
+                .filter(|(_, observation)| observation.lock_state().status != Status::Preparing)
                 .min_by_key(|(_, observation)| observation.invocation)
                 .map(|(id, _)| id.clone());
             if let Some(oldest) = oldest {
@@ -644,32 +582,26 @@ impl Registry {
         Scope(Trace(Some(observation)))
     }
 
-    pub(super) fn get(&self, id: &str) -> Option<Snapshot> {
-        let observation = self
-            .history
+    fn observation(&self, id: &str) -> Option<Arc<Observation>> {
+        self.history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reports
             .get(id)
-            .cloned()?;
+            .cloned()
+    }
+
+    pub(super) fn get(&self, id: &str) -> Option<Snapshot> {
+        let observation = self.observation(id)?;
         Some(observation.snapshot())
     }
 
     /// Only distinct milestones or completed work count. Polls, elapsed
     /// time, repeated lock attempts and node-wide usage scans never count.
     pub(super) fn preparation_progress(&self, id: &str) -> Option<u64> {
-        let observation = self
-            .history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reports
-            .get(id)
-            .cloned()?;
+        let observation = self.observation(id)?;
         let (phase, elapsed, milestones) = {
-            let state = observation
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = observation.lock_state();
             if state.status != Status::Preparing {
                 return None;
             }
@@ -747,13 +679,7 @@ impl Registry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reports
             .retain(|_, observation| {
-                let owned = observation
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .run
-                    .as_deref()
-                    == Some(run);
+                let owned = observation.lock_state().run.as_deref() == Some(run);
                 if owned {
                     observation.forgotten.store(true, Ordering::Relaxed);
                 }
@@ -1062,7 +988,7 @@ mod tests {
         let id = crate::config::id();
         let scope = registry.begin(&id);
         scope.context("/private/run", Some("token\n/private/payload"));
-        for counter in Counter::ALL {
+        for &counter in Counter::ALL {
             scope.trace().add(counter, u64::MAX);
             scope.trace().add(counter, 1);
         }

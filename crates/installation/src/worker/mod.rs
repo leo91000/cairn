@@ -319,13 +319,14 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, state) in held {
         let mut saved: checkpoint::RunCheckpoint = serde_json::from_str(&state)?;
-        idle::undo_hand_over(db, &id, &saved)?;
+        let run = crate::error::required(db.run(&id)?, "Run not found")?;
+        idle::undo_hand_over(db, &id, &run, &saved)?;
         if let Some(held) = saved.held_environment.take() {
             let closing =
                 saved.closing_held_generation.take().as_deref() == Some(held.generation.as_str());
             saved.retired_environment_deadline = Some(held.expires_at);
-            let can_harvest_at_fence = saved.runner_id() == Some(held.attempt.as_str())
-                && db.run(&id)?.is_some_and(|run| saved.native_execution(&run));
+            let can_harvest_at_fence =
+                saved.runner_id() == Some(held.attempt.as_str()) && saved.native_execution(&run);
             if !can_harvest_at_fence {
                 jobs::unknown(
                     db,
@@ -346,22 +347,16 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 && matches!(current.status, RunStatus::Queued | RunStatus::Running);
             let running = current.status == RunStatus::Running;
             // The unfinished turn took an idle environment. Nothing else ran there.
-            let turn = db.run(&id)?.unwrap_or_default();
             let took_idle =
-                (running || current.status == RunStatus::Queued) && idle::took(db, &id, &turn)?;
-            let received_after_idle = took_idle && idle::left_no_hold(db, &id, &turn, &saved)?;
+                (running || current.status == RunStatus::Queued) && idle::took(db, &id, &run)?;
+            let received_after_idle = took_idle && idle::left_no_hold(&saved);
             if (closing && queued_turn) || returned || received_after_idle {
                 // The accepted fresh turn already owns its own input boundary.
                 saved.retired_environment_deadline = None;
             }
-            let chat_run = if matches!(current.status, RunStatus::Running | RunStatus::Succeeded) {
-                db.run(&id)?
-            } else {
-                None
-            };
-            let message = chat_run
-                .as_ref()
-                .and_then(|run| run["chatExecution"]["messageId"].as_str());
+            let chat_run =
+                matches!(current.status, RunStatus::Running | RunStatus::Succeeded).then_some(&run);
+            let message = chat_run.and_then(|run| run["chatExecution"]["messageId"].as_str());
             // The retained controller can start before the client process
             // is recorded. A launch claim keeps its normal reconciliation.
             let awaiting_launch = current.status == RunStatus::Running
@@ -375,7 +370,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let expired = !closing && now() >= held.expires_at;
             let held_between_turns =
                 matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded) || queued_turn;
-            if let (Some(receipt), Some(run)) = (received, chat_run.as_ref()) {
+            if let (Some(receipt), Some(run)) = (received, chat_run) {
                 let completed = if current.status == RunStatus::Running {
                     let mut patch = crate::runs::RunChanges {
                         status: Some(RunStatus::Succeeded),
@@ -403,19 +398,15 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             }
             if can_harvest_at_fence && !closing && !expired && !returned {
                 saved.remember_native_wake(db, &id, &held.attempt, held.expires_at)?;
-            }
-            if can_harvest_at_fence
-                && !closing
-                && !expired
-                && current.cancel_requested_at.is_none()
-                && current.session_id.is_some()
-                && saved.native_resume.is_none()
-                && !returned
-                && (awaiting_launch || queued_turn)
-            {
-                saved.native_resume = Some(checkpoint::NativeResume::Preparing {
-                    deadline: held.expires_at,
-                });
+                if current.cancel_requested_at.is_none()
+                    && current.session_id.is_some()
+                    && saved.native_resume.is_none()
+                    && (awaiting_launch || queued_turn)
+                {
+                    saved.native_resume = Some(checkpoint::NativeResume::Preparing {
+                        deadline: held.expires_at,
+                    });
+                }
             }
             if returned {
                 idle::return_to_queue(db, &id, &mut saved)?;

@@ -194,7 +194,7 @@ async fn sync_directories(root: &Path) -> Result<()> {
     let mut directories = Vec::new();
     while let Some(path) = pending.pop() {
         let metadata = tokio::fs::symlink_metadata(&path).await?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() {
             continue;
         }
         let mut entries = tokio::fs::read_dir(&path).await?;
@@ -234,7 +234,7 @@ pub(crate) fn own_tree_with_stop(
         pace.advance();
         let metadata = std::fs::symlink_metadata(&path)?;
         std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        if metadata.is_dir() {
             for entry in std::fs::read_dir(&path)? {
                 if stop.is_cancelled() {
                     return Err(Error::unavailable("Native base ownership stopped."));
@@ -411,7 +411,7 @@ pub(super) fn extent_usage(
             }
         }
         let end = last.logical.saturating_add(last.len);
-        if last.flags & LAST != 0 || end <= start || end == u64::MAX {
+        if last.flags & LAST != 0 || end <= start {
             break;
         }
         start = end;
@@ -448,7 +448,7 @@ fn measure_with_seen(
     let directory = match directory {
         Ok(directory) => directory,
         Err(error)
-            if (seen.is_some() || matches!(basis, Measurement::ExclusiveCredit))
+            if seen.is_some()
                 && !matches!(basis, Measurement::Reclaimable)
                 && error.kind() == std::io::ErrorKind::NotFound =>
         {

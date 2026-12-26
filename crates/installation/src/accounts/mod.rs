@@ -16,6 +16,7 @@ mod sign_in;
 pub mod sql;
 pub mod usage;
 
+pub(crate) use crate::storage::remove_file_if_present as remove_file;
 pub use record::{Account, AccountState, Exhaustion};
 pub use sign_in::{Login, Phase, Progress, SignInState};
 
@@ -352,14 +353,6 @@ fn valid_name(name: &str) -> Result<&str> {
         return Err(Error::bad("Choose a name of 1–100 characters."));
     }
     Ok(name)
-}
-
-pub(crate) async fn remove_file(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-    }
 }
 
 pub(crate) async fn remove_directory(path: &Path) -> Result<()> {

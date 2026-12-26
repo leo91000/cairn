@@ -1,74 +1,36 @@
 use super::*;
-use serde_json::json;
+use crate::{
+    agent_fixture::AgentFixture,
+    capabilities::{ResumeContext, plugin_packages::Authority},
+    plugin_grant_fixture::{Fixture, contribution, support},
+    validation::text,
+};
+use cairn_contracts::ReplaceAgentPluginGrantsInput;
+use serde_json::{Value, json};
+use std::sync::{Arc, atomic::Ordering};
+use tokio::sync::Notify;
 
-#[tokio::test]
-async fn delegated_reductions_reresolve_resource_coverage_after_publication_waits() {
-    use crate::agent_fixture::AgentFixture;
-    use crate::capabilities::{ResumeContext, plugin_packages::Authority};
-    use crate::plugin_grant_fixture::{Fixture, contribution, support};
-    use crate::validation::text;
-    use std::sync::{Arc, atomic::Ordering};
-
-    let f = Fixture::new().await;
-    f.marker("live-parent").await;
-    f.set(json!([contribution("tool", "grant_probe_post", support())]))
-        .await;
-    let child =
-        f.s.agent_fixture(
-            json!({
-                "name": "Child",
-                "access": { "installation": true },
-            }),
-            None,
-        )
-        .await
-        .unwrap();
-    let child_id = text(&child, "id");
-    f.set_for(
-        child_id,
-        json!([contribution(
-            "tool",
-            "grant_probe_post",
-            json!([{ "resourceType": "thread", "id": "support-thread" }])
-        )]),
-    )
-    .await;
-    let (_, bearer) = f.delegated(crate::config::MAIN_AGENT_ID, child_id).await;
+async fn reduction_target(f: &Fixture, grant: Value) -> AgentPluginGrants {
     let target =
         f.s.agent_fixture(json!({ "name": "Target" }), None)
             .await
             .unwrap();
     let target_id = text(&target, "id").to_owned();
-    f.set_for(
-        &target_id,
-        json!([contribution("tool", "grant_probe_other", json!([]))]),
-    )
-    .await;
-    let id = target_id.clone();
-    let before =
-        f.s.store
-            .read(move |db| db.agent_plugin_grants(&id))
-            .await
-            .unwrap();
-    let input = serde_json::from_value(json!({
-        "agentId": target_id,
-        "revision": before.revision,
-        "grants": [],
-        "runCredentialInstances": [],
-    }))
-    .unwrap();
-    let checked = Arc::new(tokio::sync::Notify::new());
-    let completed = checked.clone();
-    let authority = Authority::for_grants(&f.s, ResumeContext::Installation(bearer), "manage")
+    f.set_for(&target_id, json!([grant])).await;
+    f.s.store
+        .read(move |db| db.agent_plugin_grants(&target_id))
         .await
         .unwrap()
-        .with_recheck_guard(move |_| {
-            let completed = completed.clone();
-            Box::pin(async move {
-                completed.notify_one();
-                Ok(())
-            })
-        });
+}
+
+async fn assert_reduction_denied_after_move(
+    f: &Fixture,
+    before: AgentPluginGrants,
+    input: ReplaceAgentPluginGrantsInput,
+    authority: Authority,
+    checked: &Notify,
+    diagnostic: &str,
+) {
     let publication = f.s.plugins.package_publication.lock().await;
     let service = f.s.clone();
     let change = tokio::spawn(async move {
@@ -88,48 +50,59 @@ async fn delegated_reductions_reresolve_resource_coverage_after_publication_wait
     drop(publication);
     let error = change.await.unwrap().unwrap_err();
     assert_eq!(error.status, 403);
+    let target_id = before.agent_id.to_string();
     let after =
         f.s.store
             .read(move |db| db.agent_plugin_grants(&target_id))
             .await
             .unwrap();
-    assert_eq!(
-        after, before,
-        "a delegated reduction escaped its requester's resource ceiling"
-    );
+    assert_eq!(after, before, "{diagnostic}");
     f.s.shutdown.cancel();
 }
 
 #[tokio::test]
-async fn descendant_reductions_cannot_widen_after_external_ancestry_moves() {
-    use crate::agent_fixture::AgentFixture;
-    use crate::capabilities::{ResumeContext, plugin_packages::Authority};
-    use crate::plugin_grant_fixture::{Fixture, contribution, support};
-    use crate::validation::text;
-    use std::sync::{Arc, atomic::Ordering};
+async fn delegated_reductions_reresolve_resource_coverage_after_publication_waits() {
+    let (f, bearer) = Fixture::delegated_manager().await;
+    let before = reduction_target(&f, contribution("tool", "grant_probe_other", json!([]))).await;
+    let input = serde_json::from_value(json!({
+        "agentId": before.agent_id,
+        "revision": before.revision,
+        "grants": [],
+        "runCredentialInstances": [],
+    }))
+    .unwrap();
+    let checked = Arc::new(Notify::new());
+    let completed = checked.clone();
+    let authority = Authority::for_grants(&f.s, ResumeContext::Installation(bearer), "manage")
+        .await
+        .unwrap()
+        .with_recheck_guard(move |_| {
+            let completed = completed.clone();
+            Box::pin(async move {
+                completed.notify_one();
+                Ok(())
+            })
+        });
+    assert_reduction_denied_after_move(
+        &f,
+        before,
+        input,
+        authority,
+        &checked,
+        "a delegated reduction escaped its requester's resource ceiling",
+    )
+    .await;
+}
 
+#[tokio::test]
+async fn descendant_reductions_cannot_widen_after_external_ancestry_moves() {
     let f = Fixture::new().await;
     f.marker("live-parent").await;
     f.set(json!([contribution("tool", "grant_probe_post", json!([]))]))
         .await;
-    let target =
-        f.s.agent_fixture(json!({ "name": "Target" }), None)
-            .await
-            .unwrap();
-    let target_id = text(&target, "id").to_owned();
-    f.set_for(
-        &target_id,
-        json!([contribution("tool", "grant_probe_post", support())]),
-    )
-    .await;
-    let id = target_id.clone();
-    let before =
-        f.s.store
-            .read(move |db| db.agent_plugin_grants(&id))
-            .await
-            .unwrap();
+    let before = reduction_target(&f, contribution("tool", "grant_probe_post", support())).await;
     let input = serde_json::from_value(json!({
-        "agentId": target_id,
+        "agentId": before.agent_id,
         "revision": before.revision,
         "grants": [{
             "instanceId": f.instance,
@@ -148,7 +121,7 @@ async fn descendant_reductions_cannot_widen_after_external_ancestry_moves() {
         "runCredentialInstances": [],
     }))
     .unwrap();
-    let checked = Arc::new(tokio::sync::Notify::new());
+    let checked = Arc::new(Notify::new());
     let completed = checked.clone();
     let resolved = f.posts.clone();
     f.posts.store(0, Ordering::SeqCst);
@@ -169,45 +142,22 @@ async fn descendant_reductions_cannot_widen_after_external_ancestry_moves() {
             Ok(())
         })
     });
-    let publication = f.s.plugins.package_publication.lock().await;
-    let service = f.s.clone();
-    let change = tokio::spawn(async move {
-        replace(
-            &service,
-            input,
-            authority,
-            true,
-            crate::conversation_writers::EntryWriter::Unknown,
-        )
-        .await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(10), checked.notified())
-        .await
-        .unwrap();
-    f.moved_parent.store(true, Ordering::SeqCst);
-    drop(publication);
-    let error = change.await.unwrap().unwrap_err();
-    assert_eq!(error.status, 403);
-    let after =
-        f.s.store
-            .read(move |db| db.agent_plugin_grants(&target_id))
-            .await
-            .unwrap();
-    assert_eq!(
-        after, before,
-        "a descendant reduction became a grant outside its previous resource root"
-    );
-    f.s.shutdown.cancel();
+    assert_reduction_denied_after_move(
+        &f,
+        before,
+        input,
+        authority,
+        &checked,
+        "a descendant reduction became a grant outside its previous resource root",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn revoked_public_authority_cannot_widen_grants_after_the_publication_lock() {
     use axum::{Json, Router, routing::post};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::atomic::AtomicBool;
     let root = tempfile::tempdir().unwrap();
     let config = serde_json::from_value(json!({
         "dataDir": root.path().join("data"),
@@ -225,7 +175,7 @@ async fn revoked_public_authority_cannot_widen_grants_after_the_publication_lock
     .unwrap();
     let s = crate::service::Service::new(config).await.unwrap();
     let live = Arc::new(AtomicBool::new(true));
-    let checked = Arc::new(tokio::sync::Notify::new());
+    let checked = Arc::new(Notify::new());
     let (valid, completed) = (live.clone(), checked.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

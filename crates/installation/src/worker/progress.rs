@@ -119,10 +119,7 @@ impl Progress {
 
     pub fn confirm_finalized(&mut self, at: i64) {
         self.finalized_at.get_or_insert(at);
-        if self.phase != Phase::Finalizing {
-            self.phase = Phase::Finalizing;
-            self.phase_at = at;
-        }
+        self.mark_finalizing(at);
     }
 
     pub(super) fn mark_finalizing(&mut self, at: i64) -> bool {
@@ -443,9 +440,6 @@ fn valid_web_action(action: &Value) -> bool {
     let Some(fields) = web_action_fields(action) else {
         return false;
     };
-    if !action.is_object() {
-        return false;
-    }
     let search = action["type"] == "search";
     for field in fields {
         let value = &action[*field];

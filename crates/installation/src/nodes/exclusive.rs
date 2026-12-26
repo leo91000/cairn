@@ -15,10 +15,6 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-fn pending_requests(db: &Db<'_>) -> Result<Vec<Reservation>> {
-    db.pending_exclusive_reservations()
-}
-
 pub fn acquire_tool() -> Value {
     json!({
         "name": "acquire_exclusive",
@@ -93,10 +89,6 @@ pub async fn renew(s: &Service, bearer: &str, input: &Value) -> Result<Value> {
         .await?;
     s.worker.notify();
     Ok(record)
-}
-
-fn terminal(record: &Reservation) -> bool {
-    record.state.terminal()
 }
 
 fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
@@ -222,10 +214,10 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
                 }
                 members.push(authorize_run(db, &member, node_id)?);
             }
-            let requests = pending_requests(db)?;
+            let requests = db.pending_exclusive_reservations()?;
             if let Some(existing) = requests
                 .iter()
-                .find(|record| record.owner_chat_id == run["chatId"] && !terminal(record))
+                .find(|record| record.owner_chat_id == run["chatId"])
             {
                 if existing.input != input || existing.owner_attempt_id != owner_attempt {
                     return Err(Error::conflict(
@@ -237,7 +229,7 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             let created = now();
             if requests
                 .iter()
-                .filter(|record| record.node_id == node_id && !terminal(record))
+                .filter(|record| record.node_id == node_id)
                 .count()
                 >= 64
             {
@@ -288,7 +280,7 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             .await?
             .ok_or_else(|| Error::not_found("Reservation missing."))?;
         if current.state == ExclusiveState::Acquired
-            || terminal(&current)
+            || current.state.terminal()
             || now() >= until
             || s.shutdown.is_cancelled()
         {
@@ -358,7 +350,7 @@ pub(crate) async fn release_authorized(
                     "Only the reservation's owner can release it.",
                 ));
             }
-            if !terminal(&record) {
+            if !record.state.terminal() {
                 record.state = if record.epoch.is_none() {
                     ExclusiveState::Released
                 } else {
@@ -375,23 +367,25 @@ pub(crate) async fn release_authorized(
 }
 
 pub fn public_view(record: &Reservation) -> ExclusiveReservation {
+    let state = if record.state == ExclusiveState::Acquired
+        && record.expires_at.is_some_and(|until| until <= now())
+    {
+        ExclusiveState::Releasing
+    } else {
+        record.state
+    };
     ExclusiveReservation {
         id: record.id.clone(),
         node_id: record.node_id.clone(),
         owner_chat_id: record.owner_chat_id.clone(),
         reason: record.reason.clone(),
-        state: if record.state == ExclusiveState::Acquired
-            && record.expires_at.is_some_and(|until| until <= now())
-        {
-            ExclusiveState::Releasing
-        } else {
-            record.state
-        },
+        state,
         created_at: record.created_at,
         expires_at: record.expires_at,
-        renewal_pending: record
-            .requested_expires_at
-            .is_some_and(|until| Some(until) > record.expires_at),
+        renewal_pending: state == ExclusiveState::Acquired
+            && record
+                .requested_expires_at
+                .is_some_and(|until| Some(until) > record.expires_at),
         wait_until: record.wait_until,
         paused_chat_ids: record.paused_chat_ids.clone(),
         minimum_available_memory_mi_b: record.input.minimum_available_memory_mi_b,
@@ -517,13 +511,9 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
     let pending = s
         .store
         .transaction(move |db| {
-            let mut requests = pending_requests(db)?;
-            requests.sort_by_key(|record| record.order);
+            let requests = db.pending_exclusive_reservations()?;
             let mut chosen: Option<Reservation> = None;
-            for mut record in requests
-                .into_iter()
-                .filter(|record| record.node_id == node && !terminal(record))
-            {
+            for mut record in requests.into_iter().filter(|record| record.node_id == node) {
                 let valid = valid_record(db, &record)?;
                 let queued_expired =
                     record.state == ExclusiveState::Queued && now() > record.wait_until;
@@ -666,7 +656,7 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             let Some(mut current) = db.exclusive_reservation(&request_id)? else {
                 return Ok(());
             };
-            if current.epoch != record.epoch || terminal(&current) {
+            if current.epoch != record.epoch || current.state.terminal() {
                 return Ok(());
             }
             let previous = current.clone();
@@ -698,7 +688,7 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             if !releasing && expiry.is_none() {
                 current.state = ExclusiveState::Releasing;
             }
-            if terminal(&current) {
+            if current.state.terminal() {
                 clear_suspensions(db, &current)?;
             }
             if current != previous {
@@ -720,10 +710,9 @@ pub async fn maintain(s: Arc<Service>) {
         let Ok(nodes) = s
             .store
             .read(|db| {
-                let requests = pending_requests(db)?;
+                let requests = db.pending_exclusive_reservations()?;
                 let mut nodes: HashSet<String> = requests
                     .iter()
-                    .filter(|record| !terminal(record))
                     .map(|record| record.node_id.clone())
                     .collect();
                 // A restored backup may predate every manager request while the
@@ -782,9 +771,7 @@ fn suspend(db: &Db<'_>, record: &mut Reservation, attempts: &HashSet<&str>) -> R
             db.update_run_placement(
                 run.as_str(),
                 crate::nodes::run_placement::PlacementChanges {
-                    suspended_by_exclusive: Some(serde_json::from_value(serde_json::json!(
-                        public(record)
-                    ))?),
+                    suspended_by_exclusive: Some(Some(public_view(record))),
                     ..Default::default()
                 },
             )?;
@@ -820,9 +807,10 @@ fn clear_suspended<'a>(
 
 /// Persist release intent with the wait itself; no cancellation can restore exclusivity.
 pub(crate) fn release_before_wait(db: &Db<'_>, run_id: &str) -> Result<()> {
-    for mut record in pending_requests(db)?
+    for mut record in db
+        .pending_exclusive_reservations()?
         .into_iter()
-        .filter(|record| record.owner_chat_id == run_id && !terminal(record))
+        .filter(|record| record.owner_chat_id == run_id)
     {
         record.state = if record.epoch.is_none() {
             ExclusiveState::Released
@@ -873,6 +861,26 @@ mod tests {
     use super::*;
     use crate::plugin_grant_fixture::{Fixture, contribution};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn release_stops_reporting_an_unconfirmed_renewal() {
+        let expires_at = now() + 60_000;
+        let mut record: Reservation = serde_json::from_value(json!({
+            "id": id(), "nodeId": id(), "ownerChatId": id(), "ownerAttemptId": id(),
+            "memberAttemptIds": [], "reason": "Benchmark",
+            "input": { "reason": "Benchmark", "durationSeconds": 60, "waitSeconds": 60 },
+            "createdAt": now(), "order": 1, "waitUntil": expires_at,
+            "state": "acquired", "expiresAt": expires_at, "requestedExpiresAt": expires_at + 60_000,
+        }))
+        .unwrap();
+        assert!(public_view(&record).renewal_pending);
+        for state in [ExclusiveState::Releasing, ExclusiveState::Released] {
+            record.state = state;
+            let view = public_view(&record);
+            assert!(!view.renewal_pending);
+            assert_eq!(view.expires_at, Some(expires_at));
+        }
+    }
 
     #[test]
     fn only_a_matching_acquisition_acknowledgement_extends_the_proof_deadline() {

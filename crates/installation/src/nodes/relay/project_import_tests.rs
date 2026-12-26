@@ -215,17 +215,12 @@ impl Fixture {
             .route("/storage-policy", post(ordinary_response))
             .route("/internal/nodes/reply", post(reply))
             .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        let (origin, server) = crate::common::serve_locally(app).await;
+
         Self {
             _root: root,
             state,
-            url,
+            url: origin.parse().unwrap(),
             executor: Arc::new(Executor::for_project_import(data)),
             replies,
             server,

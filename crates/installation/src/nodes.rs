@@ -49,8 +49,8 @@ use axum::{
     http::{HeaderMap, Method},
 };
 use cairn_contracts::{
-    CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeConfiguration,
-    NodeEnrollment, NodeId, NodeOs, NodeStatus, StaleDisks,
+    CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeEnrollment, NodeId,
+    NodeOs, NodeStatus, RevokeNodeInput, StaleDisks, UpdateNodeInput, UpdateNodeStorageInput,
 };
 pub use cairn_contracts::{NodeCapabilities as Capabilities, NodeResources as Resources};
 use serde::{Deserialize, Serialize};
@@ -323,6 +323,13 @@ pub(crate) fn queue_stale_disks<'a>(
     Ok(queued)
 }
 
+fn backend_name(backend: NodeBackend) -> &'static str {
+    match backend {
+        NodeBackend::Native => "native",
+        NodeBackend::Firecracker => "firecracker",
+    }
+}
+
 struct Usage<'a> {
     attempts: &'a [attempts::Attempt],
     agents: &'a [Value],
@@ -341,14 +348,13 @@ impl Usage<'_> {
         }
     }
 
-    fn granted_agents(&self, node: &ExecutionNode) -> Result<Vec<NodeAgent>> {
+    fn granted_agents(&self, node: &ExecutionNode) -> Vec<NodeAgent> {
         if node.revoked {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         // Agent policy remains a named boundary until A18; no node field is read dynamically.
         let id = node.id.to_string();
-        Ok(self
-            .agents
+        self.agents
             .iter()
             .filter(|agent| {
                 agent_allows(agent, &id)
@@ -362,11 +368,7 @@ impl Usage<'_> {
                             .any(|id| id == text(agent, "id")))
                     && crate::native::policy::supports(
                         agent,
-                        if node.capabilities.backend == NodeBackend::Native {
-                            "native"
-                        } else {
-                            "firecracker"
-                        },
+                        backend_name(node.capabilities.backend),
                     )
             })
             .map(|agent| NodeAgent {
@@ -374,10 +376,10 @@ impl Usage<'_> {
                 name: text(agent, "name").into(),
                 all_nodes: crate::service::policy(agent)["nodes"].is_null(),
             })
-            .collect())
+            .collect()
     }
 
-    fn describe(&self, mut node: ExecutionNode) -> Result<ExecutionNode> {
+    fn describe(&self, mut node: ExecutionNode) -> ExecutionNode {
         let id = node.id.to_string();
         let occupied_by: Vec<_> = self
             .attempts
@@ -392,9 +394,9 @@ impl Usage<'_> {
         node.occupied_by = Some(occupied_by);
         node.available_slots = capacity.saturating_sub(used);
         node.stale_disks = self.stale_summary(&node);
-        node.agents = self.granted_agents(&node)?;
+        node.agents = self.granted_agents(&node);
         node.status = status(&node);
-        Ok(node)
+        node
     }
 }
 
@@ -431,7 +433,7 @@ pub async fn typed_inventory(s: &Service) -> Result<Vec<ExecutionNode>> {
                 .nodes()?
                 .into_iter()
                 .map(|node| usage.describe(node))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Vec<_>>();
             timing.next("disk_accounting");
             for node in &mut nodes {
                 if node.capabilities.backend == NodeBackend::Native {
@@ -462,6 +464,18 @@ fn public_boundary(node: Value) -> Result<Value> {
     public(serde_json::from_value(node)?)
 }
 
+fn placement_body(body: &Value, chat: &str, invalid: &str) -> Result<Value> {
+    let mut body = body.clone();
+    if !body.is_object() {
+        return Err(Error::bad(invalid));
+    }
+    if body.get("chatId").is_some_and(|id| id != chat) {
+        return Err(Error::bad("Conversation identity differs from path."));
+    }
+    body["chatId"] = chat.into();
+    Ok(body)
+}
+
 pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
     let segments = input
         .path
@@ -472,28 +486,14 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
         ("GET", ["nodes", "placement", chat]) => {
             Some(("get_conversation_placement", json!({"chatId": chat})))
         }
-        ("PUT", ["nodes", "placement", chat]) => {
-            let mut body = input.body.clone();
-            if !body.is_object() {
-                return Err(Error::bad("Invalid placement selection."));
-            }
-            if body.get("chatId").is_some_and(|id| id != *chat) {
-                return Err(Error::bad("Conversation identity differs from path."));
-            }
-            body["chatId"] = (*chat).into();
-            Some(("configure_conversation_placement", body))
-        }
-        ("POST", ["nodes", "placement", chat, "move"]) => {
-            let mut body = input.body.clone();
-            if !body.is_object() {
-                return Err(Error::bad("Invalid movement request."));
-            }
-            if body.get("chatId").is_some_and(|id| id != *chat) {
-                return Err(Error::bad("Conversation identity differs from path."));
-            }
-            body["chatId"] = (*chat).into();
-            Some(("move_to_node", body))
-        }
+        ("PUT", ["nodes", "placement", chat]) => Some((
+            "configure_conversation_placement",
+            placement_body(&input.body, chat, "Invalid placement selection.")?,
+        )),
+        ("POST", ["nodes", "placement", chat, "move"]) => Some((
+            "move_to_node",
+            placement_body(&input.body, chat, "Invalid movement request.")?,
+        )),
         ("POST", ["nodes", _, "exclusive", reservation, "release"]) => Some((
             "release_node_reservation",
             json!({"reservationId":reservation}),
@@ -627,19 +627,14 @@ pub(crate) async fn native_callers_live(
 
 pub(crate) async fn configure_storage_live(
     s: &Service,
-    node: &str,
-    body: &Value,
+    request: UpdateNodeStorageInput,
     authorize: crate::authorization::Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
-    crate::validation::uuid(node)?;
-    let request: cairn_contracts::UpdateNodeStorageInput = decode(body.clone())?;
-    if request.node_id.to_string() != node {
-        return Err(Error::bad("Node identity differs from request."));
-    }
+    let node = request.node_id.to_string();
+    crate::validation::uuid(&node)?;
     let policy = request.storage;
     policy.validate().map_err(Error::bad)?;
-    let node = node.to_owned();
     let (value, configuration) = s
         .store
         .transaction(move |db| {
@@ -717,15 +712,15 @@ async fn reconcile_local_storage(s: &Service, observed: &Value) -> Result<()> {
 
 pub(crate) async fn configure_node_live(
     s: &Service,
-    node: &str,
-    body: Value,
+    input: UpdateNodeInput,
     authorize: crate::authorization::Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
-    let request: NodeConfiguration = decode(body)?;
+    let node = input.node_id.to_string();
+    let request = input.node;
     let owner_review = native_mode::owner().is_some();
     if let Some(accounts) = &request.native_accounts {
-        let existing = s.get_node(node).await?;
+        let existing = s.get_node(&node).await?;
         if accounts
             .iter()
             .any(|account| !existing.native_accounts.contains(account))
@@ -751,7 +746,6 @@ pub(crate) async fn configure_node_live(
             "Use at most 32 tags of 1 to 40 letters, digits or -_:./.",
         ));
     }
-    let node = node.to_owned();
     authorize.recheck().await?;
     s.store
         .transaction(move |db| {
@@ -826,21 +820,16 @@ struct EnrollmentChallenge {
 
 pub(crate) async fn invite_live(
     s: &Service,
-    body: Value,
+    request: CreateNodeEnrollmentInput,
     authorize: crate::authorization::Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
-    let request: CreateNodeEnrollmentInput = decode(body)?;
     let name = name(&request.name)?;
     let windows = request.os == NodeOs::Windows;
     if windows && request.backend != NodeBackend::Native {
         return Err(Error::bad("Windows machines only offer native execution."));
     }
-    let backend = if request.backend == NodeBackend::Native {
-        "native"
-    } else {
-        "firecracker"
-    };
+    let backend = backend_name(request.backend);
     let direct = match request.manager_url {
         Some(value) => Some(connector::master(value.trim())?),
         None => None,
@@ -975,11 +964,7 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                 }
                 if !crate::native::policy::supports(
                     &agent,
-                    if record.capabilities.backend == NodeBackend::Native {
-                        "native"
-                    } else {
-                        "firecracker"
-                    },
+                    backend_name(record.capabilities.backend),
                 ) {
                     return Err(Error::bad(
                         "Choose agents configured for this node's execution backend.",
@@ -1007,7 +992,7 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     }
                     record.native_reviewed_agents = reviewed;
                 }
-                set_node_grant(db, profile, &node, true)?;
+                add_node_grant(db, profile, &node)?;
             }
             let mut current = db.node(&node)?.unwrap();
             if current.native_reviewed_agents != record.native_reviewed_agents {
@@ -1024,57 +1009,30 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
         .await
 }
 
-fn set_node_grant(
-    db: &Db<'_>,
-    mut agent: cairn_contracts::Agent,
-    node: &str,
-    granted: bool,
-) -> Result<()> {
+fn add_node_grant(db: &Db<'_>, mut agent: cairn_contracts::Agent, node: &str) -> Result<()> {
     let Some(nodes) = &mut agent.settings.access.nodes else {
         return Ok(());
     };
-    if granted == nodes.iter().any(|id| id == node) {
+    if nodes.iter().any(|id| id == node) {
         return Ok(());
     }
-    if granted {
-        nodes.push(node.to_owned());
-    } else {
-        nodes.retain(|id| id != node);
-        agent.settings.exclusive_nodes.retain(|id| id != node);
-        agent.settings.node_priorities.retain(|id| id != node);
-    }
+    nodes.push(node.to_owned());
     agent.revision = crate::config::id();
     db.save_agent(&agent)?;
     Ok(())
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-struct Revocation {
-    /// Return conversations fixed to or preferring this node to automatic placement,
-    /// as when the machine re-enrolls under another execution backend.
-    release_placements: bool,
-    /// The working environments on the node expire with it.
-    discard_working_files: bool,
-}
-
 pub(crate) async fn revoke_live(
     s: &Service,
-    node: &str,
-    body: Value,
+    request: RevokeNodeInput,
     authorize: crate::authorization::Authorization,
 ) -> Result<Value> {
     authorize.recheck().await?;
-    let request: Revocation = if body.is_null() {
-        Revocation::default()
-    } else {
-        decode(body)?
-    };
     crate::environment_expiration::require_discard(
         request.discard_working_files,
         crate::environment_expiration::NODE_WARNING,
     )?;
-    let node = node.to_owned();
+    let node = request.node_id.to_string();
     // Executions on the node stop first; their environments are detached afterwards.
     let hosted = {
         let node = node.clone();
@@ -1370,7 +1328,7 @@ async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
     let capabilities = if matching_version && input.body["capabilities"].is_object() {
         let value: Capabilities = decode(input.body["capabilities"].clone())?;
         value.validate().map_err(Error::bad)?;
-        Some(serde_json::to_value(value)?)
+        Some(value)
     } else {
         None
     };
@@ -1408,7 +1366,7 @@ fn record_heartbeat(
     db: &Db<'_>,
     key: &str,
     body: &Value,
-    capabilities: Option<Value>,
+    capabilities: Option<Capabilities>,
     expected: &Expectations,
     authority: Option<&native_policy::AuthorityProof>,
 ) -> Result<Result<HeartbeatReply>> {
@@ -1449,7 +1407,6 @@ fn record_heartbeat(
     node.pressure = decode(body["pressure"].clone())?;
     node.budget_error = decode(body["budgetError"].clone())?;
     if let Some(capabilities) = capabilities {
-        let capabilities: Capabilities = decode(capabilities)?;
         if capabilities.backend != node.capabilities.backend {
             return Err(Error::conflict(
                 "A node cannot change its execution backend. Enroll the machine again as a new node.",
@@ -1461,6 +1418,7 @@ fn record_heartbeat(
                 "A node cannot change its operating system. Enroll the machine again as a new node.",
             ));
         }
+        node.system_tags = capabilities.tags();
         node.capabilities = capabilities;
     }
     node.image_digest = decode(body["imageDigest"].clone())?;

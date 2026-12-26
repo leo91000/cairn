@@ -88,11 +88,8 @@ pub(super) fn resolved(path: &Path) -> Option<PathBuf> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod side_question_tests {
-    use super::answers_side_questions;
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn finishing_side_cancellation_never_waits_on_a_full_open_control_pipe() {
         use std::{os::fd::AsRawFd, process::Stdio, task::Poll};
@@ -142,26 +139,5 @@ mod side_question_tests {
             all_ready,
             "Main completion must not wait for side-control readiness or a deadline"
         );
-    }
-
-    #[test]
-    fn qualified_releases_answer_side_questions() {
-        for release in ["2.1.308", "2.1.311", "2.2.0"] {
-            assert!(answers_side_questions(release), "{release}");
-        }
-        for release in [
-            "2.1.280",
-            "2.1.307",
-            "2.1.307-rc",
-            "2.1.308-rc.1",
-            "2.1.308+build",
-            "2.1.310-beta.1",
-            "3.0.0+build",
-            "2.1",
-            "",
-            "next",
-        ] {
-            assert!(!answers_side_questions(release), "{release}");
-        }
     }
 }

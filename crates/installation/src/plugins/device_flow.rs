@@ -17,7 +17,6 @@ const MAX_FLOWS: usize = 8;
 /// A token not used by a save within this delay is forgotten.
 const RETAIN_MS: i64 = 10 * 60 * 1000;
 
-#[derive(Clone)]
 struct Flow {
     plugin: String,
     state: &'static str,
@@ -59,15 +58,27 @@ impl Flows {
         });
     }
 
-    fn update(&self, id: &str, change: impl FnOnce(&mut Flow)) -> bool {
+    fn check_capacity(flows: &HashMap<String, Flow>) -> Result<()> {
+        if flows
+            .values()
+            .filter(|flow| flow.state == "pending")
+            .count()
+            >= MAX_FLOWS
+        {
+            return Err(Error::too_many_requests(
+                "Too many sign-ins are waiting. Retry shortly.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn update(&self, id: &str, change: impl FnOnce(&mut Flow)) {
         let mut flows = self.flows.lock().unwrap();
-        match flows.get_mut(id) {
-            Some(flow) if flow.state == "pending" => {
-                change(flow);
-                flow.updated_at = now();
-                true
-            }
-            _ => false,
+        if let Some(flow) = flows.get_mut(id)
+            && flow.state == "pending"
+        {
+            change(flow);
+            flow.updated_at = now();
         }
     }
 
@@ -89,17 +100,17 @@ impl Flows {
 }
 
 fn form(fields: &[(&str, &str)]) -> String {
-    fields
-        .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>(),
-                url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
+}
+
+#[test]
+fn form_preserves_order_and_escapes_separators_and_spaces() {
+    assert_eq!(
+        form(&[("client_id", "a+b&c=d"), ("scope", "read write")]),
+        "client_id=a%2Bb%26c%3Dd&scope=read+write"
+    );
 }
 
 async fn post(s: &Service, url: &str, body: String) -> Result<Value> {
@@ -151,16 +162,7 @@ pub async fn start(s: &std::sync::Arc<Service>, plugin_id: &str) -> Result<Value
     {
         let mut flows = s.plugins.device_flows.flows.lock().unwrap();
         Flows::prune(&mut flows);
-        if flows
-            .values()
-            .filter(|flow| flow.state == "pending")
-            .count()
-            >= MAX_FLOWS
-        {
-            return Err(Error::too_many_requests(
-                "Too many sign-ins are waiting. Retry shortly.",
-            ));
-        }
+        Flows::check_capacity(&flows)?;
     }
     let manifest = &package.manifest;
     let scopes = flow.scopes.join(" ");
@@ -202,16 +204,7 @@ pub async fn start(s: &std::sync::Arc<Service>, plugin_id: &str) -> Result<Value
     {
         // Rechecked as it is kept: sign-ins started concurrently cannot pass the limit.
         let mut flows = s.plugins.device_flows.flows.lock().unwrap();
-        if flows
-            .values()
-            .filter(|flow| flow.state == "pending")
-            .count()
-            >= MAX_FLOWS
-        {
-            return Err(Error::too_many_requests(
-                "Too many sign-ins are waiting. Retry shortly.",
-            ));
-        }
+        Flows::check_capacity(&flows)?;
         flows.insert(flow_id.clone(), record);
     }
     let token_url = target(s, manifest, &flow.token_url, "https")?;

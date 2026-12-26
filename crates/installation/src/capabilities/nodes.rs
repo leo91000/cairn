@@ -6,7 +6,7 @@ use crate::{
     service::Service,
 };
 use cairn_contracts::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 crate::capabilities::operations! {
     NodeOperation, NodeOperationId, NODE_OPERATIONS, node_operation;
@@ -176,17 +176,11 @@ impl NodeOperation {
             }
             NodeOperationId::CreateNodeEnrollment => {
                 let input: CreateNodeEnrollmentInput = decode(input)?;
-                nodes::invite_live(s, serde_json::to_value(input)?, authorize).await
+                nodes::invite_live(s, input, authorize).await
             }
             NodeOperationId::UpdateNode => {
                 let input: UpdateNodeInput = decode(input)?;
-                nodes::configure_node_live(
-                    s,
-                    &input.node_id.to_string(),
-                    serde_json::to_value(input.node)?,
-                    authorize,
-                )
-                .await
+                nodes::configure_node_live(s, input, authorize).await
             }
             NodeOperationId::DeleteStaleDisks => {
                 let input: DeleteStaleDisksInput = decode(input)?;
@@ -202,13 +196,7 @@ impl NodeOperation {
             }
             NodeOperationId::UpdateNodeStorage => {
                 let input: UpdateNodeStorageInput = decode(input)?;
-                nodes::configure_storage_live(
-                    s,
-                    &input.node_id.to_string(),
-                    &serde_json::to_value(&input)?,
-                    authorize,
-                )
-                .await
+                nodes::configure_storage_live(s, input, authorize).await
             }
             NodeOperationId::ChangeNativeNodeMode => {
                 let input: ChangeNativeNodeModeInput = decode(input)?;
@@ -239,16 +227,7 @@ impl NodeOperation {
             }
             NodeOperationId::RevokeNode => {
                 let input: RevokeNodeInput = decode(input)?;
-                nodes::revoke_live(
-                    s,
-                    &input.node_id.to_string(),
-                    json!({
-                        "releasePlacements": input.release_placements,
-                        "discardWorkingFiles": input.discard_working_files,
-                    }),
-                    authorize,
-                )
-                .await
+                nodes::revoke_live(s, input, authorize).await
             }
         }
     }

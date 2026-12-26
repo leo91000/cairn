@@ -28,7 +28,7 @@ pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn data_root(state: &Path) -> PathBuf {
+pub(crate) fn data_root(state: &Path) -> PathBuf {
     state.join("native-data")
 }
 

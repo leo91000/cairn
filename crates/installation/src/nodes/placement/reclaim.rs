@@ -59,7 +59,18 @@ pub(super) fn at_most(disks: &[IdleDisk]) -> u64 {
 /// Retires the least recently used disk, once measured disks are proven to
 /// cover `required` in that order.
 pub(super) fn choose<'a>(disks: &mut [IdleDisk<'a>], required: u64) -> Choice<'a> {
+    choose_oldest(disks, required, usize::MAX)
+}
+
+pub(super) fn choose_for_headroom(mut disks: Vec<IdleDisk<'_>>, required: u64) -> Choice<'_> {
+    // Measured empty disks must not crowd a useful candidate out of the scan.
+    disks.retain(|disk| disk.at_most > 0);
+    choose_oldest(&mut disks, required, 4096)
+}
+
+fn choose_oldest<'a>(disks: &mut [IdleDisk<'a>], required: u64, limit: usize) -> Choice<'a> {
     disks.sort_unstable_by_key(|disk| (disk.activity, disk.run));
+    let disks = &disks[..limit.min(disks.len())];
 
     let mut recovered = 0u64;
     let mut victim = None;
@@ -116,6 +127,20 @@ mod tests {
         assert_eq!(choose(&mut disks(), 105), Choice::Retire("oldest"));
         assert_eq!(choose(&mut disks(), 106), Choice::Nothing);
         assert_eq!(choose(&mut [], 1), Choice::Nothing);
+    }
+
+    #[test]
+    fn headroom_limits_the_oldest_nonempty_candidates() {
+        let runs: Vec<_> = (0..4098).map(|id| id.to_string()).collect();
+        let disks = || {
+            runs.iter()
+                .enumerate()
+                .rev()
+                .map(|(index, run)| IdleDisk::measured(index as i64, run, u64::from(index != 0)))
+                .collect()
+        };
+        assert_eq!(choose_for_headroom(disks(), 4096), Choice::Retire("1"));
+        assert_eq!(choose_for_headroom(disks(), 4097), Choice::Nothing);
     }
 
     #[test]

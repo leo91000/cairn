@@ -284,7 +284,7 @@ async fn external(s: &Service, agent_id: &str, condition: &Value) -> Result<Valu
     if condition["type"] != "job_finished"
         && let Some(condition) = conditions::normalize(s, agent_id, condition).await?
     {
-        return Ok(condition);
+        return Ok(serde_json::to_value(condition)?);
     }
     let (schema, key) = if condition["type"] == "job_finished" {
         (job_finished(), "jobId")
@@ -395,7 +395,10 @@ async fn input(s: &Service, bearer: &str, raw: &Value) -> Result<Request> {
             None,
         )
     } else {
-        (None, Some(condition_from_wire(&value["condition"])?))
+        (
+            None,
+            Some(serde_json::from_value(value["condition"].clone())?),
+        )
     };
     Ok(Request {
         reason: text(&value, "reason").to_owned(),
@@ -816,7 +819,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         .map(|(index, condition)| {
             let run = &run;
             async move {
-                let observed = conditions::observe(s, run, &condition_wire(&condition)).await?;
+                let observed = conditions::observe(s, run, &condition).await?;
                 if !grouped
                     && let Some(value) = &observed.result
                     && value["state"] == "unavailable"

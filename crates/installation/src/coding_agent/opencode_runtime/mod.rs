@@ -495,6 +495,23 @@ impl Server {
             .map_err(|_| Error::bad_gateway("OpenCode returned an invalid session response."))
     }
 
+    async fn start_discovery(
+        config: &Config,
+        home: &Path,
+        credentials: Option<&Value>,
+    ) -> Result<Self> {
+        let native = json!({
+            "share": "disabled",
+            "autoupdate": false,
+            "update": "disable",
+            "automations": false,
+            "plugin": [],
+        });
+        let server = Self::start(config, home, home, &native, credentials, false).await?;
+        server.wait_for_plugins().await?;
+        Ok(server)
+    }
+
     // Built-in provider and model plugins activate asynchronously after the
     // listener opens. /api/plugin stays empty until the activation batch has
     // committed integrations, providers and models.
@@ -768,44 +785,18 @@ struct ModelCache {
 }
 
 impl Catalog {
-    async fn raw(&self, s: &Service) -> Result<Value> {
+    pub async fn providers(&self, s: &Service) -> Result<Value> {
         let mut cached = self.cached.lock().await;
         if let Some((at, value)) = &*cached
             && now() - at < 300_000
         {
             return Ok(value.clone());
         }
-        let home = s.config.data_dir.join("opencode-catalog");
-        private_dir(&home).await?;
-        let native = json!({
-            "share": "disabled",
-            "autoupdate": false,
-            "update": "disable",
-            "automations": false,
-            "plugin": [],
-        });
-        let server = Server::start(&s.config, &home, &home, &native, None, false).await?;
-        server.wait_for_plugins().await?;
-        let response = server.catalog_list("/api/integration", true).await?;
-        let rows = response["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|provider| {
-                json!({
-                    "id": provider["id"],
-                    "name": provider["name"],
-                })
-            })
-            .collect::<Vec<_>>();
-        let value = json!({ "data": rows });
-        *cached = Some((now(), value.clone()));
-        Ok(value)
-    }
 
-    pub async fn providers(&self, s: &Service) -> Result<Value> {
-        let raw = self.raw(s).await?;
-        Ok(raw["data"]
+        let home = s.config.data_dir.join("opencode-catalog");
+        let server = Server::start_discovery(&s.config, &home, None).await?;
+        let response = server.catalog_list("/api/integration", true).await?;
+        let providers = response["data"]
             .as_array()
             .into_iter()
             .flatten()
@@ -816,8 +807,10 @@ impl Catalog {
                     "name": provider_name(p),
                 })
             })
-            .collect::<Vec<_>>()
-            .into())
+            .collect();
+        let value = Value::Array(providers);
+        *cached = Some((now(), value.clone()));
+        Ok(value)
     }
 
     /// One entry per model, with every connected provider offering it as a route in the
@@ -870,24 +863,8 @@ impl Catalog {
         // OpenCode's Zen inventory includes paid models only when a key is connected.
         // Use manager-side keys for discovery, then cache only public model metadata.
         let home = s.config.data_dir.join("opencode-models");
-        private_dir(&home).await?;
-        let native = json!({
-            "share": "disabled",
-            "autoupdate": false,
-            "update": "disable",
-            "automations": false,
-            "plugin": [],
-        });
-        let server = Server::start(
-            &s.config,
-            &home,
-            &home,
-            &native,
-            Some(&json!({ "auth": auth })),
-            false,
-        )
-        .await?;
-        server.wait_for_plugins().await?;
+        let server =
+            Server::start_discovery(&s.config, &home, Some(&json!({ "auth": auth }))).await?;
         let providers = server.catalog_list("/api/integration", true).await?;
         let models = server.catalog_list("/api/model", false).await?;
         let default = server.get("/api/model/default").await?;
@@ -1110,7 +1087,8 @@ fn group(raw: &Value, connected: &[String]) -> Vec<Value> {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        models.sort_by_key(|(id, _)| id.as_str());
+        // Keep the first alias per provider, preferring active routes over deprecated ones.
+        models.sort_by_key(|(id, model)| (model["status"] == "deprecated", id.as_str()));
         for (id, model) in models {
             let qualified = format!("{provider_id}/{id}");
             let key = canonical(id);
@@ -1127,7 +1105,6 @@ fn group(raw: &Value, connected: &[String]) -> Vec<Value> {
             });
             let is_default = provider_id == preferred && raw["default"][provider_id] == id.as_str();
             if let Some(entry) = entries.iter_mut().find(|e| e["key"] == key.as_str()) {
-                // A provider can list one model under two names; keep its first.
                 if entry["routes"]
                     .as_array()
                     .is_some_and(|r| r.iter().any(|r| r["provider"] == provider_id))
@@ -1233,25 +1210,13 @@ fn name_parts(value: &str) -> Vec<NamePart> {
     parts
 }
 
-fn compare_versions_desc(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
-    let len = a.len().max(b.len());
-    for i in 0..len {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        if av != bv {
-            return bv.cmp(&av);
-        }
-    }
-    b.len().cmp(&a.len())
-}
-
 fn compare_display_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
     let pa = name_parts(a);
     let pb = name_parts(b);
     for (left, right) in pa.iter().zip(pb.iter()) {
         let ord = match (left, right) {
             (NamePart::Text(l), NamePart::Text(r)) => l.cmp(r),
-            (NamePart::Version(l), NamePart::Version(r)) => compare_versions_desc(l, r),
+            (NamePart::Version(l), NamePart::Version(r)) => r.cmp(l),
             (NamePart::Version(_), NamePart::Text(_)) => std::cmp::Ordering::Less,
             (NamePart::Text(_), NamePart::Version(_)) => std::cmp::Ordering::Greater,
         };
@@ -1264,21 +1229,11 @@ fn compare_display_newest_first(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
 }
 
-/// A plain `MAJOR.MINOR.PATCH` release.
-fn release(version: &str) -> Option<[u64; 3]> {
-    let mut parts = version.split('.').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    });
-    let release = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(release)
-}
-
 /// A stable release at or after [`MINIMUM`]; prereleases and snapshots never qualify.
 fn supported_version(version: &str) -> bool {
-    release(version).is_some_and(|version| {
-        release(MINIMUM).is_some_and(|minimum| version[0] == minimum[0] && version >= minimum)
+    super::parse_release(version).is_some_and(|version| {
+        super::parse_release(MINIMUM)
+            .is_some_and(|minimum| version[0] == minimum[0] && version >= minimum)
     })
 }
 
@@ -1540,6 +1495,7 @@ mod tests {
             "1.19.5-beta.1",
             "0.0.0-dev-202610221304",
             "1.19.4 ",
+            "2.6.4 ",
         ] {
             assert!(!supported_version(version), "{version}");
         }
@@ -1643,6 +1599,42 @@ mod tests {
             sonnet["supportedReasoningEfforts"],
             json!([{ "reasoningEffort": "high", "description": "Model variant" }])
         );
+    }
+
+    #[test]
+    fn auto_uses_the_active_alias_even_when_a_deprecated_name_sorts_first() {
+        let providers = json!({ "data": [{ "id": "opencode", "name": "OpenCode" }] });
+        let models = json!({
+            "data": [
+                {
+                    "providerID": "opencode",
+                    "id": "foo-1-2",
+                    "name": "Old Foo",
+                    "enabled": true,
+                    "status": "deprecated",
+                },
+                {
+                    "providerID": "opencode",
+                    "id": "foo-1.2",
+                    "name": "Foo 1.2",
+                    "enabled": true,
+                    "status": "active",
+                },
+            ],
+        });
+        let default = json!({ "providerID": "opencode", "id": "foo-1.2" });
+        let raw = inventory(&providers, &models, &default);
+        let entries = group(&raw, &["opencode".to_owned()]);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["hidden"], false);
+        assert_eq!(entries[0]["isDefault"], true);
+
+        let catalog = json!({ "models": entries });
+        let route = lookup(&catalog, "auto/foo-1-2", "opencode").unwrap();
+        assert_eq!(route["model"], "opencode/foo-1.2");
+        assert_eq!(route["displayName"], "Foo 1.2");
     }
 
     #[test]

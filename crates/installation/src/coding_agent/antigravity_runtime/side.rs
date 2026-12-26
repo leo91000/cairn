@@ -117,8 +117,8 @@ impl Sides {
     }
 
     pub fn stop(&mut self) {
-        for id in self.running.keys().cloned().collect::<Vec<_>>() {
-            self.withdraw(&id);
+        for (_, handle) in self.running.drain() {
+            handle.abort();
         }
     }
 }
@@ -127,9 +127,7 @@ impl Drop for Sides {
     /// A cancelled turn drops its side questions: their `agy` processes and the
     /// private copies holding credentials go with it.
     fn drop(&mut self) {
-        for (_, handle) in self.running.drain() {
-            handle.abort();
-        }
+        self.stop();
         let _ = std::fs::remove_dir_all(self.home.join(SIDE_QUESTIONS));
     }
 }

@@ -109,20 +109,16 @@ impl Fixture {
         }
     }
 
+    async fn upload(&self, id: &str, bytes: Vec<u8>) -> Response {
+        self.request(
+            "POST",
+            &format!("/api/agents/{id}/avatar/upload"),
+            serde_json::to_vec(&json!({ "agentId": id, "data": STANDARD.encode(bytes) })).unwrap(),
+        )
+        .await
+    }
+
     async fn request(&self, method: &str, path: &str, bytes: Vec<u8>) -> Response {
-        let (method, path, bytes) = if method == "PUT" && path.ends_with("/avatar") {
-            let agent_id = path
-                .trim_start_matches("/api/agents/")
-                .trim_end_matches("/avatar");
-            (
-                "POST",
-                format!("{path}/upload"),
-                serde_json::to_vec(&json!({ "agentId": agent_id, "data": STANDARD.encode(bytes) }))
-                    .unwrap(),
-            )
-        } else {
-            (method, path.to_owned(), bytes)
-        };
         self.app
             .clone()
             .oneshot(
@@ -502,7 +498,7 @@ async fn upload_wins_over_generation_and_invalid_images_preserve_the_previous_po
     let id = text(&agent, "id");
     let (_, reply) = f.next().await;
     let path = format!("/api/agents/{id}/avatar");
-    let uploaded = f.request("PUT", &path, png([255, 0, 0])).await;
+    let uploaded = f.upload(id, png([255, 0, 0])).await;
     assert_eq!(uploaded.status(), 200);
     let uploaded = body(uploaded).await;
     reply.send(generated(png([0, 0, 255]))).unwrap();
@@ -515,24 +511,14 @@ async fn upload_wins_over_generation_and_invalid_images_preserve_the_previous_po
         b"<svg onload='bad()'/>".to_vec(),
         b"\x89PNG\r\n\x1a\ncorrupt".to_vec(),
     ] {
-        assert_eq!(f.request("PUT", &path, bytes).await.status(), 400);
+        assert_eq!(f.upload(id, bytes).await.status(), 400);
     }
     let mut oversized = Cursor::new(Vec::new());
     image::RgbImage::new(1, 4097)
         .write_to(&mut oversized, image::ImageFormat::Png)
         .unwrap();
-    assert_eq!(
-        f.request("PUT", &path, oversized.into_inner())
-            .await
-            .status(),
-        400
-    );
-    assert_eq!(
-        f.request("PUT", &path, vec![0; MAX_UPLOAD + 1])
-            .await
-            .status(),
-        413
-    );
+    assert_eq!(f.upload(id, oversized.into_inner()).await.status(), 400);
+    assert_eq!(f.upload(id, vec![0; MAX_UPLOAD + 1]).await.status(), 413);
     let bytes = to_bytes(
         f.request("GET", &path, vec![]).await.into_body(),
         MAX_UPLOAD,
@@ -613,8 +599,7 @@ async fn uploads_work_without_provider_configuration_and_restart_never_rebills()
             .status(),
         503
     );
-    let path = format!("/api/agents/{id}/avatar");
-    let uploaded = body(f.request("PUT", &path, png([120, 80, 40])).await).await;
+    let uploaded = body(f.upload(id, png([120, 80, 40])).await).await;
     let mut interrupted = uploaded.clone();
     interrupted["avatar"]["status"] = "generating".into();
     f.s.store

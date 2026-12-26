@@ -144,37 +144,32 @@ pub(super) async fn refresh_with_status(
         .map_err(|_| Error::unavailable("Node reported an unsupported storage status."))?;
     let observed_at = crate::config::now();
     s.store
-        .transaction(move |db| match &status.availability {
-            Availability::Available { local_bytes, .. } => {
-                record_status(db, &id, &node, &status, *local_bytes, image_bytes)
+        .transaction(move |db| {
+            let Some(current) = db.run(&id)? else {
+                return Ok(());
+            };
+            if super::owner_node(&current) != node {
+                return Ok(());
             }
-            Availability::Unavailable { .. } => {
-                record_missing_native_directory(db, &id, &node, &status, observed_at)
+
+            match &status.availability {
+                Availability::Available { local_bytes, .. } => {
+                    record_status(db, &id, &node, &current, &status, *local_bytes, image_bytes)
+                }
+                Availability::Unavailable { .. } => {
+                    let storage = storage_with_missing_native_directory(
+                        &current["storage"],
+                        &status,
+                        observed_at,
+                    );
+                    db.update_run_boundary(&id, &json!({ "storage": storage }))
+                }
             }
         })
         .await
 }
 
 /// Record that the node could not inspect its directory without replacing its last known metrics.
-fn record_missing_native_directory(
-    db: &Db<'_>,
-    id: &str,
-    node: &str,
-    status: &DiskStatus,
-    observed_at: i64,
-) -> Result<()> {
-    let Some(current) = db.run(id)? else {
-        return Ok(());
-    };
-    if super::owner_node(&current) != node {
-        return Ok(());
-    }
-
-    let storage = storage_with_missing_native_directory(&current["storage"], status, observed_at);
-    db.update_run_boundary(id, &json!({ "storage": storage }))?;
-    Ok(())
-}
-
 fn storage_with_missing_native_directory(
     current: &Value,
     status: &DiskStatus,
@@ -196,17 +191,11 @@ fn record_status(
     db: &Db<'_>,
     id: &str,
     node: &str,
+    current: &Value,
     status: &DiskStatus,
     local_bytes: u64,
     image_bytes: Option<u64>,
 ) -> Result<()> {
-    let Some(current) = db.run(id)? else {
-        return Ok(());
-    };
-    if super::owner_node(&current) != node {
-        return Ok(());
-    }
-
     // The run API exposes the disk format and both usage fields. Local files
     // are always present on the node, so the two measurements are equal.
     let mut storage = serde_json::to_value(status)?;

@@ -281,13 +281,7 @@ where
 }
 
 pub fn free_bytes(path: &Path) -> Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(Error::internal)?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let stat = unsafe { stat.assume_init() };
+    let stat = workspace::filesystem(path)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
@@ -308,15 +302,15 @@ impl Volume {
         self.paused.store(value, Ordering::Release);
     }
 
-    pub fn cpu_pause_reason(&self) -> Result<Option<&'static str>> {
+    pub fn cpu_pause_reason(&self) -> Option<&'static str> {
         if crate::nodes::boot_ms().saturating_sub(self.observed.load(Ordering::Acquire)) > 15_000 {
-            return Ok(Some("storage-observation"));
+            return Some("storage-observation");
         }
-        Ok(match self.pressure.load(Ordering::Acquire) {
+        match self.pressure.load(Ordering::Acquire) {
             0 => None,
             1 => Some("disk-space"),
             _ => Some("storage-observation"),
-        })
+        }
     }
 
     pub fn paused(&self) -> bool {
@@ -330,7 +324,7 @@ impl Volume {
     pub(super) fn blocks_control(&self) -> bool {
         self.pause_pending.load(Ordering::Acquire)
             || self.paused()
-            || matches!(self.cpu_pause_reason(), Ok(Some(_)))
+            || self.cpu_pause_reason().is_some()
     }
 
     pub fn limit_backing(&self, bytes: u64) -> Result<()> {
@@ -583,7 +577,6 @@ pub(super) async fn publish_format(
         &serde_json::to_vec(&format(plan))?,
     )
     .await?;
-    tokio::fs::File::open(directory).await?.sync_all().await?;
     tokio::fs::File::open(directory.parent().unwrap())
         .await?
         .sync_all()
@@ -592,9 +585,7 @@ pub(super) async fn publish_format(
         &directory.join("directory-limit"),
         bytes.to_string().as_bytes(),
     )
-    .await?;
-    tokio::fs::File::open(directory).await?.sync_all().await?;
-    Ok(())
+    .await
 }
 
 pub(super) struct CopyCapacity {
@@ -1083,7 +1074,6 @@ pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result
         // before startup acknowledges this execution and removes its retry flag.
         retire_temporary(&workload, &root).await?;
         atomic_write(&root.join("attempt"), attempt.as_bytes()).await?;
-        tokio::fs::File::open(&root).await?.sync_all().await?;
         return Ok(());
     }
     Ok(())

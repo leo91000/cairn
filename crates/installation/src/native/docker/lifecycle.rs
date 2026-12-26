@@ -8,6 +8,20 @@ use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::io::AsyncReadExt;
 
+pub(super) async fn decode_inventory(
+    response: &mut reqwest::Response,
+    limit_message: &'static str,
+) -> Result<Vec<Value>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(Error::internal)? {
+        if bytes.len() + chunk.len() > 1_000_000 {
+            return Err(Error::unavailable(limit_message));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(Into::into)
+}
+
 async fn stop_socket(socket: &Path) -> Result<()> {
     let client = crate::native::controller_client(socket)?;
     let mut response = client
@@ -20,16 +34,11 @@ async fn stop_socket(socket: &Path) -> Result<()> {
             "Unable to list native Docker containers before stopping.",
         ));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::internal)? {
-        if bytes.len() + chunk.len() > 1_000_000 {
-            return Err(Error::unavailable(
-                "Native Docker container inventory exceeds its limit.",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let containers: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let containers = decode_inventory(
+        &mut response,
+        "Native Docker container inventory exceeds its limit.",
+    )
+    .await?;
     let results: Vec<_> = stream::iter(containers)
         .map(|container| {
             let client = client.clone();
@@ -173,14 +182,8 @@ pub async fn active_current(guest: bool) -> Result<bool> {
             "Container activity could not be observed.",
         ));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(Error::internal)? {
-        if bytes.len() + chunk.len() > 1_000_000 {
-            return Err(Error::unavailable("Container inventory exceeds its limit."));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let containers: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let containers =
+        decode_inventory(&mut response, "Container inventory exceeds its limit.").await?;
     Ok(!containers.is_empty())
 }
 

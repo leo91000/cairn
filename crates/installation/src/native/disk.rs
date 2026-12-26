@@ -265,7 +265,6 @@ fn measure_usage(
         seen: &mut std::collections::HashSet<(u64, u64)>,
         dedicated_device: Option<u64>,
     ) -> Result<u64> {
-        use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
                 super::workspace::measure_unique(path, physical, seen, dedicated_device)
@@ -286,7 +285,7 @@ fn measure_usage(
             Err(error) => Err(error.into()),
         }
     }
-    use std::os::unix::fs::MetadataExt;
+
     USAGE_SCANS.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     {
@@ -505,21 +504,21 @@ impl PreparationRecord {
     }
 }
 
-impl StagingReceipt {
-    fn open(&self) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&self.path)
-    }
+fn open_staging_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
 
+impl StagingReceipt {
     fn owns(&self, file: &std::fs::File) -> Result<bool> {
         Ok(file.metadata()?.ino() == self.inode
             && super::quota::pool_identity(file)? == self.filesystem)
     }
 
     fn owns_path(&self) -> Result<bool> {
-        match self.open() {
+        match open_staging_directory(&self.path) {
             Ok(file) => self.owns(&file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
@@ -530,7 +529,7 @@ impl StagingReceipt {
     // Reconcile that window by the recorded identity, never by name alone.
     fn inventory_root(&self) -> Result<Option<std::fs::File>> {
         use std::os::unix::fs::DirEntryExt;
-        match self.open() {
+        match open_staging_directory(&self.path) {
             Ok(root) => return Ok(self.owns(&root)?.then_some(root)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -551,11 +550,7 @@ impl StagingReceipt {
             {
                 continue;
             }
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(entry.path())
-            {
+            match open_staging_directory(&entry.path()) {
                 Ok(root) if self.owns(&root)? => return Ok(Some(root)),
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -580,7 +575,7 @@ impl StagingReceipt {
 
     fn remove(&self, parent: &Path) -> Result<()> {
         self.validate_location(parent)?;
-        let file = match self.open() {
+        let file = match open_staging_directory(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -715,10 +710,7 @@ impl Preparation {
         if let Some(attempt) = workload_attempt {
             crate::validation::uuid(attempt)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(staging)?;
+        let file = open_staging_directory(staging)?;
         let receipt = StagingReceipt {
             path: staging.to_owned(),
             filesystem: super::quota::pool_identity(&file)?,
@@ -1088,8 +1080,6 @@ mod tests {
 
     #[test]
     fn native_control_files_are_charged_by_allocated_blocks() {
-        use std::os::unix::fs::MetadataExt;
-
         let root = tempfile::tempdir().unwrap();
         let state = root.path();
         let control = state.join("native").join(crate::config::id());

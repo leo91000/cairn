@@ -1,59 +1,27 @@
 //! Manager-side cost of starting a native run, through the production preparation path.
 use super::inspect_preparation;
 use crate::{
-    config::Config, execution, plugins::run_credentials::RunCredentials, project_archives,
+    execution,
+    nodes::plan_measurements::{git, seed_repository},
+    plugins::run_credentials::RunCredentials,
+    project_archives,
     service::Service,
 };
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::MetadataExt,
     path::Path,
-    process::Command,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-fn git(directory: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
-        .args([
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-}
-
-/// Source-like files: about half incompressible, 1 to 11 KiB, 20 per directory.
-fn repository(root: &Path, files: usize) -> (std::path::PathBuf, std::path::PathBuf) {
-    use rand::{Rng, RngCore, SeedableRng};
-    let origin = root.join("origin");
-    std::fs::create_dir(&origin).unwrap();
-    git(&origin, &["init", "-q", "-b", "main"]);
-    let mut random = rand::rngs::StdRng::seed_from_u64(42);
-    for index in 0..files {
-        let directory = origin.join(format!("package-{}/source-{}", index / 400, index / 20));
-        std::fs::create_dir_all(&directory).unwrap();
-        let mut bytes = vec![b'x'; random.random_range(1024..11 * 1024)];
-        let half = bytes.len() / 2;
-        random.fill_bytes(&mut bytes[..half]);
-        std::fs::write(directory.join(format!("file-{index}")), bytes).unwrap();
-    }
-    git(&origin, &["add", "."]);
-    git(&origin, &["commit", "-qm", "seed"]);
-    let source = root.join("source");
-    std::fs::create_dir(&source).unwrap();
-    git(&source, &["init", "-q"]);
-    git(
-        &source,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    (origin, source)
+async fn manager(root: &Path) -> Arc<Service> {
+    let mut config = crate::common::config(root);
+    config.codex_bin = "unused".into();
+    crate::common::managed_codex_home(&config.home);
+    let service = Service::new(config).await.unwrap();
+    std::fs::create_dir_all(service.config.data_dir.join("runs")).unwrap();
+    service
 }
 
 fn tree(path: &Path) -> (u64, u64) {
@@ -229,19 +197,10 @@ async fn expansion(s: &Arc<Service>, project: &Value) {
 async fn measure_native_manager_preparation() {
     for files in [4_700, 45_500] {
         let root = tempfile::tempdir().unwrap();
-        let (origin, source) = repository(root.path(), files);
-        let config: Config = serde_json::from_value(json!({
-            "dataDir": root.path().join("data"), "home": root.path().join("home"),
-            "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-            "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-            "logger": false, "workerEnabled": false, "runnerUrl": "",
-        }))
-        .unwrap();
-        let codex = root.path().join("home/.codex");
-        std::fs::create_dir_all(&codex).unwrap();
-        std::fs::write(codex.join("cairn-managed-auth"), "1").unwrap();
-        let s = Service::new(config).await.unwrap();
-        std::fs::create_dir_all(s.config.data_dir.join("runs")).unwrap();
+        let origin = root.path().join("origin");
+        let source = root.path().join("source");
+        seed_repository(&origin, &source, files, "source");
+        let s = manager(root.path()).await;
         let project = json!({
             "id": crate::config::id(),
             "path": source,
@@ -349,20 +308,9 @@ fn peak_memory() -> u64 {
 #[ignore = "manual measurement"]
 async fn measure_project_archive_retention() {
     let root = tempfile::tempdir().unwrap();
-    let config: Config = serde_json::from_value(json!({
-        "dataDir": root.path().join("data"), "home": root.path().join("home"),
-        "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-        "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-        "logger": false, "workerEnabled": false, "runnerUrl": "",
-    }))
-    .unwrap();
-    let codex = root.path().join("home/.codex");
-    std::fs::create_dir_all(&codex).unwrap();
-    std::fs::write(codex.join("cairn-managed-auth"), "1").unwrap();
-    let s = Service::new(config).await.unwrap();
+    let s = manager(root.path()).await;
     let runs = s.config.data_dir.join("runs");
     let cache = s.config.data_dir.join("project-archives");
-    std::fs::create_dir_all(&runs).unwrap();
     let (large_origin, large) = sized_repository(root.path(), "large", 2_109_000_000);
     let (_, small) = sized_repository(root.path(), "small", 88_000_000);
 
@@ -391,8 +339,8 @@ async fn measure_project_archive_retention() {
         let archive = cache.join(format!("{}.zip", sample.archive));
         let bytes = std::fs::metadata(archive).map_or(0, |file| file.len());
         // Only a cached archive leaves the project directory absent.
-        let tree = sample.project_root.join(project["id"].as_str().unwrap());
-        let hit = !tree.exists();
+        let project_path = sample.project_root.join(project["id"].as_str().unwrap());
+        let hit = !project_path.exists();
         if hit {
             hits += 1;
             avoided += bytes;
@@ -404,7 +352,7 @@ async fn measure_project_archive_retention() {
             json!({
                 "step": step, "hit": hit, "wallMs": ms(elapsed), "processCpuMs": cpu,
                 "processReadBytes": read, "processWriteBytes": dirtied, "archiveBytes": bytes,
-                "peakMemoryKiB": peak_memory(), "cacheAllocatedBytes": tree_bytes(&cache),
+                "peakMemoryKiB": peak_memory(), "cacheAllocatedBytes": tree(&cache).0,
             })
         );
     }
@@ -414,8 +362,4 @@ async fn measure_project_archive_retention() {
             "load": std::fs::read_to_string("/proc/loadavg").unwrap().trim() })
     );
     s.shutdown.cancel();
-}
-
-fn tree_bytes(path: &Path) -> u64 {
-    tree(path).0
 }

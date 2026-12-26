@@ -12,7 +12,7 @@ use super::{
 use crate::{
     error::{Error, Result},
     skills::private_dir,
-    storage::policy::Policy,
+    storage::{policy::Policy, remove_file_if_present as remove_file},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -171,14 +171,6 @@ fn files(state: &Path) -> Result<Vec<Spare>> {
         spares.push(spare);
     }
     Ok(spares)
-}
-
-async fn remove_file(path: &Path) -> Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 async fn forget(state: &Path, spare: &Spare) -> Result<()> {
@@ -860,16 +852,24 @@ pub(super) async fn settle_for_retirement(state: &Path, run: &str) -> Result<()>
     Ok(())
 }
 
+#[cfg(test)]
+async fn record(state: &Path, spare: &Spare, ready: bool) {
+    private_dir(&index(state)).await.unwrap();
+    let control = workspace::directory(state, &spare.run).unwrap();
+    private_dir(&control).await.unwrap();
+    if ready {
+        std::fs::write(control.join(READY), &spare.key).unwrap();
+    }
+    let contents = serde_json::to_vec(spare).unwrap();
+    atomic_write(&index(state).join(&spare.run), &contents)
+        .await
+        .unwrap();
+}
+
 /// A ready spare as far as its records tell, without a workload.
 #[cfg(test)]
 pub(super) async fn record_ready(state: &Path, base: &Ready) {
-    let spare = Spare::new(base);
-    let control = workspace::directory(state, &spare.run).unwrap();
-    private_dir(&index(state)).await.unwrap();
-    private_dir(&control).await.unwrap();
-    std::fs::write(control.join(READY), &spare.key).unwrap();
-    let contents = serde_json::to_vec(&spare).unwrap();
-    std::fs::write(index(state).join(&spare.run), contents).unwrap();
+    record(state, &Spare::new(base), true).await;
 }
 
 /// What an interrupted deletion leaves of a spare's records.
@@ -903,17 +903,6 @@ mod tests {
             disk_mib: 128,
             bytes: disk::MIB,
         }
-    }
-
-    async fn record(state: &Path, spare: &Spare, ready: bool) {
-        private_dir(&index(state)).await.unwrap();
-        let control = workspace::directory(state, &spare.run).unwrap();
-        private_dir(&control).await.unwrap();
-        if ready {
-            std::fs::write(control.join(READY), &spare.key).unwrap();
-        }
-        let contents = serde_json::to_vec(spare).unwrap();
-        std::fs::write(index(state).join(&spare.run), contents).unwrap();
     }
 
     #[test]
@@ -1105,23 +1094,12 @@ mod tests {
     async fn startup_discards_spare_controls_without_workloads_or_quota_receipts() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path();
-        private_dir(&index(state)).await.unwrap();
         let mut controls = Vec::new();
 
         for was_ready in [false, true] {
             let spare = spare("a");
-            let control = workspace::directory(state, &spare.run).unwrap();
-            private_dir(&control).await.unwrap();
-            if was_ready {
-                std::fs::write(control.join("spare-ready"), &spare.key).unwrap();
-            }
-            atomic_write(
-                &index(state).join(&spare.run),
-                &serde_json::to_vec(&spare).unwrap(),
-            )
-            .await
-            .unwrap();
-            controls.push(control);
+            record(state, &spare, was_ready).await;
+            controls.push(workspace::directory(state, &spare.run).unwrap());
         }
 
         assert!(discard_unclaimed(state).await.unwrap());

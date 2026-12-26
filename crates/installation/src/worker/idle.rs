@@ -246,9 +246,9 @@ pub(super) fn identity(run: &Value) -> Value {
     json!({ "snapshot": snapshot, "execution": execution })
 }
 
-/// The node of `held` when its finished turn may keep it, checked again while
-/// it rests. Everything here is local state, so one read decides consistently.
-pub(super) fn eligible(db: &Db<'_>, id: &str, held: &HeldEnvironment) -> Result<Option<String>> {
+/// Return the node ID and run if the finished turn can keep this environment.
+/// The owner repeats these local checks while the environment rests.
+fn eligible(db: &Db<'_>, id: &str, held: &HeldEnvironment) -> Result<Option<(String, Value)>> {
     let (Some(run), Some(saved), Some(chat)) = (
         db.run(id)?,
         RunCheckpoint::load_in(db, id)?,
@@ -286,7 +286,7 @@ pub(super) fn eligible(db: &Db<'_>, id: &str, held: &HeldEnvironment) -> Result<
     if !crate::nodes::placement::has_spare_slot(db, &node)? {
         return Ok(None);
     }
-    Ok(Some(text(&node, "id").to_owned()))
+    Ok(Some((text(&node, "id").to_owned(), run)))
 }
 
 /// Another operation already waits for this environment to be gone.
@@ -328,7 +328,7 @@ pub(super) fn begin(
     held: &HeldEnvironment,
     built: &Value,
 ) -> Result<Option<String>> {
-    let (Some(node), Some(run)) = (eligible(db, id, held)?, db.run(id)?) else {
+    let Some((node, run)) = eligible(db, id, held)? else {
         return Ok(None);
     };
     // A turn held for background work can have brought other settings.
@@ -461,26 +461,25 @@ fn unsent(run: &Value, saved: &RunCheckpoint) -> bool {
 
 /// The manager can stop between handing a message over and sending it. After a
 /// restart, that message is where it was before it took the idle environment.
-pub(super) fn undo_hand_over(db: &Db<'_>, id: &str, saved: &RunCheckpoint) -> Result<()> {
-    let run = crate::error::required(db.run(id)?, "Run not found")?;
+pub(super) fn undo_hand_over(
+    db: &Db<'_>,
+    id: &str,
+    run: &Value,
+    saved: &RunCheckpoint,
+) -> Result<()> {
     if let Some(held) = &saved.held_environment
-        && unsent(&run, saved)
-        && took(db, id, &run)?
+        && unsent(run, saved)
+        && took(db, id, run)?
     {
         mark(db, id, &held.attempt)?;
     }
     Ok(())
 }
 
-/// A message received in an idle environment, or never sent to it, recovers like
-/// one started in a new environment. It inherits no hold and no deadline.
-pub(super) fn left_no_hold(
-    db: &Db<'_>,
-    id: &str,
-    run: &Value,
-    saved: &RunCheckpoint,
-) -> Result<bool> {
-    Ok(saved.native_resume.is_none() && saved.native_history.is_none() && took(db, id, run)?)
+/// A message that took an idle environment inherits no hold or deadline
+/// unless native continuation still needs it.
+pub(super) fn left_no_hold(saved: &RunCheckpoint) -> bool {
+    saved.native_resume.is_none() && saved.native_history.is_none()
 }
 
 impl Worker {

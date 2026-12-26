@@ -46,7 +46,7 @@ fn api_path(mut path: &str) -> Result<&str> {
     if let Some(versioned) = path.strip_prefix("/v")
         && versioned.as_bytes().first().is_some_and(u8::is_ascii_digit)
     {
-        let (version, rest) = versioned
+        let (version, _) = versioned
             .split_once('/')
             .ok_or_else(|| Error::forbidden("Invalid Docker API path."))?;
         if !version
@@ -56,7 +56,6 @@ fn api_path(mut path: &str) -> Result<&str> {
             return Err(Error::forbidden("Invalid Docker API version."));
         }
         path = &path[version.len() + 2..];
-        let _ = rest;
     }
     Ok(path)
 }
@@ -730,7 +729,6 @@ pub async fn enclave(stop: CancellationToken) -> Result<i32> {
     Ok(status)
 }
 
-/// The immutable docker wrapper invokes this before commands needing a server.
 async fn request(operation: &[u8]) -> Result<()> {
     let mut client = tokio::net::UnixStream::connect(Path::new(RUNTIME).join("start.sock")).await?;
     client.write_all(operation).await?;

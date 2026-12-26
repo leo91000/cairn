@@ -125,11 +125,10 @@ struct Inventory {
 }
 
 fn read_record(path: &Path) -> Result<Option<Ownership>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    Ok(read_optional(path)?
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?)
 }
 
 fn classify(state: &Path, pool: &std::fs::File, run: &str) -> Result<Environment> {
@@ -347,7 +346,7 @@ fn copy_path(target: &Path, run: &str) -> Result<PathBuf> {
     crate::validation::uuid(run)?;
     let path = target.join(run);
     match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(path),
+        Ok(metadata) if metadata.is_dir() => Ok(path),
         Ok(_) => Err(Error::conflict("Migrated environment is not a directory.")),
         Err(error) => Err(error.into()),
     }
@@ -363,7 +362,7 @@ fn syncfs(file: &std::fs::File) -> Result<()> {
 /// Create the environment's directory on the target with its original project
 /// ID. Limits stay cleared during the copy: XFS enforces them even for root,
 /// and an administrator may have exceeded them on ext4 with CAP_SYS_RESOURCE.
-async fn prepare(state: &Path, target: &Path, run: &str) -> Result<Value> {
+fn prepare(state: &Path, target: &Path, run: &str) -> Result<Value> {
     let pool = target_pool(state, target)?;
     let environment = environment(state, run)?;
     let original = std::fs::metadata(&environment.workload)?;
@@ -750,7 +749,7 @@ pub async fn command(args: &[String]) -> Result<()> {
         "seal" if args.len() == 4 => seal(state, argument(args, 2)?, argument(args, 3)?).await?,
         "switch" if args.len() == 3 => switch(state, argument(args, 2)?).await?,
         "rollback" if args.len() == 3 => rollback(state, argument(args, 2)?).await?,
-        "prepare" if args.len() == 5 => prepare(state, argument(args, 3)?, &args[4]).await?,
+        "prepare" if args.len() == 5 => prepare(state, argument(args, 3)?, &args[4])?,
         "commit" if args.len() == 5 => {
             commit(state, argument(args, 2)?, argument(args, 3)?, &args[4]).await?
         }

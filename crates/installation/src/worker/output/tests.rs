@@ -23,7 +23,7 @@ async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() 
         )
         .await
         .unwrap();
-    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let mut chat = f.service.conversation_boundary(&f.id).await.unwrap();
     let time = crate::config::now();
     chat["wakeup"] = json!({
         "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
@@ -37,12 +37,12 @@ async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() 
 
     f.event(json!({ "type": "chat.background_tasks", "active": true }))
         .await;
-    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    let id = f.id.clone();
     f.service
         .store
         .read(move |db| {
-            let run = db.run(&run)?.unwrap();
-            let chat = db.conversation(&chat)?.unwrap();
+            let run = db.run(&id)?.unwrap();
+            let chat = db.conversation(&id)?.unwrap();
             let state = |age| -> Result<_> {
                 Ok(
                     crate::chats::continuation::resume_state(db, &chat, Some(&run), time + age)?
@@ -93,7 +93,7 @@ async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_e
             .await
             .unwrap();
         let time = crate::config::now();
-        let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+        let mut chat = f.service.conversation_boundary(&f.id).await.unwrap();
         chat["wakeup"] = json!({
             "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
             "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
@@ -103,47 +103,39 @@ async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_e
             .save_conversation_boundary(chat)
             .await
             .unwrap();
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": kind,
-                    "error": { "message": "Fixture terminal frame" },
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": kind,
+                "error": { "message": "Fixture terminal frame" },
+            }),
             Attempt::default(),
             &[kind.into()],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
         let progress = f.checkpoint.snapshot().await.progress.unwrap();
         assert_eq!(
             progress.phase,
             crate::worker::progress::Phase::Finalizing,
             "{kind}"
         );
-        assert!(
-            !f.events()
-                .await
-                .iter()
-                .any(|event| event.to_string().contains(kind))
-        );
+        let events = f.raw_events(1000).await;
+        let terminal = events
+            .iter()
+            .find(|event| event["payload"]["error"]["message"] == "Fixture terminal frame")
+            .expect("the terminal frame must be stored");
+        assert_eq!(terminal["payload"]["type"], "[redacted]", "{kind}");
+        assert!(!events.iter().any(|event| event.to_string().contains(kind)));
         f.checkpoint
             .update(|saved| saved.process = Some(None))
             .await
             .unwrap();
-        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        let run_id = f.id.clone();
         f.service
             .store
             .transaction(move |db| {
                 assert!(!progress.bound_in(db, &run_id)?);
                 let run = db.run(&run_id)?.unwrap();
-                let chat = db.conversation(&chat_id)?.unwrap();
+                let chat = db.conversation(&run_id)?.unwrap();
                 let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?
                     .unwrap()
                     .state;
@@ -154,9 +146,9 @@ async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_e
                 );
                 let error = super::super::control::resume_chat_wait_in(
                     db,
-                    &chat_id,
+                    &run_id,
                     "wait",
-                    &std::collections::HashSet::from([run_id]),
+                    &std::collections::HashSet::from([run_id.clone()]),
                 )
                 .unwrap_err();
                 assert_eq!(error.status, 409);
@@ -180,24 +172,15 @@ async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
         .await
         .unwrap();
 
-    record(
-        &f.service,
-        &Output::new(
-            false,
-            json!({
-                "type": "item.started",
-                "item": { "id": "tool", "type": "mcp_tool_call", "status": "in_progress" },
-            })
-            .to_string(),
-        ),
-        &f.checkpoint,
+    f.record_event(
+        json!({
+            "type": "item.started",
+            "item": { "id": "tool", "type": "mcp_tool_call", "status": "in_progress" },
+        }),
         Attempt::default(),
         &["mcp_tool_call".into()],
-        &mut f.log_total,
-        &mut f.activity,
     )
-    .await
-    .unwrap();
+    .await;
     let events = f.events().await;
     assert!(
         events
@@ -212,7 +195,7 @@ async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
 
     // The redacted tool was already open when the turn scheduled its wait.
     // Its structural uncertainty survives seeding from the journal.
-    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let mut chat = f.service.conversation_boundary(&f.id).await.unwrap();
     let time = crate::config::now();
     chat["wakeup"] = json!({
         "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
@@ -223,13 +206,13 @@ async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
         .save_conversation_boundary(chat)
         .await
         .unwrap();
-    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    let id = f.id.clone();
     let state =
         f.service
             .store
             .read(move |db| {
-                let run = db.run(&run)?.unwrap();
-                let chat = db.conversation(&chat)?.unwrap();
+                let run = db.run(&id)?.unwrap();
+                let chat = db.conversation(&id)?.unwrap();
                 Ok(crate::chats::continuation::resume_state(
                     db,
                     &chat,
@@ -280,29 +263,20 @@ async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt
         (true, "progress-execution", "old-input", false),
         (true, "progress-execution", "progress-turn", true),
     ] {
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": "antigravity.stop_disposition",
-                    "attemptId": execution,
-                    "messageId": message,
-                    "requiresFreshInput": true,
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": "antigravity.stop_disposition",
+                "attemptId": execution,
+                "messageId": message,
+                "requiresFreshInput": true,
+            }),
             Attempt {
                 antigravity_adapter: provider,
                 ..Attempt::default()
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(
             saved.antigravity_replay_refused(Some("progress-turn")),
@@ -368,26 +342,19 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
         ("progress-attempt", "old-controller-turn", false),
         ("progress-attempt", "controller-turn", true),
     ] {
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": "antigravity.controller_unstarted", "runnerId": runner, "turnId": turn,
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": "antigravity.controller_unstarted",
+                "runnerId": runner,
+                "turnId": turn,
+            }),
             Attempt {
                 antigravity_adapter: true,
                 previously_launched: true,
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
 
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(saved.start_rejected == Some(true), restored);
@@ -423,30 +390,21 @@ async fn antigravity_stop_before_dispatch_restores_the_prior_launch_state() {
             .unwrap();
 
         for execution in ["stale-execution", "progress-execution"] {
-            record(
-                &f.service,
-                &Output::new(
-                    false,
-                    json!({
-                        "type": "antigravity.stop_disposition",
-                        "attemptId": execution,
-                        "messageId": "progress-turn",
-                        "requiresFreshInput": false,
-                        "inputNeverStarted": true,
-                    })
-                    .to_string(),
-                ),
-                &f.checkpoint,
+            f.record_event(
+                json!({
+                    "type": "antigravity.stop_disposition",
+                    "attemptId": execution,
+                    "messageId": "progress-turn",
+                    "requiresFreshInput": false,
+                    "inputNeverStarted": true,
+                }),
                 Attempt {
                     previously_launched: previous.is_some(),
                     antigravity_adapter: true,
                 },
                 &[],
-                &mut f.log_total,
-                &mut f.activity,
             )
-            .await
-            .unwrap();
+            .await;
 
             let saved = f.checkpoint.snapshot().await;
             if execution == "stale-execution" {
@@ -491,27 +449,20 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
             .await
             .unwrap();
         if observed {
-            record(
-                &f.service,
-                &Output::new(
-                    false,
-                    json!({
-                        "type": "antigravity.stop_disposition", "attemptId": "progress-execution",
-                        "messageId": "progress-turn", "requiresFreshInput": false,
-                    })
-                    .to_string(),
-                ),
-                &f.checkpoint,
+            f.record_event(
+                json!({
+                    "type": "antigravity.stop_disposition",
+                    "attemptId": "progress-execution",
+                    "messageId": "progress-turn",
+                    "requiresFreshInput": false,
+                }),
                 Attempt {
                     antigravity_adapter: true,
                     ..Attempt::default()
                 },
                 &[],
-                &mut f.log_total,
-                &mut f.activity,
             )
-            .await
-            .unwrap();
+            .await;
         }
 
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -555,7 +506,7 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
     ] {
         let proved_unsent = refusal != "ambiguous";
         let mut f = Fixture::new().await;
-        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        let run_id = f.id.clone();
         f.service.store.transaction(move |db| {
             let time = crate::config::now();
             db.change_run(&run_id, crate::runs::RunChanges {
@@ -567,7 +518,7 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
                 ..Default::default()
             })?;
             let previous = db.run(&run_id)?.unwrap();
-            let mut chat = db.conversation(&chat_id)?.unwrap();
+            let mut chat = db.conversation(&run_id)?.unwrap();
             chat.wakeup = Some(serde_json::from_value(json!({
                 "id": "wake", "messageId": "earlier-input", "reason": "Wait", "seconds": 1,
                 "createdAt": time - 2_000, "wakeAt": time - 1_000,
@@ -609,36 +560,27 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
             .unwrap();
 
         for _ in 0..2 {
-            record(
-                &f.service,
-                &Output::new(
-                    false,
-                    json!({
-                        "type": "runner.start_rejected",
-                        "message": match refusal {
-                            "lease" => "Execution lease is missing or expired.",
-                            "revoked" => "Node revoked.",
-                            "ambiguous" => "Execution already stopped.",
-                            _ if backend == "native" => crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
-                            _ => "All VM slots are occupied.",
-                        },
-                        "capacityRejection": refusal == "capacity",
-                        "nativePreparationRefusal": refusal == "capacity" && backend == "native",
-                        "inputNotDispatched": proved_unsent,
-                    })
-                    .to_string(),
-                ),
-                &f.checkpoint,
+            f.record_event(
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": match refusal {
+                        "lease" => "Execution lease is missing or expired.",
+                        "revoked" => "Node revoked.",
+                        "ambiguous" => "Execution already stopped.",
+                        _ if backend == "native" => crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                        _ => "All VM slots are occupied.",
+                    },
+                    "capacityRejection": refusal == "capacity",
+                    "nativePreparationRefusal": refusal == "capacity" && backend == "native",
+                    "inputNotDispatched": proved_unsent,
+                }),
                 Attempt {
                     previously_launched: true,
                     antigravity_adapter: false,
                 },
                 &[],
-                &mut f.log_total,
-                &mut f.activity,
             )
-            .await
-            .unwrap();
+            .await;
             let saved = f.checkpoint.snapshot().await;
             assert_eq!(saved.start_rejected, Some(proved_unsent));
             let expected = if proved_unsent { prior } else { "wake" };
@@ -652,7 +594,7 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
             continue;
         }
         f.service.detach_stopped_environments().await.unwrap();
-        let retired = f.service.chat_detail(&f.chat_id).await.unwrap();
+        let retired = f.service.chat_detail(&f.id).await.unwrap();
         if prior == "wake" {
             assert!(retired["wakeup"].is_null());
         } else {
@@ -711,29 +653,21 @@ async fn workspace_refusal_restores_the_prior_launch_once() {
             .await
             .unwrap();
         if relay {
-            record(
-                &f.service,
-                &Output::new(
-                    false,
-                    json!({
-                        "type": "runner.start_rejected",
-                        "message": crate::worker::held::native_workspace_wait_error().message,
-                        "capacityRejection": true, "nativePreparationRefusal": true,
-                        "nativeWorkspaceRefusal": true,
-                    })
-                    .to_string(),
-                ),
-                &f.checkpoint,
+            f.record_event(
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": crate::worker::held::native_workspace_wait_error().message,
+                    "capacityRejection": true,
+                    "nativePreparationRefusal": true,
+                    "nativeWorkspaceRefusal": true,
+                }),
                 Attempt {
                     previously_launched: true,
                     antigravity_adapter: recovered,
                 },
                 &[],
-                &mut f.log_total,
-                &mut f.activity,
             )
-            .await
-            .unwrap();
+            .await;
         }
         let id = f.id.clone();
         f.checkpoint
@@ -817,28 +751,19 @@ async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
             .await
             .unwrap();
 
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": "runner.start_rejected",
-                    "message": "The controller could not return a startup response.",
-                    "capacityRejection": canonical,
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": "runner.start_rejected",
+                "message": "The controller could not return a startup response.",
+                "capacityRejection": canonical,
+            }),
             Attempt {
                 previously_launched: prior.is_some(),
                 antigravity_adapter: true,
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
 
         if canonical {
             let error = crate::error::Error::unavailable(format!(
@@ -922,28 +847,19 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool, controller_
             saved.record_controller_result(db, &id, attempt, Some(receipt))
         }).await.unwrap();
     } else {
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": "runner.start_rejected",
-                    "message": "No authorized node can accept this execution right now.",
-                    "capacityRejection": capacity_rejection,
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": "runner.start_rejected",
+                "message": "No authorized node can accept this execution right now.",
+                "capacityRejection": capacity_rejection,
+            }),
             Attempt {
                 previously_launched: true,
-                ..Attempt::default()
+                antigravity_adapter: true,
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     let durable = RunCheckpoint::load(&f.service.store, &f.id)
@@ -951,7 +867,7 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool, controller_
         .unwrap()
         .unwrap();
     assert!(durable.launched());
-    assert_eq!(durable.start_rejected, Some(true));
+    assert_eq!(durable.start_rejected, Some(capacity_rejection));
     assert_eq!(
         durable.retries_antigravity_without_session(Some(message)),
         capacity_rejection
@@ -998,28 +914,19 @@ async fn only_a_canonical_rejection_of_the_current_paid_attempt_clears_the_fence
             })
             .await
             .unwrap();
-        record(
-            &f.service,
-            &Output::new(
-                false,
-                json!({
-                    "type": "runner.start_rejected",
-                    "message": "The controller refused admission.",
-                    "capacityRejection": canonical,
-                })
-                .to_string(),
-            ),
-            &f.checkpoint,
+        f.record_event(
+            json!({
+                "type": "runner.start_rejected",
+                "message": "The controller refused admission.",
+                "capacityRejection": canonical,
+            }),
             Attempt {
                 previously_launched: true,
                 antigravity_adapter: true,
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(saved.antigravity_replay_refused(Some("retry-turn")), !known);
         assert_eq!(
@@ -1033,7 +940,6 @@ struct Fixture {
     _root: TempDir,
     service: Arc<Service>,
     id: String,
-    chat_id: String,
     checkpoint: Checkpoint,
     activity: Activity,
     log_total: usize,
@@ -1053,12 +959,11 @@ impl Fixture {
             .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
             .await
             .unwrap();
-        let chat_id = text(&chat, "id").to_owned();
-        let id = chat_id.clone();
+        let id = text(&chat, "id").to_owned();
         let record = json!({
-            "chatId": chat_id,
+            "chatId": id,
             "status": "queued",
-            "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
+            "snapshot": { "task": { "id": id, "prompt": "Fixture only" } },
         });
         service
             .store
@@ -1075,7 +980,6 @@ impl Fixture {
             _root: root,
             service,
             id,
-            chat_id,
             checkpoint,
             activity,
             log_total: 0,
@@ -1113,13 +1017,13 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn output(&mut self, output: Output) {
+    async fn record_output(&mut self, output: Output, attempt: Attempt, secrets: &[String]) {
         record(
             &self.service,
             &output,
             &self.checkpoint,
-            Attempt::default(),
-            &["sensitive-tool-credential".into()],
+            attempt,
+            secrets,
             &mut self.log_total,
             &mut self.activity,
         )
@@ -1127,19 +1031,47 @@ impl Fixture {
         .unwrap();
     }
 
+    async fn record_event(&mut self, event: Value, attempt: Attempt, secrets: &[String]) {
+        self.record_output(Output::new(false, event.to_string()), attempt, secrets)
+            .await;
+    }
+
+    async fn output(&mut self, output: Output) {
+        self.record_output(
+            output,
+            Attempt::default(),
+            &["sensitive-tool-credential".into()],
+        )
+        .await;
+    }
+
     async fn event(&mut self, event: Value) {
         self.output(Output::new(false, event.to_string())).await;
     }
 
-    async fn events(&self) -> Vec<Value> {
+    async fn raw_events(&self, limit: i64) -> Vec<Value> {
         let id = self.id.clone();
         self.service
             .store
-            .read(move |db| db.events_fixture(&id, 0, 1000))
+            .read(move |db| db.events_fixture(&id, 0, limit))
             .await
             .unwrap()
+    }
+
+    async fn events(&self) -> Vec<Value> {
+        self.raw_events(1000)
+            .await
             .into_iter()
             .filter(|event| event["payload"]["item"].is_object() || event["type"] == "diagnostic")
+            .collect()
+    }
+
+    async fn diagnostics(&self) -> String {
+        self.events()
+            .await
+            .iter()
+            .filter(|event| event["type"] == "diagnostic")
+            .map(|event| event["text"].as_str().unwrap())
             .collect()
     }
 }
@@ -1147,13 +1079,7 @@ impl Fixture {
 #[tokio::test]
 async fn side_compaction_controls_update_transient_state_without_entering_history() {
     let mut fixture = Fixture::new().await;
-    let id = fixture.id.clone();
-    let before = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let before = fixture.raw_events(1000).await;
     fixture
         .event(json!({ "type": "chat.side.available" }))
         .await;
@@ -1174,13 +1100,7 @@ async fn side_compaction_controls_update_transient_state_without_entering_histor
     let run = fixture.service.store.run(&fixture.id).await.unwrap();
     assert_eq!(run["sideQuestions"], false);
     assert_eq!(run["sideQuestionsCompacting"], false);
-    let id = fixture.id.clone();
-    let after = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let after = fixture.raw_events(1000).await;
     assert_eq!(after, before);
 }
 
@@ -1218,13 +1138,7 @@ async fn runtime_disk_notice_preserves_storage_status_and_redacts_all_payloads()
         fixture.service.store.run(&fixture.id).await.unwrap()["diskCapacity"],
         expected
     );
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 100))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(100).await;
     assert!(events.iter().any(|event| event["type"] == "status"));
     assert!(
         !serde_json::to_string(&events)
@@ -1252,13 +1166,7 @@ async fn speed_checks_before_a_turn_become_conversation_notices() {
             .event(json!({ "type": "turn.speed", "messageId": message, "speed": speed }))
             .await;
     }
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 100))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(100).await;
     let notices = events
         .iter()
         .filter(|event| event["type"] == "status" && event["payload"]["speed"].is_object())
@@ -1305,13 +1213,7 @@ async fn partial_guest_stdout_cannot_hide_controller_failure_after_exhausted_log
         saved.last_error(),
         "Guest output exceeded the run limit. [redacted]"
     );
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     let failures = events
         .iter()
         .filter(|event| event["type"] == "runner.failed")
@@ -1341,13 +1243,7 @@ async fn interrupted_output_after_completion_records_one_safe_diagnostic() {
     let saved = fixture.checkpoint.snapshot().await;
     assert!(saved.completed());
     assert_eq!(saved.output_interrupted, Some(true));
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     let notices = events
         .iter()
         .filter(|event| text(event, "text").contains("Execution output was interrupted"))
@@ -1474,13 +1370,7 @@ async fn controller_failures_survive_exhausted_logs_without_provider_retry() {
     );
     assert!(saved.retry_cause.as_ref().is_none_or(Option::is_none));
     assert!(!saved.completed());
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     let failures = events
         .iter()
         .filter(|event| event["type"] == "runner.failed")
@@ -1511,13 +1401,7 @@ async fn native_retry_notices_survive_log_budget_without_claiming_the_final_fail
     assert!(saved.last_error().is_empty());
     assert!(saved.retry_cause.is_none());
 
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     let notice = events
         .iter()
         .find(|event| event["type"] == "error")
@@ -1572,13 +1456,7 @@ async fn engine_reports_survive_log_budget_redacted_and_only_a_reported_limit_ex
     assert!(saved.last_error().is_empty());
     assert!(saved.retry_cause.is_none());
 
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     // The run's own queued status precedes them.
     let events: Vec<_> = events
         .into_iter()
@@ -2100,7 +1978,7 @@ async fn native_completion_closes_side_admission_before_worker_finalization() {
         "runner.failed",
     ] {
         let mut fixture = Fixture::new().await;
-        let chat = fixture.chat_id.clone();
+        let chat = fixture.id.clone();
         let run = fixture.id.clone();
         fixture
             .service
@@ -2236,8 +2114,8 @@ async fn native_completion_closes_side_admission_before_worker_finalization() {
 async fn side_answers_are_stored_redacted() {
     for collision in ["unrelated-secret", "answered", "a1b2c3d4"] {
         let mut fixture = Fixture::new().await;
-        let chat = fixture.chat_id.clone();
-        let (run, key) = (fixture.id.clone(), format!("chat-side-question:{chat}:"));
+        let chat = &fixture.id;
+        let key = format!("chat-side-question:{chat}:");
         let (answered, failed) = (
             "a1b2c3d4-0000-4000-8000-000000000001",
             "a1b2c3d4-0000-4000-8000-000000000002",
@@ -2246,13 +2124,13 @@ async fn side_answers_are_stored_redacted() {
             let question = json!({
                 "id": id,
                 "chatId": chat,
-                "runId": run,
+                "runId": chat,
                 "text": "What was printed?",
                 "status": "pending",
                 "createdAt": 1,
             });
             // Asked during the run's current turn, which is still running.
-            let open = json!({ "runId": run, "turn": "", "status": "pending" });
+            let open = json!({ "runId": chat, "turn": "", "status": "pending" });
             let (key, open_key) = (
                 format!("{key}{id}"),
                 format!("chat-side-question-open:{chat}:{id}"),
@@ -2271,7 +2149,7 @@ async fn side_answers_are_stored_redacted() {
             .service
             .store
             .change_run(
-                &run,
+                chat,
                 crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
@@ -2289,17 +2167,13 @@ async fn side_answers_are_stored_redacted() {
             }),
         ];
         for event in events {
-            record(
-                &fixture.service,
-                &Output::new(false, event.to_string()),
-                &fixture.checkpoint,
-                Attempt::default(),
-                &["sensitive-tool-credential".into(), collision.into()],
-                &mut fixture.log_total,
-                &mut fixture.activity,
-            )
-            .await
-            .unwrap();
+            fixture
+                .record_event(
+                    event,
+                    Attempt::default(),
+                    &["sensitive-tool-credential".into(), collision.into()],
+                )
+                .await;
         }
 
         let stored = fixture
@@ -2329,7 +2203,7 @@ async fn side_answers_are_stored_redacted() {
 async fn common_questions_survive_native_closures_without_becoming_answers() {
     for blocking in [false, true] {
         let mut fixture = Fixture::new().await;
-        let chat = fixture.chat_id.clone();
+        let chat = fixture.id.clone();
         let question = "a".repeat(64);
         fixture.event(question_event(&question, blocking)).await;
         assert_eq!(
@@ -2390,7 +2264,7 @@ async fn a_completed_outcome_retires_questions_but_blocked_and_old_reports_do_no
         ("completed", "previous", 1),
     ] {
         let mut fixture = Fixture::new().await;
-        let chat = fixture.chat_id.clone();
+        let chat = fixture.id.clone();
         fixture
             .service
             .store
@@ -2434,7 +2308,7 @@ async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
         (&none, false, false, false, true, 2),
     ] {
         let mut fixture = Fixture::new().await;
-        let chat = fixture.chat_id.clone();
+        let chat = fixture.id.clone();
         let earlier = "a".repeat(64);
         let current = "b".repeat(64);
         fixture
@@ -2523,7 +2397,7 @@ async fn an_implicit_completion_retires_only_questions_from_earlier_turns() {
 #[tokio::test]
 async fn releasing_a_session_preserves_common_questions_and_answers_in_delivery() {
     let mut fixture = Fixture::new().await;
-    let chat = fixture.chat_id.clone();
+    let chat = fixture.id.clone();
     let pending = "a".repeat(64);
     let answering = "b".repeat(64);
     fixture
@@ -2616,13 +2490,7 @@ async fn diagnostics_are_plain_text_without_agent_performance_records() {
     writing.await.unwrap();
     reading.await.unwrap();
 
-    let diagnostics: String = fixture
-        .events()
-        .await
-        .iter()
-        .filter(|event| event["type"] == "diagnostic")
-        .map(|event| event["text"].as_str().unwrap().to_owned())
-        .collect();
+    let diagnostics = fixture.diagnostics().await;
     assert_eq!(diagnostics, " WARN Reconnecting... 2/5\nAgent exited");
 }
 
@@ -2649,13 +2517,7 @@ async fn carriage_return_diagnostics_survive_adjacent_performance_records() {
         writing.await.unwrap();
         reading.await.unwrap();
 
-        let diagnostics: String = fixture
-            .events()
-            .await
-            .iter()
-            .filter(|event| event["type"] == "diagnostic")
-            .map(|event| event["text"].as_str().unwrap().to_owned())
-            .collect();
+        let diagnostics = fixture.diagnostics().await;
         assert_eq!(diagnostics, expected, "input: {input:?}");
     }
 }
@@ -2751,7 +2613,7 @@ async fn observed_reader_redaction_child() {
         "2026-11-01T00:19:49Z INFO cairn_performance: operation=\"codex_rpc\" method=\"thread/items/list\" request_id=1 event=\"started\" timeout_ms=20000",
     );
     let (sender, mut events) = mpsc::channel(32);
-    read_agent_diagnostics(input.as_bytes(), sender, publisher).await;
+    read_diagnostics(input.as_bytes(), sender, Some(publisher)).await;
     let mut count = 0;
     while let Some(output) = events.recv().await {
         count += 1;
@@ -2799,13 +2661,7 @@ async fn terminal_styling_and_utf8_survive_long_diagnostic_fragments() {
         while let Some(output) = receiver.recv().await {
             fixture.output(output).await;
         }
-        let diagnostics: String = fixture
-            .events()
-            .await
-            .iter()
-            .filter(|event| event["type"] == "diagnostic")
-            .map(|event| event["text"].as_str().unwrap().to_owned())
-            .collect();
+        let diagnostics = fixture.diagnostics().await;
         assert_eq!(diagnostics, expected);
     }
 }
@@ -2828,13 +2684,7 @@ async fn context_usage_survives_log_budget_and_keeps_the_latest_snapshot_on_the_
             .await;
     }
 
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 1000))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(1000).await;
     let usage = events
         .iter()
         .filter(|event| event["type"] == "context.usage")
@@ -2864,20 +2714,15 @@ async fn antigravity_completion_replaces_the_observed_compaction_session() {
         if let Some(id) = advertised {
             event["antigravityCompactSession"] = json!(id);
         }
-        record(
-            &f.service,
-            &Output::new(false, event.to_string()),
-            &f.checkpoint,
+        f.record_event(
+            event,
             Attempt {
                 antigravity_adapter: true,
                 ..Attempt::default()
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
         let run = f.service.store.run(&f.id).await.unwrap();
         assert_eq!(run["antigravityCompactSession"], json!(advertised));
     }
@@ -3233,20 +3078,15 @@ async fn a_paid_antigravity_outcome_requires_evidence_from_the_active_turn() {
             })
             .await
             .unwrap();
-        record(
-            &f.service,
-            &Output::new(false, event.to_string()),
-            &f.checkpoint,
+        f.record_event(
+            event,
             Attempt {
                 antigravity_adapter: true,
                 ..Attempt::default()
             },
             &[],
-            &mut f.log_total,
-            &mut f.activity,
         )
-        .await
-        .unwrap();
+        .await;
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(
             saved.antigravity_replay_refused(Some("paid-turn")),
@@ -3281,30 +3121,21 @@ async fn a_missing_antigravity_session_is_cleared_before_fresh_input() {
         })
         .await
         .unwrap();
-    record(
-        &f.service,
-        &Output::new(
-            false,
-            json!({
-                "type": "turn.failed",
-                "error": {
-                    "code": crate::antigravity::SESSION_UNAVAILABLE_CODE,
-                    "message": "The saved Antigravity conversation is unavailable.",
-                },
-            })
-            .to_string(),
-        ),
-        &f.checkpoint,
+    f.record_event(
+        json!({
+            "type": "turn.failed",
+            "error": {
+                "code": crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                "message": "The saved Antigravity conversation is unavailable.",
+            },
+        }),
         Attempt {
             previously_launched: true,
             antigravity_adapter: true,
         },
         &[],
-        &mut f.log_total,
-        &mut f.activity,
     )
-    .await
-    .unwrap();
+    .await;
     let run = f.service.store.run(&f.id).await.unwrap();
     let saved = f.checkpoint.snapshot().await;
     assert!(run["sessionId"].is_null());
@@ -3445,18 +3276,13 @@ async fn display_redaction_cannot_change_engine_lifecycle_or_session_identity() 
         json!({"type":"turn.completed","usage":{"input_tokens":42}}),
     ];
     for frame in frames {
-        let output = Output::new(false, frame.to_string());
-        record(
-            &fixture.service,
-            &output,
-            &fixture.checkpoint,
-            Attempt::default(),
-            &["completed".into(), "text".into(), "session".into()],
-            &mut fixture.log_total,
-            &mut fixture.activity,
-        )
-        .await
-        .unwrap();
+        fixture
+            .record_event(
+                frame,
+                Attempt::default(),
+                &["completed".into(), "text".into(), "session".into()],
+            )
+            .await;
     }
     let run = fixture.service.store.run(&fixture.id).await.unwrap();
     assert_eq!(run["sessionId"], "session-original");
@@ -3468,13 +3294,7 @@ async fn display_redaction_cannot_change_engine_lifecycle_or_session_identity() 
         .unwrap();
     assert!(saved.completed());
     assert_eq!(saved.last_message(), "[redacted] private [redacted]");
-    let id = fixture.id.clone();
-    let events = fixture
-        .service
-        .store
-        .read(move |db| db.events_fixture(&id, 0, 100))
-        .await
-        .unwrap();
+    let events = fixture.raw_events(100).await;
     let session = events
         .iter()
         .find(|event| event["payload"]["thread_id"].is_string())
@@ -3489,30 +3309,10 @@ async fn display_redaction_cannot_change_engine_lifecycle_or_session_identity() 
 
 #[tokio::test]
 async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_clock() {
-    use crate::worker::progress::{Phase, Progress};
+    use crate::worker::progress::Phase;
+
     let mut fixture = Fixture::new().await;
-    fixture
-        .service
-        .store
-        .update_run_boundary(&fixture.id, json!({
-            "chatExecution": { "messageId": "progress-turn", "text": "Review work", "attachments": [] }
-        }))
-        .await
-        .unwrap();
-    fixture
-        .checkpoint
-        .update(|saved| {
-            saved.runner_id = Some(Some("progress-attempt".into()));
-            saved.progress = Some(Progress::launched(
-                "progress-execution".into(),
-                Some("progress-attempt".into()),
-                None,
-                Some("progress-turn".into()),
-                1,
-            ));
-        })
-        .await
-        .unwrap();
+    fixture.bind_progress().await;
     fixture
         .output(Output::new(true, "diagnostic only".into()))
         .await;
@@ -3573,17 +3373,9 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
         .update(|saved| saved.progress.as_mut().unwrap().advanced_at = Some(2))
         .await
         .unwrap();
-    record(
-        &fixture.service,
-        &Output::new(false, item.to_string()),
-        &fixture.checkpoint,
-        Attempt::default(),
-        &["stable-private".into()],
-        &mut fixture.log_total,
-        &mut fixture.activity,
-    )
-    .await
-    .unwrap();
+    fixture
+        .record_event(item, Attempt::default(), &["stable-private".into()])
+        .await;
     let coverage = fixture.checkpoint.snapshot().await.progress.unwrap();
     assert!(
         !coverage.complete,

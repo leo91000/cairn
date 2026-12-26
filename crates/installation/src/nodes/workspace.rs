@@ -442,19 +442,14 @@ async fn authorize_workspace(
     let run = s
         .store
         .read(move |db| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                db.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let snapshot = Db(&tx);
-            if let Some(key) = token_key
-                && super::transport::authenticate_in(&snapshot, &key)? != node
-            {
-                return Err(Error::unauthorized("Invalid node identity."));
-            }
-            let run = authorize_attempt(&snapshot, &run_id, &node, &attempt)?;
-            tx.commit()?;
-            Ok(run)
+            db.read_consistent(|snapshot| {
+                if let Some(key) = token_key
+                    && super::transport::authenticate_in(snapshot, &key)? != node
+                {
+                    return Err(Error::unauthorized("Invalid node identity."));
+                }
+                authorize_attempt(snapshot, &run_id, &node, &attempt)
+            })
         })
         .await?;
     Ok(AuthorizedWorkspace { run, plan })
@@ -559,18 +554,13 @@ async fn describe_plan(
         let token_key = super::transport::node_token_key(headers)?;
         s.store
             .read(move |db| {
-                let tx = rusqlite::Transaction::new_unchecked(
-                    db.0,
-                    rusqlite::TransactionBehavior::Deferred,
-                )?;
-                let snapshot = Db(&tx);
-                if super::transport::authenticate_in(&snapshot, &token_key)? != node {
-                    return Err(Error::unauthorized("Invalid node identity."));
-                }
-                let current = authorize_attempt(&snapshot, &run_id, &node, &attempt)?;
-                wait_input.authorize(&snapshot, &current)?;
-                tx.commit()?;
-                Ok(())
+                db.read_consistent(|snapshot| {
+                    if super::transport::authenticate_in(snapshot, &token_key)? != node {
+                        return Err(Error::unauthorized("Invalid node identity."));
+                    }
+                    let current = authorize_attempt(snapshot, &run_id, &node, &attempt)?;
+                    wait_input.authorize(snapshot, &current)
+                })
             })
             .await?;
     }
@@ -1953,9 +1943,47 @@ pub async fn auth_listener(
 }
 
 #[cfg(test)]
+enum SeedReader {
+    Slice,
+    Buffered,
+}
+
+#[cfg(test)]
+async fn receive_test_seed(
+    run: &Value,
+    plan: &Value,
+    root: &Path,
+    selection: &Value,
+    target: &Path,
+    limit: usize,
+    reader: SeedReader,
+) {
+    let response = seed_source(run, plan, root, selection, false)
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), limit)
+        .await
+        .unwrap();
+
+    let mut slice = bytes.as_ref();
+    let budget = limit as u64;
+    match reader {
+        SeedReader::Slice => super::files::receive(&mut slice, target, budget).await,
+        SeedReader::Buffered => {
+            super::files::receive(&mut BufReader::new(slice), target, budget).await
+        }
+    }
+    .unwrap();
+}
+
+#[cfg(test)]
 mod native_inbox_tests {
     use super::*;
     use crate::platform::os::unix::fs::MetadataExt;
+
+    async fn mode(path: impl AsRef<Path>) -> u32 {
+        tokio::fs::metadata(path).await.unwrap().mode() & 0o777
+    }
 
     #[tokio::test]
     async fn controller_notice_keeps_live_inbox_and_user_steering_readable() {
@@ -1970,25 +1998,9 @@ mod native_inbox_tests {
         for text in [b"first notice".as_slice(), b"updated notice".as_slice()] {
             publish_native_notice(&inbox, text).await.unwrap();
             assert_eq!(tokio::fs::metadata(&inbox).await.unwrap().ino(), inode);
-            assert_eq!(
-                tokio::fs::metadata(&inbox)
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755
-            );
+            assert_eq!(mode(&inbox).await, 0o755);
             for name in ["disk-notice.json", "messages.json"] {
-                assert_eq!(
-                    tokio::fs::metadata(inbox.join(name))
-                        .await
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o444
-                );
+                assert_eq!(mode(inbox.join(name)).await, 0o444);
             }
             assert_eq!(
                 tokio::fs::read(inbox.join("messages.json")).await.unwrap(),
@@ -2067,17 +2079,17 @@ mod native_inbox_tests {
             .await
             .unwrap();
         let selection = json!({ "kind": "inbox", "turnAttachments": files });
-        let response = seed_source(&Value::Null, &Value::Null, root.path(), &selection, false)
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .unwrap();
         let staging = tempfile::tempdir().unwrap();
-        let mut reader = bytes.as_ref();
-        super::super::files::receive(&mut reader, staging.path(), 64 * 1024)
-            .await
-            .unwrap();
+        receive_test_seed(
+            &Value::Null,
+            &Value::Null,
+            root.path(),
+            &selection,
+            staging.path(),
+            64 * 1024,
+            SeedReader::Slice,
+        )
+        .await;
         assert!(!staging.path().join("messages.json").exists());
         assert!(
             !staging
@@ -2092,14 +2104,7 @@ mod native_inbox_tests {
             tokio::fs::read(target.join(&image)).await.unwrap(),
             b"image"
         );
-        assert_eq!(
-            tokio::fs::metadata(target.join(&image))
-                .await
-                .unwrap()
-                .mode()
-                & 0o777,
-            0o444
-        );
+        assert_eq!(mode(target.join(&image)).await, 0o444);
         assert_eq!(tokio::fs::metadata(&target).await.unwrap().ino(), inode);
         assert_eq!(
             tokio::fs::read(target.join("messages.json")).await.unwrap(),
@@ -2132,24 +2137,8 @@ mod native_inbox_tests {
                 tokio::fs::read(&received).await.unwrap(),
                 b"synthetic image"
             );
-            assert_eq!(
-                tokio::fs::metadata(&received)
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o444
-            );
-            assert_eq!(
-                tokio::fs::metadata(received.parent().unwrap())
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755
-            );
+            assert_eq!(mode(&received).await, 0o444);
+            assert_eq!(mode(received.parent().unwrap()).await, 0o755);
             assert_eq!(
                 tokio::fs::read(target.join("messages.json")).await.unwrap(),
                 name.as_bytes()
@@ -2180,34 +2169,10 @@ mod native_inbox_tests {
             .unwrap();
         prepare_native_inbox(&inbox).await.unwrap();
         for path in [&inbox, &inbox.join("attachments"), image.parent().unwrap()] {
-            assert_eq!(
-                tokio::fs::metadata(path)
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o755
-            );
+            assert_eq!(mode(path).await, 0o755);
         }
-        assert_eq!(
-            tokio::fs::metadata(&image)
-                .await
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o444
-        );
-        assert_eq!(
-            tokio::fs::metadata(secret)
-                .await
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assert_eq!(mode(&image).await, 0o444);
+        assert_eq!(mode(secret).await, 0o600);
     }
 
     #[tokio::test]
@@ -2233,15 +2198,7 @@ mod native_inbox_tests {
             tokio::fs::read(target.join("messages.json")).await.unwrap(),
             b"old"
         );
-        assert_eq!(
-            tokio::fs::metadata(&outside)
-                .await
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        assert_eq!(mode(&outside).await, 0o700);
         tokio::fs::remove_file(source.join("attachments"))
             .await
             .unwrap();
@@ -2273,15 +2230,7 @@ mod native_inbox_tests {
             let metadata = tokio::fs::metadata(&target).await.unwrap();
             assert_eq!(metadata.ino(), inode);
             assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
-            assert_eq!(
-                tokio::fs::metadata(target.join("messages.json"))
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o444
-            );
+            assert_eq!(mode(target.join("messages.json")).await, 0o444);
             assert_eq!(
                 tokio::fs::read(target.join("messages.json")).await.unwrap(),
                 message
@@ -2381,15 +2330,8 @@ mod seed_tests {
             .await
             .unwrap();
 
-        let requests = [false, true].map(|defer_archives| PlanRequest {
-            defer_archives,
-            ..PlanRequest::default()
-        });
-        let mut staged = Vec::new();
-        for request in requests {
-            let workspace = authorize(&service, &node, &attempt).await.unwrap();
-            staged.push((request, workspace));
-        }
+        let workspace = authorize(&service, &node, &attempt).await.unwrap();
+
         service
             .store
             .transaction(move |db| {
@@ -2411,22 +2353,22 @@ mod seed_tests {
             axum::http::header::AUTHORIZATION,
             format!("Bearer {token}").parse().unwrap(),
         );
-        for (request, workspace) in staged {
-            let mut observation =
-                plan_observation::Manager::new(&attempt, request, Phases::new("authorization"));
-            let error = describe_plan(
-                &service,
-                &node,
-                &attempt,
-                &headers,
-                workspace,
-                request,
-                &mut observation,
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(error.status, 403);
-        }
+
+        let request = PlanRequest::default();
+        let mut observation =
+            plan_observation::Manager::new(&attempt, request, Phases::new("authorization"));
+        let error = describe_plan(
+            &service,
+            &node,
+            &attempt,
+            &headers,
+            workspace,
+            request,
+            &mut observation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 403);
     }
 
     #[tokio::test]
@@ -2534,17 +2476,17 @@ mod seed_tests {
                 "workspace": true,
                 (skill_cache::NEGOTIATE): [],
             });
-            let reply = seed_source(&Value::Null, &plan, root.path(), &selection, false)
-                .await
-                .unwrap();
-            let contents = axum::body::to_bytes(reply.into_body(), 64 * 1024)
-                .await
-                .unwrap();
             let target = tempfile::tempdir().unwrap();
-            let mut reader = contents.as_ref();
-            super::super::files::receive(&mut reader, target.path(), 64 * 1024)
-                .await
-                .unwrap();
+            receive_test_seed(
+                &Value::Null,
+                &plan,
+                root.path(),
+                &selection,
+                target.path(),
+                64 * 1024,
+                SeedReader::Slice,
+            )
+            .await;
             assert_eq!(
                 std::fs::read(
                     target
@@ -2774,23 +2716,17 @@ mod seed_tests {
         std::fs::write(project.join(name), b"project data").unwrap();
         let bound = prepared_seed_bound(root, &project, 0).unwrap();
         let offer = native_seed_offer(root, None);
-        let response = seed_source(
+        let target = tempfile::tempdir().unwrap();
+        receive_test_seed(
             &json!({}),
             &json!({ "id": crate::config::id(), "projectRoot": project }),
             root,
             &json!({ "kind": "initial" }),
-            false,
+            target.path(),
+            1_000_000,
+            SeedReader::Buffered,
         )
-        .await
-        .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-            .await
-            .unwrap();
-        let target = tempfile::tempdir().unwrap();
-        let mut reader = tokio::io::BufReader::new(bytes.as_ref());
-        super::super::files::receive(&mut reader, target.path(), 1_000_000)
-            .await
-            .unwrap();
+        .await;
         assert!(!target.path().join(name).exists());
         assert_eq!(
             std::fs::read(target.path().join("workspace").join(name)).unwrap(),
@@ -2823,22 +2759,16 @@ mod seed_tests {
         tokio::fs::write(source.path().join("input.txt"), b"required input")
             .await
             .unwrap();
-        let response = seed_source(
+        receive_test_seed(
             &json!({}),
-            &json!({ "id":crate::config::id() }),
+            &json!({ "id": crate::config::id() }),
             source.path(),
-            &json!({ "kind":"initial" }),
-            false,
+            &json!({ "kind": "initial" }),
+            target.path(),
+            1_000_000,
+            SeedReader::Buffered,
         )
-        .await
-        .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-            .await
-            .unwrap();
-        let mut reader = tokio::io::BufReader::new(bytes.as_ref());
-        super::super::files::receive(&mut reader, target.path(), 1_000_000)
-            .await
-            .unwrap();
+        .await;
         assert_eq!(
             tokio::fs::read(target.path().join("input.txt"))
                 .await

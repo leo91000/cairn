@@ -20,8 +20,7 @@ const MAX_STDERR: usize = 16_384;
 const MAX_SECONDS: u64 = 30;
 
 fn variable(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
+    name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
         && name
             .bytes()

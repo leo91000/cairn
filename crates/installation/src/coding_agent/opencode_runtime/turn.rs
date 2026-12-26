@@ -259,20 +259,21 @@ fn wire_id(timestamp: i64, counter: u64) -> String {
     format!("msg_{time:012x}{}", &random[..14])
 }
 
-async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Value>> {
-    let input = crate::attachments::input(body, attachments, inbox);
-    let mut parts = input
+async fn prompt_parts(
+    body: &str,
+    attachments: &Value,
+    inbox: &Path,
+) -> Result<(String, Vec<Value>)> {
+    let content = crate::attachments::input(body, attachments, inbox)
         .as_array()
         .into_iter()
         .flatten()
         .filter(|part| part["type"] == "text")
-        .map(|part| {
-            json!({
-                "type": "text",
-                "text": part["text"],
-            })
-        })
-        .collect::<Vec<_>>();
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut files = Vec::new();
     for attachment in attachments
         .as_array()
         .into_iter()
@@ -293,14 +294,12 @@ async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Valu
         if !mime.starts_with("image/") {
             return Err(Error::bad("Invalid OpenCode image attachment."));
         }
-        parts.push(json!({
-            "type": "file",
-            "mime": mime,
-            "filename": attachment["name"],
-            "url": format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+        files.push(json!({
+            "uri": format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+            "name": attachment["name"],
         }));
     }
-    Ok(parts)
+    Ok((content, files))
 }
 
 fn chat_item(part: &Value, native: bool) -> Option<Value> {
@@ -565,7 +564,7 @@ impl Turn<'_> {
             .retries
             .remove(id)
             .unwrap_or_else(|| wire_id(submitted_at, self.wire_counter));
-        let input = parts(
+        let (content, files) = prompt_parts(
             body,
             attachments,
             Path::new(text(self.plan, "inputDirectory")),
@@ -577,21 +576,7 @@ impl Turn<'_> {
             .insert(wire.clone(), fingerprint(message));
         self.receipt.submissions.push((id.into(), wire.clone()));
         self.receipt.save(&self.receipt_path).await?;
-        let content = input
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let files = input
-            .iter()
-            .filter(|part| part["type"] == "file")
-            .map(|part| {
-                json!({
-                    "uri": part["url"],
-                    "name": part["filename"],
-                })
-            })
-            .collect::<Vec<_>>();
+
         let message = json!({
             "id": wire,
             "text": content,
@@ -1243,7 +1228,7 @@ impl Turn<'_> {
         for _ in 0..stream.max_capacity() {
             match stream.try_recv() {
                 Ok(event) => {
-                    if self.on_event(&event?).await? && self.pending.is_empty() {
+                    if self.on_event(&event?).await? {
                         return Ok(true);
                     }
                 }
@@ -1467,21 +1452,23 @@ impl Turn<'_> {
                 }
                 return Ok(false);
             }
+            let has_boundary = latest_work.len() < turn.len();
+            let Some(latest) = latest else {
+                if has_boundary {
+                    return Ok(false);
+                }
+                continue;
+            };
+
             let succeeded = terminal.is_some_and(|idle| idle["outcome"] == "succeeded");
             let legacy_v1 = recovering && self.legacy_v1_recovery;
-            let unconfirmed_stop =
-                |row: &Value| row["finish"] == "stop" && !row["time"]["completed"].is_null();
-            if latest_work.len() < turn.len() && (!succeeded || latest.is_none()) {
-                if recovering && terminal.is_none() && latest.is_some_and(unconfirmed_stop) {
-                    return Err(Error::conflict(
-                        "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
-                    ));
-                }
-                return Ok(false);
-            }
-            let Some(latest) = latest else { continue };
-            if !legacy_v1 && !succeeded {
-                if recovering && terminal.is_none() && unconfirmed_stop(latest) {
+            // A synthetic or compaction boundary requires a V2 idle marker even on V1 recovery.
+            if !succeeded && (has_boundary || !legacy_v1) {
+                if recovering
+                    && terminal.is_none()
+                    && latest["finish"] == "stop"
+                    && !latest["time"]["completed"].is_null()
+                {
                     return Err(Error::conflict(
                         "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
                     ));
@@ -1644,10 +1631,7 @@ async fn execute(
             return Err(uncertain());
         }
     }
-    if let Some(receipt) = saved
-        .as_ref()
-        .filter(|r| r.complete && r.delivered.contains(initial))
-    {
+    if let Some(receipt) = saved.as_ref().filter(|r| r.complete) {
         return receipt.replay(&plan, &events).await;
     }
     let home = std::env::var_os("CAIRN_OPENCODE_HOME")
@@ -1887,6 +1871,41 @@ async fn execute(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn prompt_keeps_attachment_descriptions_and_embeds_only_images_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        let inbox = home.path();
+        let paths = inbox.join("attachments");
+        for (id, name, data) in [("a", "one.png", b"a"), ("b", "two.jpg", b"b")] {
+            let directory = paths.join(id);
+            tokio::fs::create_dir_all(&directory).await.unwrap();
+            tokio::fs::write(directory.join(name), data).await.unwrap();
+        }
+        let attachments = json!([
+            { "id": "a", "kind": "image", "name": "one.png", "mediaType": "image/png" },
+            { "id": "c", "kind": "file", "name": "notes.txt" },
+            { "id": "b", "kind": "image", "name": "two.jpg", "mediaType": "image/jpeg" },
+        ]);
+
+        let (content, files) = prompt_parts("Compare", &attachments, inbox).await.unwrap();
+        let paths = paths.display();
+        assert_eq!(
+            content,
+            format!(
+                "Compare\nAttached file: one.png\nLocal path: {paths}/a/one.png\n\
+                Attached file: notes.txt\nLocal path: {paths}/c/notes.txt\n\
+                Attached file: two.jpg\nLocal path: {paths}/b/two.jpg"
+            )
+        );
+        assert_eq!(
+            files,
+            [
+                json!({ "uri": "data:image/png;base64,YQ==", "name": "one.png" }),
+                json!({ "uri": "data:image/jpeg;base64,Yg==", "name": "two.jpg" }),
+            ]
+        );
+    }
+
     #[test]
     fn escaped_previews_share_one_turn_budget_across_items() {
         let mut previews = Previews {
@@ -1903,7 +1922,7 @@ mod tests {
     async fn replay_after_handoff_requires_the_receipts_native_session() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("receipt");
-        let receipt = Receipt {
+        let mut receipt = Receipt {
             message_id: "original".into(),
             session_id: Some("ses_first".into()),
             delivered: HashSet::from(["original".into(), "steer".into()]),
@@ -1925,6 +1944,10 @@ mod tests {
 
         plan["sessionId"] = "ses_first".into();
         assert!(Receipt::read(&path, &plan).await.unwrap().unwrap().complete);
+
+        receipt.delivered.remove("original");
+        receipt.save(&path).await.unwrap();
+        assert!(Receipt::read(&path, &plan).await.is_err());
     }
 
     #[tokio::test]

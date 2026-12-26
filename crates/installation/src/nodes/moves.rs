@@ -133,7 +133,6 @@ pub(crate) struct Authorization {
     management_authorization: Option<crate::authorization::Authorization>,
     cancellation: CancellationToken,
     admitted: Arc<AtomicBool>,
-    origin: Option<Origin>,
 }
 
 impl Default for Authorization {
@@ -153,7 +152,6 @@ impl Authorization {
             management_authorization: None,
             cancellation: CancellationToken::new(),
             admitted: Arc::new(AtomicBool::new(false)),
-            origin: None,
         }
     }
 
@@ -367,10 +365,7 @@ async fn requested(
     let source = if by_agent {
         Origin::Stored(run.clone())
     } else {
-        authorize
-            .origin
-            .clone()
-            .unwrap_or_else(crate::native::policy::origin)
+        crate::native::policy::origin()
     };
     let continue_turn = by_agent || matches!(&source, Origin::Run(id) if *id == run_id);
     let supplied_tags = args

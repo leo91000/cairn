@@ -1,7 +1,7 @@
 //! Attempt lifecycle on the VM controller.
 use super::{CONTROLLER_FAILED, CONTROLLER_INTERRUPTED, normalized, validate};
-pub(super) use crate::accounts::remove_file as remove_if_present;
 use crate::runner::exclusive::Reservations;
+pub(super) use crate::storage::remove_file_if_present as remove_if_present;
 use crate::{
     config::now,
     error::{Error, Result},

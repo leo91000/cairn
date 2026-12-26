@@ -435,12 +435,12 @@ pub(crate) async fn invoke(
                         management_url,
                     }
                 }
-                Command::Signin { mut data, .. } => {
-                    data.instance = instance
-                        .as_deref()
-                        .map(|id| uuid::Uuid::parse_str(id).map(cairn_contracts::PluginInstanceId))
-                        .transpose()
-                        .map_err(|error| Error::bad(error.to_string()))?;
+                Command::Signin {
+                    instance_id,
+                    mut data,
+                    ..
+                } => {
+                    data.instance = instance_id;
                     let value = if is_oauth {
                         oauth::start(s, &plugin, &serde_json::to_value(data)?, &binding).await?
                     } else {
@@ -468,12 +468,12 @@ pub(crate) async fn invoke(
                     }
                     Output::SigninCancelled { cancelled: true }
                 }
-                Command::Form { mut data, .. } => {
-                    data.instance = instance
-                        .as_deref()
-                        .map(|id| uuid::Uuid::parse_str(id).map(cairn_contracts::PluginInstanceId))
-                        .transpose()
-                        .map_err(|error| Error::bad(error.to_string()))?;
+                Command::Form {
+                    instance_id,
+                    mut data,
+                    ..
+                } => {
+                    data.instance = instance_id;
                     let value =
                         Box::pin(forms::form_managed(s, &plugin, &data, authority.clone())).await?;
                     Output::Form { form: value }
@@ -549,30 +549,26 @@ pub(crate) async fn invoke(
             }
         }
     };
-    if !matches!(
-        &result,
-        Output::Saved { .. }
-            | Output::Enabled { .. }
-            | Output::Deleted { .. }
-            | Output::Disconnected { .. }
-            | Output::People { .. }
-    ) {
-        s.store.read(move |db| authorize(db)).await?;
-    }
     // Lifecycle writers already check the complete proof in their final effect
     // transaction. Their intentional instance revision change cannot be checked
     // against the pre-mutation proof afterward. Read results still recheck.
-    if !matches!(
+    let lifecycle_mutation = matches!(
         &result,
         Output::Saved { .. }
             | Output::Enabled { .. }
             | Output::Deleted { .. }
             | Output::Disconnected { .. }
-    ) && let Some(preparation) = authority
-        .as_ref()
-        .and_then(|authority| authority.preparation.as_ref())
-    {
-        preparation.recheck(s).await?;
+    );
+    if !lifecycle_mutation {
+        if !matches!(&result, Output::People { .. }) {
+            s.store.read(move |db| authorize(db)).await?;
+        }
+        if let Some(preparation) = authority
+            .as_ref()
+            .and_then(|authority| authority.preparation.as_ref())
+        {
+            preparation.recheck(s).await?;
+        }
     }
     Ok(result)
 }

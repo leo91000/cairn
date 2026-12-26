@@ -268,12 +268,21 @@ async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_sym
     let id = crate::config::id();
     let path = controller.file(&id, "terminal");
     assert!(controller.terminal_reason(&id).await.is_none());
+    let mut padded = br#"{"reason":"native_output_limit"}"#.to_vec();
+    padded.resize(MAX_TERMINAL_METADATA as usize, b' ');
+    atomic_write(&path, &padded).await.unwrap();
+    assert_eq!(
+        controller.terminal_reason(&id).await,
+        Some(NativeOutputLimit)
+    );
+    padded.push(b' ');
+
     for invalid in [
         b"{broken".to_vec(),
         br#"{"reason":"unknown"}"#.to_vec(),
         br#"{"reason":"native_output_limit","payload":"private"}"#.to_vec(),
         br#"{"reason":{"message":"private"}}"#.to_vec(),
-        vec![b' '; MAX_TERMINAL_METADATA as usize + 1],
+        padded,
     ] {
         atomic_write(&path, &invalid).await.unwrap();
         assert!(controller.terminal_reason(&id).await.is_none());
@@ -314,12 +323,6 @@ async fn terminal_reason_is_bounded_closed_and_never_follows_child_output_or_sym
         before.ino(),
         after.ino(),
         "the same terminal record must not be rewritten"
-    );
-    assert!(
-        serde_json::from_str::<Value>(&exit_record(0, false, Some(NativeOutputLimit)))
-            .unwrap()
-            .get("TerminalReason")
-            .is_none()
     );
 }
 

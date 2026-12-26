@@ -1,34 +1,11 @@
 use super::*;
-use crate::store::{Pool, Store};
-use std::{
-    io::{self, Write},
-    sync::{Arc, Mutex, atomic::AtomicU64},
+use crate::{
+    store::{Pool, Store},
+    test_capture::Capture,
 };
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio::sync::{mpsc, watch};
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
-
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Capture {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
-}
 
 fn plain_capture() -> (Capture, impl tracing::Subscriber + Send + Sync + 'static) {
     let capture = Capture::default();
@@ -347,7 +324,7 @@ async fn caller_costs_include_failed_work_after_its_receiver_is_abandoned() {
     .join()
     .unwrap();
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     let caller = output
         .lines()
@@ -391,7 +368,7 @@ async fn real_reader_jobs_report_cpu_sampling_and_caller_cost_rows() {
     .unwrap();
     assert_eq!(task.await.unwrap(), "private-reader-value".len());
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert_eq!(output.lines().count(), 2);
     assert!(output.contains("operation=\"database_actor\""));
     let available = cfg!(target_os = "linux");
@@ -440,7 +417,7 @@ async fn json_cost_rows_isolate_both_current_span_and_span_list() {
     assert_eq!(write_probe(&store, private.into()).await, private.len());
     actor.join().unwrap();
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     assert!(!output.contains("synthetic_private_json_parent"));
     assert!(!output.contains("synthetic-private-json-parent-never-log"));
@@ -484,7 +461,7 @@ fn per_layer_filters_cannot_restore_private_json_context() {
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(output.contains("database_actor"));
     assert!(output.contains("database_caller"));
     assert!(
@@ -531,7 +508,7 @@ fn event_only_filter_reports_without_inheriting_private_context() {
         assert_eq!(metrics.window, 1);
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains("synthetic-private-filter-never-log"));
     assert!(!output.contains("synthetic_private_filter_span"));
     assert_json_rows_without_spans(&output);
@@ -581,7 +558,7 @@ async fn writer_reports_cumulative_costs_for_real_originating_jobs_without_value
     actor.join().unwrap();
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     assert!(!output.contains("synthetic-private-parent-never-log"));
     assert!(!output.contains("SELECT"));
@@ -651,7 +628,7 @@ fn caller_cost_rows_bound_cardinality_and_account_for_omitted_jobs() {
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     let rows = output.lines().collect::<Vec<_>>();
     assert!(rows.len() <= 17);
     assert!(!output.contains("bounded_test_caller_64"));
@@ -715,7 +692,7 @@ fn caller_cost_rows_include_cpu_and_wall_leaders_without_duplicates() {
         );
     });
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert_eq!(output.lines().count(), 17);
     for index in 0..16 {
         assert_eq!(
@@ -770,7 +747,7 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
     actor.join().unwrap();
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(!output.contains(private));
     let lines = output
         .lines()
@@ -886,7 +863,7 @@ fn reports_wal_frames_without_checkpointing_or_changing_durability() {
     });
 
     flush_diagnostics();
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(output.contains("wal_available=true"));
     assert!(output.contains(&format!("wal_frames={}", before.0)));
     assert!(output.contains(&format!("wal_checkpointed_frames={}", before.1)));

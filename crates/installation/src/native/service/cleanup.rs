@@ -101,12 +101,9 @@ impl super::super::cleanup::Work for CloseWork {
             .join(format!("{}.exit", self.attempt))
             .try_exists()?
         {
-            match tokio::fs::remove_file(self.state.join(format!("{}.active", self.attempt))).await
-            {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            require_removed(
+                tokio::fs::remove_file(self.state.join(format!("{}.active", self.attempt))).await,
+            )?;
         }
         Ok(())
     }
@@ -558,30 +555,20 @@ impl super::super::cleanup::Work for RecoveryWork {
         }
         directory::recover_completed(&self.state, &self.run, &self.attempt).await?;
         super::super::suspension::recover(&self.state, &self.attempt).await?;
-        match tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
-            .await
-        {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        require_removed(
+            tokio::fs::remove_file(self.state.join("native-preparations").join(&self.attempt))
+                .await,
+        )?;
         // Settle receipts only after directory recovery succeeds. The observer
         // cannot publish a delayed failure once completion wins this lock.
         let mut progress = self.progress.lock().await;
         for (attempt, path) in self.fenced.as_ref().unwrap() {
             super::super::suspension::recover(&self.state, attempt).await?;
             preserve_interrupted_exit(path).await?;
-            match tokio::fs::remove_file(self.state.join("native-preparations").join(attempt)).await
-            {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            require_removed(
+                tokio::fs::remove_file(self.state.join("native-preparations").join(attempt)).await,
+            )?;
+            require_removed(tokio::fs::remove_file(path).await)?;
         }
         progress.complete = true;
         Ok(())
@@ -646,32 +633,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_recovery_keeps_interrupted_exit_without_reporting_failure() {
-        let root = tempfile::tempdir().unwrap();
-        let attempt = crate::config::id();
-        let marker = root.path().join(format!("{attempt}.active"));
-        std::fs::write(&marker, b"run").unwrap();
-        let progress = Arc::new(Mutex::new(RecoveryProgress::default()));
-        let mut work = RecoveryWork {
-            recovery: Arc::default(),
-            state: root.path().into(),
-            run: crate::config::id(),
-            attempt: attempt.clone(),
-            fenced: Some(vec![(attempt.clone(), marker.clone())]),
-            progress: progress.clone(),
-        };
-        work.progress.lock().await.attempts = work.fenced.clone();
-        work.pending("ordinary recovery").await.unwrap();
-        assert!(!root.path().join(format!("{attempt}.exit")).exists());
-        preserve_interrupted_exit(&marker).await.unwrap();
-        progress.lock().await.complete = true;
-        assert_eq!(
-            std::fs::read_to_string(root.path().join(format!("{attempt}.exit"))).unwrap(),
-            crate::runner::CONTROLLER_INTERRUPTED.to_string()
-        );
-    }
-
-    #[tokio::test]
     async fn recovered_cleanup_result_requires_workload_fence_and_keeps_its_cause() {
         let root = tempfile::tempdir().unwrap();
         let attempt = crate::config::id();
@@ -686,12 +647,15 @@ mod tests {
         work.pending("unsafe before fence").await.unwrap();
         let path = root.path().join(format!("{attempt}.exit"));
         assert!(!path.exists());
-        work.fenced = Some(Vec::new());
-        work.progress.lock().await.attempts = Some(Vec::new());
-        work.pending("still within observation budget")
-            .await
-            .unwrap();
-        assert!(!path.exists());
+        let marker = root.path().join(format!("{attempt}.active"));
+        std::fs::write(&marker, &work.run).unwrap();
+        for attempts in [vec![(attempt.clone(), marker)], Vec::new()] {
+            work.progress.lock().await.attempts = Some(attempts);
+            work.pending("still within observation budget")
+                .await
+                .unwrap();
+            assert!(!path.exists());
+        }
         work.progress.lock().await.report = true;
         work.pending("Held by valkey pid 42").await.unwrap();
         let result: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -717,6 +681,33 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"0");
     }
 
+    fn close_work(
+        controller: &Controller,
+        run: &str,
+        attempt: &str,
+        completion: directory::Completion,
+    ) -> CloseWork {
+        CloseWork {
+            protection: None,
+            mounted: None,
+            mounts: controller.mounted.clone(),
+            storage_close: StorageClose::default(),
+            completion_lock: Arc::default(),
+            execution_guard: Arc::default(),
+            _owner: None,
+            data: controller.data.clone(),
+            exported: true,
+            suspension: Arc::new(super::super::super::suspension::Suspension::new(
+                &controller.state,
+                attempt,
+            )),
+            state: controller.state.clone(),
+            run: run.into(),
+            attempt: attempt.into(),
+            completion: Some(completion),
+        }
+    }
+
     #[tokio::test]
     async fn blocked_protection_remains_owned_without_blocking_the_cleanup_observer() {
         let (_root, controller) = super::super::tests::fixture().await;
@@ -729,28 +720,11 @@ mod tests {
         let protection = tokio::spawn(async move {
             let _ = blocked.await;
         });
-        let work = CloseWork {
-            protection: Some(protection),
-            mounted: None,
-            mounts: controller.mounted.clone(),
-            storage_close: StorageClose::default(),
-            completion_lock: Arc::default(),
-            execution_guard: Arc::default(),
-            _owner: None,
-            data: controller.data.clone(),
-            exported: true,
-            suspension: Arc::new(super::super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-            state: controller.state.clone(),
-            run: run.clone(),
-            attempt,
-            completion: Some(directory::Completion::Aborted),
-        };
+        let mut work = close_work(&controller, &run, &attempt, directory::Completion::Aborted);
+        work.protection = Some(protection);
         let mut ticket = controller
             .cleanup
-            .start(&controller.state, &run, &work.attempt.clone(), work)
+            .start(&controller.state, &run, &attempt, work)
             .unwrap();
         assert!(matches!(
             ticket.wait(Duration::from_millis(20)).await,
@@ -783,27 +757,8 @@ mod tests {
             .record_cleanup_pending(&attempt, "pending disk operation")
             .await
             .unwrap();
-        let execution_guard = Arc::new(Mutex::new(()));
-        let running = execution_guard.clone().lock_owned().await;
-        let mut work = CloseWork {
-            protection: None,
-            mounted: None,
-            mounts: controller.mounted.clone(),
-            storage_close: StorageClose::default(),
-            completion_lock: Arc::default(),
-            execution_guard,
-            _owner: None,
-            data: controller.data.clone(),
-            exported: true,
-            suspension: Arc::new(super::super::super::suspension::Suspension::new(
-                &controller.state,
-                &attempt,
-            )),
-            state: controller.state.clone(),
-            run: run.clone(),
-            attempt: attempt.clone(),
-            completion: Some(directory::Completion::Flushed),
-        };
+        let mut work = close_work(&controller, &run, &attempt, directory::Completion::Flushed);
+        let running = work.execution_guard.clone().lock_owned().await;
         assert!(
             tokio::time::timeout(Duration::from_millis(20), work.run())
                 .await

@@ -23,8 +23,7 @@ use crate::{
     performance::{Activity, Operation},
     process::Environment,
     provider::Provider,
-    recovery,
-    run_output::{self, RESUME_PROMPT},
+    recovery, run_output,
     run_status::RunStatus,
     service::{Service, covers, policy},
     skills::{atomic_write, private_dir},
@@ -240,6 +239,7 @@ struct RelayControl {
     retained_stop: Option<reqwest::RequestBuilder>,
 }
 
+#[derive(Default)]
 struct Launch {
     delivery: Option<tokio_util::task::task_tracker::TaskTrackerToken>,
     native: Option<NativeTurn>,
@@ -370,6 +370,27 @@ fn bind_prepared_backend(prepared: &mut Value, run: &Value) {
         .remove(PREPARED_BEFORE_PLACEMENT);
 }
 
+fn run_at_revision(db: &crate::store::Db<'_>, id: &str, revision: &Value) -> Result<Value> {
+    let current = crate::error::required(db.run(id)?, "Run not found")?;
+    crate::environment_expiration::require_admission_revision(&current, revision)?;
+    Ok(current)
+}
+
+fn mcp_redactions(mcp: &Value) -> impl Iterator<Item = String> {
+    mcp["redactions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn copy_mcp_environment(mcp: &Value, env: &mut Environment) {
+    for (key, value) in mcp["env"].as_object().unwrap() {
+        env.insert(key.clone(), value.as_str().unwrap_or("").into());
+    }
+}
+
 impl Execution<'_> {
     /// Bind a concrete backend atomically with admission. If the preferred
     /// native controller needs reclamation, prepare the manager files first
@@ -412,14 +433,7 @@ impl Execution<'_> {
                                     checkpoint.workspace_initialized = None;
                                     checkpoint.generation = Some(crate::config::id());
                                 },
-                                move |db| {
-                                    let current = db
-                                        .run(&id)?
-                                        .ok_or_else(|| Error::not_found("Run not found"))?;
-                                    crate::environment_expiration::require_admission_revision(
-                                        &current, &revision,
-                                    )
-                                },
+                                move |db| run_at_revision(db, &id, &revision).map(|_| ()),
                             )
                             .await?;
                     }
@@ -458,14 +472,7 @@ impl Execution<'_> {
                             checkpoint.workspace_initialized = None;
                             checkpoint.generation = Some(generation);
                         },
-                        move |db| {
-                            let current = db
-                                .run(&id)?
-                                .ok_or_else(|| Error::not_found("Run not found"))?;
-                            crate::environment_expiration::require_admission_revision(
-                                &current, &revision,
-                            )
-                        },
+                        move |db| run_at_revision(db, &id, &revision).map(|_| ()),
                     )
                     .await?;
             }
@@ -502,10 +509,7 @@ impl Execution<'_> {
                     checkpoint.runtime_id = Some(Some(runtime));
                 },
                 move |db| {
-                    let current = db
-                        .run(&id)?
-                        .ok_or_else(|| Error::not_found("Run not found"))?;
-                    crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                    let current = run_at_revision(db, &id, &revision)?;
                     if !current["cancelRequestedAt"].is_null() {
                         return Err(Error::conflict("Execution stopped before preparation."));
                     }
@@ -817,12 +821,7 @@ impl Execution<'_> {
         let s = self.s;
         let (id, revision) = (self.id.clone(), self.admission_revision.clone());
         s.store
-            .read(move |db| {
-                let current = db
-                    .run(&id)?
-                    .ok_or_else(|| Error::not_found("Run not found"))?;
-                crate::environment_expiration::require_admission_revision(&current, &revision)
-            })
+            .read(move |db| run_at_revision(db, &id, &revision).map(|_| ()))
             .await?;
         let current = s
             .agent_snapshot(text(&self.run["snapshot"]["agent"], "id"))
@@ -846,10 +845,7 @@ impl Execution<'_> {
         let expected = crate::waits::execution_id(self.run).clone();
         s.store
             .transaction(move |db| {
-                let mut latest = db
-                    .run(&id)?
-                    .ok_or_else(|| Error::not_found("Run not found"))?;
-                crate::environment_expiration::require_admission_revision(&latest, &revision)?;
+                let mut latest = run_at_revision(db, &id, &revision)?;
                 if *crate::waits::execution_id(&latest) != expected {
                     return Ok(());
                 }
@@ -903,10 +899,7 @@ impl Execution<'_> {
         let id = self.id.clone();
         s.store
             .transaction(move |db| {
-                let current = db
-                    .run(&id)?
-                    .ok_or_else(|| Error::not_found("Run not found"))?;
-                crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                run_at_revision(db, &id, &revision)?;
                 db.change_run(&id, patch)?;
                 Ok(())
             })
@@ -918,21 +911,12 @@ impl Execution<'_> {
             .await?;
         timing.next("mcp_configuration");
         let mcp = s.mcps.run_configuration(s, self.run).await?;
-        self.sensitive.extend(
-            mcp["redactions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
+        self.sensitive.extend(mcp_redactions(&mcp));
         if let Some(account) = self.account.as_ref() {
             self.sensitive
                 .extend(s.accounts.redactions(s, account).await?);
         }
-        for (key, value) in mcp["env"].as_object().unwrap() {
-            env.insert(key.clone(), value.as_str().unwrap_or("").into());
-        }
+        copy_mcp_environment(&mcp, &mut env);
         crate::delegation::authorize_async(s, self.run).await?;
         credentials.authorize(s).await?;
         authorization.recheck().await?;
@@ -944,12 +928,7 @@ impl Execution<'_> {
                 .update_and_publish(
                     |_| {},
                     move |db| {
-                        let current = db
-                            .run(&id)?
-                            .ok_or_else(|| Error::not_found("Run not found"))?;
-                        crate::environment_expiration::require_admission_revision(
-                            &current, &revision,
-                        )?;
+                        let current = run_at_revision(db, &id, &revision)?;
                         if !current["cancelRequestedAt"].is_null() {
                             return Err(Error::conflict("Execution stopped before admission."));
                         }
@@ -1057,10 +1036,7 @@ impl Execution<'_> {
             .update_and_publish(
                 |c| c.prepared = Some(Some(saved_prepared)),
                 move |db| {
-                    let current = db
-                        .run(&id)?
-                        .ok_or_else(|| Error::not_found("Run not found"))?;
-                    crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                    run_at_revision(db, &id, &revision)?;
                     publication.authorize_in(db)
                 },
             )
@@ -1250,10 +1226,7 @@ impl Execution<'_> {
         let revision = self.admission_revision.clone();
         s.store
             .transaction(move |db| {
-                let current = db
-                    .run(&id)?
-                    .ok_or_else(|| Error::not_found("Run not found"))?;
-                crate::environment_expiration::require_admission_revision(&current, &revision)?;
+                run_at_revision(db, &id, &revision)?;
                 db.change_run(&id, patch)?;
                 db.event(
                     &id,
@@ -1304,7 +1277,6 @@ impl Execution<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let adapter = self.provider.adapter();
         let isolated = workspace.isolated();
         let home = self
             .account
@@ -1317,12 +1289,8 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
-            delivery: None,
             native: window.native.clone(),
-            binary: adapter.binary(&s.config).to_owned(),
-            args: Vec::new(),
-            prompt: self.prompt(resume).await?,
-            wait_input: None,
+            ..Default::default()
         };
         self.observation = match self.account.as_ref() {
             Some(account) => {
@@ -1687,12 +1655,10 @@ impl Execution<'_> {
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 let owner = crate::waits::Owner::for_run(db, &record)?;
                 // A goal's next turn starts like one for a new message.
-                let pursuing = db
-                    .wakeup(&id)?
-                    .is_some_and(|wakeup| crate::chats::goals::owns(&wakeup.id));
-                if !pursuing
+                if let Some(wakeup) = &owner.wakeup
+                    && !crate::chats::goals::owns(&wakeup.id)
                     && owner.resumable(&record)
-                    && crate::waits::observation(db, &id, &record, now())?.is_some()
+                    && crate::waits::current_observation(db, &record, wakeup, now())?.is_some()
                 {
                     // Completion can become visible before the scheduler queues
                     // its continuation. Keep its original environment for that handoff.
@@ -2119,11 +2085,7 @@ impl Execution<'_> {
         let observed_close_failure = early_failure.is_some();
         let expired_at = (reached_deadline
             || ((result.is_err() || observed_close_failure) && expired()))
-        .then(|| {
-            checkpoint
-                .deadline()
-                .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
-        });
+        .then(expires_at);
         if native {
             tokio::join!(
                 super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
@@ -2372,19 +2334,8 @@ impl Execution<'_> {
         workspace.state_home = home;
         workspace.mcp = s.mcps.run_configuration(s, self.run).await?;
         self.prepare_mcp_listings(&workspace.mcp);
-        self.sensitive.extend(
-            workspace.mcp["redactions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
-        for (key, value) in workspace.mcp["env"].as_object().unwrap() {
-            workspace
-                .env
-                .insert(key.clone(), value.as_str().unwrap_or("").into());
-        }
+        self.sensitive.extend(mcp_redactions(&workspace.mcp));
+        copy_mcp_environment(&workspace.mcp, &mut workspace.env);
         workspace.authorization.recheck().await
     }
 }

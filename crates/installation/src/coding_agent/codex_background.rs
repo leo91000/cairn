@@ -131,8 +131,11 @@ pub(crate) async fn run_authorized<T>(
             () = authorize.cancelled() => {
                 Err(Error::forbidden("The accepted job was cancelled."))
             }
-            _ = yield_requested(s) => {
-                Err(Error::unavailable(YIELDED))
+            requested = yield_requested(s) => {
+                match requested {
+                    Ok(()) => Err(Error::unavailable(YIELDED)),
+                    Err(error) => Err(error),
+                }
             }
             result = authenticated => {
                 result
