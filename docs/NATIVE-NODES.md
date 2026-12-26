@@ -459,200 +459,26 @@ not writable by other accounts. Its device must differ from the `state`
 directory's device: data quotas do not reserve filesystem inodes, and a full
 pool must still be able to write its cleanup receipts. History and artifacts
 retained by the manager are not moved into this pool. Cgroups bound
-CPU/RAM/processes and I/O rates, not occupied bytes. The controller also
+CPU/RAM/processes, not occupied bytes. The controller also
 verifies that quotas are actually active.
 
-Systemd caps each direction at 64 MiB/s per execution and 256 MiB/s overall.
-On a dedicated whole disk or a direct-I/O loop device, with a strict
-dirty-page bound and an identified non-rotational backing disk without stacking,
-the controller can automatically raise the ceilings for the active directions
-of a lone execution. It first tries 256 MiB/s and doubles based on usage, up to
-8 GiB/s. Limits remain finite in `io.max`. It samples block counters, `io.stat`
-and `memory.stat` roughly every 100 ms. A batch of 16 MiB or more currently
-being written can request the first step for one second, even if the device
-counters are slow to advance. The controller requires an observed drop below the
-threshold before any new loan, including after a loss of measurements. After
-one second, the signal alone is no longer enough to count an execution as
-active. It can never raise the collective limit.
-
-Two or three executions that each transfer at least 60% of the protection rate
-in at least one direction for two consecutive intervals can split the slice's
-256 MiB/s equally. Only sustained directions are raised.
-
-When one service reads and the other writes, each can reach 256 MiB/s in its
-own direction. The controller uses solo rates observed within the last ten
-seconds, after two calm measurements at equal shares. It reserves 20% of the
-lower rate and splits the rest between the two services if doing so improves
-their share. Without history, each service keeps at most 128 MiB/s during this
-sharing. The collective limit remains 256 MiB/s per direction.
-
-Two executions can exceed this split if the controller has observed both the
-pool and its backing device transferring solo at least 1,600 MiB/s in each
-requested direction for two consecutive intervals. The measurement stays valid
-for one minute per direction. On a calm queue, services that use their share
-can double it in steps up to 1 GiB/s each, distributed across their sustained
-directions. With a single sustained transfer and a peer exchanging less than
-1 MiB per direction per interval, the transfer can reach 512 MiB/s. The peer
-keeps its 64 MiB/s limits. A pending buffered batch facing that peer can
-borrow 192 MiB/s within the ordinary collective limit.
-
-The controller adjusts the shared slice to cover the granted shares. When the
-total of raised shares reaches 512 MiB/s and the queue stays calm, the
-controller can renew the estimate for the directions in use. It requires at
-least 80% utilization per borrower in each raised direction and the same
-proportion of completed transfers on the pool and its backing device. A copy
-split between read and write must meet both criteria in both directions.
-Without recent evidence, including when two transfers start simultaneously,
-ordinary sharing applies.
-
-During sharing, a pressure check roughly every 4 ms lets the controller react
-before the next allocation decision. The controller confirms pressure across
-two consecutive measurements, unless the queue already reaches four requests or
-the measurement took at least 25 ms. At 256 MiB/s per service in opposite
-directions, the controller reapplies the active direction's limit to smooth
-bursts. A per-execution systemd slice keeps protection on the opposite direction
-for the service and all its containers. It sits under the shared slice and
-disappears after the execution stops. The controller verifies the limits before
-each reapplication and skips smoothing if they change.
-
-A single 4 KiB read within the last 300 ms is enough to count an execution as
-active. Outside the fast two-execution case, one bulk transfer beside one or two
-lightly active peers can use the 256 MiB/s collective limit minus 64 MiB/s per
-peer. The protection limits return above eight active executions, when a
-group of four to eight fails the sustained demand checks, or with significant
-external traffic, a loaded queue or lost observations.
-Low-throughput saturation suspends attempts for one second, then for 30 s if it
-returns within ten seconds or the measurement arrived late. A bulk transfer
-beside light peers pauses for at most one second after a short-check alert, and
-for 30 s once pressure has ended three such loans within ten seconds or a late
-check shows a saturated disk. For other loans, after a short-check
-alert with two executions, an estimate younger than 12 s in each raised
-direction allows retrying ordinary sharing after one second if the check arrived
-in time.
-The alert clears the throughput estimates. If the disk serves many small
-requests with low latency, the controller re-evaluates throughput after 300 ms
-without shortening an active pause. This reactive mechanism can cause transient
-latency spikes. On other topologies, systemd ceilings stay fixed. No manual
-tuning or startup throughput test is required.
-
-### Tune four to eight concurrent transfers
-
-On a responsive native work volume, four to eight busy services can now
-borrow bandwidth while reading and writing at the same time. Cairn
-samples roughly every 100 ms. Each service borrows in its busier
-direction only, with the other direction still capped at 64 MiB/s.
-Two consecutive samples must agree on every borrower and direction.
-Each service must use at least 60% of its fair share. Each direction
-must show at least 80% uptake from those services and matching progress
-on both devices. A loan doubles the share (initial floor 80 MiB/s,
-subject to the configured ceiling). At 65–80% uptake Cairn holds the
-current rate. Underuse, a light peer, missed samples or pressure restore
-the ordinary limits. Buffered demand alone cannot qualify.
-
-The native node operator can tune this behavior independently on each
-machine. Install a root-owned regular file at `/etc/cairn/native-io.json`.
-For example, to allow up to 2 GiB/s of raised limits on a fast NVMe,
-write the following file and replace it atomically.
-
-```json
-{
-  "groupMaxMibS": 2048,
-  "latencyUs": 1500,
-  "backingSlackMibS": 192
-}
-```
-
-| Key | Default | Range | Meaning |
-| --- | ---: | ---: | --- |
-| `groupMaxMibS` | 1024 | 256–4096 | Maximum sum of boosted limits in MiB/s. Set 256 to disable group loans. The existing per-direction baseline remains in force. |
-| `latencyUs` | 1250 | 100–2000 | Maximum mean request time in microseconds on each layer per sample. |
-| `backingSlackMibS` | 160 | 0–512 | Maximum extra throughput on the backing disk over the work volume in MiB/s, including other clients of the same disk. |
-
-The controller checks for changes every two seconds. A change drops
-active group loans and restarts observation. Omitted keys and a missing
-file use defaults. An invalid file, unknown field or unreadable setting
-suspends group loans and logs a warning. Keep the file within 4096 bytes.
-These settings leave the single-service and two- or three-service policies
-unchanged. Higher limits can increase latency for other disk users.
-Check both levels of `io.max`, block latency and memory pressure under
-the same workload before raising them further. In particular, increasing
-these rates cannot restore a file cache lost to memory pressure.
-
-### Share the whole disk proportionally (experimental)
-
-The limits above are fixed rates, so a lone transfer often leaves a fast disk
-mostly idle. On a node whose kernel has `CONFIG_BLK_CGROUP_IOCOST`, Cairn can
-instead lift the ceilings of running services and let the kernel's `io.cost`
-controller share the disk. An idle disk goes to whoever asks. A busy one is
-split by cgroup weight. This is off by default and applies to the entire disk,
-including the desktop and other services of the machine.
-
-It depends on the real capacity of the disk. Measure it while the node is idle,
-using a directory on the disk that holds the pool image:
-
-```sh
-sudo /opt/cairn-native/current/cairn native-disk-measure /var/lib/cairn-native
-```
-
-The command loads the disk for about 40 seconds and needs 16 GiB of free space. It
-writes at full speed for 20 of them, so up to about 100 GiB on a fast disk. Many
-SSDs absorb such a burst in a cache and then slow down. A second argument
-extends the bulk write phase to up to 600 seconds to get past that cache, at the
-cost of wear. The cache can inflate both `writeMibS` and `writeIops`. Without a
-long run, lower both to the rates the disk keeps afterwards.
-Remove `diskShare` before measuring again. Merge the printed object into
-`/etc/cairn/native-io.json`:
-
-```json
-{
-  "diskShare": {
-    "readMibS": 3000,
-    "writeMibS": 1200,
-    "readIops": 300000,
-    "writeIops": 150000
-  }
-}
-```
-
-Cairn uses three quarters of these values and a 5 ms latency target. When in
-doubt, lower them: a low value only wastes throughput, while a value above the
-real capacity removes the protection of light services. All four keys are
-required. Bandwidth accepts 50–65536 and operations 1000–20000000.
-
-The setting takes effect within two seconds. While it is active the group
-settings are unused, and each ceiling stays at 8 GiB/s. Cairn refuses to replace
-another `io.cost` policy on the disk. If that happens, if the kernel lacks the
-controller or if someone changes the settings, Cairn logs a warning and returns
-to the ordinary limits. It tries again when `diskShare` changes, or after five
-minutes. Removing the key or stopping
-the controller restores the limits first and then disables `io.cost` on the
-disk. `/run/cairn-native-io-cost.json` records the policy, so the next startup
-disables it after an unclean stop, even if the pool has moved to another disk. It
-first restores the limits of any service that survived.
-
-An invalid settings file also ends proportional sharing until it is fixed.
-Settings prepared for `io.cost` on this disk with `ctrl=user` count as another
-policy even while disabled.
-
-### Migration and updates
-
-After a migration or update, the shared slice can still carry ceilings from an
-older backing device, even if systemd shows only the pool path. At startup,
-before any admission, Cairn compares `io.max` limits before and after applying
-the budget. If the slice is empty and systemd declares only the pool budget,
-Cairn removes stale 256 MiB/s pairs with no IOPS limit on the disk hosting the
-image or on a detached loop device. It preserves other values and limits on
-other disks. A raw limit identical to that pair is indistinguishable from the
-old budget. Declare any such administrative rule in systemd with its own device
-path. If the slice is busy or the check fails, residual limits can persist
-until the next empty startup. A runtime budget change performs no cleanup.
+Native executions have no bandwidth limit. One that is alone on the disk can use
+all of it, and several share it as the kernel schedules their requests
+([ADR-0106](adr/0106-unlimited-native-disk-throughput.md)). There is nothing to
+configure, and `/etc/cairn/native-io.json` is no longer read. Earlier versions
+limited each direction to 64 MiB/s per execution and 256 MiB/s overall. At
+startup, Cairn lifts what remains of that limit on the shared slice: any limit on
+the pool's device, and exact 256 MiB/s pairs on other devices. If an administrator
+declares a limit on the slice in systemd for another path, Cairn leaves other
+devices as they are. A different leftover on a former device lasts until the next
+reboot.
 
 At startup, the controller also strictly bounds the pool device's dirty pages
-at 256 MiB (`max_bytes` then `strict_limit` in
+at 64 MiB (`max_bytes` then `strict_limit` in
 `/sys/dev/block/<major:minor>/bdi`, Linux 6.2+). A pool `syncfs` waits for
-writes from every conversation, each at its capped rate. With this bound,
-buffered writes advance at that rate instead of accumulating gigabytes in
-memory. The kernel converts `max_bytes` into a share of the global dirty-page
+writes from every conversation. With this bound, buffered writes advance at the
+rate of the disk instead of accumulating gigabytes in memory, and delay the
+synchronous writes of other conversations less. The kernel converts `max_bytes` into a share of the global dirty-page
 threshold, so the value read back varies with available memory. A lower
 existing strict bound is preserved. On a partition (whose disk shares this
 state with its neighbors), on a filesystem without a block device, or without
@@ -826,36 +652,3 @@ System qualification runs only on disposable infrastructure. The targeted
 `backend-only=false` provides development feedback on quotas and images. It
 does not replace the full `node-checks`, `native-runtime`, or VM/Firecracker
 qualifications, nor validation of the final head before merge.
-
-### I/O sharing qualification
-
-Run the ignored Rust tests
-`native::io_sharing::qualification::active_burst_yields_to_a_small_reader_and_survives_reload`
-and
-`native::io_sharing::qualification::bulk_writer_borrows_beside_a_light_reader_without_starving_it`
-one at a time, only in a disposable VM booted with `cairnlab=1`. Use the backend
-test launcher to build the library test binary. Prepare the VM with Bash, GNU dd,
-Python 3, a kernel with `cgroup.kill`, the `io` and `memory` controllers enabled at the cgroup v2
-root, and an XFS pool on a whole disk or direct loop mounted at `/pool` with a
-strict 256 MiB dirty-page bound. The non-rotational disk must be able to exceed
-256 MiB/s. The first test requires both read ceilings to actually rise, return to
-their protection values after budget reapplication and controller shutdown, and
-fall back during a concurrent 4 KiB read. Verify the initial 128 MiB/s
-per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
-add `cairnfast=1` to the guest kernel command line to also require a symmetric
-increase above 256 MiB/s per reader and verify the corresponding collective
-ceiling. That profile also requires four readers to receive equal loans,
-yield on a budget reset, regain capacity and keep borrowing while a writer
-is active. It disables and restores group loans through a settings file
-while the readers run. The second test runs a direct and then a buffered bulk
-writer beside a peer issuing paced 4 KiB direct reads and synchronous writes. It
-requires the writer to exceed twice its fixed-limit throughput with at most eight
-limit changes, and each peer p99 to stay within 5 ms or twice its fixed-limit
-value, whichever is larger.
-
-`native::io_sharing::qualification::proportional_sharing_uses_the_disk_and_protects_a_light_reader`
-repeats that comparison under `io.cost`. Throttle the guest's disk to a known
-rate and pass it as `cairnshare=<read MiB/s>,<write MiB/s>,<read IOPS>,<write IOPS>`
-on the kernel command line. The writer must use more than half of the disk, and
-no `io.cost` policy may remain afterwards. The separate systemd qualification verifies recovery
-after supervisor loss and preservation of queue settings.
