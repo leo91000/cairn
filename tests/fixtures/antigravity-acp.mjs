@@ -325,6 +325,7 @@ async function main() {
             file: text.includes('fixture:late-acp-file-effects'),
             replaceFile: text.includes('fixture:initially-finished-file'),
             nativeWarning: text.includes('fixture:late-acp-native-warning'),
+            afterStopBudget: text.includes('fixture:late-acp-after-stop-budget'),
             warning: ['fixture:late-acp-warning', 'fixture:late-acp-literal', 'fixture:late-acp-native-warning']
               .some(marker => text.includes(marker)),
           }
@@ -1068,6 +1069,9 @@ async function main() {
 
         await new Promise(resolve => setTimeout(resolve, 50))
         writeFileSync('acp-cancellation-reply', '')
+        // Evidence that arrives after Stop's bounded drain cannot prove admission.
+        if (interruptedPrompt.afterStopBudget)
+          await delay(2000)
         if (interruptedPrompt.warning) {
           if (interruptedPrompt.nativeWarning)
             process.stderr.write(record)
@@ -1211,11 +1215,15 @@ async function main() {
           send({ id: interruptedPrompt.id, result: { stopReason: interruptedPrompt.stopReason } })
         }
 
+        // Stop drains late evidence for a bounded time. Record when all of it
+        // was written, so a test can tell a slow host from a lost admission.
+        writeFileSync('acp-stop-evidence-sent', `${Date.now()}`)
         interruptedPrompt = undefined
       }
       else if (request.id === 'stop-permission' && interruptedPrompt !== undefined) {
         writeFileSync('acp-cancelled-permission', request.result?.outcome?.outcome ?? 'error')
         send({ id: interruptedPrompt.id, result: { stopReason: 'cancelled' } })
+        writeFileSync('acp-stop-evidence-sent', `${Date.now()}`)
         interruptedPrompt = undefined
       }
       else if (typeof request.id === 'number') {
