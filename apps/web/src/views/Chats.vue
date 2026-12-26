@@ -1386,7 +1386,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
-  const selectedProvider: Provider | '' = provider.value || knownProvider.value || ''
+  const chosenByHand = provider.value
+  const selectedProvider: Provider | '' = chosenByHand || knownProvider.value || ''
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
   const selectedSpeed = speed.value
@@ -1441,7 +1442,15 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
-    const submissionKey = JSON.stringify({ chatId: chat.id, editing: editingMessage, ...content })
+    const keyOf = () => JSON.stringify({ chatId: chat.id, editing: editingMessage, ...content })
+    // The agent may have been read since a first try that left its coding agent to the server.
+    if (!chosenByHand && submission?.message.provider === '') {
+      content.provider = ''
+      if (submission.key !== keyOf())
+        content.provider = selectedProvider
+    }
+
+    const submissionKey = keyOf()
     // Retain the id after a network failure only for the same target and content.
     if (submission?.key !== submissionKey) {
       submission = {

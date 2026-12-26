@@ -286,7 +286,7 @@ private constructor(
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
         upload(vm, chatId)
         // Keep inheritance live; only explicit choices override the next turn.
-        val content =
+        val chosen =
             EditChatMessage(
                 text =
                     if (planApproval != null) "Implémente le plan que tu as proposé."
@@ -299,8 +299,14 @@ private constructor(
                 speed = speed,
                 attachmentIds = attachments.map { it.attachment.id },
             )
-        val key =
+        fun keyOf(content: EditChatMessage) =
             "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval/${objective != null}"
+        // The agent may have been read since a first try that left its coding agent to the server.
+        val content =
+            chosen.copy(provider = "").takeIf {
+                provider.isBlank() && keyOf(it) == submissionKey
+            } ?: chosen
+        val key = keyOf(content)
         if (key != submissionKey) {
             submissionKey = key
             submissionId = UUID.randomUUID().toString()
@@ -322,7 +328,7 @@ private constructor(
                     status = "sending",
                     createdAt = System.currentTimeMillis(),
                     attachments = attachments.map { it.attachment },
-                    provider = context.provider,
+                    provider = content.provider,
                     plan = plan,
                     speed = content.speed.orEmpty(),
                 )

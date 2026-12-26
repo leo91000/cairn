@@ -126,11 +126,16 @@ class ComposerStateTest {
     private fun staged(id: String) =
         DraftAttachment(file(id), java.io.File(app.cacheDir, id).apply { writeText("abc") }.path)
 
-    private fun context(chatId: String?, held: Boolean = false, resumes: Boolean = false) =
+    private fun context(
+        chatId: String?,
+        held: Boolean = false,
+        resumes: Boolean = false,
+        provider: String = "claude",
+    ) =
         SendContext(
             chatId = chatId,
             draftKey = chatId ?: KEY,
-            provider = "claude",
+            provider = provider,
             knownProjects = emptyList(),
             planAvailable = true,
             responding = false,
@@ -288,6 +293,24 @@ class ComposerStateTest {
         assertEquals(2, sentIds().size)
         assertEquals(1, sentIds().distinct().size)
         assertEquals(emptyList<DraftAttachment>(), composer.attachments)
+    }
+
+    @Test
+    fun `a retry repeats the first try though the agent was read since`() {
+        val composer = composer()
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        composer.sendAndWait(context(null, provider = ""))
+        composer.sendAndWait(context(null, provider = "claude"))
+
+        assertEquals(1, posts("/chats/$CREATED/messages").distinct().size)
+        assertEquals(2, sentIds().size)
+
+        // Choosing the coding agent makes it another message.
+        composer.provider = "claude"
+        composer.sendAndWait(context(null, provider = "claude"))
+        assertEquals(2, sentIds().distinct().size)
     }
 
     @Test

@@ -182,6 +182,35 @@ test('a message sent before the agents are read leaves the coding agent to the s
   expect(sent[0]!.provider).toBe('')
 })
 
+test('a retried first message repeats the first try though its agent was read since', async ({ page, workspace }) => {
+  const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  await useRelayForHttpMocks(page)
+  let unread = true
+  await page.route('**/api/agents', route => unread
+    ? route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
+    : route.continue())
+  const sent: { id: string, provider: string }[] = []
+  await page.route('**/api/chats/*/messages', async (route) => {
+    sent.push(route.request().postDataJSON())
+    // The server accepts the first try, whose response is lost.
+    const response = await route.fetch()
+    await (sent.length === 1 ? route.fulfill({ status: 502, json: { error: 'Lost' } }) : route.fulfill({ response }))
+  })
+  await page.goto(workspacePath(`/chats?project=${project.id}`))
+  await authenticateWorkspace(page)
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  await message.fill('Check the backups')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(1)
+
+  unread = false
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expectTarget(page, 'Agent', 'Main agent')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => sent.length).toBe(2)
+  expect(sent[1]).toEqual(sent[0])
+})
+
 test('home keeps its message and choices across a narrow window and adds the words given from the palette', async ({ page, workspace }) => {
   workspace.service.agent({ name: 'Ops' })
   await page.setViewportSize({ width: 1280, height: 800 })
