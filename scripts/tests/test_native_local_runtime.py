@@ -23,25 +23,22 @@ class NativeRuntimeEntrypointTests(unittest.TestCase):
             with self.subTest(path=invalid), self.assertRaises(AssertionError):
                 runtime.attempt_group(invalid, supervisor, attempt)
 
-    def test_idle_caps_require_service_and_workload_limits_and_no_attempt_override(self):
+    def test_unlimited_io_requires_every_level_to_be_unlimited(self):
         with tempfile.TemporaryDirectory() as root:
             service = Path(root) / 'attempt.slice' / 'native.service'
             service.mkdir(parents=True)
             device = os.makedev(7, 1)
-            (service / 'io.max').write_text('7:1 rbps=67108864 wbps=67108864\n')
-            workload_max = service.parent.parent / 'io.max'
-            workload_max.write_text('7:1 rbps=268435456 wbps=268435456\n')
-            guard = service.parent / 'io.max'
-            for entry in ['', '7:2 rbps=67108864 wbps=67108864\n', '7:1 rbps=max wbps=max\n']:
-                guard.write_text(entry)
-                self.assertTrue(runtime.idle_io_caps(service, device))
-            guard.write_text('7:1 rbps=max wbps=67108864\n')
-            self.assertFalse(runtime.idle_io_caps(service, device))
-            guard.write_text('')
-            workload_max.write_text('7:1 rbps=536870912 wbps=268435456\n')
-            self.assertFalse(runtime.idle_io_caps(service, device))
-            workload_max.write_text('')
-            self.assertFalse(runtime.idle_io_caps(service, device))
+            levels = [service, service.parent, service.parent.parent]
+            for level in levels:
+                (level / 'io.max').write_text('7:2 rbps=67108864 wbps=67108864\n')
+            self.assertTrue(runtime.unlimited_io(service, device))
+            for level in levels:
+                with self.subTest(level=level.name):
+                    (level / 'io.max').write_text('7:1 rbps=max wbps=max\n')
+                    self.assertTrue(runtime.unlimited_io(service, device))
+                    (level / 'io.max').write_text('7:1 rbps=max wbps=67108864\n')
+                    self.assertFalse(runtime.unlimited_io(service, device))
+                    (level / 'io.max').write_text('')
 
     def test_repair_restores_each_loop_before_releasing_it(self):
         with tempfile.TemporaryDirectory() as root, patch.object(runtime, 'command'):

@@ -2449,7 +2449,8 @@ class SignalJourneyTest {
             compose.runOnUiThread { pressBack() }
             // The rule being written waits below, as it was left.
             waitTag("rule-code")
-            compose.onNodeWithText("Le lundi.").assertExists()
+            // Its settings come with the catalog, which is read again.
+            waitField("Le lundi.")
         }
     }
 
