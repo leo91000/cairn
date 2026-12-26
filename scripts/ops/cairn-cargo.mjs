@@ -303,6 +303,8 @@ Object.assign(env, {
   MBX_SCHEDULER: 'true',
   MBX_TARGET_VIEWS: 'false',
   MBX_RESTORE_HARDLINK: 'false',
+  // Read by the patched build in deploy/mbx only. Stock mbx ignores it.
+  MBX_HOST_PREFETCH: 'off',
 })
 
 // mbx can delegate to plain Cargo even after a successful launch, e.g.
