@@ -278,7 +278,7 @@ Up to 20 events are tried, newest first:
   notifications. Those of the last seconds can be lost even then. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events of the triggerings that the creator's rules retain, or those of every
-  rule for a definition without `ruleId` through `cairn_installation`. An event that led to
+  rule for a definition without `ruleId` through `cairn_installation`, among the latest 100. An event that led to
   no action leaves none. Cairn hooks only have these.
 - `upcoming`: the next three dates of a schedule, or its single one.
 

@@ -1154,6 +1154,16 @@ fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     Ok(json!({ "conversationId": chat.id, "questionId": question.id, "messageId": reply.id }))
 }
 
+/// A value as a conversation keeps it, however much room is left.
+pub(super) fn encoded_value(value: &Json) -> Result<String> {
+    let encoded = value.to_string();
+    if encoded.len() > 65_536 {
+        return Err(Error::bad("A remembered value has at most 64 KiB."));
+    }
+
+    Ok(encoded)
+}
+
 /// A value as a conversation keeps it, within what it may hold. `written` gives the size of
 /// those a trial supposes it already keeps.
 fn storable(
@@ -1163,10 +1173,7 @@ fn storable(
     value: &Json,
     written: &BTreeMap<String, usize>,
 ) -> Result<String> {
-    let encoded = value.to_string();
-    if encoded.len() > 65_536 {
-        return Err(Error::bad("A remembered value has at most 64 KiB."));
-    }
+    let encoded = encoded_value(value)?;
     let mut others: i64 = db.0.query_row(
         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_conversation_values WHERE chat_id=?1 AND name<>?2",
         params![chat, name],
@@ -1232,6 +1239,18 @@ pub(super) struct Stored {
     pub bytes: usize,
 }
 
+/// The checks of an action that depend on no conversation: how long its chain is, and
+/// whether it names one.
+pub(super) fn admissible(depth: u32, action: &RuleAction, input: &Json) -> Result<()> {
+    if !matches!(action, RuleAction::StoreValue { .. }) {
+        require_depth(depth)?;
+    }
+    if !matches!(action, RuleAction::StartAgent { .. }) {
+        text_input(input, "key", "conversation key")?;
+    }
+    Ok(())
+}
+
 /// What an action would meet in the conversations as they are, without reaching any: the
 /// error it would fail with, or the result of a start that would send nothing. `None` when
 /// nothing here stops it. `stored` are the values that earlier actions would have remembered
@@ -1239,14 +1258,10 @@ pub(super) struct Stored {
 pub(super) fn foreseen(
     db: &Db<'_>,
     creator: &Creator,
-    depth: u32,
     action: &RuleAction,
     input: &Json,
     stored: &[Stored],
 ) -> Result<Option<Json>> {
-    if !matches!(action, RuleAction::StoreValue { .. }) {
-        require_depth(depth)?;
-    }
     let start = matches!(action, RuleAction::StartAgent { .. });
     // A start takes any key its rule may give, as `start` reads it.
     let key = match input["key"].as_str() {
