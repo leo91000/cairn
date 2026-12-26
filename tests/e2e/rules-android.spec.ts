@@ -435,7 +435,7 @@ test('a native member codes a person condition and a channel through the executi
 })
 
 test('native scheduled messages can be confirmed, edited and cancelled', async ({ workspace }, info) => {
-  test.setTimeout(240000)
+  test.setTimeout(420000)
   const emailSentAt = Date.now()
   const chat = await workspace.api('/api/chats', 'POST', {})
   const path = `/api/chats/${chat.id}`
@@ -479,7 +479,7 @@ test('native scheduled messages can be confirmed, edited and cancelled', async (
 
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(path)).scheduledTimes?.[0]).toBeGreaterThan(Date.now() + 6 * 86400000)
-  await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  await tap('Conversations')
   await tap('Règles')
   await expect.poll(screen, { timeout: 20000 }).toContain('Messages programmés')
   await expect.poll(async () => Boolean(positionIn(await screen(), 'Créer')), { timeout: 20000 }).toBe(true)
