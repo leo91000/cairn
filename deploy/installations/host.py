@@ -437,6 +437,12 @@ fetch('http://127.0.0.1:{port}/health', {{ signal: AbortSignal.timeout(5000) }})
         # Keep the lease acknowledgement durable, including a lost DELETE reply.
         atomic(config_file, json.dumps(config))
 
+    def release_lease():
+        lease(config['leaseOwner'], release=True)
+        config.pop('leaseOwner')
+        update_phase('clear_owner')
+        atomic(config_file, json.dumps(config))
+
     if config.get('pendingImage'):
         lease_confirmed = False
         try:
@@ -465,10 +471,7 @@ fetch('http://127.0.0.1:{port}/health', {{ signal: AbortSignal.timeout(5000) }})
         finish()
 
     if config.get('leaseOwner'):
-        lease(config['leaseOwner'], release=True)
-        config.pop('leaseOwner')
-        update_phase('clear_owner')
-        atomic(config_file, json.dumps(config))
+        release_lease()
         return
 
     update_phase('release_lookup')
@@ -476,33 +479,23 @@ fetch('http://127.0.0.1:{port}/health', {{ signal: AbortSignal.timeout(5000) }})
     if image == config['image']:
         return
 
-    def pull(image):
-        update_phase('image_pull')
-        run(['docker', 'pull', image], timeout=1200)
-        inspect(image)
+    update_phase('image_pull')
+    run(['docker', 'pull', image], timeout=1200)
+    inspect(image)
 
-    def prepare():
-        owner = str(uuid.uuid4())
-        # Record before requesting the lease: its response can be lost.
-        config.update(pendingImage=image, leaseOwner=owner)
-        atomic(config_file, json.dumps(config))
+    owner = str(uuid.uuid4())
+    # Record before requesting the lease: its response can be lost.
+    config.update(pendingImage=image, leaseOwner=owner)
+    atomic(config_file, json.dumps(config))
 
-        lease(owner)
+    lease(owner)
+    config['leaseAcquired'] = True
+    update_phase('lease_ack_write')
+    atomic(config_file, json.dumps(config))
 
-        config['leaseAcquired'] = True
-        update_phase('lease_ack_write')
-        atomic(config_file, json.dumps(config))
-        return True
-
-    pull(image)
-    prepare()
     launch(image)
     finish()
-
-    lease(config['leaseOwner'], release=True)
-    config.pop('leaseOwner')
-    update_phase('clear_owner')
-    atomic(config_file, json.dumps(config))
+    release_lease()
 
 
 if __name__ == '__main__':

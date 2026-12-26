@@ -11,13 +11,25 @@ import unittest
 import urllib.error
 
 from native_admission_overlay import instrument, main
-from native_http_diagnostics import REASONS, rejection_signal
+from native_http_diagnostics import rejection_signal
 
 
 FIXTURE = Path(__file__).with_name('native_runtime_test.py')
 PATH = '/runs/12345678-1234-1234-1234-123456789abc'
 DELETE_ID = '12345678-1234-1234-1234-123456789abc'
 DELETE_PATH = f'/disks/{DELETE_ID}/delete'
+ADMISSION_REASONS = {
+    'Node admission is reserved for another execution.': 'exclusive_reservation',
+    'Attempt has already stopped.': 'attempt_stopped',
+    'Native execution lease is missing or expired.': 'lease_expired',
+    'Native privilege generation is not confirmed; placement must wait.': 'mode_generation',
+    "Native plan exceeds the node owner's configured resource budget.": 'resource_budget',
+    'Retained native work leaves insufficient shared disk budget for this preparation.': 'retained_pool_budget',
+    'Native workspace is still active.': 'workspace_owner_busy',
+    'Native block restore must finish before execution resumes.': 'restore_pending',
+    'Native disk is active.': 'disk_owner_busy',
+    'This operation conflicts with an existing record or active run.': 'record_conflict',
+}
 DELETE_GUARD_REASONS = {
     'Native workspace is active.': 'workspace_owner_busy',
     'Native disk is active.': 'disk_owner_busy',
@@ -29,7 +41,7 @@ DELETE_GUARD_REASONS = {
 
 class DiagnosticsTests(unittest.TestCase):
     def test_known_reasons_and_unknown_bodies_are_fixed_codes_only(self):
-        for message, reason in REASONS.items():
+        for message, reason in ADMISSION_REASONS.items():
             payload = json.dumps({'error': message}).encode()
             self.assertEqual(rejection_signal(PATH, 'POST', 409, payload, 'reference')['reason'], reason)
         sensitive = 'do-not-print-this-private-data'

@@ -228,6 +228,17 @@ async function saveSessionCookies(context, userDataDir) {
   }
 }
 
+async function closeContextAndFlush(context, userDataDir) {
+  await saveSessionCookies(context, userDataDir)
+  for (const openPage of context.pages()) {
+    if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
+      await openPage.close().catch(() => {})
+  }
+
+  await context.close().catch(() => {})
+  await waitForProfileFlush(userDataDir)
+}
+
 async function restoreSessionCookies(context, userDataDir) {
   if (!context || !userDataDir || typeof context.addCookies !== 'function')
     return
@@ -658,7 +669,6 @@ export class BrowserSession {
       url: sanitizeUrl(download.url()),
       suggestedFileName: sanitizeFileName(download.suggestedFilename()),
       page,
-      startedAt: Date.now(),
     }
     record.done = this.finishDownload(record, download)
     this.recordDownload(record)
@@ -714,7 +724,6 @@ export class BrowserSession {
       clearTimeout(limitTimer)
       clearInterval(sizeWatch)
       await download.delete?.().catch?.(() => {})
-      record.finishedAt = Date.now()
     }
   }
 
@@ -742,7 +751,6 @@ export class BrowserSession {
       source: 'inline-pdf',
       url: sanitizeUrl(response.url()),
       page,
-      startedAt: Date.now(),
     }
     // RFC 5987 `filename*=` values are percent-encoded; plain `filename=` values are
     // literal and may contain "%" (for example "100% Complete.pdf").
@@ -787,9 +795,6 @@ export class BrowserSession {
       }
       catch (error) {
         Object.assign(record, { state: 'failed', error: this.redactor.redactString(String(error?.message || error)).split('\n')[0].slice(0, 500) })
-      }
-      finally {
-        record.finishedAt = Date.now()
       }
     })()
     this.recordDownload(record)
@@ -991,17 +996,7 @@ export class BrowserSession {
     const deadline = Date.now() + budget
     if (budget > 0 && !this.downloads.some(record => record.state === 'in_progress')) {
       // Nothing in progress yet: wait for a slow server to start one.
-      await new Promise((resolve) => {
-        let timer = null
-        const finish = () => {
-          clearTimeout(timer)
-          this.downloadWaiters.delete(finish)
-          resolve()
-        }
-
-        timer = setTimeout(finish, budget)
-        this.downloadWaiters.add(finish)
-      })
+      await this.waitForTabOrDownload(null, budget)
     }
 
     await this.waitForDownloads(this.downloads, Math.max(0, deadline - Date.now()))
@@ -1056,10 +1051,15 @@ export class BrowserSession {
     })
   }
 
-  async terminateRevokedSession() {
-    const context = this.context
-    const tempBase = this.tempBase
-    const leaseId = this.leaseId
+  detachContext() {
+    const detached = {
+      context: this.context,
+      userDataDir: this.userDataDir,
+      tempBase: this.tempBase,
+      leaseId: this.leaseId,
+      dirty: this.dirty,
+    }
+
     this.context = null
     this.activePage = null
     this.userDataDir = null
@@ -1069,6 +1069,12 @@ export class BrowserSession {
     this.network = []
     this.pageErrors = []
     this.snapshotRefs.clear()
+
+    return detached
+  }
+
+  async terminateRevokedSession() {
+    const { context, tempBase, leaseId } = this.detachContext()
     if (context)
       await context.close().catch(() => {})
     if (this.syncEnabled && leaseId && typeof this.profileOps.releaseProfileLease === 'function')
@@ -1159,6 +1165,23 @@ export class BrowserSession {
     return launchPersistentContextWithFallback(chromium, userDataDir, downloadsPath, display, this.graphics[0])
   }
 
+  async prepareContext(context, userDataDir) {
+    context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
+    await restoreSessionCookies(context, userDataDir)
+    await this.installPageErrorHook(context)
+    this.trackNavigations(context)
+  }
+
+  async attachContextPages(context) {
+    context.on('page', page => this.attachPage(page))
+    for (const page of context.pages())
+      this.attachPage(page)
+
+    const firstPage = context.pages()[0] || await context.newPage()
+    this.attachPage(firstPage)
+    return firstPage
+  }
+
   async ensureOpen() {
     if (this.context) {
       await this.checkAuthority()
@@ -1188,16 +1211,9 @@ export class BrowserSession {
       let context = null
       try {
         context = await this.launchContext(this.userDataDir)
-        context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-        await restoreSessionCookies(context, this.userDataDir)
-        await this.installPageErrorHook(context)
-        this.trackNavigations(context)
+        await this.prepareContext(context, this.userDataDir)
         this.context = context
-        context.on('page', page => this.attachPage(page))
-        for (const page of context.pages())
-          this.attachPage(page)
-        this.activePage = context.pages()[0] || await context.newPage()
-        this.attachPage(this.activePage)
+        this.activePage = await this.attachContextPages(context)
         return this.activePage
       }
       catch (error) {
@@ -1231,10 +1247,7 @@ export class BrowserSession {
       }
 
       context = await this.launchContext(userDataDir)
-      context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-      await restoreSessionCookies(context, userDataDir)
-      await this.installPageErrorHook(context)
-      this.trackNavigations(context)
+      await this.prepareContext(context, userDataDir)
 
       this.userDataDir = userDataDir
       this.tempBase = tempBase
@@ -1242,12 +1255,7 @@ export class BrowserSession {
       this.profileRevision = pulled.revision
       this.context = context
 
-      context.on('page', page => this.attachPage(page))
-      for (const page of context.pages())
-        this.attachPage(page)
-
-      this.activePage = context.pages()[0] || await context.newPage()
-      this.attachPage(this.activePage)
+      this.activePage = await this.attachContextPages(context)
       // Access may have been revoked while the profile was pulled and Chromium started.
       await this.checkAuthority()
       return this.activePage
@@ -1488,6 +1496,10 @@ export class BrowserSession {
       return result
     }
 
+    // On a cold start the action itself opens the initial tab.
+    if (before.size === 0 && this.activePage)
+      before.add(this.activePage)
+
     const waitForEvent = (ms, isDone) => this.waitForTabOrDownload(tracked, ms, isDone)
 
     const settle = downloadNavigation ? Math.max(settleMs, 2000) : settleMs
@@ -1616,34 +1628,21 @@ export class BrowserSession {
   }
 
   waitForTabOrDownload(context, ms, isDone) {
-    if (ms <= 0 || isDone())
+    if (ms <= 0 || isDone?.())
       return Promise.resolve()
     return new Promise((resolve) => {
       let timer = null
       const finish = () => {
         clearTimeout(timer)
-        context.off?.('page', finish)
+        context?.off?.('page', finish)
         this.downloadWaiters.delete(finish)
         resolve()
       }
 
       timer = setTimeout(finish, ms)
-      context.on('page', finish)
+      context?.on('page', finish)
       this.downloadWaiters.add(finish)
     })
-  }
-
-  ensureActivePage() {
-    if (!this.context)
-      throw new Error('Browser session is not open.')
-    if (!this.activePage || this.activePage.isClosed()) {
-      const remaining = this.context.pages().filter(candidate => !candidate.isClosed())
-      this.activePage = remaining[remaining.length - 1] || null
-    }
-
-    if (!this.activePage)
-      throw new Error('All browser tabs were closed.')
-    return this.activePage
   }
 
   async resolveLocator(page, { ref, selector, timeoutMs = DEFAULT_TIMEOUT_MS }) {
@@ -1748,12 +1747,13 @@ export class BrowserSession {
     }
   }
 
-  // Whether the first match in the page or one of its frames is visible. A busy or detached
+  // Whether any match in the page or one of its frames is visible. A busy or detached
   // target counts as "not yet"; an invalid selector throws.
   async hasVisibleMatch(page, candidate, locate, limitMs) {
     if (typeof candidate.locator !== 'function' && typeof candidate.getByText !== 'function')
       return false
-    const locator = locate(candidate)
+    const matches = locate(candidate)
+    const locator = (matches.filter?.({ visible: true }) ?? matches).first()
     try {
       if (typeof locator.count !== 'function') {
         await locator.waitFor({ state: 'visible', timeout: limitMs })
@@ -1896,12 +1896,12 @@ export class BrowserSession {
       truncated = true
 
     const raw = { title: mainRaw.title || '', elements: [], text: '' }
-    const refFrames = new Map()
+    const nextRefs = new Map()
     for (const element of mainRaw.elements || []) {
       if (element.href)
         element.href = sanitizeHref(element.href, page.url()).slice(0, 300)
       raw.elements.push(element)
-      refFrames.set(element.ref, page)
+      nextRefs.set(element.ref, { page, frame: page })
     }
 
     let refStart = raw.elements.length
@@ -1949,7 +1949,7 @@ export class BrowserSession {
           element.href = sanitizeHref(element.href, frame.url()).slice(0, 300)
         element.frameUrl = frameUrl
         raw.elements.push(element)
-        refFrames.set(element.ref, frame)
+        nextRefs.set(element.ref, { page, frame })
       }
 
       refStart += elements.length
@@ -1974,16 +1974,7 @@ export class BrowserSession {
 
     raw.text = textParts.join('\n\n').slice(0, maxLength)
 
-    this.snapshotRefs.clear()
-    for (const element of raw.elements) {
-      this.snapshotRefs.set(element.ref, {
-        page,
-        frame: refFrames.get(element.ref) || page,
-        type: element.type || '',
-      })
-    }
-
-    return this.redactor.redactValue({
+    const snapshot = this.redactor.redactValue({
       url: sanitizeUrl(page.url()),
       title: raw.title,
       elements: raw.elements,
@@ -1991,6 +1982,8 @@ export class BrowserSession {
       ...(truncated ? { truncated: true } : {}),
       ...(captcha ? { humanVerification: captcha } : {}),
     })
+    this.snapshotRefs = nextRefs
+    return snapshot
   }
 
   async inspectTarget(locator, timeoutMs = DEFAULT_TIMEOUT_MS) {
@@ -2009,6 +2002,10 @@ export class BrowserSession {
     this.dirty = true
     await locator.click({ timeout: timeoutMs })
     await page.waitForLoadState('domcontentloaded', { timeout: 3000 }).catch(() => {})
+    return this.pageActionResult(page, frame)
+  }
+
+  async pageActionResult(page, frame = page) {
     const captcha = await inspectPageCaptcha(page)
     return this.redactor.redactValue({
       ok: true,
@@ -2248,7 +2245,7 @@ export class BrowserSession {
     if (selector || text) {
       await this.waitForVisibleMatch(
         page,
-        candidate => (selector ? candidate.locator(selector) : candidate.getByText(text)).first(),
+        candidate => selector ? candidate.locator(selector) : candidate.getByText(text),
         { timeoutMs, description: selector ? `selector ${selector}` : `text ${JSON.stringify(text)}` },
       )
     }
@@ -2259,13 +2256,7 @@ export class BrowserSession {
       await page.waitForTimeout(Math.min(timeoutMs, 5000))
     }
 
-    const captcha = await inspectPageCaptcha(page)
-    return this.redactor.redactValue({
-      ok: true,
-      url: sanitizeUrl(page.url()),
-      title: await page.title().catch(() => ''),
-      ...(captcha ? { humanVerification: captcha } : {}),
-    })
+    return this.pageActionResult(page)
   }
 
   async history({ action, timeoutMs = 30000 }) {
@@ -2277,13 +2268,8 @@ export class BrowserSession {
       await page.goForward({ waitUntil: 'domcontentloaded', timeout: timeoutMs })
     else
       await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs })
-    const captcha = await inspectPageCaptcha(page)
-    return this.redactor.redactValue({
-      ok: true,
-      url: sanitizeUrl(page.url()),
-      title: await page.title().catch(() => ''),
-      ...(captcha ? { humanVerification: captcha } : {}),
-    })
+
+    return this.pageActionResult(page)
   }
 
   async tabs({ action, index }) {
@@ -2663,7 +2649,6 @@ export class BrowserSession {
       ])
     }
     catch (error) {
-      evaluation.catch(() => {})
       if (blocked)
         await interrupter.interrupt()
       const message = String(error?.message || error || 'browser_evaluate failed').split('\n')[0]
@@ -2745,14 +2730,7 @@ export class BrowserSession {
       activeRestoreIndex = tabsToRestore.length - 1
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing pages and context,
     // waiting for NetworkService journals to commit, packing/uploading, then reopening.
-    await saveSessionCookies(this.context, this.userDataDir)
-    for (const openPage of this.context.pages()) {
-      if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
-        await openPage.close().catch(() => {})
-    }
-
-    await this.context.close().catch(() => {})
-    await waitForProfileFlush(this.userDataDir)
+    await closeContextAndFlush(this.context, this.userDataDir)
     this.context = null
     this.activePage = null
     this.snapshotRefs.clear()
@@ -2780,15 +2758,8 @@ export class BrowserSession {
     const failedTabs = []
     try {
       this.context = await this.launchContext(this.userDataDir)
-      this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-      await restoreSessionCookies(this.context, this.userDataDir)
-      await this.installPageErrorHook(this.context)
-      this.trackNavigations(this.context)
-      this.context.on('page', page => this.attachPage(page))
-      for (const page of this.context.pages())
-        this.attachPage(page)
-      const firstPage = this.context.pages()[0] || await this.context.newPage()
-      this.attachPage(firstPage)
+      await this.prepareContext(this.context, this.userDataDir)
+      const firstPage = await this.attachContextPages(this.context)
       const restored = [firstPage]
       for (let index = 1; index < tabsToRestore.length; index++) {
         const created = await this.context.newPage()
@@ -2836,33 +2807,18 @@ export class BrowserSession {
       return this.closing
     this.closing = (async () => {
       await this.waitForDownloads(this.downloads, this.closeDownloadWaitMs)
-      const context = this.context
-      const userDataDir = this.userDataDir
-      const tempBase = this.tempBase
-      const leaseId = this.leaseId
-      const dirty = this.dirty
-      this.context = null
-      this.activePage = null
-      this.userDataDir = null
-      this.tempBase = null
-      this.leaseId = null
-      this.dirty = false
-      this.network = []
-      this.pageErrors = []
-      this.snapshotRefs.clear()
+      const {
+        context,
+        userDataDir,
+        tempBase,
+        leaseId,
+        dirty,
+      } = this.detachContext()
 
       let saved = false
       try {
-        if (context) {
-          await saveSessionCookies(context, userDataDir)
-          for (const openPage of context.pages()) {
-            if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
-              await openPage.close().catch(() => {})
-          }
-
-          await context.close().catch(() => {})
-          await waitForProfileFlush(userDataDir)
-        }
+        if (context)
+          await closeContextAndFlush(context, userDataDir)
 
         if (this.syncEnabled && leaseId) {
           if (dirty && userDataDir) {

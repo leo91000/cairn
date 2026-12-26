@@ -1,3 +1,9 @@
+const elementTarget = {
+  ref: { type: 'string', minLength: 2, maxLength: 32 },
+  selector: { type: 'string', minLength: 1, maxLength: 1000 },
+}
+const elementTimeout = { type: 'integer', minimum: 500, maximum: 60000 }
+
 export const BROWSER_TOOL_DEFINITIONS = [
   {
     name: 'browser_navigate',
@@ -32,9 +38,8 @@ export const BROWSER_TOOL_DEFINITIONS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        ref: { type: 'string', minLength: 2, maxLength: 32 },
-        selector: { type: 'string', minLength: 1, maxLength: 1000 },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
+        ...elementTarget,
+        timeoutMs: elementTimeout,
       },
     },
   },
@@ -45,8 +50,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        ref: { type: 'string', minLength: 2, maxLength: 32 },
-        selector: { type: 'string', minLength: 1, maxLength: 1000 },
+        ...elementTarget,
         value: { type: 'string', maxLength: 20000 },
         secret: {
           type: 'object',
@@ -65,7 +69,7 @@ export const BROWSER_TOOL_DEFINITIONS = [
           },
         },
         submit: { type: 'boolean' },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
+        timeoutMs: elementTimeout,
       },
     },
   },
@@ -77,10 +81,9 @@ export const BROWSER_TOOL_DEFINITIONS = [
       required: ['value'],
       additionalProperties: false,
       properties: {
-        ref: { type: 'string', minLength: 2, maxLength: 32 },
-        selector: { type: 'string', minLength: 1, maxLength: 1000 },
+        ...elementTarget,
         value: { type: 'string', maxLength: 1000 },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
+        timeoutMs: elementTimeout,
       },
     },
   },
@@ -196,15 +199,14 @@ export const BROWSER_TOOL_DEFINITIONS = [
       required: ['paths'],
       additionalProperties: false,
       properties: {
-        ref: { type: 'string', minLength: 2, maxLength: 32 },
-        selector: { type: 'string', minLength: 1, maxLength: 1000 },
+        ...elementTarget,
         paths: {
           type: 'array',
           minItems: 1,
           maxItems: 20,
           items: { type: 'string', minLength: 1, maxLength: 4096 },
         },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 60000 },
+        timeoutMs: elementTimeout,
       },
     },
   },

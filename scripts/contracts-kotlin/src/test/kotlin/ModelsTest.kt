@@ -1,5 +1,4 @@
 import build.cairn.contracts.*
-import java.io.File
 import kotlin.test.*
 import kotlinx.serialization.json.*
 
@@ -7,13 +6,7 @@ class ModelsTest {
     @Test
     fun sharedModelCorpusPreservesRoutesSpeedsAndUnknownCapabilities() {
         val json = Json { encodeDefaults = true }
-        val root = File(System.getProperty("cairn.contractWire")).parentFile
-        val corpus =
-            json
-                .parseToJsonElement(
-                    File(root, "../../../tests/fixtures/model-contracts.json").readText()
-                )
-                .jsonObject
+        val corpus = json.contractFixture("model-contracts.json")
         val catalogs =
             corpus.getValue("catalogs").jsonArray.map {
                 json.decodeFromJsonElement<ModelCatalog>(it)

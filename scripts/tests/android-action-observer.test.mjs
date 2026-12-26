@@ -18,13 +18,19 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
 import { parse } from 'yaml'
 import {
   classifyFdTarget,
   collectSnapshot,
   findActionNodeAncestor,
   MAX_RECORDED_PROCESS_COUNT,
+  observe,
   OBSERVER_HARD_STOP_MS,
   parseProcStat,
   SAMPLE_OFFSETS_MS,
@@ -97,6 +103,28 @@ function createProcEntry(root, {
   }
 }
 
+function createSamplerAncestry(root, parentName, executablePath) {
+  mkdirSync(path.join(root, 'self'))
+  createProcEntry(root, {
+    pid: process.pid,
+    comm: 'node',
+    ppid: 100,
+    startTicks: 1234,
+  })
+  createProcEntry(root, {
+    pid: 100,
+    comm: 'bash',
+    ppid: 101,
+    startTicks: 2000,
+  })
+  createProcEntry(root, {
+    pid: 101,
+    comm: parentName,
+    startTicks: 3000,
+    executablePath,
+  })
+}
+
 function readProcessStartTicks(pid) {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
   return parseProcStat(stat).startTicks
@@ -123,33 +151,13 @@ function createSamplerDirectory() {
   return mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
-async function waitForFile(directory, name, timeoutMs = 3000) {
+async function waitForObserverValue(readValue, timeoutMessage, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
-      if (readdirSync(directory, { withFileTypes: true }).some(entry => entry.name === name)) {
-        return path.join(directory, name)
-      }
-    }
-    catch (error) {
-      if (error.code !== 'ENOENT') {
-        throw error
-      }
-    }
-
-    await delay(10)
-  }
-
-  throw new Error('observer snapshot did not appear')
-}
-
-async function waitForObserverStatus(directory, expectedStatus, expectedSampleIndex, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      const status = JSON.parse(readFileSync(path.join(directory, 'observer-status.json'), 'utf8'))
-      if (status.status === expectedStatus && status.sampleIndex === expectedSampleIndex)
-        return status
+      const value = readValue()
+      if (value !== undefined)
+        return value
     }
     catch (error) {
       if (error.code !== 'ENOENT')
@@ -159,7 +167,22 @@ async function waitForObserverStatus(directory, expectedStatus, expectedSampleIn
     await delay(10)
   }
 
-  throw new Error('observer status did not update')
+  throw new Error(timeoutMessage)
+}
+
+function waitForFile(directory, name, timeoutMs) {
+  return waitForObserverValue(() => {
+    if (readdirSync(directory, { withFileTypes: true }).some(entry => entry.name === name))
+      return path.join(directory, name)
+  }, 'observer snapshot did not appear', timeoutMs)
+}
+
+function waitForObserverStatus(directory, expectedStatus, expectedSampleIndex, timeoutMs) {
+  return waitForObserverValue(() => {
+    const status = JSON.parse(readFileSync(path.join(directory, 'observer-status.json'), 'utf8'))
+    if (status.status === expectedStatus && status.sampleIndex === expectedSampleIndex)
+      return status
+  }, 'observer status did not update', timeoutMs)
 }
 
 describe('android action closure observer', () => {
@@ -247,25 +270,7 @@ describe('android action closure observer', () => {
   it('selects the first Node ancestor above the sampler launcher', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-observer-ancestor-'))
     try {
-      mkdirSync(path.join(root, 'self'))
-      createProcEntry(root, {
-        pid: process.pid,
-        comm: 'node',
-        ppid: 100,
-        startTicks: 1234,
-      })
-      createProcEntry(root, {
-        pid: 100,
-        comm: 'bash',
-        ppid: 101,
-        startTicks: 2000,
-      })
-      createProcEntry(root, {
-        pid: 101,
-        comm: 'node',
-        ppid: 1,
-        startTicks: 3000,
-      })
+      createSamplerAncestry(root, 'node')
 
       expect(findActionNodeAncestor(root)).toEqual({ pid: 101, startTicks: '3000' })
     }
@@ -279,28 +284,9 @@ describe('android action closure observer', () => {
     const nodeExecutable = path.join(root, 'node')
     const pythonExecutable = path.join(root, 'python3')
     try {
-      mkdirSync(path.join(root, 'self'))
       writeFileSync(nodeExecutable, '')
       writeFileSync(pythonExecutable, '')
-      createProcEntry(root, {
-        pid: process.pid,
-        comm: 'node',
-        ppid: 100,
-        startTicks: 1234,
-      })
-      createProcEntry(root, {
-        pid: 100,
-        comm: 'bash',
-        ppid: 101,
-        startTicks: 2000,
-      })
-      createProcEntry(root, {
-        pid: 101,
-        comm: 'MainThread',
-        ppid: 1,
-        startTicks: 3000,
-        executablePath: nodeExecutable,
-      })
+      createSamplerAncestry(root, 'MainThread', nodeExecutable)
       createProcEntry(root, {
         pid: 102,
         comm: 'MainThread',
@@ -403,6 +389,21 @@ describe('android action closure observer', () => {
     }
   })
 
+  it('skips sampling when the observer wakes past the hard stop, even before rounding', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-observer-late-'))
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      const sampling = observe({ pid: process.pid, startTicks: '0' }, root, [])
+      clock.mockReturnValue(OBSERVER_HARD_STOP_MS + 0.1)
+      await sampling
+      expect(readdirSync(root)).toEqual([])
+    }
+    finally {
+      clock.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('spawns a detached sampler promptly and stops it after its owned target disappears', async () => {
     const root = createSamplerDirectory()
     const outputDirectory = path.join(root, 'snapshots')
@@ -437,7 +438,6 @@ describe('android action closure observer', () => {
       })
       expect(snapshot.processes.some(process => process.pid === target.pid && process.comm === 'node')).toBe(true)
       expect(status).toEqual({ schema: 1, status: 'first-sample-written', sampleIndex: 0 })
-      expect(readFileSync(firstSnapshotPath).length).toBeGreaterThan(0)
       expect(statSync(firstSnapshotPath).mode & 0o777).toBe(0o600)
 
       // Stop between scheduled samples. The observer can only see the exit
@@ -492,8 +492,6 @@ describe('android action closure observer', () => {
       const calls = readCallLog(callLog)
 
       expect(step.uses).toBe(pinnedEmulatorRunner)
-      if (commands.length !== 1)
-        expect(calls).toEqual([])
       expect(commands).toHaveLength(1)
       expect(status).toBe(pythonExitCode)
       expect(calls).toEqual(pythonExitCode === 0

@@ -2,6 +2,7 @@
 // Downloads land in an agent-readable directory outside the persistent profile;
 // uploads read local files the agent names. Both are bounded in count and size.
 
+import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
   chmod,
@@ -26,6 +27,9 @@ export const MAX_UPLOAD_TOTAL_BYTES = 250 * 1024 * 1024
 export const MAX_SECRET_FILE_BYTES = 64 * 1024
 const ENV_KEY_RE = /^[A-Z_][\w.-]{0,199}$/i
 const MAX_FILE_NAME_LENGTH = 180
+const MAX_FILE_NAME_BYTES = 255
+// Inline PDFs may gain an extension, and the longest duplicate suffix is "-xxxxxxxx".
+const MAX_DOWNLOAD_NAME_BYTES = MAX_FILE_NAME_BYTES - '.pdf'.length - '-xxxxxxxx'.length
 
 export function resolveDownloadDirectory(env = process.env) {
   const configured = env.CAIRN_BROWSER_DOWNLOAD_DIR
@@ -50,18 +54,31 @@ export async function removeDirectory(directory) {
     await rm(directory, { recursive: true, force: true }).catch(() => {})
 }
 
+function fileNamePrefix(value, maxLength, maxBytes) {
+  let length = 0
+  for (const char of value) {
+    maxBytes -= Buffer.byteLength(char)
+    if (maxBytes < 0 || length + char.length > maxLength)
+      break
+    length += char.length
+  }
+
+  return value.slice(0, length)
+}
+
 // Keeps a readable base name: no directories, control characters, reserved
 // characters or leading dots, bounded length, and a fallback when nothing is left.
-export function sanitizeFileName(raw, fallback = 'download') {
+export function sanitizeFileName(raw, fallback = 'download', maxBytes = MAX_DOWNLOAD_NAME_BYTES) {
   let name = String(raw || '').normalize('NFC')
   name = name.split(/[/\\]/).pop() || ''
   name = [...name].map(char => (char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7F || '<>:"|?*'.includes(char) ? '_' : char)).join('')
   name = name.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '')
   if (!name)
     name = fallback
-  if (name.length > MAX_FILE_NAME_LENGTH) {
-    const ext = path.extname(name).slice(0, 16)
-    name = `${name.slice(0, MAX_FILE_NAME_LENGTH - ext.length)}${ext}`
+  if (name.length > MAX_FILE_NAME_LENGTH || Buffer.byteLength(name) > maxBytes) {
+    const ext = fileNamePrefix(path.extname(name), 16, maxBytes)
+    const stem = fileNamePrefix(name, MAX_FILE_NAME_LENGTH - ext.length, maxBytes - Buffer.byteLength(ext))
+    name = stem + ext
   }
 
   return name
@@ -128,7 +145,7 @@ export async function validateUploadPaths(paths, { forbiddenRoots = [], cwd = pr
     total += info.size
     if (total > MAX_UPLOAD_TOTAL_BYTES)
       throw new Error(`Upload files exceed ${MAX_UPLOAD_TOTAL_BYTES / 1024 / 1024} MiB in total.`)
-    files.push({ path: real, fileName: sanitizeFileName(path.basename(real), 'upload'), sizeBytes: info.size })
+    files.push({ path: real, fileName: sanitizeFileName(path.basename(real), 'upload', MAX_FILE_NAME_BYTES), sizeBytes: info.size })
   }
 
   return files

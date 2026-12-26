@@ -76,8 +76,8 @@ export function chatFixture() {
     return revision
   }
 
-  const finish = () => {
-    if (!active)
+  const finish = (turn = active) => {
+    if (!active || active !== turn)
       return
     const scheduledBrief = thread.fixtureInstructions.includes('This unattended task cannot answer clarification questions')
       && active.items.some(item => item.type === 'userMessage' && item.content[0].text.startsWith('Task brief:\n'))
@@ -93,6 +93,28 @@ export function chatFixture() {
     tokenUsage(active.id, usage(40000 * turns, 36000 * turns, 900), usage(90000 * turns, 70000 * turns, 3000 * turns))
     notify('turn/completed', { threadId: thread.id, turn: active })
     active = null
+  }
+
+  const fail = (error) => {
+    active.status = 'failed'
+    active.error = error
+    save()
+    notify('turn/completed', { threadId: thread.id, turn: active })
+    active = null
+  }
+
+  const waitForCairn = (call) => {
+    const turn = active
+    hold = true
+    call().then(() => {
+      if (active !== turn)
+        return
+      hold = false
+      finish(turn)
+    }).catch((error) => {
+      process.stderr.write(`${error.message}\n`)
+      process.exit(1)
+    })
   }
 
   // `thread/compact/start` replaces any running turn with a compaction turn.
@@ -302,6 +324,7 @@ export function chatFixture() {
       }
 
       if (method === 'turn/start' && !request.earlyPlanSent) {
+        completionText = undefined
         hold = (params.input[0].text.includes('fixture:chat-hang') || params.input[0].text.includes('fixture:hang')) && !params.input[0].text.startsWith('Continue the interrupted')
         active = {
           id: `turn-${++counter}`,
@@ -430,11 +453,7 @@ export function chatFixture() {
         }
 
         if (control.terminal === 'failed') {
-          active.status = 'failed'
-          active.error = { message: 'Fixture text stream failed' }
-          save()
-          notify('turn/completed', { threadId: thread.id, turn: active })
-          active = null
+          fail({ message: 'Fixture text stream failed' })
           return true
         }
 
@@ -498,11 +517,7 @@ export function chatFixture() {
       }
 
       if (text.includes('fixture:fail')) {
-        active.status = 'failed'
-        active.error = { message: 'The fixture task failed.' }
-        save()
-        notify('turn/completed', { threadId: thread.id, turn: active })
-        active = null
+        fail({ message: 'The fixture task failed.' })
         return true
       }
 
@@ -535,11 +550,7 @@ export function chatFixture() {
         writeFileSync(marker, JSON.stringify({ generation: thread.fixtureGeneration, attempts: thread.fixtureAttempts, cwd: process.cwd() }))
         const failure = thread.fixtureFailures[thread.fixtureAttempts - 1]
         if (failure) {
-          active.status = 'failed'
-          active.error = failure
-          save()
-          notify('turn/completed', { threadId: thread.id, turn: active })
-          active = null
+          fail(failure)
           return true
         }
       }
@@ -594,11 +605,7 @@ export function chatFixture() {
       if (text.includes('fixture:exhaust') && !existsSync(path.join(process.env.CODEX_HOME, 'fixture-exhausted.json'))) {
         writeFileSync(path.join(process.env.CODEX_HOME, 'fixture-exhausted.json'), JSON.stringify({ account: globalThis.fixtureAccountId, cwd: process.cwd() }))
         writeFileSync(path.join(process.cwd(), 'preserved-work.txt'), 'work before exhaustion')
-        active.status = 'failed'
-        active.error = { message: 'You\'ve hit your usage limit. Try again later.' }
-        save()
-        notify('turn/completed', { threadId: thread.id, turn: active })
-        active = null
+        fail({ message: 'You\'ve hit your usage limit. Try again later.' })
         return true
       }
 
@@ -610,33 +617,20 @@ export function chatFixture() {
 
       // The goal takes two automatic turns after the one that set it.
       if (text.includes('fixture:goal') && text.includes('automatic turn 2 of')) {
-        hold = true
-        callCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, 'update_goal', {
+        waitForCairn(() => callCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, 'update_goal', {
           status: 'complete',
           reason: 'Every fixture step is done.',
           evidence: ['Two automatic turns ran.'],
-        }).then(() => {
-          hold = false
-          finish()
-        }).catch((error) => {
-          process.stderr.write(`${error.message}\n`)
-          process.exit(1)
-        })
+        }))
         return true
       }
 
       if (/fixture:cairn-(?:question|choice|both)/.test(text)) {
-        hold = true
-        const server = thread.fixtureConfig.mcp_servers.cairn_workspace
-        const asking = text.includes('fixture:cairn-both')
-          ? askCairn(server, navigationQuestions).then(() => askCairn(server, choiceQuestions))
-          : askCairn(server, text.includes('fixture:cairn-choice') ? choiceQuestions : navigationQuestions)
-        asking.then(() => {
-          hold = false
-          finish()
-        }).catch((error) => {
-          process.stderr.write(`${error.message}\n`)
-          process.exit(1)
+        waitForCairn(() => {
+          const server = thread.fixtureConfig.mcp_servers.cairn_workspace
+          return text.includes('fixture:cairn-both')
+            ? askCairn(server, navigationQuestions).then(() => askCairn(server, choiceQuestions))
+            : askCairn(server, text.includes('fixture:cairn-choice') ? choiceQuestions : navigationQuestions)
         })
         return true
       }
@@ -668,18 +662,6 @@ export function chatFixture() {
           questionRequest = undefined
           finish()
         }
-      }
-
-      if (text.includes('fixture:async-question')) {
-        const question = {
-          id: 'async-question-item',
-          type: 'agentMessage',
-          text: 'I’ll use the existing violet palette while you consider the layout.',
-          questions: [{ title: 'Which layout would you prefer?', options: ['Split view (Recommended)', 'Full-width conversation'] }],
-        }
-        active.items.push(question)
-        save()
-        notify('item/completed', { threadId: thread.id, item: question })
       }
 
       if (text.includes('fixture:auth-refresh')) {
@@ -982,15 +964,16 @@ export function chatFixture() {
       else if (text.includes('fixture:slow-finish')) {
         // Keep the turn open until the test has acted inside it, however slow the host.
         const release = path.join(process.env.CODEX_HOME, 'fixture-finish-release')
+        const turn = active
         const timer = setInterval(() => {
-          if (!existsSync(release))
+          if (active === turn && !existsSync(release))
             return
           clearInterval(timer)
-          finish()
+          finish(turn)
         }, 10)
       }
       else if (!hold) {
-        setTimeout(finish, 250)
+        setTimeout(finish, 250, active)
       }
     }
 

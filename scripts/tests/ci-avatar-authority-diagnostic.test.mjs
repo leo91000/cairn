@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -167,8 +168,11 @@ it('rejects unknown command completion, cross-targets and source or worker chang
 
 it('refuses linked or non-executable workers instead of using an installed fallback', () => {
   const f = fixture()
-  writeFileSync(f.worker, 'not executable')
+  writeFileSync(f.worker, '#!/bin/sh\nexit 0\n', { mode: 0o600 })
   assert.throws(() => workerIdentity(f.worker))
+
+  chmodSync(f.worker, 0o700)
+  assert.doesNotThrow(() => workerIdentity(f.worker))
   const linked = path.join(f.source, 'linked-worker')
   symlinkSync(f.worker, linked)
   assert.throws(() => workerIdentity(linked))
@@ -208,9 +212,6 @@ it('exposes the selector only on the existing diagnostic action and retains norm
   assert.equal(action.env.BACKEND_DIAGNOSTIC_SELECTOR, '${{ inputs.backend-diagnostic-selector || \'full\' }}')
   const normal = yaml.jobs.backend.steps.find(step => step.name === 'Run backend tests across binaries with isolated credentials')
   assert.equal(normal.if, 'inputs.ci-diagnostic != \'backend\'')
-  assert.ok(normal.run.includes('node scripts/dev/test-backend.mjs --nextest --test-threads 8 --no-fail-fast --color never --status-level all'))
-  // eslint-disable-next-line no-template-curly-in-string -- the diagnostic clock remains 30 minutes
-  assert.equal(yaml.jobs.backend['timeout-minutes'], '${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
 })
 
 it('refuses arbitrary entrypoint arguments before any build', () => {

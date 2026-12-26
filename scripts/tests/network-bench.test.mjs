@@ -1,13 +1,19 @@
 import { execFileSync } from 'node:child_process'
 import { it } from 'vitest'
 
-it('android process failure evidence keeps crash categories and frames without raw messages or credentials', () => {
+function runNetworkBenchTest(script) {
   execFileSync('python3', ['-B', '-c', `
 import importlib.util
-import json
 spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
+${script}
+`], { stdio: 'pipe' })
+}
+
+it('android process failure evidence keeps crash categories and frames without raw messages or credentials', () => {
+  runNetworkBenchTest(`
+import json
 raw = '''E/AndroidRuntime(123): FATAL EXCEPTION: main
 E/AndroidRuntime(123): Process: build.cairn.app, PID: 123
 E/AndroidRuntime(123): java.lang.IllegalStateException: private-fixture-cookie body=secret
@@ -48,20 +54,16 @@ assert 'private' not in encoded and 'secret' not in encoded and '/apex/' not in 
 bounded = bench.android_crash_summary(raw * 1000, exit_info * 1000)
 assert len(bounded['javaFrames']) <= 32 and len(bounded['nativeFrames']) <= 32
 assert len(bounded['exitReasons']) <= 8
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android instrumentation keeps the first process crash and collects diagnostics without masking ADB failures', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import json
 import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 first = 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.\\nINSTRUMENTATION_CODE: 0\\n'
 calls = []
 def adb(*args, **options):
@@ -105,15 +107,11 @@ with tempfile.TemporaryDirectory() as directory:
         raise AssertionError('ADB failure must propagate')
     evidence = json.loads(output.with_suffix('.crash.json').read_text())
     assert evidence['collectionErrors'] == ['crash-log-unavailable', 'native-log-unavailable', 'exit-info-unavailable'], evidence
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android crash evidence preserves the attribution and first frames of a long native dump', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
+  runNetworkBenchTest(`
 header = '''F/DEBUG(321): Cmdline: build.cairn.app
 F/DEBUG(321): signal 6 (SIGABRT), code -1 (SI_QUEUE)
 F/DEBUG(321): #00 pc 0000000000052450 /data/app/private/libjingle_peerconnection_so.so (private-symbol)
@@ -126,16 +124,12 @@ assert evidence['signals'] == ['SIGABRT'], evidence
 assert evidence['nativeFrames'] == [{'pc': 0x52450, 'library': 'libjingle_peerconnection_so.so'}], evidence
 import json
 assert 'private' not in json.dumps(evidence), evidence
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android native assertion evidence uses only the crashed process and closed source metadata', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import json
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 crash = '''F/DEBUG(321): Cmdline: build.cairn.app
 F/DEBUG(321): pid: 123, tid: 124, name: private-thread >>> build.cairn.app <<<
 F/DEBUG(321): signal 6 (SIGABRT), code -1 (SI_QUEUE)
@@ -152,16 +146,12 @@ assert 'private' not in json.dumps(evidence) and 'Check failed' not in json.dump
 assert bench.android_crash_summary('', '', rtc)['nativeAssertions'] == []
 assert bench.android_crash_summary('F/DEBUG(321): Cmdline: build.cairn.app', '', rtc)['nativeAssertions'] == []
 assert len(bench.android_crash_summary(crash, '', ''.join('E/rtc(123): # Fatal error in: thread.cc, line %d\\n' % value for value in range(100)))['nativeAssertions']) == 8
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android ART abort evidence retains only fixed categories, numeric opcodes and bounded build IDs', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import json
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 crash = '''F/DEBUG(321): Cmdline: build.cairn.app
 F/DEBUG(321): pid: 123, tid: 124, name: private-thread >>> build.cairn.app <<<
 F/DEBUG(321): Abort message: 'Unexpected instruction: unused-73 private-fixture-cookie'
@@ -188,16 +178,12 @@ bounded = bench.android_crash_summary(header, '', large_main)
 assert bounded['abortCategories'] == ['ART_UNEXPECTED_INSTRUCTION'], bounded
 assert bounded['unexpectedOpcodes'] == [0x3e], bounded
 assert 'private' not in json.dumps(bounded), bounded
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android runtime fatal evidence keeps approved source coordinates without assertion text', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import json
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 crash = '''F/DEBUG(321): Cmdline: build.cairn.app
 F/DEBUG(321): pid: 123, tid: 124, name: private-thread >>> build.cairn.app <<<
 '''
@@ -216,20 +202,16 @@ assert 'private' not in json.dumps(evidence), evidence
 assert bench.android_crash_summary('', '', main)['runtimeAssertions'] == []
 many = ''.join('F/art(123): thread.cc:%d] private-fixture-cookie\\n' % line for line in range(100))
 assert len(bench.android_crash_summary(crash, '', many)['runtimeAssertions']) == 8
-`], { stdio: 'pipe' })
+`)
 })
 
 it('diagnostic artifact write failures never replace the initial instrumentation failure', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 primary = subprocess.TimeoutExpired('instrumentation', 360)
 def adb(*args, **options):
     if args[:3] == ('shell', 'am', 'instrument'):
@@ -274,16 +256,12 @@ with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'write_text'
         else:
             raise AssertionError('Missing success evidence must still fail qualification')
         collect.assert_called_once()
-`], { stdio: 'pipe' })
+`)
 })
 
 it('android cleanup remains bounded, attempts every resource and preserves the primary failure', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import subprocess
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 calls = []
 cleanup_error = subprocess.TimeoutExpired('adb cleanup', 5)
 def adb(*args, **options):
@@ -307,21 +285,17 @@ except subprocess.TimeoutExpired as error:
 else:
     raise AssertionError('Cleanup failure must fail an otherwise successful qualification')
 assert len(calls) == 3, calls
-`], { stdio: 'pipe' })
+`)
 })
 
 it('malformed native log bytes do not replace the instrumentation failure or skip OS exit evidence', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 primary = subprocess.TimeoutExpired('instrumentation', 360)
 def adb(*args, **options):
     if args[:3] == ('shell', 'am', 'instrument'):
@@ -342,18 +316,14 @@ with tempfile.TemporaryDirectory() as directory:
     evidence = json.loads(output.with_suffix('.crash.json').read_text())
     assert evidence['exitReasons'] == [{'reason': 5, 'category': 'CRASH_NATIVE', 'status': 6}], evidence
     assert evidence['collectionErrors'] == [], evidence
-`], { stdio: 'pipe' })
+`)
 })
 
 it('network bench stops its writers before removing their temporary directory, including on failure', () => {
-  execFileSync('python3', ['-B', '-c', `
-import importlib.util
+  runNetworkBenchTest(`
 import io
 import sys
 
-spec = importlib.util.spec_from_file_location("network_bench", "tests/network-bench.py")
-bench = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bench)
 closed = []
 
 class Network:
@@ -381,5 +351,5 @@ else:
     raise AssertionError("fixture failure should be propagated")
 assert len(closed) == 1, "network resources must be closed"
 assert not closed[0].exists(), "temporary directory must be removed after cleanup"
-`], { stdio: 'pipe' })
+`)
 })

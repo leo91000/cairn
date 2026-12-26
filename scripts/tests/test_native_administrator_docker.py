@@ -109,8 +109,11 @@ esac
 
     def test_client_version_and_help_do_not_initialize_a_builder(self):
         for args in [
+            ["-v"],
             ["--version"],
             ["--debug", "--help"],
+            ["build", "--help"],
+            ["--config", "<config>", "build", "--help"],
             ["compose", "version"],
             ["buildx", "version"],
         ]:

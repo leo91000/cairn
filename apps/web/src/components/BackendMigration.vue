@@ -6,13 +6,11 @@ import UiButton from './UiButton.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 interface Migration {
-  chatId: string
   required: boolean
   optional?: boolean
   fromBackend: 'native' | 'firecracker'
   toBackend: 'native' | 'firecracker'
   nodes: { id: string, name: string }[]
-  conversion?: boolean
   pending: boolean
   environmentExpired?: boolean
   reason?: string | null

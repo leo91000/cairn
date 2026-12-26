@@ -1,4 +1,21 @@
-import { describe, expect, it } from 'vitest'
+import { spawn } from 'node:child_process'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import process from 'node:process'
+import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import { emulator } from '../../deploy/toolkit/android-emulator.mjs'
 import { environment, packages } from '../../deploy/toolkit/android.mjs'
 import { newerTool, validVersion } from '../../deploy/toolkit/versions.mjs'
 
@@ -43,20 +60,13 @@ describe('persistent Android tooling', () => {
   })
 })
 
+async function processStartTicks(pid) {
+  const stat = await readFile(`/proc/${pid}/stat`, 'utf8')
+  return stat.split(') ').at(-1).split(' ')[19]
+}
+
 describe('device process ownership across VM restarts', () => {
   it.each([0, 1])('lets Android persist state when the shutdown connection exits with %i', async (adbExit) => {
-    const { spawn } = await import('node:child_process')
-    const {
-      mkdtemp,
-      mkdir,
-      readFile,
-      writeFile,
-      rm,
-    } = await import('node:fs/promises')
-    const { tmpdir } = await import('node:os')
-    const { default: path } = await import('node:path')
-    const { default: process } = await import('node:process')
-    const { emulator } = await import('../../deploy/toolkit/android-emulator.mjs')
     const home = await mkdtemp(path.join(tmpdir(), 'android-shutdown-'))
     const env = environment({ HOME: home, PATH: process.env.PATH })
     const saved = path.join(home, 'device-state-saved')
@@ -74,7 +84,7 @@ process.send('ready');
       await mkdir(env.ANDROID_USER_HOME, { recursive: true })
       await mkdir(path.join(env.ANDROID_HOME, 'platform-tools'), { recursive: true })
       const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
-      const start = (await readFile(`/proc/${child.pid}/stat`, 'utf8')).split(') ').at(-1).split(' ')[19]
+      const start = await processStartTicks(child.pid)
       await writeFile(path.join(env.ANDROID_USER_HOME, 'cairn-emulator.json'), JSON.stringify({ pid: child.pid, boot, start }))
       await writeFile(path.join(env.ANDROID_HOME, 'platform-tools/adb'), `#!/usr/bin/env node
 const graceful = process.argv.slice(4).join(' ') === 'shell reboot -p';
@@ -94,24 +104,18 @@ process.exitCode = graceful ? ${adbExit} : 0;
   })
 
   it('never signals a reused PID from an earlier VM boot', async () => {
-    const {
-      mkdtemp,
-      mkdir,
-      writeFile,
-      rm,
-    } = await import('node:fs/promises')
-    const { tmpdir } = await import('node:os')
-    const { default: path } = await import('node:path')
-    const { default: process } = await import('node:process')
-    const { vi } = await import('vitest')
-    const { emulator } = await import('../../deploy/toolkit/android-emulator.mjs')
     const home = await mkdtemp(path.join(tmpdir(), 'android-owner-'))
     const env = environment({ HOME: home })
     const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
     const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
     try {
       await mkdir(env.ANDROID_USER_HOME)
-      await writeFile(path.join(env.ANDROID_USER_HOME, 'cairn-emulator.json'), JSON.stringify({ pid: process.pid, boot: 'earlier-VM-boot', start: '1' }))
+      const start = await processStartTicks(process.pid)
+      await writeFile(path.join(env.ANDROID_USER_HOME, 'cairn-emulator.json'), JSON.stringify({ pid: process.pid, boot: 'earlier-VM-boot', start }))
+
+      await emulator('status', [], env)
+      expect(JSON.parse(output.mock.calls.at(-1)[0]).state).toBe('stopped')
+
       await emulator('stop', [], env)
       expect(kill).not.toHaveBeenCalled()
     }
@@ -124,30 +128,19 @@ process.exitCode = graceful ? ${adbExit} : 0;
 })
 
 describe('android system image selection', () => {
-  it('supports an AOSP device without passing launcher options to the SDK installer', async () => {
-    const { emulator } = await import('../../deploy/toolkit/android-emulator.mjs')
+  it.each([
+    { args: ['34', '--aosp', '--accept-licenses'], image: 'system-images;android-34;default;x86_64' },
+    { args: ['34', '--accept-licenses'], image: 'system-images;android-34;google_apis;x86_64' },
+  ])('installs $image without passing launcher options to the SDK installer', async ({ args, image }) => {
     const selected = []
     const stop = new Error('SDK installer boundary reached')
     const env = environment({ HOME: '/nonexistent/android-image-test' })
-    const setup = async (args) => {
-      selected.push(...args)
+    const setup = async (sdkArgs) => {
+      selected.push(...sdkArgs)
       throw stop
     }
 
-    await expect(emulator('start', ['34', '--aosp', '--accept-licenses'], env, setup)).rejects.toBe(stop)
-    expect(selected).toEqual(['emulator', 'system-images;android-34;default;x86_64', '--accept-licenses'])
-  })
-  it('retains Google APIs for existing launch commands', async () => {
-    const { emulator } = await import('../../deploy/toolkit/android-emulator.mjs')
-    const selected = []
-    const stop = new Error('SDK installer boundary reached')
-    const env = environment({ HOME: '/nonexistent/android-image-test' })
-    const setup = async (args) => {
-      selected.push(...args)
-      throw stop
-    }
-
-    await expect(emulator('start', ['34', '--accept-licenses'], env, setup)).rejects.toBe(stop)
-    expect(selected).toEqual(['emulator', 'system-images;android-34;google_apis;x86_64', '--accept-licenses'])
+    await expect(emulator('start', args, env, setup)).rejects.toBe(stop)
+    expect(selected).toEqual(['emulator', image, '--accept-licenses'])
   })
 })

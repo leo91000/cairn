@@ -60,6 +60,11 @@ async function runningProcesses() {
   return processes.filter(Boolean)
 }
 
+function sendHtml(res, body) {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+  res.end(body)
+}
+
 async function main() {
   const runToken = `smoke-token-${randomUUID()}`
   const smokeSecret = 'Smoke"Secret#4242'
@@ -76,6 +81,7 @@ async function main() {
   const slowSecretReference = 'op://Smoke/Portal/slow-secret'
   let crossOriginUrl = ''
   let widgetNavigationRequested = false
+  let workerHandledPdf = false
 
   const server = createServer(async (req, res) => {
     if (req.url === '/browser-profile' && req.method === 'POST') {
@@ -127,13 +133,6 @@ async function main() {
 
         heartbeats++
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, expiresAt: Date.now() + 3600000 }))
-        return
-      }
-
-      if (body.action === 'pull_chunk') {
-        const slice = storedArchive.subarray(body.offset, body.offset + 256 * 1024)
-        const nextOffset = body.offset + slice.length
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: slice.toString('base64'), nextOffset: nextOffset < storedArchive.length ? nextOffset : null }))
         return
       }
 
@@ -229,9 +228,7 @@ async function main() {
     }
 
     if (req.url === '/docs') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Docs</title><h1>Docs</h1>')
-      return
+      return sendHtml(res, '<!doctype html><title>Docs</title><h1>Docs</h1>')
     }
 
     if (req.url === '/popup?late=1') {
@@ -321,45 +318,49 @@ async function main() {
     }
 
     if (req.url === '/generated-pdfs') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Generated</title><iframe name="viewer"></iframe><form method="post" action="/invoice" target="viewer"><button id="generate">Generate</button></form><button id="blob" onclick="document.querySelector(\'iframe\').src = window.URL.createObjectURL(new Blob([\'%PDF-1.4 blob\'], { type: \'application/pdf\' }))">Preview</button><form action="mailto:someone@example.test"><button id="mail">Write</button></form><a id="app" href="/app-redirect">Open the app</a>')
-      return
+      return sendHtml(res, '<!doctype html><title>Generated</title><iframe name="viewer"></iframe><form method="post" action="/invoice" target="viewer"><button id="generate">Generate</button></form><button id="blob" onclick="document.querySelector(\'iframe\').src = window.URL.createObjectURL(new Blob([\'%PDF-1.4 blob\'], { type: \'application/pdf\' }))">Preview</button><form action="mailto:someone@example.test"><button id="mail">Write</button></form><a id="app" href="/app-redirect">Open the app</a>')
     }
 
     if (req.url === '/closing') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Closing</title><a id="open" href="/closing" target="_blank">Open</a><button id="close" onclick="window.close()">Close this window</button>')
-      return
+      return sendHtml(res, '<!doctype html><title>Closing</title><a id="open" href="/closing" target="_blank">Open</a><button id="close" onclick="window.close()">Close this window</button>')
     }
 
     // A document viewer of another site, which gets its own process. Its host is used
     // nowhere else: a page blocked earlier may still hold the process of `localhost`.
     if (req.url === '/viewer') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Viewer</title><iframe src="http://viewer.localhost:${req.socket.localPort}/generated-pdfs"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Viewer</title><iframe src="http://viewer.localhost:${req.socket.localPort}/generated-pdfs"></iframe>`)
     }
 
     // A site whose service worker answers for its documents.
     if (req.url === '/worker/sw.js') {
       res.writeHead(200, { 'content-type': 'text/javascript' })
-      res.end('onactivate = event => event.waitUntil(clients.claim()); onfetch = event => event.respondWith(fetch(event.request))')
+      res.end(`onactivate = event => event.waitUntil(clients.claim())
+        onfetch = event => {
+          if (event.request.mode === 'navigate' && new URL(event.request.url).pathname === '/worker/facture.pdf')
+            event.respondWith(fetch(event.request.url, { headers: { 'X-Worker-Pdf': '1' } }))
+        }`)
       return
     }
 
     if (req.url === '/worker/page') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Installed app</title><button onclick="document.body.append(Object.assign(document.createElement(\'iframe\'), { src: \'/facture.pdf?in=worker\' }))">View</button><script>navigator.serviceWorker.register("/worker/sw.js"); navigator.serviceWorker.oncontrollerchange = () => { document.title = "Controlled" }</script>')
-      return
+      return sendHtml(res, `<!doctype html><title>Installed app</title>
+        <button hidden onclick="document.body.append(Object.assign(document.createElement('iframe'), { src: '/worker/facture.pdf' }))">View</button>
+        <script>
+          const showWhenControlled = () => { document.querySelector('button').hidden = !navigator.serviceWorker.controller }
+          navigator.serviceWorker.oncontrollerchange = showWhenControlled
+          navigator.serviceWorker.register('/worker/sw.js')
+          showWhenControlled()
+        </script>`)
     }
 
     if (req.url === '/embedded-pdfs') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
-      return
+      return sendHtml(res, '<!doctype html><title>Invoices</title><iframe src="/facture.pdf?in=iframe"></iframe><embed src="/facture.pdf?in=embed" type="application/pdf"><object data="/facture.pdf?in=object" type="application/pdf"></object><button id="popup" onclick="window.open(\'/whoami\', \'signin\', \'width=500,height=400\')">Sign in</button>')
     }
 
-    if (req.url.split('?')[0] === '/facture.pdf') {
+    if (req.url.split('?')[0] === '/facture.pdf' || req.url === '/worker/facture.pdf') {
+      if (req.url === '/worker/facture.pdf' && req.headers['x-worker-pdf'] === '1')
+        workerHandledPdf = true
+
       res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="Facture-2026-12.pdf"' })
       res.end(pdfBytes)
       return
@@ -383,168 +384,118 @@ async function main() {
     }
 
     if (req.url === '/iframe-challenge') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Check</title><p>Verify that you are human</p><button id="challenge-continue" onclick="document.getElementById(\'challenge-status\').textContent=\'Challenge solved\'">Continue</button><p id="challenge-status">Pending</p>')
-      return
+      return sendHtml(res, '<!doctype html><title>Check</title><p>Verify that you are human</p><button id="challenge-continue" onclick="document.getElementById(\'challenge-status\').textContent=\'Challenge solved\'">Continue</button><p id="challenge-status">Pending</p>')
     }
 
     if (req.url === '/captcha-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Portal</title><h1>Sign in</h1><iframe src="/iframe-challenge"></iframe>')
-      return
+      return sendHtml(res, '<!doctype html><title>Portal</title><h1>Sign in</h1><iframe src="/iframe-challenge"></iframe>')
     }
 
     if (req.url === '/storage') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Storage</title><p id="ls"></p><script>if(!localStorage.getItem("cairn_smoke_ls")){localStorage.setItem("cairn_smoke_ls","persisted-ls-ok")}document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>')
-      return
+      return sendHtml(res, '<!doctype html><title>Storage</title><p id="ls"></p><script>if(!localStorage.getItem("cairn_smoke_ls")){localStorage.setItem("cairn_smoke_ls","persisted-ls-ok")}document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>')
     }
 
     if (req.url === '/whoami') {
       const cookie = req.headers.cookie || ''
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p><p id="session">${cookie.includes('cairn_smoke_tab=session-only') ? 'SESSION_KEPT' : 'SESSION_LOST'}</p><p id="ls"></p><script>document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>WhoAmI</title><p id="cookie">${cookie.includes('cairn_smoke_session=authenticated-ok') ? 'LOGGED_IN' : 'ANON'}</p><p id="session">${cookie.includes('cairn_smoke_tab=session-only') ? 'SESSION_KEPT' : 'SESSION_LOST'}</p><p id="ls"></p><script>document.getElementById("ls").textContent=localStorage.getItem("cairn_smoke_ls")||"MISSING"</script>`)
     }
 
     if (req.url === '/captcha') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Just a moment...</title><div class="cf-turnstile" data-sitekey="smoke-key">Verify you are human<input id="captcha-answer" name="captcha"><button id="captcha-submit">Verify</button></div>')
-      return
+      return sendHtml(res, '<!doctype html><title>Just a moment...</title><div class="cf-turnstile" data-sitekey="smoke-key">Verify you are human<input id="captcha-answer" name="captcha"><button id="captcha-submit">Verify</button></div>')
     }
 
     if (req.url === '/frame-operations') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Frame Ops</title><h1>Frame Ops</h1><iframe id="cross" src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Frame Ops</title><h1>Frame Ops</h1><iframe id="cross" src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/delayed-main') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Delayed Main</title><h1>Delayed Main</h1><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe><script>setTimeout(() => { const input = document.createElement('input'); input.id = 'delayed-main-password'; input.type = 'password'; document.body.appendChild(input); const text = document.createElement('input'); text.id = 'delayed-main-text'; text.name = 'widget_text'; document.body.appendChild(text) }, 300)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Delayed Main</title><h1>Delayed Main</h1><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe><script>setTimeout(() => { const input = document.createElement('input'); input.id = 'delayed-main-password'; input.type = 'password'; document.body.appendChild(input); const text = document.createElement('input'); text.id = 'delayed-main-text'; text.name = 'widget_text'; document.body.appendChild(text) }, 300)</script>`)
     }
 
     if (req.url === '/navigating-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Navigating Frame</title><h1>Navigating Frame</h1><iframe src="${crossOriginUrl}/navigating-widget" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Navigating Frame</title><h1>Navigating Frame</h1><iframe src="${crossOriginUrl}/navigating-widget" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/wait-hidden-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Wait Hidden Frame</title><p id="wait-status">Waiting</p><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe><script>setTimeout(() => { document.getElementById('wait-status').textContent = 'Success' }, 300)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Wait Hidden Frame</title><p id="wait-status">Waiting</p><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe><script>setTimeout(() => { document.getElementById('wait-status').textContent = 'Success' }, 300)</script>`)
     }
 
     if (req.url === '/wait-detached-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Wait Detached Frame</title><p id="wait-status">Waiting</p><iframe id="doomed" src="${crossOriginUrl}/deferred-widget" style="width:300px;height:120px"></iframe><script>setTimeout(() => { document.getElementById('doomed').remove() }, 100); setTimeout(() => { document.getElementById('wait-status').textContent = 'hidden-frame-only-word' }, 250)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Wait Detached Frame</title><p id="wait-status">Waiting</p><iframe id="doomed" src="${crossOriginUrl}/deferred-widget" style="width:300px;height:120px"></iframe><script>setTimeout(() => { document.getElementById('doomed').remove() }, 100); setTimeout(() => { document.getElementById('wait-status').textContent = 'hidden-frame-only-word' }, 250)</script>`)
     }
 
     if (req.url === '/dense') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const links = Array.from({ length: 210 }, (_, index) => `<a href="#link-${index}">Dense link ${index}</a>`).join('')
-      res.end(`<!doctype html><title>Dense</title><h1>Dense</h1>${links}<iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Dense</title><h1>Dense</h1>${links}<iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/late-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Late Frame</title><h1>Late Frame</h1><div id="slot"></div><script>setTimeout(() => { const frame = document.createElement('iframe'); frame.src = '${crossOriginUrl}/widget'; frame.style = 'width:420px;height:320px'; document.getElementById('slot').appendChild(frame) }, 350)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Late Frame</title><h1>Late Frame</h1><div id="slot"></div><script>setTimeout(() => { const frame = document.createElement('iframe'); frame.src = '${crossOriginUrl}/widget'; frame.style = 'width:420px;height:320px'; document.getElementById('slot').appendChild(frame) }, 350)</script>`)
     }
 
     if (req.url === '/hidden-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Hidden Frame</title><h1>Hidden Frame</h1><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Hidden Frame</title><h1>Hidden Frame</h1><iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe>`)
     }
 
     if (req.url === '/empty-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const links = Array.from({ length: 190 }, (_, index) => `<a href="#empty-${index}">${`Empty frame budget link ${index} ${'x'.repeat(40)}`}</a>`).join('')
-      res.end(`<!doctype html><title>Empty Frame</title>${links}<iframe src="${crossOriginUrl}/empty-widget" style="width:1px;height:1px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Empty Frame</title>${links}<iframe src="${crossOriginUrl}/empty-widget" style="width:1px;height:1px"></iframe>`)
     }
 
     if (req.url === '/form-before-empty-frames') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const empties = Array.from({ length: 14 }).fill(`<iframe src="${crossOriginUrl}/empty-widget" style="width:40px;height:40px"></iframe>`).join('')
-      res.end(`<!doctype html><title>Form Before Empty Frames</title><button>Main</button><iframe src="${crossOriginUrl}/form-widget" style="width:420px;height:320px"></iframe>${empties}`)
-      return
+      return sendHtml(res, `<!doctype html><title>Form Before Empty Frames</title><button>Main</button><iframe src="${crossOriginUrl}/form-widget" style="width:420px;height:320px"></iframe>${empties}`)
     }
 
     if (req.url === '/busy-page') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Busy Page</title><button id="busy-button" onclick="document.title=\'Busy clicked\'">Busy action</button>')
-      return
+      return sendHtml(res, '<!doctype html><title>Busy Page</title><button id="busy-button" onclick="document.title=\'Busy clicked\'">Busy action</button>')
     }
 
     if (req.url === '/visible-frames-in-hidden-wrappers') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const visibleFrame = `<iframe src="${crossOriginUrl}/widget" style="visibility:visible;width:420px;height:320px"></iframe>`
       const hiddenFrame = `<iframe src="${crossOriginUrl}/hidden-only" style="width:420px;height:320px"></iframe>`
-      res.end(`<!doctype html><title>Hidden Wrappers</title><div style="visibility:hidden">${visibleFrame}${hiddenFrame}</div><div style="visibility:collapse">${visibleFrame}</div><div hidden style="display:block">${visibleFrame}</div><div hidden>${hiddenFrame}</div><div style="display:none">${hiddenFrame}</div>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Hidden Wrappers</title><div style="visibility:hidden">${visibleFrame}${hiddenFrame}</div><div style="visibility:collapse">${visibleFrame}</div><div hidden style="display:block">${visibleFrame}</div><div hidden>${hiddenFrame}</div><div style="display:none">${hiddenFrame}</div>`)
     }
 
     if (req.url === '/blocked-frames-late-content') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       // Distinct sites, so each frame runs in its own process. The healthy one also avoids
       // the site of the previous blocked page, which Chrome keeps in its back/forward cache.
       const framePort = new URL(crossOriginUrl).port
       const blocked = Array.from({ length: 3 }, (_, index) => `http://site${index}.localhost:${framePort}/blocked-widget`)
       const healthy = `http://healthy.localhost:${framePort}/late-widget`
-      res.end(`<!doctype html><title>Late Content</title><script>setTimeout(() => { for (const src of ${JSON.stringify([...blocked, healthy])}) { const frame = document.createElement('iframe'); frame.src = src; frame.style = 'width:200px;height:100px'; document.body.append(frame) } }, 100); window.showLate = () => setTimeout(() => { const late = document.createElement('p'); late.id = 'late-main'; late.textContent = 'main ready now'; document.body.append(late) }, 300)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Late Content</title><script>setTimeout(() => { for (const src of ${JSON.stringify([...blocked, healthy])}) { const frame = document.createElement('iframe'); frame.src = src; frame.style = 'width:200px;height:100px'; document.body.append(frame) } }, 100); window.showLate = () => setTimeout(() => { const late = document.createElement('p'); late.id = 'late-main'; late.textContent = 'main ready now'; document.body.append(late) }, 300)</script>`)
     }
 
     if (req.url === '/long-url-frames') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const frames = Array.from({ length: 16 }, (_, index) => `<iframe src="${crossOriginUrl}/long-url-widget/${'p'.repeat(250)}/${index}" style="width:200px;height:100px"></iframe>`).join('')
-      res.end(`<!doctype html><title>Long URL Frames</title><p>${'main text '.repeat(1800)}</p>${frames}`)
-      return
+      return sendHtml(res, `<!doctype html><title>Long URL Frames</title><p>${'main text '.repeat(1800)}</p>${frames}`)
     }
 
     if (req.url === '/remounting-input') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Remounting Input</title><form onsubmit="event.preventDefault(); document.title = 'Submitted ' + document.querySelector('#remount').value.length"><input id="remount" type="password"></form><script>const mount = (input) => input.addEventListener('input', () => { const next = input.cloneNode(); for (const name of next.getAttributeNames()) { if (name.startsWith('data-cairn')) next.removeAttribute(name) } next.value = input.value; input.replaceWith(next); mount(next) }); mount(document.querySelector('#remount'))</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Remounting Input</title><form onsubmit="event.preventDefault(); document.title = 'Submitted ' + (++submissions) + ' length ' + document.querySelector('#remount').value.length"><input id="remount" type="password"></form><script>let submissions = 0; const mount = (input) => input.addEventListener('input', () => { const next = input.cloneNode(); for (const name of next.getAttributeNames()) { if (name.startsWith('data-cairn')) next.removeAttribute(name) } next.value = input.value; input.replaceWith(next); mount(next) }); mount(document.querySelector('#remount'))</script>`)
     }
 
     if (req.url === '/dense-frames') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Dense Frames</title><iframe src="${crossOriginUrl}/many-links-widget" style="width:420px;height:320px"></iframe><iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/hidden-frames-before-captcha') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const hidden = Array.from({ length: 25 }).fill(`<iframe src="${crossOriginUrl}/hidden-only" style="display:none"></iframe>`).join('')
-      res.end(`<!doctype html><title>Hidden Frames Before CAPTCHA</title>${hidden}<iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Hidden Frames Before CAPTCHA</title>${hidden}<iframe src="${crossOriginUrl}/widget" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/data-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const dataHtml = `<!doctype html><title>Data Frame</title>${Array.from({ length: 50 }, (_, index) => `<button>Data ${index}</button>`).join('')}<p>${'x'.repeat(50000)}</p>`
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(dataHtml)}`
-      res.end(`<!doctype html><title>Data Frame Host</title><iframe src="${dataUrl}" style="width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Data Frame Host</title><iframe src="${dataUrl}" style="width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/nested-hidden-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Nested Hidden Frame</title><iframe src="${crossOriginUrl}/outer-widget" style="visibility:hidden;width:420px;height:320px"></iframe>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Nested Hidden Frame</title><iframe src="${crossOriginUrl}/outer-widget" style="visibility:hidden;width:420px;height:320px"></iframe>`)
     }
 
     if (req.url === '/blocked-frame') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Blocked Frame</title><button id="main-button" onclick="document.title='Main clicked'">Main action</button><script>setTimeout(() => { const frame = document.createElement('iframe'); frame.src = '${crossOriginUrl}/blocked-widget'; frame.style = 'width:420px;height:320px'; document.body.appendChild(frame) }, 100)</script>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Blocked Frame</title><button id="main-button" onclick="document.title='Main clicked'">Main action</button><script>setTimeout(() => { const frame = document.createElement('iframe'); frame.src = '${crossOriginUrl}/blocked-widget'; frame.style = 'width:420px;height:320px'; document.body.appendChild(frame) }, 100)</script>`)
     }
 
     res.writeHead(404).end('not found')
@@ -561,71 +512,49 @@ async function main() {
     }
 
     if (req.url === '/navigating-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Cross Widget A</title><p>Origin A</p><input id="widget-nav-secret" name="widget_nav_secret" type="password"><script>setInterval(async () => { const response = await fetch("/widget-state"); if ((await response.text()) === "go") location.href = "/widget" }, 25)</script>')
-      return
+      return sendHtml(res, '<!doctype html><title>Cross Widget A</title><p>Origin A</p><input id="widget-nav-secret" name="widget_nav_secret" type="password"><script>setInterval(async () => { const response = await fetch("/widget-state"); if ((await response.text()) === "go") location.href = "/widget" }, 25)</script>')
     }
 
     if (req.url === '/hidden-only') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Hidden Only</title><p>hidden-frame-only-word</p><button id="hidden-widget-button">Hidden</button>')
-      return
+      return sendHtml(res, '<!doctype html><title>Hidden Only</title><p>hidden-frame-only-word</p><button id="hidden-widget-button">Hidden</button>')
     }
 
     if (req.url === '/deferred-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Deferred Widget</title><p style="display:none">hidden-frame-only-word</p>')
-      return
+      return sendHtml(res, '<!doctype html><title>Deferred Widget</title><p style="display:none">hidden-frame-only-word</p>')
     }
 
     if (req.url === '/widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Cross Widget</title><input id="widget-text" name="widget_text"><select id="widget-select" name="widget_select"><option value="a">A</option><option value="b">B</option></select><input id="widget-password" name="widget_password" type="password"><input id="widget-file" name="widget_file" type="file"><button id="widget-button" onclick="document.getElementById(\'widget-status\').textContent=\'widget-clicked\'">Click me</button><p id="widget-status">idle</p>')
-      return
+      return sendHtml(res, '<!doctype html><title>Cross Widget</title><input id="widget-text" name="widget_text"><select id="widget-select" name="widget_select"><option value="a">A</option><option value="b">B</option></select><input id="widget-password" name="widget_password" type="password"><input id="widget-file" name="widget_file" type="file"><button id="widget-button" onclick="document.getElementById(\'widget-status\').textContent=\'widget-clicked\'">Click me</button><p id="widget-status">idle</p>')
     }
 
     if (req.url === '/form-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const inputs = Array.from({ length: 30 }, (_, index) => `<label for="field-${index}">Field ${index} ${'x'.repeat(40)}</label><input id="field-${index}">`).join('')
-      res.end(`<!doctype html><title>Form Widget</title>${inputs}<button>Submit form</button>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Form Widget</title>${inputs}<button>Submit form</button>`)
     }
 
     if (req.url === '/late-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Late Widget</title><script>setTimeout(() => { const late = document.createElement("p"); late.textContent = "frame ready now"; document.body.append(late) }, 2500)</script>')
-      return
+      return sendHtml(res, '<!doctype html><title>Late Widget</title><script>setTimeout(() => { const late = document.createElement("p"); late.textContent = "frame ready now"; document.body.append(late) }, 2500)</script>')
     }
 
     if (req.url.startsWith('/long-url-widget/')) {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<!doctype html><title>Long URL Widget</title><p>instruction ${req.url.split('/').at(-1)};</p>`)
-      return
+      return sendHtml(res, `<!doctype html><title>Long URL Widget</title><p>instruction ${req.url.split('/').at(-1)};</p>`)
     }
 
     if (req.url === '/empty-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Empty Widget</title>')
-      return
+      return sendHtml(res, '<!doctype html><title>Empty Widget</title>')
     }
 
     if (req.url === '/many-links-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       const links = Array.from({ length: 260 }, (_, index) => `<a href="#ad-${index}">Ad link ${index}</a>`).join('')
-      res.end(`<!doctype html><title>Many Links Widget</title>${links}`)
-      return
+      return sendHtml(res, `<!doctype html><title>Many Links Widget</title>${links}`)
     }
 
     if (req.url === '/outer-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Outer Widget</title><iframe src="/widget" style="width:420px;height:320px"></iframe>')
-      return
+      return sendHtml(res, '<!doctype html><title>Outer Widget</title><iframe src="/widget" style="width:420px;height:320px"></iframe>')
     }
 
     if (req.url === '/blocked-widget') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<!doctype html><title>Blocked Widget</title><script>for (;;) {}</script>')
-      return
+      return sendHtml(res, '<!doctype html><title>Blocked Widget</title><script>for (;;) {}</script>')
     }
 
     res.writeHead(404).end('not found')
@@ -896,7 +825,6 @@ async function main() {
       const tabsAfterSlow = (await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })).result?.structuredContent?.tabs ?? []
       for (const tab of tabsAfterSlow.slice(2).reverse())
         await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'close', index: tab.index } })
-      await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 0 } })
 
       // browser_save_session reopens every HTTP(S) tab in order with the same active tab.
       await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: 1 } })
@@ -1061,12 +989,18 @@ async function main() {
       await session1.rpc('tools/call', { name: 'browser_tabs', arguments: { action: 'select', index: activeTabIndex } })
 
       // browser_wait ignores hidden child text and keeps waiting while a child frame detaches.
-      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/wait-hidden-frame` } })
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/wait-hidden-frame`, waitUntil: 'load' } })
       const hiddenWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'Success', timeoutMs: 3000 } })
       assert.equal(hiddenWait.result?.isError, undefined, `wait ignores hidden frame text and sees main text: ${JSON.stringify(hiddenWait)}`)
+      const hiddenOnly = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'hidden-frame-only-word', timeoutMs: 500 } })
+      assert.equal(hiddenOnly.result?.isError, true, 'hidden child text cannot satisfy a wait')
+      assert.match(hiddenOnly.result.content[0].text, /Timeout 500ms exceeded/)
+
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/wait-detached-frame` } })
       const detachedWait = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { text: 'hidden-frame-only-word', timeoutMs: 3000 } })
       assert.equal(detachedWait.result?.isError, undefined, `wait survives a detaching child frame: ${JSON.stringify(detachedWait)}`)
+      const detachedState = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: '[document.querySelector("#doomed") === null, document.querySelector("#wait-status").textContent]' } })
+      assert.deepEqual(detachedState.result?.structuredContent?.result, [true, 'hidden-frame-only-word'], 'wait completed after detachment and the main page update')
 
       // A read-only selector wait observes a late child frame, then snapshot refs act on its control.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/late-frame` } })
@@ -1157,7 +1091,7 @@ async function main() {
       })
       assert.equal(remountFill.result?.isError, undefined, `secret submits through a replaced input: ${JSON.stringify(remountFill)}`)
       const remountTitle = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
-      assert.match(remountTitle.result?.structuredContent?.result, /^Submitted [1-9]/, 'the filled value was submitted')
+      assert.equal(remountTitle.result?.structuredContent?.result, `Submitted 1 length ${smokeSecret.length}`, 'the full value was submitted once')
 
       // A valid ref waits for a busy page within the action timeout, then reports it as busy.
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/busy-page` } })
@@ -1184,11 +1118,12 @@ async function main() {
       assert.ok(dataFrameSnap.result?.structuredContent?.text?.includes('[frame data:]'), 'data: frame text label uses the bounded URL')
 
       // Nested iframes inside hidden parent frames are still hidden unless includeHidden is set.
-      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/nested-hidden-frame` } })
+      await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/nested-hidden-frame`, waitUntil: 'load' } })
       const nestedHiddenSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: {} })
-      assert.ok(!JSON.stringify(nestedHiddenSnap.result?.structuredContent).includes('widget-clicked'), 'nested hidden iframe content is omitted')
+      assert.doesNotMatch(nestedHiddenSnap.result?.structuredContent?.text, /\bidle\b/, 'nested hidden iframe content is omitted')
       assert.ok(!nestedHiddenSnap.result?.structuredContent?.elements?.some(element => element.label === 'Click me'), 'nested hidden iframe elements are omitted')
       const nestedIncludedSnap = await session1.rpc('tools/call', { name: 'browser_snapshot', arguments: { includeHidden: true } })
+      assert.match(nestedIncludedSnap.result?.structuredContent?.text, /\bidle\b/, 'includeHidden includes nested hidden iframe text')
       assert.ok(nestedIncludedSnap.result?.structuredContent?.elements?.some(element => element.label === 'Click me'), 'includeHidden includes nested hidden iframe elements')
 
       // A blocked iframe thread does not stall click/captcha inspection beyond its bounded timeout.
@@ -1331,14 +1266,10 @@ async function main() {
       const framedInvoice = await session1.rpc('tools/call', { name: 'browser_click', arguments: { ref: generateRef } })
       assert.deepEqual(framedInvoice.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF in a frame of another site is saved: ${JSON.stringify(framedInvoice)}`)
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/worker/page` } })
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const title = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.title' } })
-        if (title.result?.structuredContent?.result === 'Controlled')
-          break
-        await new Promise(resolve => setTimeout(resolve, 100))
-      }
-
+      const controlled = await session1.rpc('tools/call', { name: 'browser_wait', arguments: { selector: 'button', timeoutMs: 5000 } })
+      assert.equal(controlled.result?.isError, undefined, `service worker controls the page: ${JSON.stringify(controlled)}`)
       const worked = await session1.rpc('tools/call', { name: 'browser_click', arguments: { selector: 'button' } })
+      assert.ok(workerHandledPdf, 'service worker handled the PDF navigation')
       assert.deepEqual(worked.result?.structuredContent?.downloads?.map(item => item.state), ['completed'], `PDF behind a service worker is saved: ${JSON.stringify(worked)}`)
       await session1.rpc('tools/call', { name: 'browser_navigate', arguments: { url: `${baseUrl}/generated-pdfs` } })
 
@@ -1372,12 +1303,14 @@ async function main() {
       const picked = await session1.rpc('tools/call', { name: 'browser_evaluate', arguments: { expression: 'document.querySelector("#picked").textContent' } })
       assert.equal(picked.result?.structuredContent?.result, `receipt.pdf:${pdfBytes.length}`)
 
+      const revisionBeforeShutdown = storedRevision
       const exitPromise = new Promise((resolve) => {
         session1.child.once('exit', (code, signal) => resolve({ code, signal }))
       })
       session1.child.kill('SIGTERM')
       const exited = await exitPromise
       assert.equal(exited.code, 0, `cairn browser-mcp must exit cleanly on SIGTERM (code=${exited.code}, signal=${exited.signal}, stderr=${session1.getStderr()})`)
+      assert.notEqual(storedRevision, revisionBeforeShutdown, 'SIGTERM committed a new profile after browser_save_session')
     }
     finally {
       session1.rl.close()
@@ -1448,6 +1381,7 @@ async function main() {
     const unit = [stopped.child.pid]
     for (const parent of unit)
       unit.push(...processes.filter(item => item.parent === parent).map(item => item.pid))
+    const revisionBeforeUnitStop = storedRevision
     const stoppedExit = new Promise(resolve => stopped.child.once('exit', (code, signal) => resolve({ code, signal })))
     for (const pid of unit) {
       try {
@@ -1462,9 +1396,11 @@ async function main() {
     const stoppedExited = await stoppedExit
     stopped.rl.close()
     assert.equal(stoppedExited.code, 0, `a stopped unit saves its profile and exits cleanly (code=${stoppedExited.code}, signal=${stoppedExited.signal}, stderr=${stopped.getStderr()})`)
+    assert.notEqual(storedRevision, revisionBeforeUnitStop, 'a stopped unit committed its profile')
     assert.equal(activeLease, null, 'a stopped unit releases its browser profile lease')
 
     // Node's own directory holds the server's runtime but not Xvfb.
+    const revisionBeforeHeadless = storedRevision
     const headless = spawnMcp({ CAIRN_MCP_ORIGIN: baseUrl, CAIRN_MCP_RUN_TOKEN: runToken, PATH: path.dirname(process.execPath) })
     try {
       await headless.rpc('initialize', { protocolVersion: '2025-03-26' })
@@ -1482,6 +1418,7 @@ async function main() {
     }
 
     assert.equal(headless.child.exitCode, 0, `the last server saves its profile and exits cleanly (signal=${headless.child.signalCode}, stderr=${headless.getStderr()})`)
+    assert.notEqual(storedRevision, revisionBeforeHeadless, 'the last server committed its profile')
     assert.equal(activeLease, null, 'the last server releases its browser profile lease')
 
     process.stdout.write('Patchright offline MCP smoke passed (run-token guard, windowed Chrome on a private virtual screen, headless fallback, snapshot masking, strict-CSP browser_evaluate in both worlds, popup/new-tab reporting, multi-tab save restore, downloads and uploads, one-time codes and secret fills, CAPTCHA and cross-origin child-frame solving regressions, SIGTERM persist + cross-session cookie restore).\n')

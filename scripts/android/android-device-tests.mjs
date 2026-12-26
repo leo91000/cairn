@@ -35,7 +35,7 @@ const stalledRun = 'INSTRUMENTATION_FAILED: No test output'
  * clock times each test. Values such as stack traces continue on the lines
  * that do not start with an INSTRUMENTATION_ prefix.
  */
-export function parseInstrumentation(lines) {
+export function parseInstrumentation(lines, selected = []) {
   const tests = []
   const running = new Map()
   let bundle = {}
@@ -116,11 +116,13 @@ export function parseInstrumentation(lines) {
   }
 
   const failed = tests.filter(test => test.status === 'failure' || test.status === 'error')
+  const missing = selected.filter(id => !tests.some(test => `${test.className}#${test.name}` === id))
   const problems = [
     ...(crash ? [crash] : []),
     ...(code !== null && code !== -1 ? [`Instrumentation exited with code ${code}`] : []),
     ...(expected !== null && tests.length < expected ? [`${expected - tests.length} of ${expected} tests did not report`] : []),
     ...failed.map(test => `${test.className}#${test.name} ${test.status === 'error' ? 'errored' : 'failed'}`),
+    ...(missing.length ? [`Not run: ${missing.join(', ')}`] : []),
   ]
   return { tests, ok: problems.length === 0, problems }
 }
@@ -464,7 +466,7 @@ async function run(options) {
     if (/^(?:Time: |OK \(|FAILURES!!!|Tests run:)/.test(line.text))
       console.log(line.text)
   }, { stallMs: testStallMs })
-  const report = parseInstrumentation(lines)
+  const report = parseInstrumentation(lines, selected)
 
   // A stopped adb client leaves the instrumentation running on the device.
   if (lines.some(line => line.text.startsWith(stalledRun)))
@@ -474,10 +476,6 @@ async function run(options) {
   await writeFile(path.join(options.output, 'instrumentation.txt'), `${lines.map(line => line.text).join('\n')}\n`)
   await writeFile(path.join(options.output, `TEST-${name}.xml`), junitXml(report.tests, name))
   await writeFile(path.join(options.output, 'results.json'), `${JSON.stringify({ shard, ...report }, null, 2)}\n`)
-
-  const missing = selected.filter(id => !report.tests.some(test => `${test.className}#${test.name}` === id))
-  if (missing.length)
-    report.problems.push(`Not run: ${missing.join(', ')}`)
 
   console.log(`Pulled ${await pullCaptures(options.output).catch(() => 0)} captures`)
   if (report.problems.length) {
@@ -509,6 +507,9 @@ async function report(options) {
   const shards = await results(directory)
   const tests = shards.flatMap(shard => shard.tests)
   const problems = shards.flatMap(shard => shard.problems)
+  if (!shards.length)
+    problems.push('No shard results found')
+
   const expectedShards = Math.max(0, ...shards.map(shard => shard.shard.count))
   const reported = new Set(shards.map(shard => shard.shard.index)).size
   if (reported < expectedShards)
@@ -560,8 +561,6 @@ async function report(options) {
     await writeFile(options.writeTimings, `${JSON.stringify(timings, null, 2)}\n`)
   }
 
-  if (!shards.length)
-    problems.push('No shard results found')
   if (problems.length)
     process.exitCode = 1
 }

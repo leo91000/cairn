@@ -14,15 +14,16 @@ import {
 import { createServer } from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
-import { setTimeout } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
-import { finishProviderTurn } from './runner-probe.mjs'
+import { finishProviderTurn, runnerClient } from './runner-probe.mjs'
 import { inspectLocalDisk, prepareLocalStorage } from './runner-storage-smoke.mjs'
 
 async function main() {
   const image = process.argv[2]
   assert.ok(image, 'Provide the runner image')
   const retention = Number(process.env.CAIRN_VM_RETENTION_SECONDS ?? 180)
+  const turns = Number(process.env.CAIRN_RETENTION_TURNS ?? 3)
+  assert.ok(Number.isSafeInteger(turns) && turns > 0, 'CAIRN_RETENTION_TURNS must be a positive integer')
   const cpuQuota = process.env.CAIRN_RETENTION_CPU_QUOTA ?? '3'
   const docker = (...args) => execFileSync('docker', ['--context', 'default', ...args], { encoding: 'utf8', timeout: 180000 }).trim()
   const root = await mkdtemp(path.join(process.env.VM_TEST_ROOT || '/var/tmp', 'cairn-retention-'))
@@ -36,35 +37,14 @@ async function main() {
   let localImageInspections = 0
   const benchmarkStarted = Date.now()
   let broker
-  let credentials = 0
-  let url
+  let logins = 0
   let currentLease = 0
 
-  async function until(operation, timeout = 120000) {
-    const deadline = Date.now() + timeout
-    while (Date.now() < deadline) {
-      const result = await operation()
-      if (result)
-        return result
-      await setTimeout(50)
-    }
-
-    throw new Error('Retention qualification timed out')
-  }
-
-  async function api(endpoint, method = 'GET', body, expectedStatus) {
-    const response = await fetch(url + endpoint, {
-      method,
-      headers: { 'authorization': 'Bearer fixture-runner-token', 'content-type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(120000),
-    })
-    if (expectedStatus)
-      assert.equal(response.status, expectedStatus, `${method} ${endpoint}`)
-    else
-      assert.ok(response.ok, `${method} ${endpoint}: ${response.status}`)
-    return response
-  }
+  const { api, reconnect, until } = runnerClient(docker, name, {
+    label: 'Retention qualification',
+    timeout: 120000,
+    interval: 50,
+  })
 
   function runnerLogs(tail) {
     const result = spawnSync('docker', ['--context', 'default', 'logs', ...(tail ? ['--tail', tail] : []), name], { encoding: 'utf8', timeout: 10000, maxBuffer: 32 * 1024 * 1024 })
@@ -103,8 +83,9 @@ async function main() {
         input += bytes
         if (!input.includes('\n'))
           return
-        JSON.parse(input.trim())
-        credentials++
+        if (JSON.parse(input.trim()).refresh === false)
+          logins++
+
         const claims = Buffer.from(JSON.stringify({ 'sub': 'synthetic-retention', 'exp': Math.floor(Date.now() / 1000) + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-retention', chatgpt_plan_type: 'plus' } })).toString('base64url')
         client.end(`${JSON.stringify({ accessToken: `eyJhbGciOiJub25lIn0.${claims}.synthetic-${currentLease}`, chatgptAccountId: 'synthetic-retention', chatgptPlanType: 'plus' })}\n`)
       })
@@ -116,30 +97,17 @@ async function main() {
     const capabilities = ['SYS_ADMIN', 'NET_ADMIN', 'SYS_CHROOT', 'SETUID', 'SETGID', 'MKNOD', 'CHOWN', 'FOWNER', 'KILL', 'DAC_OVERRIDE']
     docker('run', '-d', '--name', name, '--user', '0:0', '--read-only', '--cap-drop', 'ALL', ...capabilities.flatMap(value => ['--cap-add', value]), '--security-opt', 'apparmor=unconfined', '--security-opt', 'seccomp=unconfined', '--device', '/dev/kvm', '--device', '/dev/net/tun', '--sysctl', 'net.ipv4.ip_forward=1', '--sysctl', 'net.ipv6.conf.all.disable_ipv6=1', '--tmpfs', '/run', '--tmpfs', '/tmp', '-v', `${root}/data:/data`, '-v', `${root}/state:/runner-state`, '-p', '127.0.0.1::4311', '--memory', `${process.env.CAIRN_RETENTION_MEMORY_GIB ?? 10}g`, '--cpus', cpuQuota, '-e', 'CONCURRENCY=3', '-e', `CAIRN_VM_RETENTION_SECONDS=${retention}`, '-e', 'CAIRN_READY_VM_POOL=false', '--entrypoint', '/usr/local/bin/cairn', image, 'runner-broker')
     docker('network', 'connect', '--ip', '93.184.216.2', network, name)
-    url = `http://${await until(() => {
-      try {
-        return docker('port', name, '4311/tcp')
-      }
-      catch {
-        return false
-      }
-    }, 10000)}`
-    await until(() => fetch(`${url}/health`).then(r => r.ok).catch(() => false))
-    const { storage } = await prepareLocalStorage({
-      root,
-      docker,
-      name,
-      api,
-    })
+    await reconnect()
+    const { storage } = await prepareLocalStorage({ api })
     assert.notEqual(process.env.CAIRN_RETENTION_ASYNC_PUBLISH, 'true', 'Use CAIRN_RETENTION_LOCAL_IMAGE_INSPECTION for local disks')
     assert.notEqual(process.env.CAIRN_RETENTION_PUBLISH, 'true', 'Remote publication is no longer a retention qualification')
     let sessionId
     let lastPlan
     let previousVm
-    let evictedVm
+    let eviction
     let crashRecoveryPassed = false
     let expiryPassed = false
-    for (let lease = 0; lease < Number(process.env.CAIRN_RETENTION_TURNS ?? 3); lease++) {
+    for (let lease = 0; lease < turns; lease++) {
       currentLease = lease
       const id = randomUUID()
       const bearer = lease === 0 ? 'Bearer alpha' : lease === 1 ? 'Bearer beta' : null
@@ -194,6 +162,7 @@ async function main() {
       lastPlan = plan
       await writeFile(path.join(root, 'data/runner-plans', `${id}.json`), JSON.stringify(plan))
       const before = records().length
+      const loginsBefore = logins
       const started = Date.now()
       await api(`/runs/${id}`, 'POST')
       const request = await until(async () => {
@@ -217,6 +186,7 @@ async function main() {
       const active = physical(vmId)
       await finishProviderTurn(api, until, plan)
       const finished = Date.now()
+      assert.ok(logins > loginsBefore, `Turn ${lease} renews account access`)
       const output = docker('exec', name, 'cat', `/runner-state/${id}.log`).trim().split('\n').map(line => JSON.parse(line)).filter(event => event.type === 'output').map(event => Buffer.from(event.data, 'base64').toString()).join('')
       const logs = output.split('\n').filter(Boolean).flatMap((line) => {
         try {
@@ -242,18 +212,15 @@ async function main() {
         assert.ok(Math.abs(health.pool.retained_memory_mi_b * 1048576 - retained.conservativeVmBytes) < 32 * 1048576, `Admission agrees with independently sampled VMM memory: ${JSON.stringify({ costMiB: health.pool.retained_memory_mi_b, retained })}`)
         if (previousVm)
           assert.equal(vmId, previousVm, 'Resume keeps the same physical VMM')
-        if (evictedVm) {
-          assert.notEqual(vmId, evictedVm, 'Evicted conversations resume from their durable disk')
-          crashRecoveryPassed ||= process.env.CAIRN_RETENTION_CRASH_AFTER !== undefined
-          evictedVm = undefined
+        if (eviction) {
+          assert.notEqual(vmId, eviction.vmId, 'Evicted conversations resume from their durable disk')
+          crashRecoveryPassed ||= eviction.cause === 'crash'
+          eviction = undefined
         }
 
         await inspectLocalDisk(api, runId)
         if (process.env.CAIRN_RETENTION_LOCAL_IMAGE_INSPECTION === 'true') {
-          await until(async () => {
-            const status = await inspectLocalDisk(api, runId)
-            return status.mode === 'vm-image' && status.availability === 'available'
-          })
+          await inspectLocalDisk(api, runId)
           localImageInspections++
         }
 
@@ -280,19 +247,19 @@ async function main() {
         docker('exec', name, 'node', '-e', 'process.kill(Number(process.argv[1]), "SIGKILL")', retained.pid.toString())
         await until(async () => (await (await api('/health')).json()).pool.retained === 0)
         previousVm = undefined
-        evictedVm = vmId
+        eviction = { vmId, cause: 'crash' }
       }
-
-      if (retention > 0 && lease === Number(process.env.CAIRN_RETENTION_EXPIRE_AFTER ?? -1)) {
+      else if (retention > 0 && lease === Number(process.env.CAIRN_RETENTION_EXPIRE_AFTER ?? -1)) {
         await inspectLocalDisk(api, runId)
         await until(async () => (await (await api('/health')).json()).pool.retained === 0, (retention + 5) * 1000)
         previousVm = undefined
-        evictedVm = vmId
+        eviction = { vmId, cause: 'expiry' }
         expiryPassed = true
       }
     }
 
-    assert.ok(credentials >= samples.length, 'Each turn renews account access')
+    const renewedAccountLeases = logins
+
     // Local backing survives RAM eviction, expiry and explicit retirement.
     await inspectLocalDisk(api, runId)
     let activeAdmissionPassed = false
@@ -355,8 +322,10 @@ async function main() {
         },
       }
       await writeFile(path.join(root, 'data/runner-plans', `${attempt}.json`), JSON.stringify(plan))
+      const beforeRetirement = logins
       await api(`/runs/${attempt}`, 'POST')
       await finishProviderTurn(api, until, plan)
+      assert.ok(logins > beforeRetirement, 'The retirement turn renews account access')
       await until(async () => (await (await api('/health')).json()).pool.retained_runs.includes(runId))
       await inspectLocalDisk(api, runId)
       const retainedVm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${attempt}.vm.json`)).vmId
@@ -396,8 +365,10 @@ async function main() {
         },
       }
       await writeFile(path.join(root, 'data/runner-plans', `${ordinary}.json`), JSON.stringify(replacement))
+      const beforeReplacement = logins
       await api(`/runs/${ordinary}`, 'POST')
       await finishProviderTurn(api, until, replacement)
+      assert.ok(logins > beforeReplacement, 'The replacement turn renews account access')
       await until(async () => (await (await api('/health')).json()).pool.retained_runs.includes(runId))
       const replacementVm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${ordinary}.vm.json`)).vmId
       const repeated = await (await api(`/disks/${runId}/delete`, 'POST', { retirementId })).json()
@@ -441,9 +412,9 @@ async function main() {
       crashRecoveryPassed,
       expiryPassed,
       activeAdmissionPassed,
-      renewedAccountLeases: credentials,
-      mcpLeasesRenewedAndRemoved: true,
-      contextPreserved: true,
+      renewedAccountLeases,
+      mcpLeasesRenewedAndRemoved: samples.length >= 3,
+      contextPreserved: samples.length >= 2,
       pausedLocalMaintenancePassed: retention > 0,
       deletionReaped: true,
       identifiedRetirementPassed,

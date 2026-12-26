@@ -945,77 +945,74 @@ async function mockCreationRetry(page: Page, kind: 'projects' | 'agents', failur
 }
 
 // Agents are created on their own page; see the agent retry journeys below.
-for (const kind of ['projects'] as const) {
-  for (const failure of ['refresh', 'lost response'] as const) {
-    test(`${kind} retry updates the same resource after ${failure}`, async ({ page, workspace }, testInfo) => {
-      await useRelayForHttpMocks(page)
-      await page.goto(workspacePath(`/${kind}`))
-      await authenticateWorkspace(page)
-      const label = 'project'
-      await page.getByRole('button', { name: 'Add a project', exact: true }).click()
-      const dialog = page.getByRole('dialog')
-      const name = `Retry ${kind} ${failure}`
-      await dialog.getByLabel('Name', { exact: true }).fill(name)
-      await dialog.getByLabel('Project directory').fill(workspace.projectPath)
+for (const failure of ['refresh', 'lost response'] as const) {
+  test(`projects retry updates the same resource after ${failure}`, async ({ page, workspace }, testInfo) => {
+    await useRelayForHttpMocks(page)
+    await page.goto(workspacePath('/projects'))
+    await authenticateWorkspace(page)
+    await page.getByRole('button', { name: 'Add a project', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    const name = `Retry projects ${failure}`
+    await dialog.getByLabel('Name', { exact: true }).fill(name)
+    await dialog.getByLabel('Project directory').fill(workspace.projectPath)
 
-      let updates = 0
-      let rejectUpdate = false
-      await page.route(`**/api/${kind}/*`, async (route) => {
-        if (route.request().method() !== 'PUT') {
-          await route.continue()
-          return
-        }
-
-        updates++
-        if (rejectUpdate)
-          await route.fulfill({ status: 400, json: { error: 'Update temporarily rejected' } })
-        else
-          await route.continue()
-      })
-      const retry = await mockCreationRetry(page, kind, failure)
-
-      await page.setViewportSize({ width: 390, height: 844 })
-      await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-      await expect(dialog.getByRole('alert')).toContainText(failure === 'refresh' ? 'saved, but the workspace could not be reloaded' : `Could not confirm whether the ${label} was saved`)
-      await expectUncovered(dialog.getByRole('alert'))
-      retry.rejectRefresh = false
-      const initialProjects: ListProjectsOutput = await workspace.api(`/api/${kind}`)
-      const first = initialProjects.projects.filter(item => item.id === retry.createdId)
-      expect(first).toHaveLength(1)
-      const createdAt = first[0].createdAt
-      await page.screenshot({ path: testInfo.outputPath(`${kind}-${failure.replaceAll(' ', '-')}-mobile.png`), animations: 'disabled' })
-      await dialog.getByLabel('Name', { exact: true }).fill(`${name} edited`)
-      if (failure === 'refresh') {
-        rejectUpdate = true
-        await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-        await expect(dialog.getByRole('alert')).toContainText(`Project saved, but the latest changes could not be saved. Update temporarily rejected`)
-        await expectUncovered(dialog.getByRole('alert'))
-        await page.screenshot({ path: testInfo.outputPath(`${kind}-update-mobile.png`), animations: 'disabled' })
-        rejectUpdate = false
+    let updates = 0
+    let rejectUpdate = false
+    await page.route('**/api/projects/*', async (route) => {
+      if (route.request().method() !== 'PUT') {
+        await route.continue()
+        return
       }
 
-      await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-      await expect(dialog).toHaveCount(0)
-
-      const updatedProjects: ListProjectsOutput = await workspace.api(`/api/${kind}`)
-      const saved = updatedProjects.projects.filter(item => item.name.startsWith(name))
-      expect(saved).toHaveLength(1)
-      expect(saved[0]).toMatchObject({ id: retry.createdId, name: `${name} edited`, createdAt })
-      expect(updates).toBe(failure === 'refresh' ? 2 : 1)
-      expect(retry.creations).toHaveLength(failure === 'refresh' ? 1 : 2)
-      if (failure === 'lost response')
-        expect(retry.creations[1]).toBe(retry.creations[0])
-
-      if (failure === 'refresh') {
-        rejectUpdate = true
-        await page.getByRole('button', { name: `More for ${name} edited`, exact: true }).click()
-        await page.getByRole('menuitem', { name: `Edit ${name} edited`, exact: true }).click()
-
-        await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
-        await expect(dialog.getByRole('alert')).toHaveText(`Could not save the ${label}. Update temporarily rejected`)
-      }
+      updates++
+      if (rejectUpdate)
+        await route.fulfill({ status: 400, json: { error: 'Update temporarily rejected' } })
+      else
+        await route.continue()
     })
-  }
+    const retry = await mockCreationRetry(page, 'projects', failure)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+    await expect(dialog.getByRole('alert')).toContainText(failure === 'refresh' ? 'saved, but the workspace could not be reloaded' : 'Could not confirm whether the project was saved')
+    await expectUncovered(dialog.getByRole('alert'))
+    retry.rejectRefresh = false
+    const initialProjects: ListProjectsOutput = await workspace.api('/api/projects')
+    const first = initialProjects.projects.filter(item => item.id === retry.createdId)
+    expect(first).toHaveLength(1)
+    const createdAt = first[0].createdAt
+    await page.screenshot({ path: testInfo.outputPath(`projects-${failure.replaceAll(' ', '-')}-mobile.png`), animations: 'disabled' })
+    await dialog.getByLabel('Name', { exact: true }).fill(`${name} edited`)
+    if (failure === 'refresh') {
+      rejectUpdate = true
+      await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+      await expect(dialog.getByRole('alert')).toContainText('Project saved, but the latest changes could not be saved. Update temporarily rejected')
+      await expectUncovered(dialog.getByRole('alert'))
+      await page.screenshot({ path: testInfo.outputPath('projects-update-mobile.png'), animations: 'disabled' })
+      rejectUpdate = false
+    }
+
+    await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+    await expect(dialog).toHaveCount(0)
+
+    const updatedProjects: ListProjectsOutput = await workspace.api('/api/projects')
+    const saved = updatedProjects.projects.filter(item => item.name.startsWith(name))
+    expect(saved).toHaveLength(1)
+    expect(saved[0]).toMatchObject({ id: retry.createdId, name: `${name} edited`, createdAt })
+    expect(updates).toBe(failure === 'refresh' ? 2 : 1)
+    expect(retry.creations).toHaveLength(failure === 'refresh' ? 1 : 2)
+    if (failure === 'lost response')
+      expect(retry.creations[1]).toBe(retry.creations[0])
+
+    if (failure === 'refresh') {
+      rejectUpdate = true
+      await page.getByRole('button', { name: `More for ${name} edited`, exact: true }).click()
+      await page.getByRole('menuitem', { name: `Edit ${name} edited`, exact: true }).click()
+
+      await dialog.getByRole('button', { name: 'Save project', exact: true }).click()
+      await expect(dialog.getByRole('alert')).toHaveText('Could not save the project. Update temporarily rejected')
+    }
+  })
 }
 
 for (const failure of ['refresh', 'lost response'] as const) {

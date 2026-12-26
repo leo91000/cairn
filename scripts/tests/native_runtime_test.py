@@ -515,7 +515,7 @@ def main():
     user = 'cairn-smoke-' + identifier[:8]
     supervisor = 'cairn-native-smoke-' + identifier + '.service'
     token = 'synthetic-controller-credential'
-    attempts, runs, reserved_users = [], [], []
+    attempts, runs = [], []
     attempt_slices = {}
     mcp_servers = {}
     metrics = dict(host=dict(kernel=platform.release(), machine=platform.machine(), cpuCount=os.cpu_count(),
@@ -551,7 +551,6 @@ def main():
     progress('start')
     host.require_docker_host()
     with native_fixture('xfs' if xfs_smoke else 'ext4') as (root, fixture):
-        root.chmod(0o700)
         previous_install = host.INSTALL
         host.INSTALL = root / 'managed-tools'
         docker_tools = host.prepare_docker_tools()
@@ -611,6 +610,14 @@ def main():
                 return payload if raw else json.loads(payload)
             finally:
                 connection.close()
+
+        def assert_rejected(path, statuses, message, body=None):
+            try:
+                api(path, body)
+            except urllib.error.HTTPError as error:
+                assert error.code in statuses, error.code
+            else:
+                raise AssertionError(message)
 
         fixture_master = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OfflineFixtureMaster)
         fixture_master.daemon_threads = True
@@ -681,7 +688,6 @@ def main():
         contexts = {}
         started_runs = set()
         completed_short_turns = set()
-        vm_runs = set()
         disk_reservations = FixtureDiskReservations()
         controller_started = False
         current_mode = dict(mode="protected", generation=None)
@@ -920,6 +926,10 @@ fi
             if connector_sample is None:
                 script += "test \"$(cat /home/node/.codex/auth.json)\" = '" + SECRET + "'\n"
                 script += 'if echo bad > /home/node/.codex/auth.json 2>/dev/null; then exit 82; fi\n'
+            if run in started_runs:
+                script += 'test -f /home/node/.claude/projects/session\n'
+                script += 'test -f persisted\n'
+
             # Exercise the same atomic credential replacement as the real Claude
             # broker client (unit coverage invokes that Client directly).
             script += "/usr/bin/python3 - <<'CLAUDE'\nimport os,tempfile\nfrom pathlib import Path\np=Path('/home/node/.claude'); auth=Path('/run/cairn-claude-auth')\nfor i in range(2):\n    with tempfile.NamedTemporaryFile(dir=auth,delete=False) as f:\n        f.write(b'" + SECRET + "'); f.flush(); os.fsync(f.fileno())\n    os.replace(f.name,auth/'.credentials.json')\nassert not (p/'.credentials.json').exists()\n(p/'projects').mkdir(exist_ok=True)\ns=p/'projects/session'\nif s.exists(): assert s.read_text()=='durable Claude session'\ns.write_text('durable Claude session')\nCLAUDE\n"
@@ -982,13 +992,14 @@ fi
             image.chmod(0o600)
             if connector_sample is None:
                 (data / 'runner-plans' / (attempt + '.json')).write_text(json.dumps(plan))
-                manager('checkpoint', run=run, attempt=attempt, vm=run in vm_runs)
+            manager('checkpoint', run=run, attempt=attempt, vm=False)
+
+            if connector_sample is None:
                 api('/runs/' + attempt + '/lease', {'remainingMs': lease})
                 progress('attempt-checkpointed')
             else:
                 from native_connector_benchmark import seed_frames, skill_bundle
 
-                manager('checkpoint', run=run, attempt=attempt, vm=run in vm_runs)
                 source = root / ('connector-seed-' + attempt)
                 (data / 'runs' / run).rename(source)
                 skill_bundle(source, connector_sample)
@@ -1055,12 +1066,16 @@ fi
             # Close. The provider has already published its own success receipt.
             expected_codes = (0, 143) if attempt in completed_short_turns else (0,)
             if exit_file.exists() and read_controller_result(exit_file)['StatusCode'] not in expected_codes:
+                chunks = []
                 for record in (state / (attempt + '.log')).read_text().splitlines():
                     event = json.loads(record)
                     if event.get('data'):
-                        # Only the synthetic workload's errors; plans/grants never logged.
-                        text = base64.b64decode(event['data']).decode(errors='replace')
-                        print(redact_fixture_diagnostics(text, token, contexts[run]), file=sys.stderr)
+                        chunks.append(base64.b64decode(event['data']))
+                if chunks:
+                    # A synthetic secret can span output records.
+                    text = b''.join(chunks).decode(errors='replace')
+                    print(redact_fixture_diagnostics(text, token, contexts[run]), file=sys.stderr)
+
                 diagnostics = ['Synthetic workload exit code: ' + (state / (attempt + '.exit')).read_text().strip()]
                 for unit in (supervisor, 'cairn-native-' + attempt + '.service'):
                     for args in [('systemctl', 'show', unit, '--property=Result,ExecMainStatus,ExecMainCode,ActiveState'),
@@ -1127,6 +1142,10 @@ fi
             assert accepted['event'] == 'accepted' and accepted['requestId'] == turn
             return turn
 
+        def turn_receipt(attempt, turn):
+            value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
+            return value if value.get('turnId') == turn else None
+
         def qualify_environment(*, administrator=False):
             run = create()
             administrator_workload = """
@@ -1140,18 +1159,14 @@ fi
             attempt = start(run, long=False, lease=300000, environment=True,
                 docker_script=administrator_workload if administrator else '')
             plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
-            def receipt(turn):
-                value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
-                return value if value.get('turnId') == turn else None
-            first = eventually(lambda: receipt(plan['turnId']))
+            first = eventually(lambda: turn_receipt(attempt, plan['turnId']))
             assert first['code'] == 0
             control = '/runs/' + attempt + '/environment'
             assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['jobs'] is False
             admitted = api(control, dict(operation='start_job', requestId='measurement', name='measurement',
                 command='echo $$ > job-pid; while ! test -e finish-job; do sleep 0.1; done; printf job-finished'))
             job = admitted['jobId']
-            eventually(lambda: (managed(run) / 'job-pid').exists())
-            namespace_pid = int((managed(run) / 'job-pid').read_text())
+            namespace_pid = eventually(lambda: int((managed(run) / 'job-pid').read_text()))
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
             pid = owned_namespace_pid(group, namespace_pid)
             service = attempt_group(group, supervisor, attempt)
@@ -1181,7 +1196,7 @@ fi
                     mounted = {line.split()[4] for line in Path('/proc', str(pid), 'mountinfo').read_text().splitlines()}
                     assert '/run/containerd' in mounted, 'Protected Docker has no private shim directory.'
             turn = resume_turn(attempt, plan)
-            second = eventually(lambda: receipt(turn))
+            second = eventually(lambda: turn_receipt(attempt, turn))
             assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
             assert second['generation'] == first['generation'], 'Provider turn changed the environment generation.'
             assert owned_namespace_pid(group, namespace_pid) == pid, 'Background job changed between provider turns.'
@@ -1220,11 +1235,8 @@ fi
             attempt = start(run, long=False, lease=300000, docker_script=workload, environment=True)
             plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
             control = '/runs/' + attempt + '/environment'
-            def receipt(turn):
-                value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
-                return value if value.get('turnId') == turn else None
 
-            first = eventually(lambda: receipt(plan['turnId']))
+            first = eventually(lambda: turn_receipt(attempt, plan['turnId']))
             assert first['code'] == 0
             daemon = int((managed(run) / 'administrator-docker-pid').read_text())
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service',
@@ -1232,7 +1244,7 @@ fi
             attempt_slices[attempt] = attempt_group(group, supervisor, attempt).parent
             assert '0::' + group + '/runner' in Path('/proc', str(daemon), 'cgroup').read_text().splitlines()
             turn = resume_turn(attempt, plan)
-            second = eventually(lambda: receipt(turn))
+            second = eventually(lambda: turn_receipt(attempt, turn))
             assert second['code'] == 0 and second['generation'] == first['generation']
             api(control, dict(operation='close', requestId='administrator-docker-close'))
             api('/runs/' + attempt, method='DELETE')
@@ -1254,12 +1266,8 @@ fi
             assert descendant.stat().st_size == size, 'Exclusive pause left a descendant running.'
             assert api('/runs/' + peer + '/administrative-pause', method='GET')['administrativePausedMs'] >= 250
             # The controller checks its gate before plan loading or slot admission.
-            try:
-                api('/runs/' + str(uuid.uuid4()))
-            except urllib.error.HTTPError as error:
-                assert error.code == 409
-            else:
-                raise AssertionError('Exclusive reservation admitted an unrelated attempt.')
+            assert_rejected('/runs/' + str(uuid.uuid4()), (409,),
+                            'Exclusive reservation admitted an unrelated attempt.')
             released = api('/exclusive/release', dict(id=reservation['id'], epoch=epoch))
             assert released['reservation'] is None
             eventually(lambda: descendant.stat().st_size > size)
@@ -1273,12 +1281,8 @@ fi
             reservation.update(id=str(uuid.uuid4()), epoch=epoch + 2,
                                expiresAt=int(time.time() * 1000) + 5000, remainingMs=5000,
                                minimumAvailableMemoryMiB=1_000_000)
-            try:
-                api('/exclusive/acquire', reservation)
-            except urllib.error.HTTPError as error:
-                assert error.code == 503
-            else:
-                raise AssertionError('Native reservation promised unavailable memory.')
+            assert_rejected('/exclusive/acquire', (503,),
+                            'Native reservation promised unavailable memory.', body=reservation)
             assert api('/exclusive', method='GET')['reservation'] is None
             size = descendant.stat().st_size
             eventually(lambda: descendant.stat().st_size > size)
@@ -1345,6 +1349,13 @@ fi
             attempt = start(run, check=owns_project + f'test "$(cat seed)" = {run}\nprintf %s {run} > seed\n')
             api('/runs/' + attempt, method='DELETE')
             fenced(run, attempt)
+
+        def apply_mode(mode):
+            target = dict(mode=mode, generation=str(uuid.uuid4()))
+            applied = api('/native-mode', target)
+            assert applied['status'] == 'applied', applied
+            current_mode.update(target)
+            return target, applied
 
         def retire(run):
             manager('purge', run=run)
@@ -1417,8 +1428,7 @@ fi
                         sample['claimedSpare'] = False
                         relay('/runs/' + attempt, method='DELETE')
                         fenced(measured, attempt)
-                        manager('purge', run=measured)
-                        api('/disks/' + measured + '/delete', {'permanentlyDeleted': True})
+                        retire(measured)
 
                 prepared_run = create()
                 prepare_base(prepared_run)
@@ -1447,8 +1457,7 @@ fi
                 sample.update(warmRequest=True, preparedBase=True, claimedSpare=claimed)
                 relay('/runs/' + prepared_attempt, method='DELETE')
                 fenced(prepared_run, prepared_attempt)
-                manager('purge', run=prepared_run)
-                api('/disks/' + prepared_run + '/delete', {'permanentlyDeleted': True})
+                retire(prepared_run)
 
                 with binary.open('rb') as source:
                     binary_sha = hashlib.file_digest(source, 'sha256').hexdigest()
@@ -1498,9 +1507,7 @@ fi
                 assert (disk / 'docker' / 'volumes' / volume / '_data' / 'shutdown').read_text().strip() == 'orderly', 'Docker did not stop the running container gracefully.'
                 assert not mapped.exists(), 'Fencing retained the mapped bind source.'
 
-                target = dict(mode='administrator', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('administrator')
                 raw_owner = storage_owner['host_engine'][0]
                 administrator = start(run, lease=300000, docker_script=write_volume('administrator', raw_owner))
                 raw_volume = disk / 'docker-administrator' / 'volumes' / volume / '_data' / 'marker'
@@ -1509,26 +1516,21 @@ fi
                 api('/runs/' + administrator, method='DELETE')
                 fenced(run, administrator)
 
-                target = dict(mode='protected', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('protected')
                 check = f'docker run --rm --user 999:999 -v {volume}:/v {ALPINE} sh -ec \'test "$(cat /v/marker)" = protected\'\n'
                 resumed = start(run, lease=300000, docker_script=check)
                 assert raw_volume.read_text() == 'administrator'
                 assert raw_volume.stat().st_uid == raw_owner
                 api('/runs/' + resumed, method='DELETE')
                 fenced(run, resumed)
-                manager('purge', run=run)
-                api('/disks/' + run + '/delete', {'permanentlyDeleted': True})
+                retire(run)
                 assert not disk.exists()
 
                 api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=2))
                 for following in ('administrator', 'protected'):
                     cloned = qualify_first_starts()
                     resume_first_start(cloned)
-                    target = dict(mode=following, generation=str(uuid.uuid4()))
-                    assert api('/native-mode', target)['status'] == 'applied'
-                    current_mode.update(target)
+                    apply_mode(following)
                     resume_first_start(cloned)
                     retire(cloned)
                 print('PASS: XFS launch, protected and administrator Docker volumes, retained owners, resume, quota retirement and simultaneous first starts.')
@@ -1625,12 +1627,8 @@ fi
             status = api('/disks/' + run + '/storage-status')
             assert status['mode'] == 'native'
             receipt = dict(attempt=first)
-            try:
-                api('/disks/' + run + '/evict', receipt)
-            except urllib.error.HTTPError as error:
-                assert error.code in (404, 405, 409)
-            else:
-                raise AssertionError('Local environment data was evicted.')
+            assert_rejected('/disks/' + run + '/evict', (404, 405, 409),
+                            'Local environment data was evicted.', body=receipt)
             prepare_base(other)
             second_run_attempt = start(other)
             assert not (data / 'runs' / other / ('native-base-' + second_run_attempt + '.pin')).exists(), 'Completed clone retained its preparation pin.'
@@ -1712,12 +1710,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             (managed(run) / 'overwrite-pressure').unlink()
             assert api('/disks/' + run + '/storage-status')['localBytes'] > 0
             # No local environment can be evicted, including a current writer.
-            try:
-                api('/disks/' + run + '/evict', dict(receipt, attempt=resumed))
-            except urllib.error.HTTPError as error:
-                assert error.code in (404, 405, 409)
-            else:
-                raise AssertionError('Eviction removed an active writer cache.')
+            assert_rejected('/disks/' + run + '/evict', (404, 405, 409),
+                            'Eviction removed an active writer cache.', body=dict(receipt, attempt=resumed))
             # Local work has no backup-lag state or remote dependency.
             status = running_local_storage(api, run)
             assert 'backupDegraded' not in status and 'backupUrgent' not in status
@@ -1752,12 +1746,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 raise stop_errors[0]
             fenced(run, resumed)
             assert api('/disks/' + run + '/storage-status')['mode'] == 'native'
-            try:
-                api('/disks/' + run + '/evict', receipt)
-            except urllib.error.HTTPError as error:
-                assert error.code in (404, 405, 409)
-            else:
-                raise AssertionError('Eviction removed retained work.')
+            assert_rejected('/disks/' + run + '/evict', (404, 405, 409),
+                            'Eviction removed retained work.', body=receipt)
             progress('storage-growth-pressure-complete')
             restored = start(run, expected='local mutation')
             (managed(run) / 'persisted').write_text('second local mutation')
@@ -1806,31 +1796,20 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             fenced(other, later, timeout=15)
             metrics['concurrentCloseMs'] = (time.monotonic() - closing) * 1000
             api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=1))
-            try:
-                api('/runs/' + final)
-            except urllib.error.HTTPError as error:
-                assert error.code == 409
-            else:
-                raise AssertionError('Completed attempt restarted.')
+            assert_rejected('/runs/' + final, (409,), 'Completed attempt restarted.')
             progress('concurrent-retirement-complete')
             # Real host administration and both directions of a multi-conversation
             # transition. This runs only on the disposable CI VM guarded above.
             api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=2))
             first_protected, second_protected = start(run), start(other)
-            target = dict(mode='administrator', generation=str(uuid.uuid4()))
-            applied = api('/native-mode', target)
-            assert applied['status'] == 'applied', applied
-            current_mode.update(target)
+            apply_mode('administrator')
             fenced(run, first_protected)
             fenced(other, second_protected)
             admin_first, admin_second = start(run), start(other)
             qualify_exclusive(admin_first, admin_second, other)
             assert stat.S_IMODE(root.stat().st_mode) == 0o700, 'Administrator changed private ancestor permissions.'
             assert host_marker.read_text() == 'administrative-change', 'sudo did not administer the actual host.'
-            target = dict(mode='protected', generation=str(uuid.uuid4()))
-            applied = api('/native-mode', target)
-            assert applied['status'] == 'applied', applied
-            current_mode.update(target)
+            target, applied = apply_mode('protected')
             fenced(run, admin_first)
             fenced(other, admin_second)
             assert host_marker.read_text() == 'administrative-change', 'Returning to protected must not claim to restore the host.'
@@ -1851,12 +1830,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             attempts.append(stale_attempt)
             (data / 'runner-plans' / (stale_attempt + '.json')).write_text(json.dumps(stale_plan))
             api('/runs/' + stale_attempt + '/lease', {'remainingMs': 60000})
-            try:
-                api('/runs/' + stale_attempt)
-            except urllib.error.HTTPError as error:
-                assert error.code == 409
-            else:
-                raise AssertionError('Unconfirmed privilege generation admitted an execution.')
+            assert_rejected('/runs/' + stale_attempt, (409,),
+                            'Unconfirmed privilege generation admitted an execution.')
             applied = api('/native-mode', pending_generation)
             assert applied['status'] == 'applied', applied
             current_mode.update(pending_generation)
@@ -1871,9 +1846,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 # Both rootful consumers have 2 GiB allowances. Leave room in
                 # the fixture pool for retained files and their artifact exports.
                 api('/node-budget', dict(limits=dict(diskMiB=8192, cpu=2, memoryMiB=2048), slots=2))
-                target = dict(mode='administrator', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('administrator')
                 administrator_runs = [create(), create()]
                 administrator_attempts = []
                 rootful_source = Path(__file__).with_name('native_rootful_consumer.py').read_text()
@@ -1905,9 +1878,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                     retirement_id = str(uuid.uuid4())
                     api('/disks/' + current + '/delete', dict(retirementId=retirement_id, attempts=[administrator_attempts[index]]))
                     assert not (state / 'native-data' / current).exists(), 'Expired administrator Docker data survived.'
-                target = dict(mode='protected', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('protected')
                 metrics['administratorDockerConsumers'] = dict(externalSystemdScopes=2, privateDaemonsKilled=True,
                     sourceBoundToEnvironment=True, foreignContainerPreserved=True, stopPreservedVolumes=True, expirationRemovedVolumes=True)
             manager('inspect', run=run)
@@ -1945,7 +1916,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 # Recreate this conversation's environment, then replay the old
                 # retirement after a controller restart. New work must survive.
                 started_runs.discard(current)
-                seed(current)
                 replacement = start(current, long=False)
                 fenced(current, replacement)
                 command('systemctl', 'stop', supervisor)
@@ -2042,9 +2012,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                                 loopback=Path('/proc/sys/net/ipv4/conf/all/route_localnet').read_text())
                 host_network = host_network_state()
                 progress('docker-administrator-transition')
-                target = dict(mode='administrator', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('administrator')
                 fenced(docker_run, fresh)
                 progress('administrator-docker-provider-turns')
                 qualify_administrator_docker_turns()
@@ -2112,23 +2080,17 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 # The next reopen checks the stop marker from normal completion.
                 administrator_docker = start(docker_run, lease=300000, docker_script=administrator_script)
                 metrics['administratorDockerLifecycle'] = dict(cgroupConfined=True, freezeConfirmed=True, stoppedBeforeUnmount=True, noImplicitRestart=True)
-                target = dict(mode='protected', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('protected')
                 fenced(docker_run, administrator_docker)
                 fresh = start(docker_run, lease=300000, docker_script=docker_script('resume'))
                 metrics['dockerAfterAdministrator'] = docker_result(docker_run)
                 # A raw rootful volume UID can coincide with protected namespace
                 # UID1000. It must stay raw through both directions of translation.
-                target = dict(mode='administrator', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('administrator')
                 fenced(docker_run, fresh)
                 owner_verification = start(docker_run, long=False, lease=300000, docker_script=administrator_script)
                 fenced(docker_run, owner_verification)
-                target = dict(mode='protected', generation=str(uuid.uuid4()))
-                assert api('/native-mode', target)['status'] == 'applied'
-                current_mode.update(target)
+                apply_mode('protected')
                 fresh = start(docker_run, lease=300000, docker_script=docker_script('resume'))
                 metrics['administratorRawVolumeOwnersPreserved'] = True
                 # Seed the durable state left after an interrupted ownership
@@ -2209,8 +2171,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             progress('purge-start')
             for index, current in enumerate(runs):
                 progress('purge-' + str(index + 1) + '-of-' + str(len(runs)))
-                manager('purge', run=current)
-                api('/disks/' + current + '/delete', {'permanentlyDeleted': True})
+                retire(current)
                 if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
                     # Permanent local deletion must also retire private Docker state.
                     docker_runtime_path = state / 'native' / current / 'docker-runtime'
@@ -2255,8 +2216,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 subprocess.run(['systemctl', 'stop', unit], capture_output=True, timeout=30)
             for current in runs:
                 subprocess.run(['userdel', 'cairn-c-' + current.replace('-', '')[:24]], capture_output=True, timeout=30)
-            for reserved in reserved_users:
-                subprocess.run(['userdel', reserved], check=True, capture_output=True)
             Path('/etc/sudoers.d/cairn-native-' + str(__import__('pwd').getpwnam(user).pw_uid)).unlink(missing_ok=True)
             host_marker.unlink(missing_ok=True)
             subprocess.run(['userdel', user], check=True, capture_output=True)

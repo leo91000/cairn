@@ -15,10 +15,10 @@ import path from 'node:path'
 import process from 'node:process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { prepareLocalStorage } from './runner-storage-smoke.mjs'
+import { cleanupSmoke } from './smoke-cleanup.mjs'
 
 async function main() {
   const image = process.argv[2] || 'cairn-audit:test'
-  const root = await mkdtemp(path.join(process.env.VM_TEST_ROOT || '/var/tmp', 'cairn-android-vm-'))
   const name = `cairn-android-test-${randomUUID().slice(0, 8)}`
   const docker = (...args) => execFileSync('docker', ['--context', 'default', ...args], { encoding: 'utf8', timeout: 180000 }).trim()
   const results = []
@@ -73,6 +73,8 @@ async function main() {
     throw new Error('Android VM probe timed out')
   }
 
+  let cleaned = true
+  const root = await mkdtemp(path.join(process.env.VM_TEST_ROOT || '/var/tmp', 'cairn-android-vm-'))
   try {
     const source = path.join(root, 'data/runs', runId)
     for (const dir of ['data/runner-plans', 'state', `data/runs/${runId}/workspace`, `data/runs/${runId}/home`, `data/runs/${runId}/output`])
@@ -155,17 +157,16 @@ async function main() {
       process.stdout.write(`Evidence: ${root}, container: ${name}\n`)
     }
     else {
-      try {
-        docker('stop', name)
-        docker('rm', name)
-      }
-      catch {}
-
-      docker('run', '--rm', '--user', '0:0', '-v', `${root}:/cleanup`, '--entrypoint', '/bin/rm', image, '-r', '/cleanup/data', '/cleanup/state')
-      await rm(root, { recursive: true, force: true })
+      cleaned = await cleanupSmoke({
+        'stop Android broker': () => docker('stop', name),
+        'remove Android broker': () => docker('rm', name),
+        'clear broker bind mounts': () => docker('run', '--rm', '--user', '0:0', '-v', `${root}:/cleanup`, '--entrypoint', '/bin/rm', image, '-r', '/cleanup/data', '/cleanup/state'),
+        'remove temporary directory': () => rm(root, { recursive: true, force: true }),
+      })
     }
   }
 
+  assert.ok(cleaned, 'Android VM cleanup failed')
   if (evidence)
     await writeFile(process.env.ANDROID_EVIDENCE, JSON.stringify({ ...evidence, completedAt: new Date().toISOString() }, null, 2))
 }

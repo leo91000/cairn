@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import {
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -12,7 +13,12 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import {
+  describe,
+  expect,
+  it,
+  onTestFinished,
+} from 'vitest'
 import { acquireNetworkPackages, installNetworkPackageClosure, networkPackageManifest } from '../ci/ci-network-package-closure.mjs'
 import { prepareNetworkTools } from '../ci/prepare-network-tools.mjs'
 
@@ -22,7 +28,9 @@ function archiveUrl(snapshotUrl) {
 }
 
 function fixture(options = {}) {
-  const directory = mkdtempSync(path.join(tmpdir(), 'cairn-ci-packages-'))
+  const root = mkdtempSync(path.join(tmpdir(), 'cairn-ci-packages-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const directory = path.join(root, 'packages')
   const manifest = structuredClone(networkPackageManifest)
   const contents = new Map()
   for (const entry of manifest.packages) {
@@ -87,7 +95,6 @@ function fixture(options = {}) {
     },
     report: diagnostic => diagnostics.push(diagnostic),
     diagnostics,
-    close: () => rmSync(directory, { recursive: true, force: true }),
   }
 }
 
@@ -102,47 +109,42 @@ describe('pinned network package closure', () => {
 
   it('acquires each pinned archive once, and the real preparer consumes only local packages', async () => {
     const value = fixture({ installed: [['libmnl0', '9.0'], ['libnfnetlink0', '9.0']] })
-    try {
-      const requests = []
-      const signals = []
-      const timeoutBudgets = []
-      const result = await acquireNetworkPackages(value.directory, {
-        ...value,
-        fetchPackage: async (...args) => {
-          requests.push(args[0])
-          signals.push(args[1].signal)
-          return value.fetchPackage(...args)
-        },
-        createTimeoutSignal: (timeoutMs) => {
-          timeoutBudgets.push(timeoutMs)
-          return AbortSignal.timeout(timeoutMs)
-        },
-      })
-      expect(requests).toEqual(value.manifest.packages.map(entry => archiveUrl(entry.url)))
-      expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
-      expect(new Set(signals).size).toBe(4)
-      expect(value.diagnostics.map(diagnostic => [diagnostic.package, diagnostic.source, diagnostic.status])).toEqual(
-        value.manifest.packages.map(entry => [entry.name, 'archive', 200]),
-      )
-      expect(result.packages).toBe(4)
-      expect(readFileSync(path.join(value.directory, 'manifest.json'), 'utf8')).toBe(`${JSON.stringify(value.manifest)}\n`)
-      const reports = []
-      const prepared = prepareNetworkTools('network-bench', {
-        run: value.run,
-        packageDirectory: value.directory,
-        report: value => reports.push(value),
-        installClosure: directory => installNetworkPackageClosure(directory, value),
-      })
-      expect(prepared.phase).toBe('ready')
-      const install = value.calls.find(call => call.args.includes('--install'))
-      expect(install.args.slice(4).map(archive => path.basename(archive))).toEqual(value.manifest.packages.filter(entry => ['libnetfilter-conntrack3', 'conntrack'].includes(entry.name)).map(entry => entry.filename))
-      expect(value.installed.get('libmnl0')).toBe('9.0')
-      expect(value.calls.some(call => call.command.includes('apt') || call.args.some(arg => arg.includes('https:')))).toBe(false)
-      expect(reports.map(value => value.phase)).toEqual(['before', 'offline-install', 'offline-installed', 'ready'])
-    }
-    finally {
-      value.close()
-    }
+    const requests = []
+    const signals = []
+    const timeoutBudgets = []
+    const result = await acquireNetworkPackages(value.directory, {
+      ...value,
+      fetchPackage: async (...args) => {
+        requests.push(args[0])
+        signals.push(args[1].signal)
+        return value.fetchPackage(...args)
+      },
+      createTimeoutSignal: (timeoutMs) => {
+        timeoutBudgets.push(timeoutMs)
+        return AbortSignal.timeout(timeoutMs)
+      },
+    })
+    expect(requests).toEqual(value.manifest.packages.map(entry => archiveUrl(entry.url)))
+    expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
+    expect(new Set(signals).size).toBe(4)
+    expect(value.diagnostics.map(diagnostic => [diagnostic.package, diagnostic.source, diagnostic.status])).toEqual(
+      value.manifest.packages.map(entry => [entry.name, 'archive', 200]),
+    )
+    expect(result.packages).toBe(4)
+    expect(readFileSync(path.join(value.directory, 'manifest.json'), 'utf8')).toBe(`${JSON.stringify(value.manifest)}\n`)
+    const reports = []
+    const prepared = prepareNetworkTools('network-bench', {
+      run: value.run,
+      packageDirectory: value.directory,
+      report: value => reports.push(value),
+      installClosure: directory => installNetworkPackageClosure(directory, value),
+    })
+    expect(prepared.phase).toBe('ready')
+    const install = value.calls.find(call => call.args.includes('--install'))
+    expect(install.args.slice(4).map(archive => path.basename(archive))).toEqual(value.manifest.packages.filter(entry => ['libnetfilter-conntrack3', 'conntrack'].includes(entry.name)).map(entry => entry.filename))
+    expect(value.installed.get('libmnl0')).toBe('9.0')
+    expect(value.calls.some(call => call.command.includes('apt') || call.args.some(arg => arg.includes('https:')))).toBe(false)
+    expect(reports.map(value => value.phase)).toEqual(['before', 'offline-install', 'offline-installed', 'ready'])
   })
 
   it.each([
@@ -151,237 +153,207 @@ describe('pinned network package closure', () => {
     ['transport-error', async () => { throw new TypeError('private transport detail') }, null, 'transport'],
   ])('falls back to the pinned snapshot on archive %s within the same package budget', async (_, archiveFailure, expectedStatus, expectedReason) => {
     const value = fixture()
-    try {
-      const firstEntry = value.manifest.packages[0]
-      const firstArchive = archiveUrl(firstEntry.url)
-      const requests = []
-      const packageSignals = []
-      const timeoutBudgets = []
-      const result = await acquireNetworkPackages(value.directory, {
-        ...value,
-        createTimeoutSignal: (timeoutMs) => {
-          timeoutBudgets.push(timeoutMs)
-          const signal = AbortSignal.timeout(timeoutMs)
-          if (timeoutMs === 30000)
-            packageSignals.push(signal)
-          return signal
-        },
-        fetchPackage: async (url, init) => {
-          requests.push({ url, signal: init.signal })
-          if (url === firstArchive)
-            return archiveFailure()
-          return value.fetchPackage(url, init)
-        },
-      })
+    const firstEntry = value.manifest.packages[0]
+    const firstArchive = archiveUrl(firstEntry.url)
+    const requests = []
+    const packageSignals = []
+    const timeoutBudgets = []
+    const result = await acquireNetworkPackages(value.directory, {
+      ...value,
+      createTimeoutSignal: (timeoutMs) => {
+        timeoutBudgets.push(timeoutMs)
+        const signal = AbortSignal.timeout(timeoutMs)
+        if (timeoutMs === 30000)
+          packageSignals.push(signal)
+        return signal
+      },
+      fetchPackage: async (url, init) => {
+        requests.push({ url, signal: init.signal })
+        if (url === firstArchive)
+          return archiveFailure()
+        return value.fetchPackage(url, init)
+      },
+    })
 
-      expect(result.packages).toBe(4)
-      expect(requests.map(request => request.url)).toEqual([
-        firstArchive,
-        firstEntry.url,
-        ...value.manifest.packages.slice(1).map(entry => archiveUrl(entry.url)),
-      ])
-      expect(requests[0].signal).not.toBe(packageSignals[0])
-      expect(requests[1].signal).toBe(packageSignals[0])
-      expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
-      expect(value.diagnostics[0]).toMatchObject({
-        event: 'source-unavailable',
-        package: firstEntry.name,
-        source: 'archive',
-        status: expectedStatus,
-        reason: expectedReason,
-      })
-      expect(JSON.stringify(value.diagnostics)).not.toContain('private transport detail')
-      expect(value.diagnostics.at(-1)).toMatchObject({
-        event: 'source-selected',
-        package: value.manifest.packages.at(-1).name,
-        source: 'archive',
-        status: 200,
-      })
-    }
-    finally {
-      value.close()
-    }
+    expect(result.packages).toBe(4)
+    expect(requests.map(request => request.url)).toEqual([
+      firstArchive,
+      firstEntry.url,
+      ...value.manifest.packages.slice(1).map(entry => archiveUrl(entry.url)),
+    ])
+    expect(requests[0].signal).not.toBe(packageSignals[0])
+    expect(requests[1].signal).toBe(packageSignals[0])
+    expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
+    expect(value.diagnostics[0]).toMatchObject({
+      event: 'source-unavailable',
+      package: firstEntry.name,
+      source: 'archive',
+      status: expectedStatus,
+      reason: expectedReason,
+    })
+    expect(JSON.stringify(value.diagnostics)).not.toContain('private transport detail')
+    expect(value.diagnostics.at(-1)).toMatchObject({
+      event: 'source-selected',
+      package: value.manifest.packages.at(-1).name,
+      source: 'archive',
+      status: 200,
+    })
   })
 
   it('fails after both approved sources are unavailable', async () => {
     const value = fixture()
-    try {
-      const firstEntry = value.manifest.packages[0]
-      const requests = []
-      await expect(acquireNetworkPackages(value.directory, {
-        ...value,
-        fetchPackage: async (url, init) => {
-          requests.push(url)
-          expect(init.redirect).toBe('manual')
-          return new Response('unavailable', { status: url === archiveUrl(firstEntry.url) ? 503 : 502 })
-        },
-      })).rejects.toThrow('CI_NETWORK_PACKAGES_DOWNLOAD_FAILED')
+    const firstEntry = value.manifest.packages[0]
+    const requests = []
+    await expect(acquireNetworkPackages(value.directory, {
+      ...value,
+      fetchPackage: async (url, init) => {
+        requests.push(url)
+        expect(init.redirect).toBe('manual')
+        return new Response('unavailable', { status: url === archiveUrl(firstEntry.url) ? 503 : 502 })
+      },
+    })).rejects.toThrow('CI_NETWORK_PACKAGES_DOWNLOAD_FAILED')
 
-      expect(requests).toEqual([archiveUrl(firstEntry.url), firstEntry.url])
-      expect(value.diagnostics.map(diagnostic => [diagnostic.source, diagnostic.status])).toEqual([['archive', 503], ['snapshot', 502]])
-      expect(() => readFileSync(path.join(value.directory, 'manifest.json'))).toThrow()
-    }
-    finally {
-      value.close()
-    }
+    expect(requests).toEqual([archiveUrl(firstEntry.url), firstEntry.url])
+    expect(value.diagnostics.map(diagnostic => [diagnostic.source, diagnostic.status])).toEqual([['archive', 503], ['snapshot', 502]])
+    expect(() => readFileSync(path.join(value.directory, 'manifest.json'))).toThrow()
   })
 
   it.each(['headers', 'body'])('falls back to the pinned snapshot after an archive %s timeout', async (phase) => {
     const value = fixture()
-    try {
-      const entry = value.manifest.packages[0]
-      value.manifest.packages = [entry]
-      const packageDeadline = new AbortController()
-      const attemptDeadline = new AbortController()
-      const requests = []
-      const result = await acquireNetworkPackages(value.directory, {
-        ...value,
-        createTimeoutSignal: timeoutMs => (timeoutMs === 15000 ? attemptDeadline : packageDeadline).signal,
-        fetchPackage: async (url, init) => {
-          requests.push(url)
-          if (url === entry.url) {
-            expect(init.signal).toBe(packageDeadline.signal)
-            expect(init.signal.aborted).toBe(false)
-            return value.fetchPackage(url, init)
-          }
+    const entry = value.manifest.packages[0]
+    value.manifest.packages = [entry]
+    const packageDeadline = new AbortController()
+    const attemptDeadline = new AbortController()
+    const requests = []
+    const result = await acquireNetworkPackages(value.directory, {
+      ...value,
+      createTimeoutSignal: timeoutMs => (timeoutMs === 15000 ? attemptDeadline : packageDeadline).signal,
+      fetchPackage: async (url, init) => {
+        requests.push(url)
+        if (url === entry.url) {
+          expect(init.signal).toBe(packageDeadline.signal)
+          expect(init.signal.aborted).toBe(false)
+          return value.fetchPackage(url, init)
+        }
 
-          // On the base implementation the archive request uses the package deadline.
-          const deadline = init.signal === packageDeadline.signal ? packageDeadline : attemptDeadline
-          const expire = () => deadline.abort(new DOMException('private timeout detail', 'TimeoutError'))
-          if (phase === 'headers') {
-            return new Promise((_, reject) => {
-              init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
-              expire()
-            })
-          }
+        // On the base implementation the archive request uses the package deadline.
+        const deadline = init.signal === packageDeadline.signal ? packageDeadline : attemptDeadline
+        const expire = () => deadline.abort(new DOMException('private timeout detail', 'TimeoutError'))
+        if (phase === 'headers') {
+          return new Promise((_, reject) => {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+            expire()
+          })
+        }
 
-          return new Response(new ReadableStream({
-            start(controller) {
-              controller.enqueue(value.contents.get(url).subarray(0, 1))
-              init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true })
-            },
-            pull: expire,
-          }))
-        },
-      })
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(value.contents.get(url).subarray(0, 1))
+            init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true })
+          },
+          pull: expire,
+        }))
+      },
+    })
 
-      expect(result).toEqual({ packages: 1, bytes: entry.bytes })
-      expect(requests).toEqual([archiveUrl(entry.url), entry.url])
-      expect(value.diagnostics).toEqual([
-        {
-          event: 'source-unavailable',
-          package: entry.name,
-          source: 'archive',
-          status: phase === 'headers' ? null : 200,
-          reason: 'timeout',
-        },
-        {
-          event: 'source-selected',
-          package: entry.name,
-          source: 'snapshot',
-          status: 200,
-        },
-      ])
-      expect(readFileSync(path.join(value.directory, entry.filename))).toEqual(value.contents.get(entry.url))
-    }
-    finally {
-      value.close()
-    }
+    expect(result).toEqual({ packages: 1, bytes: entry.bytes })
+    expect(requests).toEqual([archiveUrl(entry.url), entry.url])
+    expect(value.diagnostics).toEqual([
+      {
+        event: 'source-unavailable',
+        package: entry.name,
+        source: 'archive',
+        status: phase === 'headers' ? null : 200,
+        reason: 'timeout',
+      },
+      {
+        event: 'source-selected',
+        package: entry.name,
+        source: 'snapshot',
+        status: 200,
+      },
+    ])
+    expect(readFileSync(path.join(value.directory, entry.filename))).toEqual(value.contents.get(entry.url))
   })
 
   it.each(['http', 'timeout'])('does not start the snapshot request after the shared package deadline expires (%s)', async (reason) => {
     const value = fixture()
-    try {
-      const controller = new AbortController()
-      const firstArchive = archiveUrl(value.manifest.packages[0].url)
-      const requests = []
-      const timeoutBudgets = []
-      await expect(acquireNetworkPackages(value.directory, {
-        ...value,
-        createTimeoutSignal: (timeoutMs) => {
-          timeoutBudgets.push(timeoutMs)
-          return timeoutMs === 30000 ? controller.signal : new AbortController().signal
-        },
-        fetchPackage: async (url, { signal }) => {
-          requests.push(url)
-          controller.abort()
-          expect(signal.aborted).toBe(true)
-          if (reason === 'timeout')
-            signal.throwIfAborted()
-          return new Response('unavailable', { status: 503 })
-        },
-      })).rejects.toThrow('CI_NETWORK_PACKAGES_DOWNLOAD_FAILED')
+    const controller = new AbortController()
+    const firstArchive = archiveUrl(value.manifest.packages[0].url)
+    const requests = []
+    const timeoutBudgets = []
+    await expect(acquireNetworkPackages(value.directory, {
+      ...value,
+      createTimeoutSignal: (timeoutMs) => {
+        timeoutBudgets.push(timeoutMs)
+        return timeoutMs === 30000 ? controller.signal : new AbortController().signal
+      },
+      fetchPackage: async (url, { signal }) => {
+        requests.push(url)
+        controller.abort()
+        expect(signal.aborted).toBe(true)
+        if (reason === 'timeout')
+          signal.throwIfAborted()
+        return new Response('unavailable', { status: 503 })
+      },
+    })).rejects.toThrow('CI_NETWORK_PACKAGES_DOWNLOAD_FAILED')
 
-      expect(timeoutBudgets).toEqual([30000, 15000])
-      expect(requests).toEqual([firstArchive])
-      expect(value.diagnostics).toEqual([{
-        event: 'source-unavailable',
-        package: value.manifest.packages[0].name,
-        source: 'archive',
-        status: reason === 'http' ? 503 : null,
-        reason,
-      }])
-    }
-    finally {
-      value.close()
-    }
+    expect(timeoutBudgets).toEqual([30000, 15000])
+    expect(requests).toEqual([firstArchive])
+    expect(value.diagnostics).toEqual([{
+      event: 'source-unavailable',
+      package: value.manifest.packages[0].name,
+      source: 'archive',
+      status: reason === 'http' ? 503 : null,
+      reason,
+    }])
   })
 
   it('rejects corrupt completed bytes when the archive attempt deadline expires', async () => {
     const value = fixture()
-    try {
-      const deadline = new AbortController()
-      const firstEntry = value.manifest.packages[0]
-      const requests = []
-      await expect(acquireNetworkPackages(value.directory, {
-        ...value,
-        createTimeoutSignal: timeoutMs => timeoutMs === 15000 ? deadline.signal : AbortSignal.timeout(timeoutMs),
-        fetchPackage: async (url) => {
-          requests.push(url)
-          deadline.abort()
-          return new Response(Buffer.alloc(firstEntry.bytes, 'x'))
-        },
-      })).rejects.toThrow('CI_NETWORK_PACKAGES_INTEGRITY_FAILED')
+    const deadline = new AbortController()
+    const firstEntry = value.manifest.packages[0]
+    const requests = []
+    await expect(acquireNetworkPackages(value.directory, {
+      ...value,
+      createTimeoutSignal: timeoutMs => timeoutMs === 15000 ? deadline.signal : AbortSignal.timeout(timeoutMs),
+      fetchPackage: async (url) => {
+        requests.push(url)
+        deadline.abort()
+        return new Response(Buffer.alloc(firstEntry.bytes, 'x'))
+      },
+    })).rejects.toThrow('CI_NETWORK_PACKAGES_INTEGRITY_FAILED')
 
-      expect(requests).toEqual([archiveUrl(firstEntry.url)])
-      expect(value.diagnostics).toEqual([{
-        event: 'source-integrity-failed',
-        package: firstEntry.name,
-        source: 'archive',
-        status: 200,
-        reason: 'sha256',
-      }])
-    }
-    finally {
-      value.close()
-    }
+    expect(requests).toEqual([archiveUrl(firstEntry.url)])
+    expect(value.diagnostics).toEqual([{
+      event: 'source-integrity-failed',
+      package: firstEntry.name,
+      source: 'archive',
+      status: 200,
+      reason: 'sha256',
+    }])
   })
 
   it('does not follow or fall back from a redirect', async () => {
     const value = fixture()
-    try {
-      const requests = []
-      await expect(acquireNetworkPackages(value.directory, {
-        ...value,
-        fetchPackage: async (url, init) => {
-          requests.push(url)
-          expect(init.redirect).toBe('manual')
-          return new Response(null, { status: 302, headers: { location: 'https://example.invalid/redirected-package.deb' } })
-        },
-      })).rejects.toThrow('CI_NETWORK_PACKAGES_REDIRECT_REJECTED')
+    const requests = []
+    await expect(acquireNetworkPackages(value.directory, {
+      ...value,
+      fetchPackage: async (url, init) => {
+        requests.push(url)
+        expect(init.redirect).toBe('manual')
+        return new Response(null, { status: 302, headers: { location: 'https://example.invalid/redirected-package.deb' } })
+      },
+    })).rejects.toThrow('CI_NETWORK_PACKAGES_REDIRECT_REJECTED')
 
-      expect(requests).toEqual([archiveUrl(value.manifest.packages[0].url)])
-      expect(value.diagnostics).toEqual([{
-        event: 'source-rejected',
-        package: value.manifest.packages[0].name,
-        source: 'archive',
-        status: 302,
-        reason: 'redirect',
-      }])
-    }
-    finally {
-      value.close()
-    }
+    expect(requests).toEqual([archiveUrl(value.manifest.packages[0].url)])
+    expect(value.diagnostics).toEqual([{
+      event: 'source-rejected',
+      package: value.manifest.packages[0].name,
+      source: 'archive',
+      status: 302,
+      reason: 'redirect',
+    }])
   })
 
   it.each([
@@ -391,29 +363,24 @@ describe('pinned network package closure', () => {
     ['http-error', 'DOWNLOAD_FAILED'],
   ])('rejects acquisition %s without publishing a manifest or falling back', async (scenario, code) => {
     const value = fixture()
-    try {
-      const requests = []
-      const firstEntry = value.manifest.packages[0]
-      const fetchPackage = async (url) => {
-        requests.push(url)
-        if (scenario === 'http-error')
-          return new Response('denied', { status: 403 })
-        const bytes = scenario === 'too-large'
-          ? Buffer.alloc(firstEntry.bytes + 1, 'x')
-          : scenario === 'too-small'
-            ? Buffer.alloc(firstEntry.bytes - 1, 'x')
-            : Buffer.alloc(firstEntry.bytes, 'x')
-        return new Response(bytes)
-      }
-
-      await expect(acquireNetworkPackages(value.directory, { ...value, fetchPackage })).rejects.toThrow(`CI_NETWORK_PACKAGES_${code}`)
-
-      expect(requests).toEqual([archiveUrl(firstEntry.url)])
-      expect(() => readFileSync(path.join(value.directory, 'manifest.json'))).toThrow()
+    const requests = []
+    const firstEntry = value.manifest.packages[0]
+    const fetchPackage = async (url) => {
+      requests.push(url)
+      if (scenario === 'http-error')
+        return new Response('denied', { status: 403 })
+      const bytes = scenario === 'too-large'
+        ? Buffer.alloc(firstEntry.bytes + 1, 'x')
+        : scenario === 'too-small'
+          ? Buffer.alloc(firstEntry.bytes - 1, 'x')
+          : Buffer.alloc(firstEntry.bytes, 'x')
+      return new Response(bytes)
     }
-    finally {
-      value.close()
-    }
+
+    await expect(acquireNetworkPackages(value.directory, { ...value, fetchPackage })).rejects.toThrow(`CI_NETWORK_PACKAGES_${code}`)
+
+    expect(requests).toEqual([archiveUrl(firstEntry.url)])
+    expect(() => readFileSync(path.join(value.directory, 'manifest.json'))).toThrow()
   })
 
   it.each([
@@ -428,37 +395,29 @@ describe('pinned network package closure', () => {
     ['missing-library', { loaderFails: true }, 'ELF_LIBRARIES_FAILED'],
   ])('fails before bench for %s', async (_, options, code) => {
     const value = fixture(options)
-    try {
-      await acquireNetworkPackages(value.directory, value)
-      expect(() => installNetworkPackageClosure(value.directory, value)).toThrow(`CI_NETWORK_PACKAGES_${code}`)
-      expect(value.calls.some(call => call.args.includes('apt-get'))).toBe(false)
-    }
-    finally {
-      value.close()
-    }
+    await acquireNetworkPackages(value.directory, value)
+    expect(() => installNetworkPackageClosure(value.directory, value)).toThrow(`CI_NETWORK_PACKAGES_${code}`)
+    expect(value.calls.some(call => call.args.includes('apt-get'))).toBe(false)
   })
 
   it.each(['corrupt', 'manifest', 'extra', 'symlink'])('rejects %s artifact contents before installation', async (scenario) => {
     const value = fixture()
-    try {
-      await acquireNetworkPackages(value.directory, value)
-      const archive = path.join(value.directory, value.manifest.packages[0].filename)
-      if (scenario === 'corrupt')
-        writeFileSync(archive, 'changed')
-      if (scenario === 'manifest')
-        writeFileSync(path.join(value.directory, 'manifest.json'), '{}')
-      if (scenario === 'extra')
-        writeFileSync(path.join(value.directory, 'extra.deb'), 'unknown')
-      if (scenario === 'symlink') {
-        rmSync(archive)
-        symlinkSync('manifest.json', archive)
-      }
+    await acquireNetworkPackages(value.directory, value)
+    const archive = path.join(value.directory, value.manifest.packages[0].filename)
+    if (scenario === 'corrupt')
+      writeFileSync(archive, 'changed')
+    if (scenario === 'manifest')
+      writeFileSync(path.join(value.directory, 'manifest.json'), '{}')
+    if (scenario === 'extra')
+      writeFileSync(path.join(value.directory, 'extra.deb'), 'unknown')
+    if (scenario === 'symlink') {
+      const target = path.join(value.directory, '..', 'valid.deb')
+      renameSync(archive, target)
+      symlinkSync(target, archive)
+    }
 
-      expect(() => installNetworkPackageClosure(value.directory, value)).toThrow(/^CI_NETWORK_PACKAGES_/)
-      expect(value.calls.some(call => call.args.includes('--install'))).toBe(false)
-    }
-    finally {
-      value.close()
-    }
+    const expected = scenario === 'symlink' ? 'CI_NETWORK_PACKAGES_ARTIFACT_CONTENTS_INVALID' : /^CI_NETWORK_PACKAGES_/
+    expect(() => installNetworkPackageClosure(value.directory, value)).toThrow(expected)
+    expect(value.calls.some(call => call.args.includes('--install'))).toBe(false)
   })
 })

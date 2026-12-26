@@ -79,7 +79,6 @@ if (import.meta.main) {
     tag: process.env.GITHUB_REF_NAME,
     commit: process.env.GITHUB_SHA,
     installationImage: process.env.DEPLOY_INSTALLATION_IMAGE,
-    publicUrl: process.env.CAIRN_BEACON_ORIGIN,
   }
   try {
     if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(config.tag ?? '') || !commit.test(config.commit ?? ''))

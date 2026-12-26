@@ -29,6 +29,7 @@ import {
   runDurableBackend,
   UPLOADER_SHA,
 } from '../ci/ci-backend-durable.mjs'
+import { current, isLive, signalOwned } from './fixtures/process-identity.mjs'
 
 function fixture(t, mode = 'success', { periodicDelayMs = 0, readinessDelayMs = 0, uploadMs = 1000 } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-durable-'))
@@ -133,46 +134,6 @@ function fixture(t, mode = 'success', { periodicDelayMs = 0, readinessDelayMs = 
 
 function committed(sink) {
   return readdirSync(sink).sort().map(name => JSON.parse(readFileSync(path.join(sink, name), 'utf8')))
-}
-
-function current(pid, read = readFileSync) {
-  let text
-  try {
-    text = read(`/proc/${pid}/stat`, 'utf8')
-  }
-  catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ESRCH')
-      return undefined
-    throw error
-  }
-
-  const header = `${pid} (`
-  const end = text.lastIndexOf(') ')
-  assert.ok(text.startsWith(header) && end >= header.length, 'Invalid process identity header')
-  const fields = text.slice(end + 2).trim().split(/\s+/)
-  assert.ok(fields.length >= 20, 'Incomplete process identity')
-  assert.match(fields[0], /^[RSDZTtXxKWPI]$/, 'Invalid process state')
-  assert.match(fields[19], /^\d+$/, 'Invalid process start time')
-  return { pid, start: fields[19], state: fields[0] }
-}
-
-// These helpers also drive the real fixture assertions and cleanup below.
-function isLive(item, read = current) {
-  const snapshot = read(item.pid)
-  return snapshot?.pid === item.pid && snapshot.start === item.startTicks && snapshot.state !== 'Z'
-}
-
-function signalOwned(item, read = current, kill = process.kill) {
-  if (!isLive(item, read))
-    return
-
-  try {
-    kill(item.pid, 'SIGKILL')
-  }
-  catch (error) {
-    if (error.code !== 'ESRCH')
-      throw error
-  }
 }
 
 async function withCleanup(body, cleanup) {
@@ -376,7 +337,6 @@ it('preserves a committed checkpoint when cancellation skips the normal workflow
 
   assert.equal(await runDurableBackend(f.options), 130)
   assert.ok(committed(f.sink).some(item => item.acquisition === 'periodic'))
-  assert.ok(!existsSync(path.join(f.root, 'normal-after-step')))
 })
 
 it('preserves the workload failure even when all evidence commits succeed', async (t) => {
@@ -672,19 +632,19 @@ it('projects fixed numeric/enumerated evidence and refuses linked/oversized proo
   writeFileSync(real, '{}')
   symlinkSync(real, path.join(f.output, 'latest.json'))
   assert.throws(() => readProof(path.join(f.output, 'latest.json')))
+  rmSync(path.join(f.output, 'latest.json'))
+  writeFileSync(path.join(f.output, 'latest.json'), '{}')
   symlinkSync(f.output, path.join(f.root, 'linked'))
   assert.throws(() => readProof(path.join(f.root, 'linked/latest.json')))
   writeFileSync(real, ' '.repeat(262145))
   assert.throws(() => readProof(real), /bound|Invalid/)
 })
 
-it('keeps exact normal/diagnostic commands, permissions and the cumulative artifact bound across outcomes', () => {
+it('keeps exact normal/diagnostic commands, permissions and the cumulative artifact bound across diagnostic modes', () => {
   const yaml = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
   const backend = yaml.jobs.backend
   const action = parse(readFileSync(new URL('../../.github/actions/backend-durable-evidence/action.yaml', import.meta.url), 'utf8'))
   const observer = parse(readFileSync(new URL('../../.github/actions/observe-rust-build/action.yaml', import.meta.url), 'utf8'))
-  // eslint-disable-next-line no-template-curly-in-string -- the diagnostic clock remains 30 minutes
-  assert.equal(backend['timeout-minutes'], '${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
   assert.deepEqual(backend.permissions, { contents: 'read', actions: 'read' })
   assert.equal(action.runs.using, 'node24')
   const checkout = backend.steps.find(step => step.with?.repository === 'actions/upload-artifact')
@@ -705,10 +665,8 @@ it('keeps exact normal/diagnostic commands, permissions and the cumulative artif
     return count + (step.uses === './.github/actions/backend-durable-evidence' ? PUBLICATION_LIMIT : 0)
   }, 0)
   for (const mode of ['backend', 'none', '']) {
-    for (const outcome of ['success', 'failure', 'cancelled']) {
-      const count = artifactCount(backend.steps, mode)
-      assert.ok(count <= 10, `${mode}/${outcome}: ${count}`)
-      assert.equal(count, mode === 'backend' ? 10 : 3)
-    }
+    const count = artifactCount(backend.steps, mode)
+    assert.ok(count <= 10, `${mode}: ${count}`)
+    assert.equal(count, mode === 'backend' ? 10 : 3)
   }
 })

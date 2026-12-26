@@ -18,6 +18,7 @@ import { parse } from 'yaml'
 import { instrumentBackend } from '../ci/backend-ci-phase-overlay.mjs'
 import { observeCommand } from '../ci/ci-deadline.mjs'
 import { selectJobClock } from '../ci/ci-diagnostic-source.mjs'
+import { current, isLive, signalOwned } from './fixtures/process-identity.mjs'
 
 function temporary(t, parent = os.tmpdir()) {
   const directory = mkdtempSync(path.join(parent, 'cairn-ci-deadline-'))
@@ -64,12 +65,32 @@ function deadlineFixture(t) {
 }
 
 function live(pid) {
-  try {
-    return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1][0] !== 'Z'
-  }
-  catch {
-    return false
-  }
+  const snapshot = current(pid)
+  return snapshot !== undefined && snapshot.state !== 'Z'
+}
+
+function descendantCommand(file, options, startupDelayMs = 0) {
+  return `
+    if (${startupDelayMs}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${startupDelayMs})
+    const { spawn } = require('node:child_process')
+    const fs = require('node:fs')
+    const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], ${JSON.stringify(options)})
+    const stat = fs.readFileSync('/proc/' + child.pid + '/stat', 'utf8')
+    const startTicks = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19]
+    fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ pid: child.pid, startTicks }))
+    child.unref()
+  `
+}
+
+function readDescendant(file) {
+  const child = JSON.parse(readFileSync(file, 'utf8'))
+  assert.match(child.startTicks, /^\d+$/)
+  return child
+}
+
+function cleanupDescendant(file, child) {
+  if (child || existsSync(file))
+    signalOwned(child ?? readDescendant(file))
 }
 
 it('captures a blocked command before the job limit and kills only its owned subtree', async (t) => {
@@ -190,9 +211,9 @@ it('uses actual GitHub job start, including service/setup time, or refuses ambig
 
 it('does not return success when the command exits before an owned descendant', async (t) => {
   const output = temporary(t)
-  const file = path.join(output, 'orphan.pid')
-  const code = `const {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});require('node:fs').writeFileSync(${JSON.stringify(file)},''+child.pid);child.unref()`
-  let pid
+  const file = path.join(output, 'orphan.json')
+  const code = descendantCommand(file, { stdio: 'ignore' })
+  let descendant
   try {
     const status = await observeCommand({
       command: process.execPath,
@@ -204,14 +225,12 @@ it('does not return success when the command exits before an owned descendant', 
       sampleMs: 1000,
       graceMs: 50,
     })
-    pid = Number(readFileSync(file, 'utf8'))
+    descendant = readDescendant(file)
     assert.notEqual(status, 0)
-    assert.equal(live(pid), false)
+    assert.equal(isLive(descendant), false)
   }
   finally {
-    pid ??= existsSync(file) ? Number(readFileSync(file, 'utf8')) : undefined
-    if (pid && live(pid))
-      process.kill(pid, 'SIGKILL')
+    cleanupDescendant(file, descendant)
   }
 })
 
@@ -237,9 +256,9 @@ it('reports incomplete process inventory as UNKNOWN instead of succeeding', asyn
 for (const startupDelayMs of [0, 1200]) {
   it(`adopts and closes an escaped stdout owner within the publication reserve (startup ${startupDelayMs} ms)`, async (t) => {
     const output = deadlineFixture(t)
-    const file = path.join(output, 'escaped.pid')
-    const code = `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,${startupDelayMs});const {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(file)},''+child.pid);child.unref()`
-    let pid
+    const file = path.join(output, 'escaped.json')
+    const code = descendantCommand(file, { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }, startupDelayMs)
+    let descendant
     let cleanupStartedAt
     const started = Date.now()
     try {
@@ -256,7 +275,7 @@ for (const startupDelayMs of [0, 1200]) {
         onCommandSettled: () => cleanupStartedAt = Date.now(),
       })
       const returnedAt = Date.now()
-      pid = Number(readFileSync(file, 'utf8'))
+      descendant = readDescendant(file)
       assert.notEqual(status, 0)
       // Startup consumes the job clock, while this assertion qualifies the
       // cleanup/pipe-close phase after the guard has observed command completion.
@@ -266,12 +285,10 @@ for (const startupDelayMs of [0, 1200]) {
       const proof = JSON.parse(readFileSync(path.join(output, 'latest.json'), 'utf8'))
       assert.equal(proof.containmentReady, true)
       assert.equal(proof.cleanupUnknown, false)
-      assert.equal(live(pid), false)
+      assert.equal(isLive(descendant), false)
     }
     finally {
-      pid ??= existsSync(file) ? Number(readFileSync(file, 'utf8')) : undefined
-      if (pid && live(pid))
-        process.kill(pid, 'SIGKILL')
+      cleanupDescendant(file, descendant)
     }
   })
 }
@@ -279,7 +296,7 @@ for (const startupDelayMs of [0, 1200]) {
 it('adopts a fast setsid daemon with closed stdio before its parent disappears', async (t) => {
   const output = temporary(t)
   const file = path.join(output, 'daemon.json')
-  const code = `const {spawn}=require('node:child_process');const fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});const fields=fs.readFileSync('/proc/'+child.pid+'/stat','utf8').split(') ')[1].split(/\\s+/);fs.writeFileSync(${JSON.stringify(file)},JSON.stringify({pid:child.pid,start:fields[19]}));child.unref()`
+  const code = descendantCommand(file, { detached: true, stdio: 'ignore' })
   let daemon
   try {
     const status = await observeCommand({
@@ -293,22 +310,16 @@ it('adopts a fast setsid daemon with closed stdio before its parent disappears',
       graceMs: 50,
       closeGraceMs: 100,
     })
-    daemon = JSON.parse(readFileSync(file, 'utf8'))
-    assert.match(daemon.start, /^\d+$/)
+    daemon = readDescendant(file)
     assert.notEqual(status, 0)
-    assert.equal(live(daemon.pid), false)
+    assert.equal(isLive(daemon), false)
     const proof = JSON.parse(readFileSync(path.join(output, 'latest.json'), 'utf8'))
     assert.equal(proof.containmentReady, true)
     assert.equal(proof.cleanupUnknown, false)
-    assert.ok(proof.samples.some(sample => sample.processes.some(p => p.pid === daemon.pid && p.startTicks === daemon.start)))
+    assert.ok(proof.samples.some(sample => sample.processes.some(p => p.pid === daemon.pid && p.startTicks === daemon.startTicks)))
   }
   finally {
-    daemon ??= existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
-    if (daemon && live(daemon.pid)) {
-      const fields = readFileSync(`/proc/${daemon.pid}/stat`, 'utf8').split(') ')[1].split(/\s+/)
-      if (fields[19] === daemon.start)
-        process.kill(daemon.pid, 'SIGKILL')
-    }
+    cleanupDescendant(file, daemon)
   }
 })
 
@@ -328,32 +339,44 @@ it.each(['backend', 'native'])('accepts workflow diagnostic prerequisites withou
   assert.doesNotMatch(result.stderr, /Diagnostics require/)
 })
 
-it('executes the actual reference verification after the pair builder created its evidence directory', (t) => {
-  const directory = temporary(t)
+function verificationFixture(directory, roles) {
   const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
   const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Verify the exact reference binaries')
   const code = step.run.split('python3 - <<\'PYREF\'\n')[1].split('\nPYREF')[0]
-  const checksums = {}
-  for (const name of ['cairn', 'examples/native_storage_qualifier']) {
-    const file = path.join(directory, 'reference-native', name)
-    mkdirSync(path.dirname(file), { recursive: true })
-    const data = `${name}-tiny-fixture`
-    writeFileSync(file, data)
-    checksums[name] = createHash('sha256').update(data).digest('hex')
+  const revisions = { reference: '06829d1b5f3d7accb9791c09d49522e7e2d2ab25', candidate: '358461be03f947ff168950d0a85999e5ad5f9274' }
+  const metadata = {}
+  for (const role of roles) {
+    const destination = role === 'reference' ? 'reference-native' : 'target/debug'
+    const checksums = {}
+    for (const name of ['cairn', 'examples/native_storage_qualifier']) {
+      const file = path.join(directory, destination, name)
+      mkdirSync(path.dirname(file), { recursive: true })
+      const data = `${role}/${name}-tiny-fixture`
+      writeFileSync(file, data)
+      checksums[name] = createHash('sha256').update(data).digest('hex')
+    }
+
+    metadata[role] = {
+      headSha: revisions[role],
+      image: 'fixture-image',
+      rust: '1.97.1',
+      features: 'default',
+      profile: 'development, debug=0, incremental=0',
+      sha256: checksums,
+    }
+
+    writeFileSync(path.join(directory, destination, 'revision.json'), JSON.stringify(metadata[role]))
   }
 
-  const metadata = {
-    headSha: '06829d1b5f3d7accb9791c09d49522e7e2d2ab25',
-    image: 'fixture-image',
-    rust: '1.97.1',
-    features: 'default',
-    profile: 'development, debug=0, incremental=0',
-    sha256: checksums,
-  }
+  return { code, revisions, referenceMetadata: metadata.reference }
+}
+
+it('executes the actual reference verification after the pair builder created its evidence directory', (t) => {
+  const directory = temporary(t)
+  const { code, referenceMetadata: metadata } = verificationFixture(directory, ['reference'])
   const evidence = path.join(directory, 'native-storage-evidence/reference')
   mkdirSync(evidence, { recursive: true })
   writeFileSync(path.join(evidence, 'revision.json'), JSON.stringify(metadata))
-  writeFileSync(path.join(directory, 'reference-native/revision.json'), JSON.stringify(metadata))
   const options = { cwd: directory, encoding: 'utf8', env: { ...process.env, REFERENCE_SHA: metadata.headSha, ImageVersion: metadata.image } }
   const result = spawnSync('python3', ['-B', '-c', code], options)
   assert.equal(result.status, 0, result.stderr)
@@ -391,31 +414,7 @@ it('keeps actual archive argv at HEAD normally and uses the exact candidate only
 
 it('verifies the pinned candidate qualifier before local preparation tests', (t) => {
   const directory = temporary(t)
-  const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
-  const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Verify the exact reference binaries')
-  const code = step.run.split('python3 - <<\'PYREF\'\n')[1].split('\nPYREF')[0]
-  const revisions = { reference: '06829d1b5f3d7accb9791c09d49522e7e2d2ab25', candidate: '358461be03f947ff168950d0a85999e5ad5f9274' }
-  for (const role of ['reference', 'candidate']) {
-    const destination = role === 'reference' ? 'reference-native' : 'target/debug'
-    const checksums = {}
-    for (const name of ['cairn', 'examples/native_storage_qualifier']) {
-      const file = path.join(directory, destination, name)
-      mkdirSync(path.dirname(file), { recursive: true })
-      const data = `${role}/${name}-tiny-fixture`
-      writeFileSync(file, data)
-      checksums[name] = createHash('sha256').update(data).digest('hex')
-    }
-
-    writeFileSync(path.join(directory, destination, 'revision.json'), JSON.stringify({
-      headSha: revisions[role],
-      image: 'fixture-image',
-      rust: '1.97.1',
-      features: 'default',
-      profile: 'development, debug=0, incremental=0',
-      sha256: checksums,
-    }))
-  }
-
+  const { code, revisions } = verificationFixture(directory, ['reference', 'candidate'])
   mkdirSync(path.join(directory, 'native-diagnostics'))
   writeFileSync(path.join(directory, 'native-diagnostics/source.json'), JSON.stringify({ revisions }))
   const options = {

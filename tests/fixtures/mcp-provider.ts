@@ -6,7 +6,6 @@ import Fastify from 'fastify'
 import { z } from 'zod'
 
 export async function mcpProvider(options: {
-  clientSecret?: string
   beforeAuthorize?: () => Promise<void>
   beforeToolsList?: () => Promise<void>
   perToolAuthorization?: boolean
@@ -138,8 +137,6 @@ export async function mcpProvider(options: {
       return reply.code(400).send({ error: options.tokenRefusal })
     if (options.clientMetadata && (body.client_id !== selectedClient || body.client_secret))
       return reply.code(400).send({ error: 'invalid_client' })
-    if (options.clientSecret && (body.client_id !== 'registered-client' || body.client_secret !== options.clientSecret))
-      return reply.code(401).send({ error: 'invalid_client' })
     if (body.grant_type === 'refresh_token') {
       if (body.refresh_token !== 'fixture-refresh-token')
         return reply.code(400).send({ error: 'invalid_grant' })
@@ -193,7 +190,6 @@ export async function mcpProvider(options: {
     port: number
   }).port}`
   return {
-    app,
     origin,
     expire() {
       accessToken = 'fixture-rotated-token'

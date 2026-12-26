@@ -132,16 +132,15 @@ if (nextest && (usesArchive || (usesCargoMetadata && (needsWorkerFixture || need
   process.exit(2)
 }
 
-if (needsWorkerFixture) {
+function buildInstallationArtifacts(selector, name, extraArgs = []) {
   const build = spawnSync('cargo', [
     'build',
     '--locked',
     '-p',
     'cairn-installation',
-    '--example',
-    'worker_fixture',
-    '--features',
-    'worker-fixture-hooks',
+    selector,
+    name,
+    ...extraArgs,
     '--message-format=json',
     ...buildArgs,
   ], { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
@@ -155,7 +154,11 @@ if (needsWorkerFixture) {
 
   if (build.status !== 0)
     process.exit(build.status ?? 1)
-  const fixtures = records.filter(record => record.reason === 'compiler-artifact' && record.target?.name === 'worker_fixture' && record.executable)
+  return records.filter(record => record.reason === 'compiler-artifact' && record.target?.name === name && record.executable)
+}
+
+if (needsWorkerFixture) {
+  const fixtures = buildInstallationArtifacts('--example', 'worker_fixture', ['--features', 'worker-fixture-hooks'])
   if (fixtures.length === 0)
     throw new Error('Cargo did not produce the worker fixture')
   // Cargo test may rebuild the default example at its usual path. Preserve the
@@ -182,27 +185,7 @@ if (needsWorkerFixture) {
 // worker. Build it with the same profile flags before tests start, so a
 // nested Cargo invocation cannot overwrite the binary with another profile.
 if (needsCodeWorker) {
-  const build = spawnSync('cargo', [
-    'build',
-    '--locked',
-    '-p',
-    'cairn-installation',
-    '--bin',
-    'cairn',
-    '--message-format=json',
-    ...buildArgs,
-  ], { stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  if (build.error)
-    throw build.error
-  const records = build.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line))
-  for (const record of records) {
-    if (record.reason === 'compiler-message' && record.message?.rendered)
-      process.stderr.write(record.message.rendered)
-  }
-
-  if (build.status !== 0)
-    process.exit(build.status ?? 1)
-  const workers = records.filter(record => record.reason === 'compiler-artifact' && record.target?.name === 'cairn' && record.executable)
+  const workers = buildInstallationArtifacts('--bin', 'cairn')
   if (workers.length === 0)
     throw new Error('Cargo did not produce the Cairn code worker')
   const targets = new Map()

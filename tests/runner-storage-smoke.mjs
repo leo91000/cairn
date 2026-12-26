@@ -10,7 +10,6 @@ import { storageProbeCommand } from './storage-probe-command.mjs'
 
 export async function prepareLocalStorage({ api }) {
   const policy = { reserveMiB: 64, reservePercent: 1 }
-  const storage = { owner: randomUUID(), policy }
   let generation = 0
 
   async function applyPolicy(policy) {
@@ -18,7 +17,7 @@ export async function prepareLocalStorage({ api }) {
   }
 
   await applyPolicy(policy)
-  return { policy, storage, applyPolicy }
+  return { policy, storage: { policy }, applyPolicy }
 }
 
 export async function inspectLocalDisk(api, runId) {
@@ -239,6 +238,14 @@ export async function storageSmoke({
     const exit = await (await api(`/runs/${broken}/wait`, 'POST')).json()
     assert.notEqual(exit.StatusCode, 0, 'A missing retained image must refuse guest startup')
     assert.ok(!(await logs(broken)).includes('storage.ready'))
+    docker('exec', name, '/usr/local/bin/node', '-e', `
+      const fs = require('node:fs');
+      require('node:assert/strict').throws(
+        () => fs.lstatSync(process.argv[1]),
+        { code: 'ENOENT' },
+        'The controller must not recreate a missing retained image'
+      );
+    `, withheld.file)
     integrityRefused = true
   }
   finally {
@@ -250,7 +257,6 @@ export async function storageSmoke({
   // The controller and guest caches restart; the host page cache is not flushed.
   // Every sample reads the same locally retained 32 MiB file and verifies its hash.
   for (let sample = 0; sample < 3; sample++) {
-    await writeFile(path.join(inbox, 'messages.json'), '[]')
     docker('restart', name)
     await reconnect()
     const at = performance.now()

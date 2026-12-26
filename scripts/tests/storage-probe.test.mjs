@@ -179,7 +179,10 @@ it('waits for a complete measure message while a real tar import is streaming', 
   const bytes = await archive(files.root, messages)
   const { tar, exited } = importInbox(files.root)
   tar.stdin.write(bytes.subarray(0, 10240))
-  await expect.poll(async () => (await stat(files.inbox)).size).toBeGreaterThan(2)
+  await expect.poll(async () => {
+    const partial = await readFile(files.inbox, 'utf8')
+    return partial.startsWith('[{"text":"measure"') && partial.length < messages.length
+  }, { timeout: 5000 }).toBe(true)
   const ticks = guest.output().split('storage.tick').length
   await expect.poll(() => guest.output().split('storage.tick').length > ticks || guest.child.exitCode !== null, { timeout: pollTimeout }).toBe(true)
   expect(guest.output(), guest.errors()).not.toContain('storage.metrics')

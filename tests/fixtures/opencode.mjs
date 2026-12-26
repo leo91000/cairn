@@ -28,10 +28,13 @@ async function main() {
   }
 
   const file = path.join(root, 'fixture-sessions.json')
-  const sessions = JSON.parse(await readFile(file, 'utf8').catch(() => '{}'))
+  const sessions = JSON.parse(await readFile(file, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT')
+      return '{}'
+    throw error
+  }))
   const streams = new Set()
   const questions = new Map()
-  const hanging = new Set()
   const auth = config.provider || {}
   const headers = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD}`).toString('base64')}`
   let counter = 100
@@ -179,6 +182,12 @@ async function main() {
     emit('session.tool.success', { ...data, content: [{ type: 'text', text: output }] })
   }
 
+  async function failExecution(session, error) {
+    session.messages.push({ type: 'idle', outcome: 'failed', error })
+    await persist()
+    emit('session.execution.failed', { sessionID: session.id, error })
+  }
+
   async function prompt(session, input) {
     const provider = session.lastModel.providerID
     if (!auth[provider]?.options.apiKey)
@@ -192,19 +201,12 @@ async function main() {
       files: input.files,
     }
     session.messages.push(user)
-    session.receivedManagedKey = true
-    session.lastVariant = session.lastModel.variant || ''
     await persist()
     emit('session.inbox.delivered', { sessionID: session.id, inboxID: input.id })
     emit('session.execution.started', { sessionID: session.id })
 
-    if (config.fixtureFailure) {
-      const error = config.fixtureFailure
-      session.messages.push({ type: 'idle', outcome: 'failed', error })
-      await persist()
-      emit('session.execution.failed', { sessionID: session.id, error })
-      return
-    }
+    if (config.fixtureFailure)
+      return failExecution(session, config.fixtureFailure)
 
     if (body.includes('fixture:compaction')) {
       const { auto, background, prune } = config.compaction
@@ -236,21 +238,14 @@ async function main() {
       status = 400
     if (provider === 'opencode-go' && config.fixtureQuotaError) {
       const error = { ...config.fixtureQuotaError, message: 'Sensitive provider detail' }
-      session.messages.push({ type: 'idle', outcome: 'failed', error })
-      await persist()
-      emit('session.execution.failed', { sessionID: session.id, error })
-      return
+      return failExecution(session, error)
     }
 
     if (status) {
       const message = body.includes('fixture:opencode-region')
         ? 'Upstream request failed: This Go model requires Global regions.'
         : 'Sensitive provider detail'
-      const error = { type: 'APIError', status, message }
-      session.messages.push({ type: 'idle', outcome: 'failed', error })
-      await persist()
-      emit('session.execution.failed', { sessionID: session.id, error })
-      return
+      return failExecution(session, { type: 'APIError', status, message })
     }
 
     if (body.includes('fixture:opencode-limit')) {
@@ -279,13 +274,10 @@ async function main() {
       return
     }
 
-    if (body.includes('fixture:opencode-hang') || (config.fixtureHangInitial && session.messages.length === 1)) {
-      hanging.add(session.id)
+    if (body.includes('fixture:opencode-hang') || (config.fixtureHangInitial && session.messages.length === 1))
       return
-    }
 
     if (body.includes('fixture:cairn-question')) {
-      const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
       await askCairn(config.mcp.cairn_workspace, [{ id: 'layout', title: 'Which layout?', options: [{ id: 'compact', label: 'Compact' }] }])
       await finishAnswer(session, 'Awaiting input')
       return
@@ -298,33 +290,7 @@ async function main() {
       return
     }
 
-    if (body.includes('fixture:plan') && config.experimental?.todo === true) {
-      tool(session, 'todowrite', {
-        todos: [
-          {
-            id: '1',
-            content: 'Check the workspace',
-            status: 'in_progress',
-            priority: 'high',
-          },
-          {
-            id: '2',
-            content: 'Prepare the status panel',
-            status: 'pending',
-            priority: 'medium',
-          },
-          {
-            id: '3',
-            content: 'Write a changelog',
-            status: 'cancelled',
-            priority: 'low',
-          },
-        ],
-      }, '[]')
-    }
-
     tool(session, 'shell', { command: 'printf "Workspace ready\\n"' }, 'Workspace ready\n')
-    hanging.delete(session.id)
     if (config.fixtureManyDeltas) {
       await finishAnswer(session, '0123456789abcdef'.repeat(4096))
       return
@@ -429,6 +395,7 @@ async function main() {
       return
     }
 
+    request.setEncoding('utf8')
     let input = ''
     for await (const chunk of request)
       input += chunk

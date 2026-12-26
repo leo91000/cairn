@@ -1,6 +1,13 @@
+import { spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import {
+  afterEach,
+  beforeEach,
   describe,
   expect,
   it,
@@ -87,6 +94,19 @@ INSTRUMENTATION_CODE: -1`))
     expect(report.problems).toEqual(['1 of 2 tests did not report'])
   })
 
+  it('includes unannounced selected tests in the shard failure even after a successful run', () => {
+    const lines = output(`
+${status('first', 1)}
+${status('first', 0)}
+${status('second', 1)}
+${status('second', 0)}
+INSTRUMENTATION_CODE: -1`)
+    const selected = ['first', 'second', 'third'].map(name => `build.cairn.app.ui.FooTest#${name}`)
+    const report = parseInstrumentation(lines, selected)
+    expect(report.ok).toBe(false)
+    expect(report.problems).toEqual(['Not run: build.cairn.app.ui.FooTest#third'])
+  })
+
   it('fails when the runner cannot start', () => {
     const report = parseInstrumentation(output(`
 INSTRUMENTATION_FAILED: build.cairn.app.test/androidx.test.runner.AndroidJUnitRunner
@@ -125,85 +145,69 @@ function fakeAdb() {
 }
 
 describe('stalled instrumentation', () => {
-  it('stops a run whose test prints nothing for too long and reports the test', async () => {
+  beforeEach(() => {
     vi.useFakeTimers()
-    try {
-      const child = fakeAdb()
-      const running = instrument(['-e', 'class', 'x'], undefined, { stallMs: 1000, start: () => child, now: () => 0 })
-      child.stdout.write(`${status('first', 1).trim()}\n`)
-      await vi.advanceTimersByTimeAsync(999)
-      expect(child.kill).not.toHaveBeenCalled()
-      await vi.advanceTimersByTimeAsync(1)
-      expect(child.kill).toHaveBeenCalledOnce()
-      const report = parseInstrumentation(await running)
-      expect(report.ok).toBe(false)
-      expect(report.tests).toEqual([expect.objectContaining({ name: 'first', status: 'error', stack: 'No test output for 1s; stopped the run' })])
-    }
-    finally {
-      vi.useRealTimers()
-    }
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('stops a run whose test prints nothing for too long and reports the test', async () => {
+    const child = fakeAdb()
+    const running = instrument(['-e', 'class', 'x'], undefined, { stallMs: 1000, start: () => child, now: () => 0 })
+    child.stdout.write(`${status('first', 1).trim()}\n`)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(child.kill).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(child.kill).toHaveBeenCalledOnce()
+    const report = parseInstrumentation(await running)
+    expect(report.ok).toBe(false)
+    expect(report.tests).toEqual([expect.objectContaining({ name: 'first', status: 'error', stack: 'No test output for 1s; stopped the run' })])
   })
 
   it('stops watching once the run reports its final code', async () => {
-    vi.useFakeTimers()
-    try {
-      const child = fakeAdb()
-      const running = instrument([], undefined, { stallMs: 1000, start: () => child })
-      child.stdout.write('INSTRUMENTATION_CODE: -1\n')
-      await vi.advanceTimersByTimeAsync(5000)
-      expect(child.kill).not.toHaveBeenCalled()
-      child.stdout.end()
-      child.emit('close')
-      expect(parseInstrumentation(await running).problems).toEqual([])
-    }
-    finally {
-      vi.useRealTimers()
-    }
+    const child = fakeAdb()
+    const running = instrument([], undefined, { stallMs: 1000, start: () => child })
+    child.stdout.write('INSTRUMENTATION_CODE: -1\n')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(child.kill).not.toHaveBeenCalled()
+    child.stdout.end()
+    child.emit('close')
+    expect(parseInstrumentation(await running).problems).toEqual([])
   })
 
   it('kills an adb client that ignores the first stop', async () => {
-    vi.useFakeTimers()
-    try {
-      const child = fakeAdb()
-      child.kill = vi.fn((signal) => {
-        if (signal !== 'SIGKILL')
-          return
-        child.stdout.end()
-        child.stdout.once('close', () => child.emit('close'))
-      })
-      const running = instrument([], undefined, { stallMs: 1000, killGraceMs: 500, start: () => child })
-      await vi.advanceTimersByTimeAsync(1000)
-      expect(child.kill.mock.calls).toEqual([[]])
-      child.stdout.write('late output from the stopped client\n')
-      await vi.advanceTimersByTimeAsync(500)
-      expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
-      const lines = await running
-      expect(lines.filter(line => line.text.startsWith('INSTRUMENTATION_FAILED'))).toHaveLength(1)
-      expect(lines.at(-1).text).toBe('late output from the stopped client')
-    }
-    finally {
-      vi.useRealTimers()
-    }
+    const child = fakeAdb()
+    child.kill = vi.fn((signal) => {
+      if (signal !== 'SIGKILL')
+        return
+      child.stdout.end()
+      child.stdout.once('close', () => child.emit('close'))
+    })
+    const running = instrument([], undefined, { stallMs: 1000, killGraceMs: 500, start: () => child })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(child.kill.mock.calls).toEqual([[]])
+    child.stdout.write('late output from the stopped client\n')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(child.kill.mock.calls).toEqual([[], ['SIGKILL']])
+    const lines = await running
+    expect(lines.filter(line => line.text.startsWith('INSTRUMENTATION_FAILED'))).toHaveLength(1)
+    expect(lines.at(-1).text).toBe('late output from the stopped client')
   })
 
   it('keeps a run alive while tests keep reporting', async () => {
-    vi.useFakeTimers()
-    try {
-      const child = fakeAdb()
-      const running = instrument([], undefined, { stallMs: 1000, start: () => child })
-      for (let index = 0; index < 5; index++) {
-        child.stdout.write('INSTRUMENTATION_STATUS: test=first\n')
-        await vi.advanceTimersByTimeAsync(900)
-      }
+    const child = fakeAdb()
+    const running = instrument([], undefined, { stallMs: 1000, start: () => child })
+    for (let index = 0; index < 5; index++) {
+      child.stdout.write('INSTRUMENTATION_STATUS: test=first\n')
+      await vi.advanceTimersByTimeAsync(900)
+    }
 
-      expect(child.kill).not.toHaveBeenCalled()
-      child.stdout.end()
-      child.emit('close')
-      expect(await running).toHaveLength(5)
-    }
-    finally {
-      vi.useRealTimers()
-    }
+    expect(child.kill).not.toHaveBeenCalled()
+    child.stdout.end()
+    child.emit('close')
+    expect(await running).toHaveLength(5)
   })
 })
 
@@ -235,6 +239,20 @@ describe('shard planning', () => {
 })
 
 describe('reports and options', () => {
+  it('counts and explains the failure when no shard results were saved', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-empty-device-report-'))
+    try {
+      const script = fileURLToPath(new URL('../android/android-device-tests.mjs', import.meta.url))
+      const result = spawnSync(process.execPath, [script, 'report', directory], { encoding: 'utf8', env: {} })
+      expect(result.status).toBe(1)
+      expect(result.stdout).toContain('0 tests in 0 shard(s), 0 passed, 1 problem(s).')
+      expect(result.stdout).toContain('- No shard results found')
+    }
+    finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it('writes escaped JUnit XML that CI tools can read', () => {
     const xml = junitXml([
       {

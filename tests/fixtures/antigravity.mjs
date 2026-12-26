@@ -43,10 +43,7 @@ const logFile = process.env.CAIRN_AGY_FIXTURE_LOG
   || path.join(path.basename(home) === 'plan-turn' ? path.dirname(home) : home, 'agy-fixture.jsonl')
 
 function log(record) {
-  try {
-    appendFileSync(logFile, `${JSON.stringify({ pid: process.pid, ...record })}\n`)
-  }
-  catch {}
+  appendFileSync(logFile, `${JSON.stringify({ pid: process.pid, ...record })}\n`)
 }
 
 function readJson(file) {
@@ -142,11 +139,7 @@ function models() {
 function login() {
   process.stdout.write('Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fixture.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Fauth&response_type=code&scope=openid+email&state=fixture\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter: ')
   const lines = createInterface({ input: process.stdin })
-  let answered = false
   lines.on('line', (line) => {
-    if (answered)
-      return
-    answered = true
     const code = line.trim()
     log({ type: 'login', code })
     if (!code || code === 'invalid') {
@@ -170,8 +163,6 @@ function login() {
     process.exit(0)
   })
   lines.on('close', () => {
-    if (answered)
-      return
     process.stderr.write('\nlogin cancelled: no authorization code was entered\n')
     process.exit(1)
   })
