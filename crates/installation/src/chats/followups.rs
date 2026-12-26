@@ -41,6 +41,12 @@ pub(crate) fn has_scheduled(db: &Db<'_>, chat: &str) -> Result<bool> {
     Ok(times(db, chat)?.is_some())
 }
 
+pub(crate) fn was_scheduled(db: &Db<'_>, chat: &str, message: &str) -> Result<bool> {
+    Ok(db
+        .kv(&format!("followup-delivered:{chat}:{message}"))?
+        .is_some())
+}
+
 fn refresh(db: &Db<'_>, chat: &Conversation) -> Result<()> {
     let times: Vec<_> = list(db, &chat.id)?
         .into_iter()
@@ -61,7 +67,11 @@ pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
     for item in list(db, chat)? {
         db.delete(&deadline(chat, &item))?;
     }
-    for key in [prefix(chat), format!("followup-used:{chat}:")] {
+    for key in [
+        prefix(chat),
+        format!("followup-used:{chat}:"),
+        format!("followup-delivered:{chat}:"),
+    ] {
         db.0.execute(
             "DELETE FROM kv WHERE key>=?1 AND key<?2",
             rusqlite::params![key, format!("{key}\u{10ffff}")],
@@ -108,7 +118,9 @@ pub(crate) fn update(
         // even through the installation tool.
         if source == &chat_id && input.action == "schedule" {
             let turn = text(&run["chatExecution"], "messageId");
-            if conversation_writers::person(db, source, turn)?.is_none() {
+            if was_scheduled(db, source, turn)?
+                || conversation_writers::person(db, source, turn)?.is_none()
+            {
                 return Err(Error::forbidden(
                     "Only a turn started by a person may automatically schedule a follow-up.",
                 ));
@@ -259,6 +271,12 @@ fn promote(db: &Db<'_>, chat_id: &str, request: &str, time: i64) -> Result<()> {
         .person
         .map_or_else(|| Origin::Run(chat_id.into()), Origin::Human);
     db.save_message(&msg)?;
+    // Keep the author's identity for attribution, separately from who launched the turn.
+    db.set_as(
+        &format!("followup-delivered:{chat_id}:{}", msg.id),
+        &true,
+        None,
+    )?;
     conversation_writers::record_message(db, chat_id, &msg.id, &EntryWriter::of(&origin))?;
     hooks::record_input_at_depth(db, chat_id, &msg.id, &origin, pending.depth)?;
     if implementation_prompt(&msg.text) {
@@ -380,11 +398,15 @@ mod tests {
                 assert_eq!(messages.len(), 2);
                 assert_eq!(messages[1].status, MessageStatus::Queued);
                 assert_eq!(messages[1].mode, MessageMode::Queue);
+                assert!(was_scheduled(db, &chat, &messages[1].id)?);
+                assert!(!was_scheduled(db, &chat, &messages[0].id)?);
                 assert_eq!(
                     conversation_writers::person(db, &chat, &messages[1].id)?.as_deref(),
                     Some("member")
                 );
                 assert!(update(db, request, &Origin::Unknown).is_err());
+                clear(db, &chat)?;
+                assert!(!was_scheduled(db, &chat, &messages[1].id)?);
                 Ok(())
             })
             .await
