@@ -2195,7 +2195,6 @@ contextRouteTest('shared context owns pending routes on pages and the context', 
   }
 })
 
-
 isolatedWorkspaceTest('existing agents default to autonomous follow-ups and retain each choice', async ({ page, workspace }, info) => {
   const agent = workspace.service.agent({ name: 'Checkout monitor' })
   await page.goto(workspacePath(`/agents/${agent.id}`))

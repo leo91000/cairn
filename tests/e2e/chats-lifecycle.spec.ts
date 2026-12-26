@@ -2084,8 +2084,7 @@ test('schedule a message, review a suggestion and return from the calendar', asy
   const reply = 'The fix is live. I suggest checking the error rate again after a full day of traffic.'
   workspace.service.store.event(chat.id, 'item.completed', reply, { item: { id: 'report', type: 'agent_message', text: reply } })
   const followup = 'Compare the checkout error rate with yesterday’s baseline and report any regression.'
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill(followup)
   await page.getByRole('button', { name: 'Schedule message' }).click()

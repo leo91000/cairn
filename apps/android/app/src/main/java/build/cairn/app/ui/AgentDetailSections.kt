@@ -965,14 +965,25 @@ internal fun AdvancedSection(
             RadioRow(
                 "Autonome",
                 "L’agent programme les vérifications utiles. Vous pouvez les annuler.",
-                mode == "autonomous", enabled = enabled,
+                mode == "autonomous",
+                enabled = enabled,
             ) {
                 setMode("autonomous")
             }
-            RadioRow("Demander", "Chaque proposition attend votre confirmation.", mode == "ask", enabled = enabled) {
+            RadioRow(
+                "Demander",
+                "Chaque proposition attend votre confirmation.",
+                mode == "ask",
+                enabled = enabled,
+            ) {
                 setMode("ask")
             }
-            RadioRow("Désactivé", "Vous seul pouvez programmer une relance.", mode == "disabled", enabled = enabled) {
+            RadioRow(
+                "Désactivé",
+                "Vous seul pouvez programmer une relance.",
+                mode == "disabled",
+                enabled = enabled,
+            ) {
                 setMode("disabled")
             }
         }
