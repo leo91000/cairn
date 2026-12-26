@@ -151,8 +151,8 @@ environment or deleting the conversation deletes it; after a turn that closed
 its environment directly (a failed or cancelled turn), the inactive record
 remains until the next retirement or the deletion. Scheduler
 continuation, Stop, cancellation and restart are unchanged: a restarted manager
-fences the old environment as before, and a new environment starts without a
-keep.
+fences the old environment as before and deletes its keep at once, and a new
+environment starts without a keep.
 
 When the keep ends and no job (or containers with a pending wait) holds the
 environment, it closes as in
