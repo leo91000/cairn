@@ -1,0 +1,25 @@
+name: Save bounded third-party Rust dependency cache
+description: Prunes all workspace build outputs and saves only third-party Rust dependency artifacts within a hard size cap on main or version tags.
+inputs:
+  cache-key:
+    description: Exact cache key produced by restore-rust-deps
+    required: true
+  cache-hit:
+    description: cache-hit output from restore-rust-deps
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: prune
+      if: inputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      shell: bash
+      run: node scripts/ci/prune-rust-dep-cache.mjs
+    - uses: actions/cache/save@v6.1.0
+      if: inputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && steps.prune.outputs.should_save == 'true'
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          target/debug/deps
+          target/debug/build
+          target/debug/.fingerprint
+        key: ${{ inputs.cache-key }}

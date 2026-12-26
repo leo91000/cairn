@@ -494,12 +494,33 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('python3 scripts/ci/native_reference.py')
   })
 
-  it('keeps shared Rust preparation cold and preserves only exact native reference caching', () => {
+  it('uses bounded exact-key third-party Rust dependency caches without restore-keys or diagnostic bleed', () => {
     expect(existsSync(new URL('../../.github/actions/cache-rust/action.yaml', import.meta.url))).toBe(false)
+    const restoreAction = parse(readFileSync(new URL('../../.github/actions/restore-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const saveAction = parse(readFileSync(new URL('../../.github/actions/save-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const restoreCache = restoreAction.runs.steps.find(step => step.uses === 'actions/cache/restore@v6.1.0')
+    expect(restoreCache.with['restore-keys']).toBeUndefined()
+    expect(restoreCache.with.path).not.toContain('target/debug/incremental')
+    expect(restoreAction.runs.steps.find(step => step.id === 'meta').run).toContain('hashFiles(\'Cargo.lock\', \'vendor/**\')')
+
+    const pruneStep = saveAction.runs.steps.find(step => step.id === 'prune')
+    const saveCache = saveAction.runs.steps.find(step => step.uses === 'actions/cache/save@v6.1.0')
+    expect(pruneStep.run).toBe('node scripts/ci/prune-rust-dep-cache.mjs')
+    expect(saveCache.if).toContain('steps.prune.outputs.should_save == \'true\'')
+    expect(saveCache.if).toContain('refs/tags/v')
+
     for (const name of ['build', 'rust-check', 'backend', 'cli-qualification', 'node-checks']) {
       const steps = quality.jobs[name].steps
       expect(steps.some(step => step.uses === './.github/actions/cache-rust')).toBe(false)
       expect(steps.some(step => step.uses?.startsWith('actions/cache'))).toBe(false)
+      const restore = steps.find(step => step.uses === './.github/actions/restore-rust-deps')
+      const save = steps.find(step => step.uses === './.github/actions/save-rust-deps')
+      expect(restore?.with?.key, name).toBe(name)
+      expect(save, name).toBeDefined()
+      if (name === 'backend') {
+        expect(restore.if).toBe('inputs.ci-diagnostic != \'backend\'')
+        expect(save.if).toBe('inputs.ci-diagnostic != \'backend\'')
+      }
     }
 
     const referenceCaches = quality.jobs['native-runtime'].steps.filter(step => step.uses?.startsWith('actions/cache'))
