@@ -850,7 +850,7 @@ internal fun ChatPage(
             return
         }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
-        composer.edit(message, currentProvider)
+        composer.edit(message, knownProvider)
     }
     // A turn that failed or stopped returns the messages it never delivered to the person who
     // wrote them: they come back to their composer, ahead of any draft, and leave the
@@ -885,7 +885,7 @@ internal fun ChatPage(
             }
         if (composer.editing != null) return@LaunchedEffect
         returned.forEach { restored += it.id }
-        composer.restore(returned, currentProvider, current.goal)
+        composer.restore(returned, knownProvider, current.goal)
         // Restoring recomposes this screen and restarts the effect: the withdrawal must finish.
         withContext(kotlinx.coroutines.NonCancellable) {
             try {
@@ -2551,7 +2551,7 @@ internal fun ChatPage(
                                                     changeSpeed = {
                                                         composer.choose(
                                                             chosenProvider,
-                                                            known = knownProvider != null,
+                                                            agentProvider = knownProvider,
                                                             speed = it,
                                                         )
                                                     },
@@ -2573,7 +2573,7 @@ internal fun ChatPage(
                                                 ) { m, r ->
                                                     composer.choose(
                                                         chosenProvider,
-                                                        known = knownProvider != null,
+                                                        agentProvider = knownProvider,
                                                         model = m,
                                                         reasoning = r,
                                                     )

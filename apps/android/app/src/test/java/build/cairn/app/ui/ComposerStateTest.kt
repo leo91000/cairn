@@ -229,17 +229,37 @@ class ComposerStateTest {
         val composer = ComposerState(ChatDraft())
         assertEquals("", composer.codingAgent)
 
-        composer.choose("codex", known = false, model = "gpt-5.5", reasoning = "high")
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5", reasoning = "high")
         assertEquals("codex", composer.codingAgent)
         // The agent, read since, uses another coding agent.
-        composer.choose("codex", known = true, speed = "fast")
+        composer.choose("codex", agentProvider = "claude", speed = "fast")
         assertEquals("codex", composer.codingAgent)
         assertEquals("codex", ComposerState(composer.draft(page = null)).codingAgent)
 
-        composer.choose("codex", known = true, model = "", reasoning = "", speed = "")
+        composer.choose("codex", agentProvider = "claude", model = "", reasoning = "", speed = "")
         assertEquals("", composer.codingAgent)
-        composer.choose("claude", known = true, model = "opus")
+        composer.choose("claude", agentProvider = "claude", model = "opus")
         assertEquals("", composer.codingAgent)
+
+        // Restored with its model before the agent is read again.
+        composer.choose("codex", agentProvider = null, reasoning = "high")
+        assertEquals("", composer.codingAgent)
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5")
+        assertEquals("codex", composer.codingAgent)
+    }
+
+    @Test
+    fun `a message brought back before the agent is read leaves its coding agent to the server`() {
+        val message = ChatMessage(id = QUEUED, text = "Bonjour", model = "opus")
+        val composer = ComposerState(ChatDraft())
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5")
+        composer.edit(message, agentProvider = null)
+        assertEquals("", composer.codingAgent)
+
+        val restored = ComposerState(ChatDraft())
+        restored.restore(listOf(message), agentProvider = null)
+        assertEquals("", restored.codingAgent)
+        assertEquals("opus", restored.model)
     }
 
     @Test
@@ -497,7 +517,7 @@ class ComposerStateTest {
         val composer = composer("")
         composer.edit(
             ChatMessage(id = QUEUED, text = "Corrigé", provider = "", model = "opus"),
-            currentProvider = "claude",
+            agentProvider = "claude",
         )
         assertEquals("claude", composer.provider)
         assertEquals("opus", composer.model)
@@ -517,7 +537,7 @@ class ComposerStateTest {
 
         composer.restore(
             listOf(ChatMessage(id = "lost", text = "Début", model = "opus", plan = true)),
-            currentProvider = "claude",
+            agentProvider = "claude",
         )
 
         assertEquals("Début\n\nSuite", composer.text)

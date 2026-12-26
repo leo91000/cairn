@@ -108,15 +108,19 @@ private constructor(
     val codingAgent
         get() = provider.ifEmpty { if (choosesAssistant) catalog else "" }
 
-    /** Applies a choice made in the catalog of [shown]; [known] once the agent has been read. */
+    /**
+     * Applies a choice made in the catalog of [shown]. A model, or a first choice, comes from that
+     * catalog; [agentProvider], the agent's own coding agent, is null until the agent is read.
+     */
     fun choose(
         shown: String,
-        known: Boolean,
+        agentProvider: String?,
         model: String = this.model,
         reasoning: String = this.reasoning,
         speed: String = this.speed,
     ) {
-        if (!choosesAssistant) catalog = if (known) "" else shown
+        if (!choosesAssistant || model != this.model)
+            catalog = if (shown == agentProvider) "" else shown
         this.model = model
         this.reasoning = reasoning
         this.speed = speed
@@ -236,10 +240,12 @@ private constructor(
         submissionId = ""
     }
 
-    fun edit(message: ChatMessage, currentProvider: String) {
+    /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
+    fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
         field.setTextAndPlaceCursorAtEnd(message.text)
-        provider = message.provider.ifBlank { currentProvider }
+        provider = message.provider.ifBlank { agentProvider.orEmpty() }
+        catalog = ""
         model = message.model
         reasoning = message.reasoning
         planning = message.plan == true
@@ -256,7 +262,7 @@ private constructor(
     }
 
     /** Brings back messages a failed or stopped turn never delivered, ahead of any draft. */
-    fun restore(returned: List<ChatMessage>, currentProvider: String, goal: ChatGoal? = null) {
+    fun restore(returned: List<ChatMessage>, agentProvider: String?, goal: ChatGoal? = null) {
         // A send whose response was lost and whose message came back starts over with a new
         // identifier.
         if (returned.any { it.id == submissionId }) forgetSubmission()
@@ -269,7 +275,8 @@ private constructor(
         attachments =
             attachments + restored.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
         if (empty) {
-            provider = restored.provider.ifBlank { currentProvider }
+            provider = restored.provider.ifBlank { agentProvider.orEmpty() }
+            catalog = ""
             model = restored.model
             reasoning = restored.reasoning
             speed = restored.speed

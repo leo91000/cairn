@@ -229,6 +229,28 @@ test('a model chosen before the agents are read keeps its coding agent until it 
   expect(await send('Check the logs')).toMatchObject({ provider: '', model: '' })
 })
 
+test('editing a waiting message before the agents are read leaves its coding agent to the server', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check the bakcups' })
+  const saved: { text: string, provider: string }[] = []
+  await page.route(/\/chats\/[^/]+\/messages\/[^/]+$/, async (route) => {
+    if (route.request().method() === 'PUT')
+      saved.push(route.request().postDataJSON())
+    await route.continue()
+  })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: /^Queued message options/ }).first().click()
+  await page.getByRole('dialog', { name: 'Queued message' }).getByRole('button', { name: 'Edit', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the backups')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect.poll(() => saved.length).toBe(1)
+  expect(saved[0]).toMatchObject({ text: 'Check the backups', provider: '' })
+})
+
 test('a retried first message repeats the first try though its agent was read since', async ({ page, workspace }) => {
   const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
   await useRelayForHttpMocks(page)

@@ -22,6 +22,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -102,6 +103,8 @@ internal fun Modifier.conversationNavigation(
                 val start =
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (start.position.y.toInt() !in bounds()) return@awaitEachGesture
+                // Dragging a mouse selects text.
+                if (start.type == PointerType.Mouse) return@awaitEachGesture
 
                 // Outside the original edge, let horizontal children such as tables claim
                 // the drag first. Once claimed, the drawer owns the rest of the gesture.

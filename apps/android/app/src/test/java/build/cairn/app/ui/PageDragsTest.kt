@@ -9,6 +9,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.unit.dp
@@ -50,6 +51,15 @@ class PageDragsTest {
             down(Offset(width * .4f, 40f))
             repeat(8) { moveBy(Offset(20f, 0f)) }
             up()
+        }
+        compose.runOnIdle { assertEquals(1 to 1, pulls to opened) }
+
+        // A mouse selects text instead.
+        compose.onNodeWithTag("thread").performMouseInput {
+            moveTo(Offset(width * .4f, 40f))
+            press()
+            repeat(8) { moveBy(Offset(20f, 0f)) }
+            release()
         }
         compose.runOnIdle { assertEquals(1 to 1, pulls to opened) }
     }

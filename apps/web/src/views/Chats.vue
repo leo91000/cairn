@@ -867,8 +867,9 @@ function switchedCodingAgent(value: Provider) {
 watch([model, reasoning, speed], (choice, previous) => {
   if (!choice.some(Boolean))
     catalogProvider.value = ''
-  else if (!previous.some(Boolean))
-    catalogProvider.value = knownProvider.value ? '' : currentProvider.value
+  // A model, or a first choice, comes from the catalog shown.
+  else if (!previous.some(Boolean) || choice[0] !== previous[0])
+    catalogProvider.value = chosenProvider.value === knownProvider.value ? '' : chosenProvider.value
 }, { flush: 'sync' })
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
@@ -2016,11 +2017,13 @@ function edit(message: ChatMessage) {
   clearAttachments()
   attachments.value = [...(message.attachments ?? [])]
   draft.value = message.text
-  provider.value = message.provider || currentProvider.value
+  // While the agent is not read, the server keeps picking its own.
+  provider.value = message.provider || knownProvider.value || ''
   model.value = message.model
   reasoning.value = message.reasoning || ''
   planning.value = message.plan === true
   speed.value = message.speed || ''
+  catalogProvider.value = ''
   // The message to edit is in the composer, which an open question may hide.
   questionCard.value?.setAside()
   void nextTick(() => textarea.value?.focus())
@@ -2066,10 +2069,11 @@ watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, 
   draft.value = composer.text
   restoreAttachments(composer.attachments)
   if (empty) {
-    provider.value = composer.provider || currentProvider.value
+    provider.value = composer.provider || knownProvider.value || ''
     model.value = composer.model
     reasoning.value = composer.reasoning
     speed.value = composer.speed
+    catalogProvider.value = ''
   }
 
   planning.value = planning.value || composer.plan
