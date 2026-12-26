@@ -401,14 +401,17 @@ pub(super) fn count_turn(db: &Db<'_>, chat_id: &str) -> Result<()> {
 const CLOSE_GRACE_MS: i64 = 45_000;
 
 /// A turn started in the previous environment shares its remaining time and cannot switch
-/// account. Unless jobs keep it, that environment is about to close: wait for a new start.
+/// account. Unless jobs or an agent's keep hold it, that environment is about to close:
+/// wait for a new start.
 fn closing_environment(db: &Db<'_>, chat_id: &str, wakeup: &ChatWakeup) -> Result<bool> {
     if now() >= wakeup.wake_at + CLOSE_GRACE_MS {
         return Ok(false);
     }
     let held = crate::worker::checkpoint::RunCheckpoint::load_in(db, chat_id)?
         .is_some_and(|saved| saved.held_environment.is_some());
-    Ok(held && !crate::worker::jobs::has_pending_job(db, chat_id, None)?)
+    Ok(held
+        && !crate::worker::jobs::has_pending_job(db, chat_id, None)?
+        && crate::worker::keep::view(db, chat_id, now())?.is_none())
 }
 
 /// The input of the goal's next turn, or nothing if the goal ended since it was scheduled
@@ -648,12 +651,30 @@ mod tests {
             };
             assert!(next()?);
             let mut saved = RunCheckpoint::fresh(None);
+            saved.runner_id = Some(Some("attempt".into()));
             saved.held_environment = Some(HeldEnvironment {
                 attempt: "attempt".into(),
                 generation: "generation".into(),
                 expires_at: now() + 60_000,
             });
             saved.store_in(db, "chat")?;
+            assert!(!next()?);
+
+            // An agent's keep holds it: the goal continues there at once.
+            let keep = |seconds| crate::worker::keep::Application {
+                chat: "chat".into(),
+                attempt: "attempt".into(),
+                deadline: now() + 60_000,
+                call: format!("call-{seconds}"),
+                arguments: format!("{seconds}"),
+                request: crate::worker::keep::Request {
+                    seconds,
+                    reason: "Postgres".into(),
+                },
+            };
+            crate::worker::keep::apply(db, keep(600), now())?;
+            assert!(next()?);
+            crate::worker::keep::apply(db, keep(0), now())?;
             assert!(!next()?);
 
             // Something else may keep it: the goal then continues there.

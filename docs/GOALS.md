@@ -19,8 +19,9 @@ the agent answers them, then returns to the goal. Pausing the queue, an open
 question, a plan to approve or the agent's own `wait_for` holds the goal. A
 question closed without an answer, for example when its environment expires, no
 longer holds it.
-Each turn has the agent's full time limit, unless background work still running
-keeps the previous environment and its deadline.
+Each turn has the agent's full time limit, unless a background job still running
+or the agent's `keep_environment` keeps the previous environment and its deadline.
+Running containers alone do not keep it.
 Stopping the agent pauses it, and a failed turn holds it until you resume it or
 write again.
 

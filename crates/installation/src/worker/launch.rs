@@ -1971,8 +1971,12 @@ impl Execution<'_> {
                             super::jobs::has_pending_job(db, &id, None)?,
                             super::jobs::has_recovering_job(db, &id)?,
                             super::keep::hold(db, &id, &attempt, now())?,
-                            db.conversation(&id)?
-                                .is_some_and(|chat| chat.wakeup.is_some()),
+                            // A goal's next turn starts like one for a new message: it is
+                            // not a wait (ADR-0107).
+                            db.conversation(&id)?.is_some_and(|chat| {
+                                chat.wakeup
+                                    .is_some_and(|wakeup| !crate::chats::goals::owns(&wakeup.id))
+                            }),
                         ))
                     })
                     .await?;

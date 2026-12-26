@@ -2290,6 +2290,28 @@ async fn running_containers_still_hold_the_environment_for_a_pending_wait() {
 }
 
 #[tokio::test]
+async fn running_containers_do_not_hold_the_environment_for_a_goal() {
+    let fixture = fixture(Provider::Codex, Duration::ZERO).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let id = fixture.id();
+    fixture
+        .service
+        .store
+        .transaction(move |db| {
+            let mut chat = db.conversation(&id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "goal:next", "messageId": "first", "reason": "Continue the goal",
+                "seconds": 1, "createdAt": now(), "wakeAt": now() + 600_000,
+            }))?);
+            db.save_conversation(&chat)
+        })
+        .await
+        .unwrap();
+    assert!(!fixture.hold(async {}).await);
+    fixture.assert_closed_quietly().await;
+}
+
+#[tokio::test]
 async fn running_containers_do_not_stop_a_resting_environment_from_taking_the_message() {
     let fixture = fixture(Provider::Claude, WINDOW).await;
     fixture.controller.containers.store(true, Ordering::SeqCst);

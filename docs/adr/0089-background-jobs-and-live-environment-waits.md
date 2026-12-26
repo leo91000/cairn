@@ -113,7 +113,11 @@ the ordinary end of a turn: the idle window of
 [ADR-0105: Idle native environments between two messages](0105-idle-native-environments.md) when it applies, then closure,
 which stops its containers and processes. Jobs keep their meaning. Running
 containers still hold the environment while a wait is pending, so a wait can
-still observe a service it started.
+still observe a service it started. The next turn of a goal
+([ADR-0107: Pursue a goal over several turns](0107-conversation-goals.md)) is
+not a wait: it starts like one for a new message, so containers do not hold
+the environment for it. A goal turn continues in the previous environment only
+while a job or the agent's keep holds it.
 
 A keep preserves running containers. Commands launched from the turn's shell
 still stop with the turn, as before, so a service needed by the next message

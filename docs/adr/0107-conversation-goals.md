@@ -1,6 +1,10 @@
 # Pursue a goal over several turns
 
-Date: 2026-12-25.
+Date: 2026-12-25. The
+[ADR-0089: Background jobs and live environment waits, addendum of 2026-12-25](0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)
+replaces "unless a job or container still runs in it" below: a running job or
+the agent's `keep_environment` keeps the previous environment, running
+containers alone do not.
 
 ## Context
 
