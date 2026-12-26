@@ -441,10 +441,18 @@ async fn a_trial_also_uses_events_the_creators_rules_received() {
 
     // Also kept from its source, it stays one event.
     keep(&f, "received", 0, from("alice")).await;
-    let output = tried(&f, definition(&f, steps)).await;
+    let output = tried(&f, definition(&f, steps.clone())).await;
     assert_eq!(output["trials"].as_array().unwrap().len(), 13, "{output}");
     assert_eq!(output["trials"][0]["source"], "recent");
     assert_eq!(f.posts.load(Ordering::SeqCst), posts);
+
+    // Other events that say the same are not that one.
+    for again in ["again", "once more"] {
+        queue_on(&f, &f.instance, again, from("alice")).await;
+        engine::tick(&f.s).await.unwrap();
+    }
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 15, "{output}");
 }
 
 #[tokio::test]
@@ -674,6 +682,8 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     let steer = json!("steer");
     for first in [
         begin("free", json!({})),
+        // Any text is a key to start with.
+        begin(" ", json!({})),
         begin("open", json!({ "ifBound": steer })),
         on("steerConversation", "open", "message"),
         on("cancelConversation", "held", ""),

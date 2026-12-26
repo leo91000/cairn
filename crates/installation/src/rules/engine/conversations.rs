@@ -1240,11 +1240,12 @@ pub(super) fn foreseen(
         require_depth(depth)?;
     }
     let start = matches!(action, RuleAction::StartAgent { .. });
-    if start && input["key"].is_null() {
-        return Ok(None);
-    }
-
-    let key = text_input(input, "key", "conversation key")?;
+    // A start takes any key its rule may give, as `start` reads it.
+    let key = match input["key"].as_str() {
+        Some(key) if start => key.to_owned(),
+        None if start => return Ok(None),
+        _ => text_input(input, "key", "conversation key")?,
+    };
     let Some(bound) = bound(db, &creator.account, &key)? else {
         return if start {
             Ok(None)

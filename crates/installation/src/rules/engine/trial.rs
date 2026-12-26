@@ -212,17 +212,23 @@ async fn candidates(s: &Service, trying: &Trying) -> Result<Vec<Candidate>> {
             }),
         })
         .collect();
+    // An event kept both ways is one event, though several can say the same.
+    let mut unmatched: Vec<Json> = found
+        .iter()
+        .map(|sample| sample.event["payload"].clone())
+        .collect();
     for event in history {
-        // An event kept both ways is one event.
-        if !found
+        if let Some(same) = unmatched
             .iter()
-            .any(|known| known.event["payload"] == event["payload"])
+            .position(|payload| *payload == event["payload"])
         {
-            found.push(Candidate {
-                source: HookRuleTrialSource::History,
-                event,
-            });
+            unmatched.swap_remove(same);
+            continue;
         }
+        found.push(Candidate {
+            source: HookRuleTrialSource::History,
+            event,
+        });
     }
 
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.received_at()));
