@@ -30,6 +30,8 @@ internal fun AddMachinePage(
     changeName: (String) -> Unit,
     backend: String,
     changeBackend: (String) -> Unit,
+    os: String,
+    changeOs: (String) -> Unit,
     /** Null until the owner prefers a direct connection. */
     directAddress: String?,
     changeAddress: (String) -> Unit,
@@ -39,6 +41,7 @@ internal fun AddMachinePage(
     back: () -> Unit,
 ) {
     val native = backend == NATIVE_BACKEND
+    val windows = os == WINDOWS
     val title =
         replacing?.let { "Passer en ${if (native) "natif" else "VM"}" } ?: "Ajouter une machine"
     SignalPage(
@@ -55,7 +58,8 @@ internal fun AddMachinePage(
                     title,
                     replacing?.let {
                         "Installez le runtime ${if (native) "natif" else "VM Firecracker"} sur la machine de ${it.name}. Il s’inscrit comme une nouvelle machine ; une fois connectée et configurée, Cairn propose de révoquer ${it.name}. Les conversations gardent leur mode d’exécution, et celui de chaque agent se choisit sur sa fiche."
-                    } ?: "Connectez une machine Linux, puis choisissez qui peut l’utiliser.",
+                    }
+                        ?: "Connectez une machine Linux ou Windows, puis choisissez qui peut l’utiliser.",
                 )
         },
         spacing = 14.dp,
@@ -69,6 +73,22 @@ internal fun AddMachinePage(
             Note("S’inscrit comme une nouvelle machine ; l’ancienne pourra ensuite être révoquée.")
         Field("Nom de la machine", name, changeName)
         if (replacing == null) {
+            SignalSection("Système")
+            Column(Modifier.selectableGroup()) {
+                RadioRow("Linux", "VM isolées ou exécution native", !windows) { changeOs(LINUX) }
+                RowDivider(0.dp)
+                RadioRow("Windows", "Exécution native administrateur uniquement", windows) {
+                    changeOs(WINDOWS)
+                }
+            }
+        }
+        if (windows)
+            Note(
+                "Réservé aux personnes de confiance : les agents ont les droits administrateur sur l’ordinateur, sans VM.",
+                "Windows",
+                "Les agents travaillent directement sur l’ordinateur. Il n’y a pas de mode protégé. Windows 10 (1809 ou plus récent), Windows 11 ou Windows Server 2019 ou plus récent, en x86-64. Le navigateur géré par Cairn et Antigravity n’y sont pas encore disponibles.",
+            )
+        if (replacing == null && !windows) {
             SignalSection("Isolation")
             Column(Modifier.selectableGroup()) {
                 RadioRow(
@@ -84,7 +104,7 @@ internal fun AddMachinePage(
                 }
             }
         }
-        if (native)
+        if (native && !windows)
             Note(
                 "Isolation plus faible qu’une VM.",
                 "Isolation",
@@ -129,7 +149,9 @@ private fun EnrollmentSteps(enrollment: NodeEnrollment) {
     )
     if (command != null) {
         Text(
-            if (native) "Linux x86-64 avec Python 3, curl, systemd et e2fsprogs."
+            if (enrollment.os == WINDOWS)
+                "Sur l’ordinateur Windows, ouvrez PowerShell avec « Exécuter en tant qu’administrateur »."
+            else if (native) "Linux x86-64 avec Python 3, curl, systemd et e2fsprogs."
             else "Linux x86-64 avec KVM, Docker, curl et systemd.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

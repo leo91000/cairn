@@ -214,6 +214,16 @@ impl<'a> Request<'a> {
         {
             return false;
         }
+        // Windows nodes have no Antigravity engine and cannot protect a
+        // read-only workspace.
+        let agent = &run["snapshot"]["agent"];
+        if node["capabilities"]["os"] == "windows"
+            && (agent["provider"] == "antigravity"
+                || crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"]))
+        {
+            return false;
+        }
+
         !(local_unconfigured && (run["isolated"] == true || automatic_needs_controller))
             && has_tags
             && only("targetNodeId")
@@ -3070,6 +3080,30 @@ mod preparation_measurements;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[test]
+    fn windows_nodes_only_receive_runs_they_support() {
+        for (os, provider, sandbox, expected) in [
+            ("windows", "antigravity", "yolo", false),
+            ("windows", "claude", "yolo", true),
+            ("windows", "claude", "read-only", false),
+            ("linux", "antigravity", "yolo", true),
+            ("linux", "claude", "read-only", true),
+        ] {
+            let access = json!({ "backend": "native", "nodes": null, "sandbox": sandbox });
+            let run = json!({
+                "isolated": true,
+                "snapshot": { "agent": { "provider": provider, "access": access } },
+            });
+            let node = json!({ "id": "node", "capabilities": { "os": os, "backend": "native" } });
+            let request = Request::new(&run, &access, &Value::Null);
+            assert_eq!(
+                request.allowed_destination(&node, true),
+                expected,
+                "{os} {provider} {sandbox}"
+            );
+        }
+    }
 
     #[test]
     fn elastic_starts_leave_half_the_quota_for_growth_and_respect_inode_pressure() {

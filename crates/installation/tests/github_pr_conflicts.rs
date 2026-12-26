@@ -2,7 +2,7 @@
 //! as Beacon forwards them, reach the bundled GitHub package; rules read the pull
 //! requests concerned and start or steer one conversation per pull request, once per
 //! pair of commits. GitHub is simulated locally and no repository is written.
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{

@@ -10,6 +10,7 @@ pub mod exclusive;
 pub mod exclusive_state;
 pub mod executor;
 pub mod files;
+mod host;
 pub mod inventory;
 pub mod maintenance;
 pub(crate) mod move_operations;
@@ -49,7 +50,7 @@ use axum::{
 };
 use cairn_contracts::{
     CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeConfiguration,
-    NodeEnrollment, NodeId, NodeStatus, StaleDisks,
+    NodeEnrollment, NodeId, NodeOs, NodeStatus, StaleDisks,
 };
 pub use cairn_contracts::{NodeCapabilities as Capabilities, NodeResources as Resources};
 use serde::{Deserialize, Serialize};
@@ -793,11 +794,29 @@ pub(crate) async fn configure_node_live(
         .await
 }
 
+/// Runs a downloaded script in the owner's elevated PowerShell. A file would be
+/// refused by the default execution policy.
+fn powershell(script: &str, arguments: &[&str]) -> String {
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let mut command = format!(
+        "& ([scriptblock]::Create((Invoke-RestMethod {})))",
+        quote(script)
+    );
+    for argument in arguments {
+        command.push(' ');
+        command.push_str(&quote(argument));
+    }
+    command
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EnrollmentChallenge {
     name: String,
     backend: NodeBackend,
+    /// Absent from invitations of earlier managers.
+    #[serde(default)]
+    os: NodeOs,
     node_id: NodeId,
 }
 
@@ -809,6 +828,10 @@ pub(crate) async fn invite_live(
     authorize.recheck().await?;
     let request: CreateNodeEnrollmentInput = decode(body)?;
     let name = name(&request.name)?;
+    let windows = request.os == NodeOs::Windows;
+    if windows && request.backend != NodeBackend::Native {
+        return Err(Error::bad("Windows machines only offer native execution."));
+    }
     let backend = if request.backend == NodeBackend::Native {
         "native"
     } else {
@@ -848,6 +871,7 @@ pub(crate) async fn invite_live(
     let invitation = EnrollmentChallenge {
         name,
         backend: request.backend,
+        os: request.os,
         node_id: NodeId(uuid::Uuid::parse_str(&node_id).map_err(Error::internal)?),
     };
     let key = format!("node-enrollment:{}", digest(&code));
@@ -862,6 +886,18 @@ pub(crate) async fn invite_live(
     let route = if beacon.is_some() { "beacon" } else { "direct" };
     let install = match (installable, beacon, origin) {
         (false, _, _) => None,
+        (true, Some((beacon, installation, pin)), _) if windows => Some(powershell(
+            &format!("{beacon}/install/node.ps1"),
+            &[&installation, &pin],
+        )),
+        (true, None, Some(origin)) if windows => {
+            let mut script = origin.clone();
+            script.set_path("/internal/nodes/native-install.ps1");
+            Some(powershell(
+                script.as_str(),
+                &[origin.as_str().trim_end_matches('/')],
+            ))
+        }
         (true, Some((beacon, installation, pin)), _) => {
             let script = format!("{beacon}/install/node.sh").replace('\'', "'\\''");
             Some(format!(
@@ -890,6 +926,7 @@ pub(crate) async fn invite_live(
         manager_url,
         install_command: install,
         backend: request.backend,
+        os: request.os,
         node_id: NodeId(uuid::Uuid::parse_str(&node_id).map_err(Error::internal)?),
     })?)
 }
@@ -1229,6 +1266,11 @@ async fn enroll(s: &Service, body: Value) -> Result<Value> {
                     "Enrollment backend differs from the owner's invitation.",
                 ));
             }
+            if request.capabilities.windows() != (invitation.os == NodeOs::Windows) {
+                return Err(Error::forbidden(
+                    "The operating system differs from the owner's invitation.",
+                ));
+            }
             let node_id = invitation.node_id.to_string();
             db.delete(&key)?;
             let capabilities = request.capabilities;
@@ -1409,6 +1451,12 @@ fn record_heartbeat(
                 "A node cannot change its execution backend. Enroll the machine again as a new node.",
             ));
         }
+        // The owner reviewed the privileges of one operating system.
+        if capabilities.windows() != node.capabilities.windows() {
+            return Err(Error::conflict(
+                "A node cannot change its operating system. Enroll the machine again as a new node.",
+            ));
+        }
         node.capabilities = capabilities;
     }
     node.image_digest = decode(body["imageDigest"].clone())?;
@@ -1479,6 +1527,14 @@ fn with_disk_needs(db: &Db<'_>, node: &str, mut reply: Value) -> Result<Value> {
 /// Earlier managers omit it, and earlier controllers ignore it.
 pub(crate) const FREE_SPACE_TARGET: &str = "freeSpaceTargetBytes";
 
+/// The manager runs on Linux and cannot parse the paths of a Windows node.
+fn absolute(node: &Value, path: &str) -> bool {
+    if node["capabilities"]["os"] == "windows" {
+        return matches!(path.as_bytes(), [letter, b':', b'\\', _, ..] if letter.is_ascii_alphabetic());
+    }
+    std::path::Path::new(path).is_absolute()
+}
+
 fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool {
     // Only the image approved by this manager may execute.
     let current_image = expected
@@ -1492,7 +1548,7 @@ fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool 
             && body["backend"] == "native"
             && body["dataRoot"]
                 .as_str()
-                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+                .is_some_and(|path| absolute(node, path))
             && body["budget"] == json!({ "slots": slots(node), "limits": node["limits"] });
     }
     body["executionReady"] == true
@@ -1700,7 +1756,14 @@ pub async fn daemon(
     if crate::native::enabled() {
         crate::native::limits::configure()?;
     }
+    #[cfg(windows)]
+    if !crate::native::enabled() {
+        return Err(Error::bad("Windows nodes only run native environments."));
+    }
     let runner_stop = stop.child_token();
+    #[cfg(windows)]
+    let mut runner = tokio::spawn(crate::native::serve(runner_stop));
+    #[cfg(unix)]
     let mut runner = tokio::spawn(async move {
         if crate::native::enabled() {
             crate::native::serve(runner_stop).await
@@ -1767,4 +1830,15 @@ pub(crate) async fn record_lease(s: &Service, attempt: &str, remaining_ms: u64) 
         .and_modify(|deadline| *deadline = (*deadline).max(until))
         .or_insert(until);
     Ok(())
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    #[test]
+    fn installation_commands_quote_their_arguments_for_powershell() {
+        assert_eq!(
+            super::powershell("https://a.example/node.ps1", &["https://a.example", "it's"]),
+            "& ([scriptblock]::Create((Invoke-RestMethod 'https://a.example/node.ps1'))) 'https://a.example' 'it''s'"
+        );
+    }
 }

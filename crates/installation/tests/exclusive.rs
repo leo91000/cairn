@@ -1,7 +1,7 @@
 use common::AgentFixture;
 use common::node_fixture::*;
 
-mod common;
+use crate::common;
 
 use axum::{Json, Router, extract::State, routing::get};
 use cairn_installation::{

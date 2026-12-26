@@ -17,14 +17,14 @@ use webrtc::runtime::{
 };
 
 #[derive(Debug)]
-pub(super) struct DelayedDtlsRuntime {
+pub(crate) struct DelayedDtlsRuntime {
     delay: Duration,
     flight: Arc<Mutex<Option<Pin<Box<tokio::time::Sleep>>>>>,
     sent: Arc<AtomicBool>,
 }
 
 impl DelayedDtlsRuntime {
-    pub(super) fn new(delay: Duration) -> Self {
+    pub(crate) fn new(delay: Duration) -> Self {
         Self {
             delay,
             flight: Arc::new(Mutex::new(None)),
@@ -32,7 +32,7 @@ impl DelayedDtlsRuntime {
         }
     }
 
-    pub(super) fn delayed_flight_sent(&self) -> bool {
+    pub(crate) fn delayed_flight_sent(&self) -> bool {
         self.sent.load(Ordering::SeqCst)
     }
 }

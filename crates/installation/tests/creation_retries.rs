@@ -1,7 +1,7 @@
 use common::AgentFixture;
 use common::ProjectFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{config::id, service::Service};
 use serde_json::{Value, json};

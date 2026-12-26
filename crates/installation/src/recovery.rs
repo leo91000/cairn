@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::platform::libc;
 use crate::{
     config::now,
     error::{Error, Result},
@@ -20,6 +22,15 @@ pub struct ProcessIdentity {
     pub boot: String,
 }
 
+/// Only a manager supervises runs by process, and no manager runs on Windows.
+#[cfg(windows)]
+pub async fn process_identity(_pid: u32) -> Result<Option<ProcessIdentity>> {
+    Err(Error::unavailable(
+        "Process identities are not available on Windows.",
+    ))
+}
+
+#[cfg(unix)]
 pub async fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     let stat = match tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
         Ok(s) => s,
@@ -44,12 +55,19 @@ pub async fn process_identity(pid: u32) -> Result<Option<ProcessIdentity>> {
     }))
 }
 
+#[cfg(unix)]
 async fn is_running(pid: u32, identity: &ProcessIdentity) -> Result<bool> {
     Ok(process_identity(pid)
         .await?
         .is_some_and(|current| current.start == identity.start && current.boot == identity.boot))
 }
 
+#[cfg(windows)]
+pub async fn fence_process(identity: &ProcessIdentity) -> Result<()> {
+    process_identity(identity.pid as u32).await.map(|_| ())
+}
+
+#[cfg(unix)]
 pub async fn fence_process(identity: &ProcessIdentity) -> Result<()> {
     let pid = i32::try_from(identity.pid)
         .ok()

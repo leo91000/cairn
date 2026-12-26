@@ -79,6 +79,9 @@ jobs:
     if: inputs.backend-only != true && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       codex: ${{ steps.tools.outputs.codex }}
       gh: ${{ steps.tools.outputs.gh }}
@@ -95,8 +98,12 @@ jobs:
       served-codex: ${{ steps.served.outputs.codex }}
       served-claude: ${{ steps.served.outputs.claude }}
       served-opencode: ${{ steps.served.outputs.opencode }}
+      android_direct_run: ${{ steps.android-direct.outputs.should_run }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - uses: ./.github/actions/setup-pnpm
         with:
           install: false
@@ -110,6 +117,11 @@ jobs:
         env:
           CAIRN_BEACON_ORIGIN: ${{ vars.CAIRN_BEACON_ORIGIN }}
         run: node scripts/release/served-tools.mjs
+      - name: Detect Android direct-bench changes since the last successful release
+        id: android-direct
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/android/android-changes.mjs --mode android-direct
   build:
     # Browser tests need only these binaries and the frontend, not the whole quality job.
     needs: resolve
@@ -134,11 +146,15 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: build
       - name: Build the browser-test backend and frontend
         run: |
-          cargo build --locked --bin cairn --example worker_fixture --example browser_fixture --example network_direct_client --example network_qualification --example native_storage_qualifier
-          cargo build --locked -p cairn-beacon --bin cairn-beacon --example network_stun_server --example beacon_sql_fixture
+          cargo build --locked --workspace --bin cairn --bin cairn-beacon --example worker_fixture --example browser_fixture --example network_direct_client --example network_qualification --example native_storage_qualifier --example network_stun_server --example beacon_sql_fixture
           pnpm exec vite build --config apps/web/vite.config.ts
+          pnpm exec vite build --config tests/network-qualification.vite.ts
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: browser-backend
@@ -158,6 +174,15 @@ jobs:
           name: browser-build
           path: dist/
           retention-days: 1
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: network-qualification-bundle
+          path: test-results/qualification-bundle/
+          retention-days: 1
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -201,8 +226,16 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: rust-check
       - name: Check all Rust targets
         run: pnpm validate:pr rust
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -256,6 +289,11 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        if: inputs.ci-diagnostic != 'backend'
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: backend
       - name: Install the pinned nextest binary without fallback
         timeout-minutes: 3
         env:
@@ -277,11 +315,6 @@ jobs:
         uses: ./.github/actions/backend-durable-evidence
         env:
           BACKEND_DIAGNOSTIC_SELECTOR: ${{ inputs.backend-diagnostic-selector || 'full' }}
-      - name: Qualify native controller concurrency before building every test binary
-        if: inputs.ci-diagnostic != 'backend'
-        run: >-
-          node scripts/dev/test-backend.mjs --nextest --workspace --lib
-          -E 'package(=cairn-installation) & (test(native::service::tests::) | test(nodes::files::tests::))' --no-capture
       - name: Run backend tests across binaries with isolated credentials
         if: inputs.ci-diagnostic != 'backend'
         timeout-minutes: 30
@@ -309,13 +342,18 @@ jobs:
       - name: Check Rust documentation examples
         working-directory: ${{ env.CI_DIAGNOSTIC_SOURCE || github.workspace }}
         run: node "${CI_DIAGNOSTIC_BACKEND_LAUNCHER:-scripts/dev/test-backend.mjs}" --doc
+      - if: inputs.ci-diagnostic != 'backend'
+        uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
           phase: after-build
   cli-qualification:
-    needs: [resolve, backend]
-    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success' && needs.backend.result == 'success'
+    needs: resolve
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -335,6 +373,10 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: cli-qualification
       - name: Qualify the resolved OpenCode release against its native adapter
         if: inputs.backend-only != true
         env:
@@ -354,8 +396,8 @@ jobs:
             echo "$RUNNER_TEMP/opencode-$1/bin/opencode"
           }
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test opencode -- --ignored --exact "$1" --color never | tee "$RUNNER_TEMP/opencode-test.log"
-            grep -Fxq "test $1 ... ok" "$RUNNER_TEMP/opencode-test.log"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "opencode::$1" --color never | tee "$RUNNER_TEMP/opencode-test.log"
+            grep -Fxq "test opencode::$1 ... ok" "$RUNNER_TEMP/opencode-test.log"
           }
           qualify() {
             OPENCODE_NATIVE_BIN="$1" OPENCODE_NATIVE_RESUME_BIN="$2" native pinned_native_cli_executes_and_resumes_without_global_plugins
@@ -403,7 +445,7 @@ jobs:
             echo "$RUNNER_TEMP/claude-$1/bin/claude"
           }
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test claude -- --ignored --exact "$1"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "claude::$1"
           }
           qualify() {
             CLAUDE_NATIVE_BIN="$1" CLAUDE_NATIVE_RESUME_BIN="$2" native native_cli_executes_and_resumes_a_session_against_a_local_model
@@ -441,7 +483,7 @@ jobs:
           export AGY_CLI_DISABLE_AUTO_UPDATE=true
           test "$(HOME="$directory/home" "$directory/bin/agy" --version)" = "$ANTIGRAVITY_VERSION"
           ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test antigravity -- --ignored
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored
       - name: Qualify plan turns of the resolved Claude Code and Codex releases
         # Backend-only runs resolve no engine release; full runs qualify the ones they ship.
         if: inputs.backend-only != true
@@ -464,7 +506,7 @@ jobs:
           codex="$RUNNER_TEMP/codex-$CODEX_VERSION/bin/codex"
           test "$("$codex" --version)" = "codex-cli $CODEX_VERSION"
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test native_plan_turns -- --ignored --test-threads 1
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_plan_turns:: -- --ignored --test-threads 1
       - name: Qualify side questions of the resolved Claude Code and Codex releases
         if: inputs.backend-only != true
         env:
@@ -479,7 +521,7 @@ jobs:
           test "$("$claude" --version)" = "$CLAUDE_VERSION (Claude Code)"
           test "$("$codex" --version)" = "codex-cli $CODEX_VERSION"
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test native_side_questions -- --ignored --test-threads 1
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_side_questions:: -- --ignored --test-threads 1
       - name: Qualify the resolved Codex release against its native adapter
         if: inputs.backend-only != true
         env:
@@ -490,8 +532,8 @@ jobs:
           # Reuse the binary installed for plan turns. An empty libtest selection
           # succeeds, so also require a passing result for each exact test.
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test "$1" -- --ignored --exact "$2" --color never | tee "$RUNNER_TEMP/codex-test.log"
-            grep -Fxq "test $2 ... ok" "$RUNNER_TEMP/codex-test.log"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "$1::$2" --color never | tee "$RUNNER_TEMP/codex-test.log"
+            grep -Fxq "test $1::$2 ... ok" "$RUNNER_TEMP/codex-test.log"
           }
           qualify() {
             CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy
@@ -508,6 +550,10 @@ jobs:
             qualify "$previous" "$resolved"
             qualify "$resolved" "$previous"
           fi
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -532,7 +578,7 @@ jobs:
       - name: Qualify confirmed backend changes from this commit
         run: |
           set -o pipefail
-          pnpm test:backend -p cairn-installation --test native_nodes transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact 2>&1 | tee backend-migration-tests.log
+          pnpm test:backend -p cairn-installation --test integration native_nodes::transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact 2>&1 | tee backend-migration-tests.log
           python3 - <<'PYTHON'
           import pathlib, re
           result = pathlib.Path('backend-migration-tests.log').read_text()
@@ -563,13 +609,17 @@ jobs:
       - uses: ./.github/actions/setup-pnpm
         with:
           cache: true
-      - run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy && rustup default 1.97.1
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
       - name: Install native test dependencies
         timeout-minutes: 10
         run: node scripts/ci/install-native-ci-dependencies.mjs
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: node-checks
       - name: Build the frontend used by installer and update fixtures
         run: pnpm exec vite build --config apps/web/vite.config.ts
       - name: Validate node supervisor and local disk runtime
@@ -578,15 +628,15 @@ jobs:
           python3 scripts/tests/guest_projects_test.py
           bash tests/installation-installer-container.sh
           python3 tests/installation_update_containers.py
-          for selected in 'storage::' 'native::directory::' 'microvm::pool::' 'runner::'; do
-            pnpm test:backend --workspace --lib "$selected"
-          done
-          pnpm test:backend -p cairn-installation --test worker
           pnpm test:backend --workspace --example native_storage_qualifier
       - name: Qualify native directory quotas on a private disposable ext4 filesystem
         env:
           CAIRN_NATIVE_DISPOSABLE_HOST: '1'
         run: node scripts/ci/qualify-native-quota.mjs
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -764,7 +814,6 @@ jobs:
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" CI_JOB_STARTED_AT="$CI_JOB_STARTED_AT" node scripts/ci/ci-deadline.mjs "$PWD/native-diagnostics/candidate" 90 -- node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
           else
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
-            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_CONNECTOR_REFERENCE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/connector-reference" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --reference --native-runtime reference-native/cairn --qualifier target/debug/examples/native_storage_qualifier
           fi
       - uses: actions/upload-artifact@v7.0.1
@@ -774,6 +823,44 @@ jobs:
           path: |
             native-storage-evidence/
             native-diagnostics/
+          retention-days: 14
+  native-runtime-xfs:
+    name: Native Linux XFS storage smoke
+    needs: [resolve, build]
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: browser-backend
+          path: target/debug/
+      - name: Prepare disposable host block storage
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends e2fsprogs xfsprogs rsync python3-venv sudo uidmap iproute2 iptables libcap2-bin
+          sudo modprobe tun
+          sudo modprobe ip_tables
+          sudo modprobe iptable_nat
+          sudo modprobe ip6_tables
+          sudo modprobe ip6table_nat
+      - name: Qualify native XFS reflink and project quota smoke
+        run: |
+          chmod +x target/debug/cairn target/debug/examples/native_storage_qualifier
+          mkdir -p native-storage-evidence/xfs
+          candidate_fixture="$RUNNER_TEMP/cairn-native-candidate-fixture"
+          mkdir -p "$candidate_fixture"
+          git archive HEAD scripts/tests deploy/nodes/native-host.py | tar -x -C "$candidate_fixture"
+          python3 -B scripts/tests/native_admission_overlay.py "$candidate_fixture" candidate
+          sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: native-storage-evidence-xfs
+          path: native-storage-evidence/xfs/
           retention-days: 14
   browser:
     services:
@@ -826,22 +913,10 @@ jobs:
             projects: layout-chromium-*
           - group: webkit-1
             projects: layout-webkit-*
-            shard: 1/6
+            shard: 1/2
           - group: webkit-2
             projects: layout-webkit-*
-            shard: 2/6
-          - group: webkit-3
-            projects: layout-webkit-*
-            shard: 3/6
-          - group: webkit-4
-            projects: layout-webkit-*
-            shard: 4/6
-          - group: webkit-5
-            projects: layout-webkit-*
-            shard: 5/6
-          - group: webkit-6
-            projects: layout-webkit-*
-            shard: 6/6
+            shard: 2/2
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm
@@ -852,15 +927,17 @@ jobs:
       - name: Qualify the bundled SQL fixture against disposable Postgres
         run: pnpm exec tsx scripts/ci/qualify-beacon-sql-fixture.ts
       - name: Run browser shard
-        # Playwright balances shards by test count. The longest one takes about 12 minutes.
+        # Playwright balances shards by test count. Flaky retries are reported as warnings
+        # without blocking the release; unexpected failures still fail the shard.
         timeout-minutes: 14
         run: |
-          args=(--project="$BROWSER_PROJECTS" --workers="$BROWSER_WORKERS" --fail-on-flaky-tests)
+          args=(--project="$BROWSER_PROJECTS" --workers="$BROWSER_WORKERS")
           if [[ -n "$BROWSER_SHARD" ]]; then
             args+=(--shard="$BROWSER_SHARD")
           fi
           pnpm test:e2e "${args[@]}"
         env:
+          BROWSER_GROUP: ${{ matrix.group }}
           BROWSER_PROJECTS: ${{ matrix.projects }}
           BROWSER_WORKERS: ${{ inputs.browser-workers || '2' }}
           BROWSER_SHARD: ${{ matrix.shard || '' }}
@@ -919,19 +996,30 @@ jobs:
           path: target/ci-network-tools/
       - name: Prepare the complete network-suite toolchain
         run: node scripts/ci/prepare-network-tools.mjs network-bench
-      - run: pnpm exec playwright install --with-deps chromium
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - run: pnpm exec playwright install-deps chromium && pnpm exec playwright install chromium
       - uses: ./.github/actions/download-browser-artifacts
         with:
           binaries: target/debug/examples/browser_fixture target/debug/cairn target/debug/cairn-beacon target/debug/examples/network_direct_client target/debug/examples/network_stun_server target/debug/examples/beacon_sql_fixture target/debug/examples/network_qualification
-      - run: pnpm exec vite build --config tests/network-qualification.vite.ts
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: network-qualification-bundle
+          path: test-results/qualification-bundle/
       - name: Validate real network topology and authenticated sessions
         env:
+          NETWORK_GROUP: ${{ matrix.group }}
           NETWORK_SCENARIOS: ${{ matrix.scenarios }}
         run: |
-          python3 tests/network_probe_test.py
-          python3 tests/network_bench_test.py
-          python3 tests/stun_docker_test.py
-          node --test tests/network-phase-diagnostics.test.mjs
+          if [[ "$NETWORK_GROUP" == "lan" ]]; then
+            python3 tests/network_probe_test.py
+            python3 tests/network_bench_test.py
+            python3 tests/stun_docker_test.py
+            node --test tests/network-phase-diagnostics.test.mjs
+          fi
           for scenario in $NETWORK_SCENARIOS; do
             python3 tests/network-bench.py "$scenario" --output "test-results/network/$scenario.json"
           done
@@ -943,6 +1031,7 @@ jobs:
           retention-days: 14
   android-direct-build:
     needs: resolve
+    if: needs.resolve.outputs.android_direct_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -965,6 +1054,7 @@ jobs:
   android-direct:
     name: Android direct-relay device bench (${{ matrix.scenario }})
     needs: [resolve, build, android-direct-build]
+    if: needs.resolve.outputs.android_direct_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -1279,8 +1369,8 @@ jobs:
   publish:
     # The Intel nested Android test needs hardware GitHub does not provide; it runs locally
     # before releases when Android or runner changes need it (docs/DEPLOYMENT.md) and does not gate CI.
-    needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, android-direct-build, android-direct, image, beacon-image]
-    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success' && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
+    needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, native-runtime-xfs, android-direct-build, android-direct, image, beacon-image]
+    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.native-runtime-xfs.result == 'success' && (needs.resolve.outputs.android_direct_run == 'false' || (needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success')) && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

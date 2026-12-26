@@ -1,4 +1,5 @@
 //! Durable run deliverables. Publishing succeeds only after bytes and metadata are committed.
+use crate::platform::libc;
 use cairn_contracts::EventKind;
 
 pub(crate) mod deletion;
@@ -295,10 +296,7 @@ impl Artifacts {
                 "This conversation has reached its artifact limit (2 GB or 500 versions).",
             ));
         }
-        let name = Path::new(publication.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download");
+        let name = file::name(publication.path);
         let (kind, media_type) = file::classify(name, &download.sample);
         let artifact_id = id();
         let record = Deliverable {
@@ -329,7 +327,7 @@ impl Artifacts {
             .file
             .persist_noclobber(directory.join(&artifact_id))
             .map_err(|e| Error::internal(e.error))?;
-        std::fs::File::open(&directory)?.sync_all()?;
+        crate::platform::fs::sync_directory(&directory)?;
         let visibility = publication.visibility.unwrap_or("private");
         let artifact = match commit(s, bearer, attempt, record, visibility).await {
             Ok(artifact) => artifact,
@@ -343,7 +341,7 @@ impl Artifacts {
                     {
                         tracing::warn!(%cleanup, "Could not remove rejected artifact");
                     } else {
-                        std::fs::File::open(&directory)?.sync_all()?;
+                        crate::platform::fs::sync_directory(&directory)?;
                     }
                 }
                 return Err(error);

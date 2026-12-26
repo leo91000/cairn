@@ -1,7 +1,7 @@
 use crate::common::run_fixture::DbRunFixture;
 use common::ChatRunFixture;
 
-mod common;
+use crate::common;
 
 use common::relay_fixture::router;
 

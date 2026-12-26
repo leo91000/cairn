@@ -5,7 +5,7 @@ use common::ChatRunFixture;
 use common::ProjectFixture;
 use common::StoreAgentFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;
 use cairn_installation::{
@@ -1131,6 +1131,35 @@ async fn partial_clone_missing_blobs_are_fetched_from_the_real_promisor() {
     );
 }
 
+#[test]
+fn delegated_patch_delivery_completes_the_assignment_without_a_blocked_report() {
+    let mut run = json!({
+        "isolated": true,
+        "snapshot": { "delegation": "requester" },
+    });
+    let guidance = "Delivering a requested patch completes the task";
+    assert!(!run_output::prompt(&run, true).contains(guidance));
+
+    run["snapshot"]["delegation"] = "delegated".into();
+    let delegated = run_output::prompt(&run, true);
+    run["requestedBy"] = json!({ "chatId": id() });
+    let requested = run_output::prompt(&run, true);
+    run["snapshot"]["delegation"] = Value::Null;
+    let without_role = run_output::prompt(&run, true);
+    let tool = outcome::tool();
+
+    for instructions in [
+        delegated.as_str(),
+        requested.as_str(),
+        without_role.as_str(),
+        text(&tool, "description"),
+    ] {
+        assert_eq!(instructions.matches(guidance).count(), 1);
+        assert!(instructions.contains("waitingOn requester only when the requester must act"));
+        assert!(!instructions.contains("When the steps left belong"));
+    }
+}
+
 #[tokio::test]
 async fn outcome_is_explicit_validated_and_rejected_after_run_revocation() {
     let (_root, s, _) = fixture().await;
@@ -1405,7 +1434,7 @@ async fn question_tools_only_withdraw_the_authorized_conversations_pending_quest
     assert_eq!(retried["status"], "cancelled");
     assert_eq!(s.chat_detail(&chat_id).await.unwrap()["messages"], messages);
 
-    let (_, other_run) = crate::run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let (_, other_run) = self::run(&s, Value::Null, MAIN_AGENT_ID).await;
     let other_token = running_run_token(&s, &other_run).await;
     let rejected = project_workspaces::rpc(
         &s,

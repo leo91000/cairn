@@ -950,6 +950,13 @@ class SignalJourneyTest {
             waitDescription("Fil · Tous les projets")
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             waitDescription("Agent : Agent")
+
+            // A list never read is not an empty one.
+            compose.onNodeWithContentDescription("Projet : Projet").performClick()
+            waitTag("new-conversation-target")
+            waitText("Projets indisponibles. Nouvel essai dans quelques instants.")
+            compose.onNodeWithContentDescription("Projet : Projet").performClick()
+
             compose.onNode(hasSetTextAction()).performTextInput("Refaire la page d’accueil")
             compose.onNodeWithContentDescription("Fermer").performClick()
             waitTag("fil")
@@ -1022,6 +1029,21 @@ class SignalJourneyTest {
                 site.id,
                 wireJson.parseToJsonElement(sent).jsonObject["projectId"]?.jsonPrimitive?.content,
             )
+            // Nor is its agent read: the server picks that agent's own coding agent.
+            fun messages() = calls.filter { it.first == "POST" && it.second.endsWith("/messages") }
+            compose.waitUntil(15000) {
+                compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                messages().isNotEmpty()
+            }
+            assertEquals(
+                "",
+                wireJson
+                    .parseToJsonElement(messages().first().third)
+                    .jsonObject["provider"]
+                    ?.jsonPrimitive
+                    ?.content
+                    .orEmpty(),
+            )
         }
     }
 
@@ -1046,6 +1068,111 @@ class SignalJourneyTest {
         compose.onNodeWithTag("new-conversation-draft").assertTextContains("Autre idée")
         compose.onNodeWithContentDescription("Fermer").performClick()
         waitTag("fil")
+    }
+
+    @Test
+    fun `the dock's field is written in at once`() = journey {
+        waitText("Choisir la pagination")
+        compose.waitForIdle()
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            // Well before the page behind has gone.
+            repeat(6) { compose.mainClock.advanceTimeByFrame() }
+            compose.onNode(hasSetTextAction()).assertIsFocused()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+        waitTag("composer-target")
+        // The field gave way to the composer, which keeps the focus.
+        compose.onNodeWithTag("dock").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertIsFocused().performTextInput("Autre idée")
+        compose.onNodeWithTag("conversation-send").assertIsEnabled()
+    }
+
+    @Test
+    fun `the agent and the project are chosen apart`() = journey {
+        waitText("Choisir la pagination")
+        compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+        waitTag("composer-target")
+        fun inside(text: String) =
+            compose.onNode(hasText(text) and hasAnyAncestor(hasTestTag("new-conversation-target")))
+        fun chip(name: String) =
+            compose.onNode(
+                hasContentDescription(name) and hasAnyAncestor(hasTestTag("composer-target"))
+            )
+
+        chip("Projet : Tous les projets").performClick()
+        waitTag("new-conversation-target")
+        inside("Designer").assertDoesNotExist()
+        inside("Site vitrine").performClick()
+        waitDescription("Projet : Site vitrine")
+        compose.waitForIdle()
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+
+        chip("Agent : Agent principal").performClick()
+        waitTag("new-conversation-target")
+        inside("Site vitrine").assertDoesNotExist()
+        inside("Designer").performClick()
+        waitDescription("Agent : Designer")
+        compose.waitForIdle()
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        chip("Projet : Site vitrine").assertExists()
+        // Choosing leaves the keyboard where it was; a tap beside the choices closes it.
+        compose.onNode(hasSetTextAction()).assertIsFocused()
+
+        // One choice takes the place of the other.
+        chip("Agent : Designer").performClick()
+        waitTag("new-conversation-target")
+        chip("Projet : Site vitrine").performClick()
+        compose.waitForIdle()
+        inside("Designer").assertDoesNotExist()
+        inside("Tous les projets").assertExists()
+        chip("Projet : Site vitrine").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertIsFocused()
+        compose.onNodeWithTag("conversation-history").performTouchInput {
+            click(Offset(centerX, height * .4f))
+        }
+        compose.onNode(hasSetTextAction()).assertIsNotFocused()
+    }
+
+    @Test
+    fun `out of touch mode a choice gives the focus back to its chip`() {
+        inputMode =
+            object : InputModeManager {
+                override val inputMode = InputMode.Keyboard
+
+                override fun requestInputMode(inputMode: InputMode) = false
+            }
+        journey {
+            waitText("Choisir la pagination")
+            compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            waitTag("composer-target")
+            fun chip(agent: String) = compose.onNodeWithContentDescription("Agent : $agent")
+            fun row(agent: String) =
+                compose.onNode(
+                    hasText(agent) and
+                        hasAnyAncestor(hasTestTag("new-conversation-target")) and
+                        hasRequestFocusAction()
+                )
+
+            chip("Agent principal").performMouseInput { click() }
+            waitTag("new-conversation-target")
+            row("Designer").performMouseInput { click() }
+            waitDescription("Agent : Designer")
+            compose.waitForIdle()
+            chip("Designer").assertIsFocused()
+
+            chip("Designer").performClick()
+            waitTag("new-conversation-target")
+            row("Agent principal").performSemanticsAction(SemanticsActions.RequestFocus)
+            row("Agent principal").assertIsFocused().performClick()
+            waitDescription("Agent : Agent principal")
+            compose.waitForIdle()
+            chip("Agent principal").assertIsFocused()
+        }
     }
 
     @Test
@@ -2819,12 +2946,14 @@ class SignalJourneyTest {
         compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
         waitTag("composer-target")
         compose.onNodeWithTag("new-conversation-target").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
-        compose.onNodeWithTag("new-conversation-target").assertExists()
         // The main agent may use every project.
+        compose.onNodeWithContentDescription("Projet : Tous les projets").performClick()
+        compose.onNodeWithTag("new-conversation-target").assertExists()
         compose.onNodeWithText("Cairn").assertExists()
+        compose.onNodeWithContentDescription("Agent : Agent principal").performClick()
         compose.onNodeWithText("Designer").performClick()
         // The designer's access policy only allows the site project.
+        compose.onNodeWithContentDescription("Projet : Tous les projets").performClick()
         compose.onNodeWithText("Cairn").assertDoesNotExist()
         compose.onNodeWithText("Site vitrine").performClick()
         // The project ends the choice; the composer keeps showing it.

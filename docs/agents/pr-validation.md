@@ -122,18 +122,19 @@ Full qualifications run the resolved OpenCode, Claude Code and Antigravity nativ
 adapters (Antigravity's release is downloaded from Google's manifest and checked
 against its SHA-512), plus the Plan boundary and side-question checks for the
 resolved Claude Code and Codex releases,
-in one separate 30-minute `cli-qualification` job after the normal backend suite.
-It checks out the same commit, builds its test binaries on its own runner and
-preserves the native adapter, supported-release resume and rollback checks.
+in one separate 30-minute `cli-qualification` job in parallel with the normal
+backend suite once `resolve` succeeds.
+It checks out the same commit, builds its consolidated `cli_qualification` test
+binary on its own runner and preserves the native adapter, supported-release
+resume and rollback checks.
 The backend job retains its complete test workload, measurements, namespace
-qualification and doctests within its 40-minute job budget. The main test step
+qualification and doctests within its 40-minute job budget, compiling and running
+the consolidated test binaries in a single nextest pass. The main test step
 retains its 30-minute limit. Backend-only
-and diagnostic dispatches skip this job; they do not resolve engine releases.
-The native controller preflight, post-suite bootstrap/terminal measurements and
+and diagnostic dispatches skip `cli-qualification`; they do not resolve engine releases.
+The post-suite bootstrap/terminal measurements and
 namespace test compilation keep `--workspace --lib`, retaining the dependency
-features used by the workspace suite. The preflight keeps its installation package
-filter and native service/files test filters, so it executes the same cases before
-building every test binary.
+features used by the workspace suite.
 See [ADR-0084](../adr/0084-native-attempt-access-drain.md) for close drainage and
 [terminal metadata](../NATIVE-TERMINAL-REASONS.md) for measurement procedures.
 Package-only selection changes Cargo's unified dependency graph and rebuilds the
@@ -427,9 +428,14 @@ PRs, branch pushes and nightly schedules run no validation. Keep required
 status checks off for `main`. Run `pnpm exec vitest run scripts/tests/ci-coverage.test.mjs`
 locally for workflow changes to verify the trigger policy and publication gates.
 
-Version tags (`v*`) start `Quality and container` and `Android`. Each runs
-full qualification; no earlier or manual run can replace it. Apply the
-same failure ownership to release and manually requested checks.
+Version tags (`v*`) start `Quality and container` and `Android`. `Quality and container`
+always runs full qualification (with browser flakes surfaced as warnings rather than
+blocking release shards, and WebKit scoped to Safari/mobile/layout/media/subdomain
+projects); `Android` runs `detect` first and skips unchanged server/web-only tags while
+running full qualification (4 non-twin emulator shards plus Robolectric unit tests and
+release smoke) whenever Android-relevant paths changed or on `workflow_dispatch`. No
+earlier or manual run can replace a tag qualification. Apply the same failure ownership
+to release and manually requested checks.
 
 The [engine watch](../CLI-WATCH.md), Firecracker discard, WebKit dependency
 regression and nested Android probes run only on manual dispatch.

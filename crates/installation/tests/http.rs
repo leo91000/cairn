@@ -1,6 +1,6 @@
 use common::AgentFixture;
 
-mod common;
+use crate::common;
 
 use common::relay_fixture::router;
 

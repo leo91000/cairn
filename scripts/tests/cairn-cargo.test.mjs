@@ -20,7 +20,7 @@ it('trusted Cargo shim scopes S3 and degrades to local cache for mismatched cred
     const shim = join(bin, 'cargo')
     copyFileSync('scripts/ops/cairn-cargo.mjs', shim)
     writeFileSync(join(bin, 'mbx'), `#!/bin/sh
-echo "$MBX_GC_MAX_TOTAL_SIZE $MBX_TARGET_VIEWS $MBX_SCHEDULER $*"
+echo "$MBX_GC_MAX_TOTAL_SIZE $MBX_TARGET_VIEWS $MBX_SCHEDULER $MBX_HOST_PREFETCH $*"
 echo "$MBX_REMOTE_URL $MBX_REMOTE_MODE $MBX_REMOTE_TRUST_WRITES $MBX_REMOTE_S3_REGION $MBX_REMOTE_S3_FORCE_PATH_STYLE"
 echo "$MBX_REMOTE_NAMESPACE"
 `, { mode: 0o700 })
@@ -42,7 +42,7 @@ echo "$MBX_REMOTE_NAMESPACE"
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
     }).trim()
-    const local = '100GiB false true test --locked'
+    const local = '100GiB false true off test --locked'
     expect(invoke()).toBe(local)
     expect(invoke(remote)).toBe(local)
     writeFileSync(join(root, 'credentials.json'), JSON.stringify({ ...remote, accessKeyId: 'fixture', secretAccessKey: 'fixture' }))

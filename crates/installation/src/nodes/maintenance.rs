@@ -82,6 +82,10 @@ pub async fn downloads(State(app): State<App>, request: Request) -> Result<Respo
             "text/x-shellscript",
             include_str!("../../../../deploy/nodes/native-install.sh").into(),
         ),
+        "/internal/nodes/native-install.ps1" => (
+            "text/plain; charset=utf-8",
+            include_str!("../../../../deploy/nodes/native-install.ps1").into(),
+        ),
         "/internal/nodes/release" => ("application/json", advertise(&app.service).await?),
         "/internal/nodes/host.py" => (
             "text/x-python",

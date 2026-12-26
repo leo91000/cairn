@@ -424,6 +424,7 @@ internal fun ConversationHeader(
     requester: ChatRequester? = null,
     openRequester: (String) -> Unit = {},
     diskWait: DiskWait? = null,
+    modifier: Modifier = Modifier,
     /** A page opened over another one closes instead of listing the conversations. */
     leave: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit,
@@ -431,7 +432,8 @@ internal fun ConversationHeader(
     var preview by remember { mutableStateOf(false) }
     var diskOpen by remember(diskWait != null) { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth()
+        modifier
+            .fillMaxWidth()
             .zIndex(2f)
             .onGloballyPositioned { headerBounds(it.positionInRoot().y.toInt(), it.size.height) }
             .testTag("conversation-header")

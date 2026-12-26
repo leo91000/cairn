@@ -181,7 +181,19 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
   return lag != null && lag >= HEARTBEAT_TIMEOUT_MS ? relativeAge(node.lastSeen!, clock!) : null
 }
 
-const SUPERVISOR_RECOVERY = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
+function serviceName(node: ExecutionNode) {
+  if (node.capabilities.os === 'windows')
+    return 'CairnNode'
+  return node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'
+}
+
+/** The Windows installer restarts the service itself. */
+function supervisorRecovery(node: ExecutionNode) {
+  const recovery = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager'
+  return node.capabilities.os === 'windows'
+    ? `${recovery}.`
+    : `${recovery}, then restart cairn-native-node when the machine is idle.`
+}
 
 // The server's own first sentence, which also identifies the warning saved by the previous manager.
 function supervisorOutdated(node: ExecutionNode) {
@@ -208,7 +220,7 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
 
   const native = node.capabilities.backend === 'native'
   if (supervisorOutdated(node))
-    return { state: 'attention', label: 'Needs attention', detail: SUPERVISOR_RECOVERY }
+    return { state: 'attention', label: 'Needs attention', detail: supervisorRecovery(node) }
   if (!native && !node.capabilities.kvm)
     return { state: 'attention', label: 'Needs attention', detail: 'KVM is unavailable' }
   // A privilege change blocks placements until the supervisor confirms it. The server reports
@@ -310,7 +322,7 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
   }
 
   if (!node.local && node.status !== 'online')
-    reasons.push(node.lastSeen != null ? `No contact since ${offlineAge(node.lastSeen, reference)}: check that the machine is on, online and that the ${node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'} service is running.` : 'The machine has never connected: run the installation command on it.')
+    reasons.push(node.lastSeen != null ? `No contact since ${offlineAge(node.lastSeen, reference)}: check that the machine is on, online and that the ${serviceName(node)} service is running.` : 'The machine has never connected: run the installation command on it.')
   if (node.capabilities.backend !== 'native' && !node.capabilities.kvm)
     reasons.push('KVM is unavailable: enable virtualization in the BIOS and load the kvm module.')
   if ((node.local || node.status === 'online') && !node.executionReady) {
@@ -323,7 +335,7 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
       reasons.push('The runtime is not ready yet or does not match the version approved by the master.')
   }
   else if (node.status !== 'online' && supervisorOutdated(node)) {
-    reasons.push(SUPERVISOR_RECOVERY)
+    reasons.push(supervisorRecovery(node))
   }
 
   if (node.maintenance != null)

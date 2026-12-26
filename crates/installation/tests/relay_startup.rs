@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use axum::{Router, http::StatusCode, routing::post};
 use std::{process::Stdio, time::Duration};

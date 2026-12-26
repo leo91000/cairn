@@ -96,6 +96,67 @@ private constructor(
     var speed by mutableStateOf(draft.speed)
     var planning by mutableStateOf(draft.plan)
 
+    private var catalog by mutableStateOf(draft.catalog)
+    private var catalogAsked by mutableStateOf(draft.catalogAsked)
+
+    private val choosesAssistant
+        get() = model.isNotEmpty() || reasoning.isNotEmpty() || speed.isNotEmpty()
+
+    /**
+     * The coding agent this message asks for: the one chosen, or the one whose catalog was shown
+     * when a choice was made before the agent was read. Empty, the message follows its agent.
+     */
+    val codingAgent
+        get() = provider.ifEmpty { if (choosesAssistant && catalogAsked) catalog else "" }
+
+    /**
+     * The coding agent a message leaves with. A choice also stays with its catalog when
+     * [agentProvider] changes after it: another device moved the conversation, or the agent was
+     * edited. Empty, the server picks the agent's own.
+     */
+    fun sentProvider(agentProvider: String?): String = codingAgent.ifEmpty {
+        val moved = choosesAssistant && catalog.isNotEmpty() && agentProvider != null
+        if (moved) catalog else agentProvider.orEmpty()
+    }
+
+    /**
+     * Applies a choice made in the catalog of [shown]. A model, or a first choice, comes from that
+     * catalog; [agentProvider], the agent's own coding agent, is null until the agent is read.
+     */
+    fun choose(
+        shown: String,
+        agentProvider: String?,
+        model: String = this.model,
+        reasoning: String = this.reasoning,
+        speed: String = this.speed,
+    ) {
+        if (!choosesAssistant || model != this.model) {
+            catalog = shown
+            catalogAsked = shown != agentProvider
+        }
+        this.model = model
+        this.reasoning = reasoning
+        this.speed = speed
+    }
+
+    private fun forgetCatalog() {
+        catalog = ""
+        catalogAsked = false
+    }
+
+    /** A model belongs to its coding agent: another agent's starts on its own. */
+    fun changeAgent(next: String, agents: List<Agent>) {
+        fun providerOf(id: String) = agents.find { it.id == id }?.provider
+        // Its agent may have been edited or deleted since the choice.
+        val previous = catalog.ifEmpty { providerOf(agent) }
+        val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
+        agent = next
+        if (kept) return
+        model = ""
+        reasoning = ""
+        speed = ""
+    }
+
     // Per-file states: refused before upload, uploading, or failed to upload.
     var attachments by mutableStateOf(draft.attachments)
     var rejected by mutableStateOf(draft.rejected)
@@ -110,6 +171,7 @@ private constructor(
         private set
 
     private var submissionKey by mutableStateOf(draft.submissionKey)
+    private var submissionProvider by mutableStateOf(draft.submissionProvider)
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -130,7 +192,10 @@ private constructor(
             editing = editing,
             submissionId = submissionId,
             submissionKey = submissionKey,
+            submissionProvider = submissionProvider,
             provider = provider,
+            catalog = catalog,
+            catalogAsked = catalogAsked,
             rejected = rejected,
             plan = planning,
             speed = speed,
@@ -192,13 +257,16 @@ private constructor(
     /** The next send goes out under a new message identifier. */
     private fun forgetSubmission() {
         submissionKey = ""
+        submissionProvider = ""
         submissionId = ""
     }
 
-    fun edit(message: ChatMessage, currentProvider: String) {
+    /** [agentProvider] is null until the agent is read: the server then keeps picking its own. */
+    fun edit(message: ChatMessage, agentProvider: String?) {
         editing = message.id
         field.setTextAndPlaceCursorAtEnd(message.text)
-        provider = message.provider.ifBlank { currentProvider }
+        provider = message.provider.ifBlank { agentProvider.orEmpty() }
+        forgetCatalog()
         model = message.model
         reasoning = message.reasoning
         planning = message.plan == true
@@ -215,7 +283,7 @@ private constructor(
     }
 
     /** Brings back messages a failed or stopped turn never delivered, ahead of any draft. */
-    fun restore(returned: List<ChatMessage>, currentProvider: String, goal: ChatGoal? = null) {
+    fun restore(returned: List<ChatMessage>, agentProvider: String?, goal: ChatGoal? = null) {
         // A send whose response was lost and whose message came back starts over with a new
         // identifier.
         if (returned.any { it.id == submissionId }) forgetSubmission()
@@ -228,7 +296,8 @@ private constructor(
         attachments =
             attachments + restored.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
         if (empty) {
-            provider = restored.provider.ifBlank { currentProvider }
+            provider = restored.provider.ifBlank { agentProvider.orEmpty() }
+            forgetCatalog()
             model = restored.model
             reasoning = restored.reasoning
             speed = restored.speed
@@ -275,7 +344,7 @@ private constructor(
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
         upload(vm, chatId)
         // Keep inheritance live; only explicit choices override the next turn.
-        val content =
+        val chosen =
             EditChatMessage(
                 text =
                     if (planApproval != null) "Implémente le plan que tu as proposé."
@@ -288,15 +357,29 @@ private constructor(
                 speed = speed,
                 attachmentIds = attachments.map { it.attachment.id },
             )
-        val key =
-            "$chatId/${editing.orEmpty()}/${wireJson.encodeToJsonElement(content)}/$planApproval/${objective != null}"
-        if (key != submissionKey) {
+        // The mode is no part of the key: the first try may have started the turn that a second
+        // one joins.
+        val asked = wireJson.encodeToJsonElement(chosen.copy(mode = "queue", provider = ""))
+        val key = "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
+        // Another coding agent makes another message. A first try left it to the server when the
+        // agent was not read, as this one may: without a choice, it is the same message.
+        val repeats =
+            submissionProvider == context.provider ||
+                (codingAgent.isEmpty() &&
+                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
+        if (key != submissionKey || !repeats) {
             submissionKey = key
+            submissionProvider = context.provider
             submissionId = UUID.randomUUID().toString()
         }
+        val content = chosen.copy(provider = submissionProvider)
         if (context.chatId == null)
             vm.draftProgress(context.draftKey, context.open()) {
-                it.copy(submissionKey = submissionKey, submissionId = submissionId)
+                it.copy(
+                    submissionKey = submissionKey,
+                    submissionProvider = submissionProvider,
+                    submissionId = submissionId,
+                )
             }
         val edited = editing
         if (edited == null)
@@ -311,7 +394,7 @@ private constructor(
                     status = "sending",
                     createdAt = System.currentTimeMillis(),
                     attachments = attachments.map { it.attachment },
-                    provider = context.provider,
+                    provider = content.provider,
                     plan = plan,
                     speed = content.speed.orEmpty(),
                 )
@@ -343,7 +426,7 @@ private constructor(
                 Analytics.track(
                     "conversation_message_sent",
                     mapOf(
-                        "coding_agent" to context.provider,
+                        "coding_agent" to context.provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
                         "attachment_count" to attachments.size,
@@ -386,7 +469,7 @@ private constructor(
         Analytics.track(
             "conversation_created",
             mapOf(
-                "coding_agent" to context.provider,
+                "coding_agent" to context.provider.ifEmpty { null },
                 "has_model" to model.isNotEmpty(),
                 "has_reasoning" to reasoning.isNotEmpty(),
                 "has_speed" to speed.isNotEmpty(),

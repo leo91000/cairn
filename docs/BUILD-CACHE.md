@@ -53,6 +53,36 @@ Each workspace keeps its own target directory. The store is outside task
 disk grants and node-managed storage. Disabling sharing affects subsequent
 turns, leaves running jobs alone and does not erase the cache.
 
+### Patched mbx build
+
+Stock mbx 2.5.1 works, but two of its defaults suit a machine shared by many
+conversations poorly. `deploy/mbx/mbx-2.5.1-cairn.patch` changes them:
+
+- **Prefetch can be turned off.** Stock mbx downloads results ahead of demand,
+  up to half of the local cache target per build and longest compile first. Those
+  are mostly linked binaries of other branches. The launcher sets
+  `MBX_HOST_PREFETCH=off`, which the patched build honors and stock mbx ignores.
+  Hits still download their own result, and `mbx prefetch` still works.
+- **The local prediction list may grow to 32 MiB.** mbx can only look up a
+  compilation listed for its `Cargo.lock`. Stock mbx limits that list to 15 MiB,
+  so check, test, Clippy and cross-target builds of one lockfile evict each
+  other's entries, which then compile without a lookup. The list published to
+  the remote keeps the 15 MiB limit, so stock and patched machines can share it.
+  A new machine therefore still starts with an incomplete list.
+
+Build it from the upstream tag, then install the result as `bin/mbx` instead
+of the release binary. Replace a binary in use with an atomic rename.
+
+```sh
+git clone --depth 1 -b v2.5.1 https://github.com/jdx/mr-boxington "$work/src"
+patch=$PWD/deploy/mbx/mbx-2.5.1-cairn.patch
+cd "$work/src"
+git apply "$patch"
+cargo test --locked -p mbx-cache-core --lib
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --locked --release -p mbx --bin mbx
+```
+
 ## Native administrator scheduling and diagnostics
 
 Upgrade the Cargo launcher before installing the optional compiler guard on

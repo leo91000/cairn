@@ -16,8 +16,9 @@ Performance reports are available in **Espace → Réglages → Mises à jour et
 Automatic sharing of technical performance reports with Beacon is enabled by default and can be disabled there.
 See [performance diagnostics](docs/PERFORMANCE.md) for collection scope and reproduction steps.
 
-Swipe right from near the left edge of an open conversation to pull the
-conversation list along with your finger. You can also tap the top-left button
+Swipe right almost anywhere in the thread of an open conversation to pull the
+conversation list along with your finger; tables, wide code and running pages
+keep their own horizontal swipes. You can also tap the top-left button
 to search conversations and select another chat. Tap the top-right button for
 messages, files and conversation tools. The right edge stays available for
 Android’s Back gesture. Opening a drawer keeps the current chat in place. Each conversation
@@ -226,11 +227,12 @@ artifact when tests are added or slow down. Stale timings only unbalance shards:
 every test still runs. The runner prints each test as it ends and stops a shard
 whose current test reports nothing for five minutes: that test is recorded as an
 error and the shard log names the tests that did not run, so a stuck journey fails
-with its name instead of hitting the job limit. Tags and manual runs execute every device test.
-Local runs can skip classes marked `@RobolectricTwin`, whose journeys already run in
-`testDebugUnitTest`, with `--not-annotation build.cairn.app.ui.RobolectricTwin`.
-Leave the annotation off a device test that checks something Robolectric cannot,
-such as the Keystore, real gestures, system insets or permissions.
+with its name instead of hitting the job limit. CI skips classes marked
+`@RobolectricTwin`, whose journeys already run in `testDebugUnitTest`, and local
+emulator runs can skip them with `--not-annotation build.cairn.app.ui.RobolectricTwin`.
+Leave the annotation off a device test that produces a required CI capture or
+checks something Robolectric cannot, such as the Keystore, real gestures, WebView
+rendering, system insets or permissions.
 
 Optional native UI test captures (fixture data only):
 

@@ -1,9 +1,7 @@
 //! Real HTTP and execution-grant paths with disposable installation and GitHub fixtures.
-mod common;
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::common;
+use crate::fixture;
+use crate::hooks;
 
 use axum::http::StatusCode;
 use cairn_installation::{

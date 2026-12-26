@@ -7,7 +7,7 @@ use common::{McpFixture, StoreAgentFixture};
 #[allow(unused_imports)]
 use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 
-mod common;
+use crate::common;
 
 use axum::{
     Router,

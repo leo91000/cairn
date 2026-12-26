@@ -4,7 +4,6 @@ use serde::Serialize;
 use std::{
     io,
     mem::ManuallyDrop,
-    os::unix::process::ExitStatusExt,
     process::ExitStatus,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -92,7 +91,10 @@ impl Child {
         match result {
             Ok(status) => {
                 self.exit_code = status.code();
-                self.signal = status.signal();
+                #[cfg(unix)]
+                {
+                    self.signal = std::os::unix::process::ExitStatusExt::signal(status);
+                }
             }
             Err(error) => self.wait_error_kind = Some(error.kind().into()),
         }
@@ -527,9 +529,10 @@ impl Drop for Request {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn child_wait_observation_never_becomes_an_induced_cleanup_status() {

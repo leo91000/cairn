@@ -1,20 +1,20 @@
 //! Environment-resident ownership of jobs and successive provider turns.
+#[cfg(unix)]
+use crate::platform::os::fd::AsRawFd;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    os::fd::AsRawFd,
     path::PathBuf,
     pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
+use crate::platform::{libc, net::UnixStream};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
-    net::UnixStream,
-    process::Command,
     sync::{Mutex, mpsc},
 };
 use tokio_util::sync::CancellationToken;
@@ -45,10 +45,10 @@ pub struct Launch {
 type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 
 #[derive(Clone, Default)]
-struct TurnStop {
-    cancel: CancellationToken,
-    graceful: CancellationToken,
-    pause: CancellationToken,
+pub(super) struct TurnStop {
+    pub cancel: CancellationToken,
+    pub graceful: CancellationToken,
+    pub pause: CancellationToken,
     unstarted_output: Option<String>,
 }
 
@@ -76,7 +76,7 @@ struct TurnCredentials(Option<(std::fs::File, PathBuf)>);
 
 impl TurnCredentials {
     fn capture(plan: &Value, launch: &Launch) -> Result<Self> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use crate::platform::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if plan["chat"]["claudeManagedAuth"] != true {
             return Ok(Self(None));
         }
@@ -93,6 +93,14 @@ impl TurnCredentials {
         options
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        // Without delete sharing, nothing can replace the directory while it is
+        // held, so its path keeps naming the same one.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+        );
         let directory = match options.open(path) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
@@ -113,8 +121,20 @@ impl TurnCredentials {
         Ok(Self(Some((directory, path.into()))))
     }
 
+    #[cfg(windows)]
     fn clear(&self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
+        let Some((_, path)) = &self.0 else {
+            return Ok(());
+        };
+        match std::fs::remove_file(path.join(".credentials.json")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(unix)]
+    fn clear(&self) -> Result<()> {
+        use crate::platform::os::unix::fs::MetadataExt;
         let Some((directory, path)) = &self.0 else {
             return Ok(());
         };
@@ -146,12 +166,12 @@ impl Drop for TurnCredentials {
 /// Keep the unsent suffix of one bounded frame across cancellation. A
 /// diagnostic can follow only a complete frame, within the same write budget.
 struct ControllerWriter {
-    writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    writer: Option<crate::platform::net::unix::OwnedWriteHalf>,
     pending: bytes::Bytes,
 }
 
 impl ControllerWriter {
-    fn new(writer: tokio::net::unix::OwnedWriteHalf) -> Self {
+    fn new(writer: crate::platform::net::unix::OwnedWriteHalf) -> Self {
         Self {
             writer: Some(writer),
             pending: bytes::Bytes::new(),
@@ -189,15 +209,16 @@ pub async fn serve(
     stop: CancellationToken,
     prepare: impl Fn(&Value) -> Preparation,
 ) -> Result<()> {
-    serve_with_activity(
-        stream,
-        initial,
-        jobs,
-        stop,
-        prepare,
-        crate::native::docker::lifecycle::active_current,
-    )
-    .await
+    serve_with_activity(stream, initial, jobs, stop, prepare, containers_active).await
+}
+
+#[cfg(unix)]
+use crate::native::docker::lifecycle::active_current as containers_active;
+
+/// Cairn does not manage a container engine on Windows.
+#[cfg(windows)]
+async fn containers_active(_firecracker: bool) -> Result<bool> {
+    Ok(false)
 }
 
 async fn serve_with_activity<F: Future<Output = Result<bool>>>(
@@ -228,7 +249,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
         let mut timer = tokio::time::interval(Duration::from_millis(100));
         loop {
             timer.tick().await;
-            if super::process::boot_ms().map_or(true, |now| now >= deadline) {
+            if super::request::boot_ms().map_or(true, |now| now >= deadline) {
                 deadline_stop.cancel();
                 break;
             }
@@ -507,15 +528,83 @@ fn native_resume_cutoff(plan: &Value) -> Option<u64> {
     plan["resumeBeforeBootMs"].as_u64()
 }
 
+type Admission = (
+    u64,
+    Option<u64>,
+    Option<PathBuf>,
+    Option<super::protocol::NativeStartupSpace>,
+);
+
+#[cfg(windows)]
+fn spawn_turn(
+    (launch, credentials): (Launch, TurnCredentials),
+    _helper: (&std::path::Path, bool),
+    (deadline_boot_ms, start_before_boot_ms, startup_project, native_startup_space): Admission,
+    turn_id: String,
+    events: mpsc::Sender<Event>,
+    stop: TurnStop,
+    poisoned: super::registry::Poison,
+) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    if startup_project.is_some() || native_startup_space.is_some() {
+        return Err(Error::bad("Windows nodes have no workspace quotas."));
+    }
+    let request = super::Request {
+        command: String::new(),
+        environment: launch.environment,
+        program: Some([vec![launch.program], launch.args].concat()),
+        start_before_boot_ms,
+        startup_project: None,
+        native_startup_space: None,
+        deadline_boot_ms,
+    };
+    let provider = super::windows::Provider::spawn(&request, &launch.cwd, launch.prompt)?;
+    Ok(tokio::spawn(async move {
+        let turn = Turn {
+            turn_id,
+            events,
+            stop,
+            poisoned,
+            credentials,
+            resumed: start_before_boot_ms.is_some(),
+        };
+        let Some(mut provider) = provider else {
+            let receipt = super::request::stopped_startup(true).receipt;
+            return turn.finish(Some(receipt), true, async { Ok(()) }).await;
+        };
+        let (out, err) = turn.forward(provider.stdout(), provider.stderr());
+        let receipt = provider.supervise(&turn.stop).await;
+        if let Err(error) = &receipt {
+            tracing::warn!(%error, "Provider termination is unconfirmed");
+        }
+        let confirmed = receipt.is_ok();
+        turn.finish(receipt.ok(), confirmed, joined(out, err)).await
+    }))
+}
+
+/// What outlives the process of one provider turn.
+struct Turn {
+    turn_id: String,
+    events: mpsc::Sender<Event>,
+    stop: TurnStop,
+    poisoned: super::registry::Poison,
+    credentials: TurnCredentials,
+    /// Whether the turn could be refused by its own startup cutoff.
+    resumed: bool,
+}
+
+type Reader = tokio_util::task::AbortOnDropHandle<Result<()>>;
+
+async fn joined(out: Reader, err: Reader) -> Result<()> {
+    out.await.map_err(Error::internal)??;
+    err.await.map_err(Error::internal)??;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn spawn_turn(
     prepared: (Launch, TurnCredentials),
     (executable, allow_sudo): (&std::path::Path, bool),
-    admission: (
-        u64,
-        Option<u64>,
-        Option<PathBuf>,
-        Option<super::protocol::NativeStartupSpace>,
-    ),
+    admission: Admission,
     turn_id: String,
     events: mpsc::Sender<Event>,
     stop: TurnStop,
@@ -524,18 +613,18 @@ fn spawn_turn(
     let (launch, credentials) = prepared;
     let (deadline_boot_ms, start_before_boot_ms, startup_project, native_startup_space) = admission;
     let args = [vec![launch.program], launch.args].concat();
-    let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
+    let (parent, child_control) = crate::platform::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let control = UnixStream::from_std(parent)?;
     let fd = child_control.as_raw_fd();
-    let mut helper = Command::new(executable);
+    let mut helper = tokio::process::Command::new(executable);
     helper.arg("background-job-helper");
     helper
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8");
     if allow_sudo {
-        helper.env(super::process::SUDO_FALLBACK, "1");
+        helper.env(super::request::SUDO_FALLBACK, "1");
     }
     helper.current_dir(launch.cwd);
     unsafe {
@@ -562,7 +651,7 @@ fn spawn_turn(
         .process_group(0)
         .kill_on_drop(true);
     let encoded = serde_json::to_vec(&request)?;
-    if encoded.len() > super::process::MAX_REQUEST {
+    if encoded.len() > super::request::MAX_REQUEST {
         return Err(Error::too_large(
             "Provider launch request exceeds its limit.",
         ));
@@ -631,18 +720,16 @@ fn spawn_turn(
                 "Provider supervisor did not start; environment fencing is required.",
             ));
         }
-        let out = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(forward(
-            stdout,
-            false,
-            turn_id.clone(),
-            events.clone(),
-        )));
-        let err = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(forward(
-            stderr,
-            true,
-            turn_id.clone(),
-            events.clone(),
-        )));
+        let turn = Turn {
+            turn_id,
+            events,
+            stop,
+            poisoned,
+            credentials,
+            resumed: start_before_boot_ms.is_some(),
+        };
+        let (out, err) = turn.forward(stdout, stderr);
+        let stop = &turn.stop;
         let (read, mut write) = control.split();
         let mut receipt = Vec::new();
         let mut read = read.take(128 * 1024 + 1);
@@ -652,9 +739,9 @@ fn spawn_turn(
             result = &mut receiving => result,
             () = stop.cancel.cancelled() => {
                 if stop.pause.is_cancelled() {
-                    let _ = write.write_all(super::process::PAUSE_PROVIDER).await;
+                    let _ = write.write_all(super::request::PAUSE_PROVIDER).await;
                 } else if stop.graceful.is_cancelled() {
-                    let _ = write.write_all(super::process::GRACEFUL_PROVIDER_STOP).await;
+                    let _ = write.write_all(super::request::GRACEFUL_PROVIDER_STOP).await;
                 }
                 let _ = write.shutdown().await;
                 receiving.await
@@ -663,18 +750,54 @@ fn spawn_turn(
         let status = child.wait().await;
         stdin.abort();
         if status.as_ref().is_ok_and(|status| !status.success()) {
-            poisoned.report(&receipt);
+            turn.poisoned.report(&receipt);
         }
         let receipt = result
             .ok()
             .and_then(|_| serde_json::from_slice::<super::Receipt>(&receipt).ok());
+        let confirmed = receipt.is_some() && status.is_ok_and(|status| status.success());
+        turn.finish(receipt, confirmed, joined(out, err)).await
+    }))
+}
+
+impl Turn {
+    fn forward(
+        &self,
+        stdout: impl AsyncRead + Unpin + Send + 'static,
+        stderr: impl AsyncRead + Unpin + Send + 'static,
+    ) -> (Reader, Reader) {
+        let start = |task| tokio_util::task::AbortOnDropHandle::new(task);
+        (
+            start(tokio::spawn(forward(
+                stdout,
+                false,
+                self.turn_id.clone(),
+                self.events.clone(),
+            ))),
+            start(tokio::spawn(forward(
+                stderr,
+                true,
+                self.turn_id.clone(),
+                self.events.clone(),
+            ))),
+        )
+    }
+
+    /// Publishes the end of the turn. `confirmed` states that the provider and
+    /// its descendants have stopped.
+    async fn finish(
+        self,
+        receipt: Option<super::Receipt>,
+        confirmed: bool,
+        readers: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
         let code = receipt
             .as_ref()
             .and_then(|receipt| receipt.exit_code)
             .unwrap_or(143);
         // An ordinary exit, lost supervisor or expired lease cannot certify a pause.
         let code = if code == NATIVE_TURN_PAUSED
-            && !(stop.pause.is_cancelled()
+            && !(self.stop.pause.is_cancelled()
                 && receipt
                     .as_ref()
                     .is_some_and(|r| r.stopped && !r.timed_out && r.signal.is_none()))
@@ -685,13 +808,7 @@ fn spawn_turn(
         } else {
             code
         };
-        let confirmed = receipt.is_some() && status.is_ok_and(|status| status.success());
-        let readers = async {
-            out.await.map_err(Error::internal)??;
-            err.await.map_err(Error::internal)??;
-            Ok::<_, Error>(())
-        };
-        let credential_error = credentials.clear().err();
+        let credential_error = self.credentials.clear().err();
         let closed = confirmed
             && credential_error.is_none()
             && matches!(
@@ -699,15 +816,15 @@ fn spawn_turn(
                 Ok(Ok(()))
             );
         if !closed {
-            poisoned.stop.cancel();
+            self.poisoned.stop.cancel();
         }
         let no_spawn = closed
             && receipt.as_ref().is_some_and(|receipt| {
                 receipt.stopped && receipt.exit_code.is_none() && receipt.signal.is_none()
             });
         let unstarted = if no_spawn {
-            stop.unstarted_output.map(|data| Event::Output {
-                turn_id: turn_id.clone(),
+            self.stop.unstarted_output.map(|data| Event::Output {
+                turn_id: self.turn_id.clone(),
                 stderr: false,
                 data,
             })
@@ -716,12 +833,12 @@ fn spawn_turn(
         };
         let event = match closed {
             true => Event::TurnFinished {
-                turn_id,
+                turn_id: self.turn_id,
                 code,
-                provider_never_started: no_spawn && start_before_boot_ms.is_some(),
+                provider_never_started: no_spawn && self.resumed,
             },
             _ => Event::TurnFailed {
-                turn_id,
+                turn_id: self.turn_id,
                 message: if credential_error.is_some() {
                     "Managed provider credentials could not be cleared; environment fencing is required.".into()
                 } else {
@@ -731,16 +848,16 @@ fn spawn_turn(
         };
         let forwarding = async {
             if let Some(unstarted) = unstarted {
-                events.send(unstarted).await?;
+                self.events.send(unstarted).await?;
             }
-            events.send(event).await
+            self.events.send(event).await
         };
         let delivered = matches!(
             tokio::time::timeout(Duration::from_secs(2), forwarding).await,
             Ok(Ok(()))
         );
         if !delivered {
-            poisoned.stop.cancel();
+            self.poisoned.stop.cancel();
         }
         if closed && delivered {
             Ok(())
@@ -749,7 +866,7 @@ fn spawn_turn(
                 "Provider termination was not confirmed; environment fencing is required.",
             ))
         }
-    }))
+    }
 }
 
 async fn forward(
@@ -776,7 +893,7 @@ async fn forward(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod credential_tests {
     use super::*;
 
@@ -829,7 +946,7 @@ mod credential_tests {
     #[tokio::test]
     async fn deadline_forwards_a_failure_reported_only_after_shutdown() {
         use super::super::channel::Channel;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("helper");
@@ -881,7 +998,7 @@ exit 1
     #[tokio::test]
     async fn a_running_job_keeps_the_environment_active_when_docker_is_unreachable() {
         use super::super::channel::Channel;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1046,7 +1163,7 @@ echo '{"exitCode":0,"elapsedMs":1,"stopped":true,"timedOut":false,"logTail":"","
             (launch, TurnCredentials(None)),
             (&std::env::current_exe().unwrap(), false),
             (
-                super::super::process::boot_ms().unwrap() + 5000,
+                super::super::request::boot_ms().unwrap() + 5000,
                 None,
                 None,
                 None,
@@ -1082,7 +1199,7 @@ echo '{"exitCode":0,"elapsedMs":1,"stopped":true,"timedOut":false,"logTail":"","
 
     #[test]
     fn manages_claude_credentials_after_switching_a_retained_firecracker_home() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
         let codex = root.path().join(".codex");

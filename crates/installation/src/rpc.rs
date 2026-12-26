@@ -286,9 +286,7 @@ async fn terminate(child: &mut Child, observation: &mut Termination) {
     }
     if let Some(pid) = child.id() {
         observation.cleanup.action = CleanupAction::Term;
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
-        }
+        crate::platform::process::interrupt(pid);
     }
     match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
         Ok(result) => observation
@@ -1020,7 +1018,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_codex_stderr_disk_failure_is_reported_without_retry_or_raw_output() {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("codex");

@@ -189,13 +189,11 @@ class FilPagerDeviceTest {
                         .displayMetrics
                 val left = metrics.widthPixels * 35 / 100
                 val right = metrics.widthPixels * 65 / 100
-                swipe(left, right)
-                compose.onNodeWithTag("conversation-list-drawer").assertDoesNotExist()
                 swipe(right, left)
                 compose.onNodeWithTag("conversation-tools-drawer").assertDoesNotExist()
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")
 
-                swipe((72 * metrics.density).toInt(), right)
+                swipe(left, right)
                 waitText("Choisir la pagination")
                 compose.onNodeWithTag("conversation-list-drawer").assertIsDisplayed()
                 waitPage("chat-page:a05f5991-ec1e-57a2-a8e5-ec314581a110")

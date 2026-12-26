@@ -35,7 +35,7 @@ import {
   observeRunner,
   observeUnready,
 } from '../../../../packages/contracts/nodes'
-import { nodeBackend } from '../agent-access'
+import { isWindowsNode, nodeBackend } from '../agent-access'
 import { analytics } from '../analytics'
 import {
   api,
@@ -65,6 +65,9 @@ const nodes = ref<ExecutionNode[]>([])
 const share = shareSpaceRead('nodes')
 const nativeCallers = ref<NativeCaller[]>([])
 const enrollmentBackend = ref<'firecracker' | 'native'>('firecracker')
+const enrollmentOs = ref<'linux' | 'windows'>('linux')
+// A Windows machine only runs native environments.
+const requestedBackend = computed(() => enrollmentOs.value === 'windows' ? 'native' : enrollmentBackend.value)
 
 // Stops before deleting while a conversation disk is mounted and keeps the unit until the rest is gone, so it can be rerun.
 // Both runtimes share the gateway to Cairn; the last one on the machine removes it.
@@ -78,18 +81,26 @@ const uninstallCommands = {
   firecracker: `sudo systemctl disable --now cairn-node; sudo docker rm -f cairn-execution-node; sudo rm -rf /etc/systemd/system/cairn-node.service /opt/cairn-node /var/lib/cairn-node; sudo sh -c 'if [ ! -e /var/lib/cairn-native ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi'`,
   native: nativeUninstallCommand,
 }
+// `rd` accepts the long paths that conversations leave behind, unlike Windows PowerShell's Remove-Item.
+const windowsUninstallCommand = String.raw`Stop-Service CairnNode -ErrorAction Stop; Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'NT SERVICE\CairnNode'; sc.exe delete CairnNode; cmd /c rd /s /q "\\?\$env:ProgramData\Cairn"`
+
+function uninstallCommand(node: ExecutionNode) {
+  return isWindowsNode(node) ? windowsUninstallCommand : uninstallCommands[nodeBackend(node)]
+}
+
 const mountedHelp = 'If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.'
 const grantHelp = [
   'Chosen agents may run their conversations on this machine. A tag or capability never grants access by itself.',
   'You can change this later on each agent’s page.',
 ].join('\n\n')
+
 const backendNames = { firecracker: 'Firecracker VM', native: 'native process' }
 const enrollmentHelp = computed(() => {
   const name = replacing.value?.name
   return [
     name
       ? `Install the ${backendNames[enrollmentBackend.value]} runtime on the machine running ${name}. It appears here beside ${name}; once it connects and is set up, Cairn offers to revoke ${name}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.`
-      : 'Connect a trusted Linux machine, then choose its execution backend and authorized agents.',
+      : 'Connect a trusted Linux or Windows machine, then choose its execution backend and authorized agents.',
     'Cairn introduces the machine to the manager: no manager address, certificate or open port is needed. They connect directly when the networks allow it. Otherwise their traffic, including conversation disks, passes through Cairn’s servers encrypted end to end, so Cairn cannot read it.',
   ].join('\n\n')
 })
@@ -104,7 +115,7 @@ const adding = ref(false)
 const enrollment = ref<NodeEnrollment | null>(null)
 const enrollmentCommand = computed(() => {
   const origin = enrollment.value?.managerUrl
-  return origin ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
+  return origin && enrollment.value?.os !== 'windows' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
 })
 // Machines known when the code was created, to recognise the newly connected one.
 const error = ref('')
@@ -304,9 +315,10 @@ function enroll() {
     enrollment.value = await createNodeEnrollment(api, {
       name: name.value,
       managerUrl: managerUrl.value.trim() || null,
-      backend: enrollmentBackend.value,
+      backend: requestedBackend.value,
+      os: enrollmentOs.value,
     })
-    analytics.track('node_token_created', { backend: enrollmentBackend.value })
+    analytics.track('node_token_created', { backend: requestedBackend.value, os: enrollmentOs.value })
   })
 }
 
@@ -319,6 +331,7 @@ function addMachine() {
 function switchBackend(node: ExecutionNode) {
   replacing.value = node
   enrollmentBackend.value = nodeBackend(node) === 'native' ? 'firecracker' : 'native'
+  enrollmentOs.value = 'linux'
   name.value = node.name
   enrollment.value = null
   error.value = ''
@@ -674,7 +687,7 @@ function revoke() {
       <section class="node-form">
         <div class="flex items-start gap-1">
           <p class="text-sm text-muted">
-            {{ replacing ? `Install the ${backendNames[enrollmentBackend]} runtime on ${replacing.name}. You revoke the old one after.` : 'Connect a trusted Linux machine.' }}
+            {{ replacing ? `Install the ${backendNames[enrollmentBackend]} runtime on ${replacing.name}. You revoke the old one after.` : 'Connect a trusted Linux or Windows machine.' }}
           </p>
           <UiHelp class="-my-0.5" :about="replacing ? 'Switching the runtime' : 'Adding a machine'" :text="enrollmentHelp" />
         </div>
@@ -684,6 +697,21 @@ function revoke() {
         <form class="mt-3 grid gap-3" @submit.prevent="enroll">
           <VirtualSelect
             v-if="!replacing"
+            v-model="enrollmentOs"
+            label="Operating system"
+            :options="[
+              { value: 'linux', label: 'Linux' },
+              { value: 'windows', label: 'Windows' },
+            ]"
+          />
+          <div v-if="enrollmentOs === 'windows'" class="flex items-start gap-1">
+            <p class="text-sm text-power">
+              For people you trust only: agents get administrator rights on the computer, without a VM.
+            </p>
+            <UiHelp class="-my-0.5" about="Windows" text="Windows only offers Native administrator: agents run directly on the computer. There is no protected mode. Requires Windows 10 (1809 or later), Windows 11 or Windows Server 2019 or later, on x86-64. Cairn’s managed browser and Antigravity are not available there yet." />
+          </div>
+          <VirtualSelect
+            v-if="!replacing && enrollmentOs === 'linux'"
             v-model="enrollmentBackend"
             label="Execution backend"
             :options="[
@@ -691,7 +719,7 @@ function revoke() {
               { value: 'native', label: 'Native process · trusted people only' },
             ]"
           />
-          <div v-if="enrollmentBackend === 'native'" class="flex items-start gap-1">
+          <div v-if="enrollmentOs === 'linux' && enrollmentBackend === 'native'" class="flex items-start gap-1">
             <p class="text-sm text-muted">
               Weaker isolation than a VM. Linux x86-64 with systemd.
             </p>
@@ -728,7 +756,12 @@ function revoke() {
         </form>
         <div v-if="enrollment" class="mt-4 grid gap-2">
           <template v-if="enrollment.installCommand">
-            <p><strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
+            <p v-if="enrollment.os === 'windows'">
+              <strong>1.</strong> On the Windows computer, open PowerShell with “Run as administrator” and run:
+            </p>
+            <p v-else>
+              <strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:
+            </p>
             <code class="block break-all select-all" aria-label="Machine installation command">{{ enrollment.installCommand }}</code>
             <p><strong>2.</strong> When prompted, enter this single-use code. It expires {{ new Date(enrollment.expiresAt).toLocaleString() }}.</p>
           </template>
@@ -877,7 +910,7 @@ function revoke() {
           <UiHelp about="Agents" :text="grantHelp" />
         </div>
         <p v-if="granting.nativeModeRequest?.mode === 'administrator'" class="text-power">
-          Granting access here gives these agents unrestricted passwordless sudo on the real host. Every trusted person may direct them to administer this machine. Root can read local credentials and defeat cooperative limits. Saving confirms this access.
+          Granting access here gives these agents {{ isWindowsNode(granting) ? 'administrator rights' : 'unrestricted passwordless sudo' }} on the real host. Every trusted person may direct them to administer this machine. {{ isWindowsNode(granting) ? 'An administrator' : 'Root' }} can read local credentials and defeat cooperative limits. Saving confirms this access.
         </p>
         <ResourceListStatus kind="agents" />
         <label v-for="agent in state.agents" :key="agent.id" class="access-row">
@@ -1094,10 +1127,10 @@ function revoke() {
         <p>The working files of every conversation on this machine will be lost. Their history, attachments and artifacts are kept.</p>
         <p>Their environments expire. The next message starts an empty environment on an authorized machine. Conversations fixed to this machine wait until their placement changes.</p>
         <div class="flex items-start gap-1">
-          <p>Files stored on the machine are not deleted. To uninstall it, run on the machine:</p>
-          <UiHelp v-if="revoking.capabilities.backend === 'native'" about="Uninstalling the machine" :text="mountedHelp" />
+          <p>Files stored on the machine are not deleted. To uninstall it, run on the machine{{ isWindowsNode(revoking) ? ', in PowerShell opened as administrator' : '' }}:</p>
+          <UiHelp v-if="revoking.capabilities.backend === 'native' && !isWindowsNode(revoking)" about="Uninstalling the machine" :text="mountedHelp" />
         </div>
-        <code class="block break-all select-all">{{ uninstallCommands[nodeBackend(revoking)] }}</code>
+        <code class="block break-all select-all">{{ uninstallCommand(revoking) }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept on that machine.
         </p>
@@ -1133,9 +1166,9 @@ function revoke() {
         <p>Their environments expire. The next message starts an empty environment.</p>
         <div class="flex items-start gap-1">
           <p>Then uninstall the previous runtime on the machine:</p>
-          <UiHelp v-if="nodeBackend(retiring.previous) === 'native'" about="Uninstalling the previous runtime" :text="mountedHelp" />
+          <UiHelp v-if="nodeBackend(retiring.previous) === 'native' && !isWindowsNode(retiring.previous)" about="Uninstalling the previous runtime" :text="mountedHelp" />
         </div>
-        <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommands[nodeBackend(retiring.previous)] }}</code>
+        <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommand(retiring.previous) }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept for the previous runtime.
         </p>

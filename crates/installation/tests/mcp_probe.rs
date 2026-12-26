@@ -1,6 +1,6 @@
 use common::McpFixture;
 
-mod common;
+use crate::common;
 
 use axum::{
     Json, Router,

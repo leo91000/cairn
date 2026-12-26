@@ -5,6 +5,7 @@ use super::{
     Lease,
     output_redactions::{Delivery, Handle},
 };
+use crate::platform::net::{UnixListener, UnixStream};
 use crate::{
     error::{Error, Result},
     service::Service,
@@ -16,10 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 pub const SOCKET: &str = "cairn-auth.sock";
@@ -153,7 +151,7 @@ async fn serve_inner(
     scope: Option<Handle>,
     #[cfg(test)] probe: Option<std::sync::Arc<DeliveryProbe>>,
 ) -> Result<Broker> {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::platform::os::unix::fs::PermissionsExt;
     private_dir(&lease.home).await?;
     let path = lease.home.join(SOCKET);
     if path.exists() {
@@ -234,7 +232,7 @@ async fn respond(
             .total_bytes
             .store(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         if probe.small_socket {
-            use std::os::fd::AsRawFd;
+            use crate::platform::os::fd::AsRawFd;
             let capacity: libc::c_int = 4096;
             let result = unsafe {
                 libc::setsockopt(

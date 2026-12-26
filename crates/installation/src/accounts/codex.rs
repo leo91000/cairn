@@ -5,6 +5,7 @@ use super::{
     save,
     usage::{self, Resets, Usage},
 };
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     auth::hex_digest,
     config::{id, now},
@@ -19,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };

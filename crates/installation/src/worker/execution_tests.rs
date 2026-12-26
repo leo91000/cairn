@@ -2590,3 +2590,269 @@ async fn native_initial_refusal_cannot_replay_an_earlier_launch_or_reset_a_spent
         .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn a_lost_codex_wakeup_is_checked_against_its_history_after_the_fence() {
+    use crate::worker::checkpoint::NativeResume;
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::any};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Lost,
+        LostAgain,
+        Unreadable,
+        StoppedAfterwards,
+        RefusedByController,
+        RefusedDuringFence,
+        CapacityRefusedDuringFence,
+        Stopped,
+        Expired,
+        DispatchExpired,
+        RecoveriesSpent,
+        Acknowledged,
+        AccessRevoked,
+        ProviderFailed,
+        WithoutSession,
+        OrdinaryMessage,
+        Claude,
+        OpenCode,
+    }
+
+    for case in [
+        Case::Lost,
+        Case::LostAgain,
+        Case::Unreadable,
+        Case::StoppedAfterwards,
+        Case::RefusedByController,
+        Case::RefusedDuringFence,
+        Case::CapacityRefusedDuringFence,
+        Case::Stopped,
+        Case::Expired,
+        Case::DispatchExpired,
+        Case::RecoveriesSpent,
+        Case::Acknowledged,
+        Case::AccessRevoked,
+        Case::ProviderFailed,
+        Case::WithoutSession,
+        Case::OrdinaryMessage,
+        Case::Claude,
+        Case::OpenCode,
+    ] {
+        let refused_during_fence = matches!(
+            case,
+            Case::RefusedDuringFence | Case::CapacityRefusedDuringFence
+        );
+        let fenced = Arc::new(AtomicBool::new(false));
+        let app = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let fenced = fenced.clone();
+            async move {
+                let refusal = "/runs/attempt/turn/wire-turn/native-recovery-refusal";
+                let refused = case == Case::RefusedByController
+                    || (refused_during_fence && fenced.load(Ordering::SeqCst));
+                match (request.method().as_str(), request.uri().path()) {
+                    ("DELETE", "/runs/attempt") => {
+                        fenced.store(true, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    ("GET", path) if path == refusal && refused => axum::Json(json!({
+                        "attemptId": "attempt",
+                        "turnId": "wire-turn",
+                        "message": "Refused before dispatch.",
+                        "capacity": case == Case::CapacityRefusedDuringFence,
+                    }))
+                    .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }));
+        let (_root, service, server) = fence_service(app).await;
+        let id = crate::config::id();
+        let run_id = id.clone();
+        let held_until = now() + if case == Case::Expired { -1 } else { 120_000 };
+        let deadline = if case == Case::DispatchExpired {
+            now() - 1
+        } else {
+            held_until
+        };
+        let saved = service
+            .store
+            .transaction(move |db| {
+                let provider = match case {
+                    Case::Claude => "claude",
+                    Case::OpenCode => "opencode",
+                    _ => "codex",
+                };
+                db.add_run_fixture(&json!({
+                    "id": run_id,
+                    "taskId": run_id,
+                    "status": "running",
+                    "sessionId": (case != Case::WithoutSession).then_some("saved-session"),
+                    "snapshot": { "agent": { "provider": provider } },
+                    "waitInputId": (case != Case::OrdinaryMessage).then_some("wake"),
+                    "chatExecution": { "messageId": "wake", "recovery": false },
+                }))?;
+                let recoveries = match case {
+                    Case::RecoveriesSpent => MAX_CONTROLLER_RECOVERIES,
+                    Case::LostAgain => 1,
+                    _ => 0,
+                };
+                let history = (case == Case::LostAgain).then(|| {
+                    json!({
+                        "messageId": "wake",
+                        "sessionId": "saved-session",
+                        "provider": "codex",
+                        "requireSaved": false,
+                    })
+                });
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt",
+                    "launched": true,
+                    "launchedTurn": "wake",
+                    "launchedTurnBefore": "previous",
+                    "nativeResume": { "state": "dispatched", "deadline": deadline },
+                    "nativeRecoveryTurn": "wire-turn",
+                    "turnPending": true,
+                    "nativeSteeringReady": (case == Case::Acknowledged).then_some(true),
+                    "nativeHistory": history,
+                    "providerFailed": (case == Case::ProviderFailed).then_some(true),
+                    "controllerRecoveries": recoveries,
+                    "remainingMs": null,
+                    "heldEnvironment": {
+                        "attempt": "attempt",
+                        "generation": "generation",
+                        "expiresAt": held_until,
+                    },
+                }))?;
+                saved.store_in(db, &run_id)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        if case == Case::Stopped {
+            cancel.cancel();
+        }
+        let error = match case {
+            Case::AccessRevoked => Error::forbidden("Native admission revoked"),
+            Case::Unreadable => Error::bad_gateway("Invalid control frame."),
+            _ => Error::unavailable("Environment request outcome is unknown."),
+        };
+
+        record_failure(&service, &checkpoint, &cancel, &error, &[])
+            .await
+            .unwrap();
+        let reconciles = refused_during_fence
+            || matches!(
+                case,
+                Case::Lost | Case::LostAgain | Case::Unreadable | Case::StoppedAfterwards
+            );
+        let saved = checkpoint.snapshot().await;
+        assert_eq!(saved.settled().is_none(), reconciles, "{case:?}");
+        if reconciles {
+            // The replacement must wait for the proof that the old attempt stopped.
+            let waiting = service.store.run_state(&id).await.unwrap();
+            assert_eq!(waiting.status, RunStatus::Queued, "{case:?}");
+            assert!(waiting.recovery_pending, "{case:?}");
+            assert!(!waiting.resume_available, "{case:?}");
+            assert!(saved.held_environment.is_none(), "{case:?}");
+            assert_eq!(saved.retired_environment_deadline, Some(held_until));
+            assert!(saved.native_replay_refused(), "{case:?}");
+            assert_eq!(
+                saved.controller_recoveries(),
+                if case == Case::LostAgain { 2 } else { 1 },
+                "{case:?}"
+            );
+        }
+
+        if case == Case::StoppedAfterwards {
+            service
+                .store
+                .change_run(
+                    &id,
+                    crate::runs::RunChanges::cancel_requested_at(Some(now())),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(fence(&service, &checkpoint).await.unwrap());
+        let saved = checkpoint.snapshot().await;
+        settle_native_recovery_refusal(&service, &checkpoint, &saved)
+            .await
+            .unwrap();
+        checkpoint.persist().await.unwrap();
+        release(&service, &checkpoint, None, true).await.unwrap();
+        if reconciles && !refused_during_fence {
+            let run_id = id.clone();
+            let ready = service
+                .store
+                .transaction(move |db| {
+                    let saved = RunCheckpoint::load_in(db, &run_id)?;
+                    crate::worker::schedule::finish_recovery(db, &run_id, saved.as_ref())
+                })
+                .await
+                .unwrap();
+            assert_eq!(ready, case != Case::StoppedAfterwards, "{case:?}");
+        }
+
+        let state = service.store.run_state(&id).await.unwrap();
+        let saved = RunCheckpoint::load(&service.store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let chat = id.clone();
+        let events = service
+            .store
+            .read(move |db| db.events_fixture(&chat, 0, 100))
+            .await
+            .unwrap();
+        let reported = events.iter().any(|event| event["type"] == "error");
+        let checks_history = matches!(case, Case::Lost | Case::LostAgain | Case::Unreadable);
+        assert_eq!(saved.preparing_native_history(), checks_history, "{case:?}");
+        if reconciles {
+            assert!(!reported, "{case:?}: {events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["text"] == crate::worker::schedule::RETRY_AFTER_STOP),
+                "{case:?}: {events:?}"
+            );
+        }
+        match case {
+            Case::Lost | Case::LostAgain | Case::Unreadable => {
+                assert_eq!(state.status, RunStatus::Queued, "{case:?}");
+                assert!(!state.recovery_pending, "{case:?}");
+                assert_eq!(
+                    saved.native_resume,
+                    Some(NativeResume::Preparing { deadline }),
+                    "{case:?}"
+                );
+            }
+            Case::Stopped | Case::StoppedAfterwards => {
+                assert_eq!(state.status, RunStatus::Cancelled, "{case:?}");
+                assert!(!state.resume_available, "{case:?}");
+            }
+            Case::CapacityRefusedDuringFence => {
+                // Nothing was sent, so the provisional recovery is returned.
+                assert_eq!(state.status, RunStatus::Queued);
+                assert_eq!(saved.controller_recoveries(), 0);
+                assert_eq!(
+                    saved.native_resume,
+                    Some(NativeResume::Preparing { deadline })
+                );
+            }
+            Case::RefusedByController | Case::RefusedDuringFence => {
+                assert_eq!(state.error.as_deref(), Some("Refused before dispatch."));
+                assert!(state.resume_available);
+            }
+            _ => {
+                assert_eq!(state.status, RunStatus::Failed, "{case:?}");
+                assert!(!state.resume_available, "{case:?}");
+            }
+        }
+        service.shutdown.cancel();
+        server.abort();
+    }
+}

@@ -2,11 +2,14 @@
 //! See docs/SKILLS.md.
 use super::{metadata, private_dir, relative};
 use crate::error::{Error, Result};
+use crate::platform::libc;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
+use crate::platform::os::unix::fs::PermissionsExt;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::ErrorKind,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
 };
@@ -411,7 +414,7 @@ pub async fn copy_dir(source: &Path, target: &Path) -> Result<()> {
         } else if kind.is_file() {
             fs::copy(item.path(), destination).await?;
         } else if kind.is_symlink() {
-            fs::symlink(fs::read_link(item.path()).await?, destination).await?;
+            crate::platform::fs::copy_link(&item.path(), &destination).await?;
         } else {
             return Err(Error::bad(
                 "Skills can contain only regular files and folders.",
@@ -421,7 +424,15 @@ pub async fn copy_dir(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Windows has no atomic exchange. The caller renames each side in turn.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "Linux reports filesystem errors")]
+fn exchange(_a: &Path, _b: &Path) -> Result<bool> {
+    Ok(false)
+}
+
 /// Atomically exchanges two directories; `false` when the filesystem cannot.
+#[cfg(unix)]
 fn exchange(a: &Path, b: &Path) -> Result<bool> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let (a, b) = (
@@ -453,7 +464,7 @@ fn exchange(a: &Path, b: &Path) -> Result<bool> {
 /// skill, never a mix.
 fn swap(staging: &Path, target: &Path, exists: bool) -> Result<()> {
     if !exists {
-        return std::fs::rename(staging, target).map_err(|error| {
+        return crate::platform::fs::rename_fresh(staging, target).map_err(|error| {
             if matches!(
                 error.kind(),
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
@@ -479,9 +490,9 @@ pub(crate) fn replace_directory(staging: &Path, target: &Path) -> Result<()> {
         target.file_name().unwrap().to_string_lossy(),
         crate::config::id()
     ));
-    std::fs::rename(target, &previous)?;
-    if let Err(error) = std::fs::rename(staging, target) {
-        std::fs::rename(&previous, target)?;
+    crate::platform::fs::rename_fresh(target, &previous)?;
+    if let Err(error) = crate::platform::fs::rename_fresh(staging, target) {
+        crate::platform::fs::rename_fresh(&previous, target)?;
         return Err(error.into());
     }
     std::fs::remove_dir_all(previous)?;
@@ -639,7 +650,7 @@ mod publication_tests {
         let nested = root.join("real/nested");
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("SKILL.md"), b"content").unwrap();
-        std::os::unix::fs::symlink("real/nested", root.join("alias")).unwrap();
+        crate::platform::os::unix::fs::symlink("real/nested", root.join("alias")).unwrap();
         let config = serde_json::from_value(json!({
             "dataDir": temp.path().join("data"),
             "home": temp.path(),

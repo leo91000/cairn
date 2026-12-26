@@ -2,7 +2,9 @@
 members = [
   "crates/code-mode",
   "crates/contracts",
+  "crates/direct-peer",
   "crates/installation",
+  "crates/installation-core",
   "crates/beacon",
   "crates/node-gateway",
   "crates/node-transport",
@@ -29,7 +31,9 @@ publish = false
 [workspace.dependencies]
 cairn-code-mode = { path = "crates/code-mode" }
 cairn-contracts = { path = "crates/contracts" }
+cairn-direct-peer = { path = "crates/direct-peer" }
 cairn-installation = { path = "crates/installation" }
+cairn-installation-core = { path = "crates/installation-core" }
 cairn-node-gateway = { path = "crates/node-gateway" }
 cairn-plugin-api = { path = "crates/plugin-api" }
 cairn-plugin-host = { path = "crates/plugin-host" }

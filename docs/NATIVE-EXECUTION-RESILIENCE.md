@@ -88,7 +88,9 @@ the environment and asks again for up to 30 seconds after the first loss. The
 original admission deadline still ends the wait earlier, and node maintenance ends
 it once the current query is lost. An answer ends the outage; a refusal by the
 controller ends the wait at once. A lost reply to the submission itself remains
-uncertain and is never sent again. The manager logs the first lost query of a wait,
+uncertain and is never sent again, except for a scheduled Codex wakeup, which is
+first [checked against its saved thread](RESTART-RECOVERY.md#dispatched-native-continuations).
+The manager logs the first lost query of a wait,
 and the HTTP status when a controller rejects a continuation request without a more
 precise code. An idle environment (ADR-0105) does not wait: the same refusal closes
 it and returns the message to the queue for an ordinary start.

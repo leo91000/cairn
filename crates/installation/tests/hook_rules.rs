@@ -1,6 +1,6 @@
 //! Hook rules through the authenticated API, the public MCP and the installation tools
 //! (ADR-0075, « Règles de hook » and « Autorité des règles »).
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
@@ -12,11 +12,9 @@ use common::AgentFixture;
 use common::account_fixture::AccountFixtures;
 use serde_json::{Value, json};
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::hooks;
 
 use hooks::{MEMBER, OWNER, granted, mcp_result};
 

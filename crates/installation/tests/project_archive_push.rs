@@ -1,7 +1,7 @@
 //! A signed GitHub push prepares the project archive of its revision, through the
 //! same Beacon delivery route, worker and Git commands as production. Git reaches a
 //! local bare repository in place of github.com.
-mod common;
+use crate::common;
 
 use axum::{
     Router,

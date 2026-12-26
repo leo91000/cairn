@@ -1,8 +1,13 @@
 //! The VM-local MCP origin. A guest loopback port is relayed over vsock to the
 //! run's MCP channel on the host, so agents never need the manager's network.
-use super::{listener, wire};
+#[cfg(unix)]
+use super::listener;
+use super::wire;
+#[cfg(unix)]
 use std::{os::fd::AsRawFd, path::PathBuf};
+#[cfg(unix)]
 use tokio::{net::UnixListener, task::JoinHandle};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 /// The guest loopback port, and the host vsock port it is relayed to.
@@ -31,6 +36,7 @@ pub(crate) fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 }
 
 /// Guest side: relays loopback connections to the host for the VM's lifetime.
+#[cfg(unix)]
 pub(super) async fn serve_guest(stop: CancellationToken) {
     use tokio_vsock::{VsockAddr, VsockStream};
 
@@ -59,6 +65,7 @@ pub(super) async fn serve_guest(stop: CancellationToken) {
 
 /// Host side: relays an attempt's guest connections to its run channel. A run
 /// without a channel gets its connections closed.
+#[cfg(unix)]
 pub(super) fn relay(
     listener: UnixListener,
     channel: Option<PathBuf>,
@@ -99,7 +106,7 @@ pub(super) fn relay(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

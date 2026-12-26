@@ -630,9 +630,13 @@ internal fun NodesSection(
                 val administrator = node.nativeModeRequest?.mode == "administrator"
                 if (administrator)
                     Note(
-                        "⚠ Donne sudo sans mot de passe sur l’hôte réel.",
+                        if (node.windows) "⚠ Donne les droits administrateur sur l’ordinateur réel."
+                        else "⚠ Donne sudo sans mot de passe sur l’hôte réel.",
                         "Natif administrateur · ${node.name}",
-                        "Natif administrateur : accorder l’accès donne sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne restaure pas la machine.",
+                        if (node.windows)
+                            "Natif administrateur : accorder l’accès donne les droits administrateur sur l’ordinateur réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Retirer l’accès ne restaure pas la machine."
+                        else
+                            "Natif administrateur : accorder l’accès donne sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne restaure pas la machine.",
                     )
                 SwitchRow(
                     "Exécuter ses conversations",

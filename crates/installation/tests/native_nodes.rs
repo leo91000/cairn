@@ -7,8 +7,8 @@ use crate::common::run_fixture::{RunFixture, add_conversation_run_fixture};
 use common::AgentFixture;
 use common::StoreAgentFixture;
 
-mod common;
-#[path = "native_nodes/lineage_cycles.rs"]
+use crate::common;
+
 mod lineage_cycles;
 
 use axum::{
@@ -669,11 +669,7 @@ async fn delegated_move_result(
     .expect("Native directing operation did not finish")
 }
 
-#[path = "native_nodes/admission.rs"]
 mod admission;
-#[path = "native_nodes/controls_and_capacity.rs"]
 mod controls_and_capacity;
-#[path = "native_nodes/delegation.rs"]
 mod delegation;
-#[path = "native_nodes/transitions_and_resume.rs"]
 mod transitions_and_resume;

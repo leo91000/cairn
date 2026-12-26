@@ -212,7 +212,7 @@ fn record_status(
     let mut storage = serde_json::to_value(status)?;
     storage["storage"] = match status.mode {
         StorageMode::Native => crate::native::directory::STORAGE,
-        StorageMode::VmImage => crate::storage::image::FORMAT,
+        StorageMode::VmImage => crate::storage::IMAGE_FORMAT,
     }
     .into();
     storage["activeLocalBytes"] = local_bytes.into();

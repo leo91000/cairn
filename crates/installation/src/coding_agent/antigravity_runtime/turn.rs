@@ -3,6 +3,7 @@ use super::{
     hook::{Mode, Policy},
     side::Sides,
 };
+use crate::platform::libc;
 use crate::{
     accounts::broker,
     chat_inbox::MessageKind,
@@ -507,10 +508,12 @@ pub(super) async fn launch(
     configure(home, plan, &policy(plan, mode), &settings).await?;
     let cwd = Path::new(text(plan, "cwd"));
     let mut command = crate::process::command(&config.antigravity_bin, &launch, &env, Some(cwd));
-    command.stdin(Stdio::piped()).process_group(0);
+    command.stdin(Stdio::piped());
+    crate::platform::process::group(&mut command);
     let child = command
         .spawn()
         .map_err(|_| Error::unavailable("Unable to start the Antigravity CLI."))?;
+    crate::platform::process::own(&child)?;
     Ok((
         child,
         Launched {
@@ -591,7 +594,6 @@ pub(super) fn redirected(root: &Path, path: &Path) -> bool {
 /// SQLite opens a database's journal and WAL beside it by name, so any of them could
 /// send a plan turn's writes elsewhere.
 pub(super) fn planted(directory: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
@@ -607,7 +609,9 @@ pub(super) fn planted(directory: &Path) -> bool {
             if planted(&path) {
                 return true;
             }
-        } else if !metadata.is_file() || metadata.nlink() > 1 {
+        } else if !metadata.is_file()
+            || crate::platform::fs::links(&path, &metadata).map_or(true, |links| links > 1)
+        {
             return true;
         }
     }
@@ -641,7 +645,7 @@ async fn plan_home(state: &Path, bounded: &Path) -> Result<()> {
     fresh_home(bounded).await?;
     let conversations = checked_conversations(state).await?;
     private_dir(&conversations).await?;
-    tokio::fs::symlink(&conversations, bounded.join(CONVERSATIONS)).await?;
+    crate::platform::fs::symlink_async(&conversations, bounded.join(CONVERSATIONS)).await?;
     Ok(())
 }
 
@@ -764,6 +768,13 @@ fn tree_groups(root: i32, processes: &[(i32, i32, i32)]) -> Vec<i32> {
     groups
 }
 
+/// The job object of the CLI contains every process it started.
+#[cfg(windows)]
+fn kill_group(group: i32) {
+    crate::platform::process::kill_group(group.unsigned_abs());
+}
+
+#[cfg(unix)]
 fn kill_group(group: i32) {
     // SAFETY: getpgrp has no preconditions. Never signal Cairn's own group or init's.
     if group <= 1 || group == unsafe { libc::getpgrp() } {
@@ -3128,7 +3139,8 @@ mod tests {
         assert!(!redirected(&state, &conversations));
         let database = conversations.join("conversation.db");
         std::fs::write(root.path().join("elsewhere.db"), "").unwrap();
-        std::os::unix::fs::symlink(root.path().join("elsewhere.db"), &database).unwrap();
+        crate::platform::os::unix::fs::symlink(root.path().join("elsewhere.db"), &database)
+            .unwrap();
         assert!(redirected(&state, &database));
         assert!(planted(&conversations));
         std::fs::remove_file(&database).unwrap();
@@ -3140,7 +3152,8 @@ mod tests {
         assert!(!planted(&conversations));
         std::fs::remove_dir_all(state.join(".gemini")).unwrap();
         std::fs::create_dir_all(state.join(".gemini")).unwrap();
-        std::os::unix::fs::symlink(root.path(), state.join(".gemini/antigravity-cli")).unwrap();
+        crate::platform::os::unix::fs::symlink(root.path(), state.join(".gemini/antigravity-cli"))
+            .unwrap();
         assert!(redirected(&state, &conversations));
     }
 

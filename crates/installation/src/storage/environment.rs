@@ -3,6 +3,7 @@
 //! Ownership is permanent. Reserve the conversation pointer before recording
 //! its physical owner; after the controller has fenced old VMMs, recovery
 //! finishes an interrupted claim. Never move a live image or follow an alias.
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     file_lock::{self, Guard},
@@ -32,7 +33,8 @@ fn identity(value: &str) -> Result<()> {
 }
 
 fn read_identity(path: &Path) -> Result<Option<String>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    use crate::platform::os::unix::fs::OpenOptionsExt;
+    use std::io::Read;
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -144,8 +146,8 @@ async fn persist(path: &Path, value: &str) -> Result<()> {
     atomic_write(path, value.as_bytes()).await?;
     let parent = path.parent().unwrap().to_owned();
     tokio::task::spawn_blocking(move || -> io::Result<()> {
-        std::fs::File::open(&parent)?.sync_all()?;
-        std::fs::File::open(parent.parent().unwrap())?.sync_all()
+        crate::platform::fs::sync_directory(&parent)?;
+        crate::platform::fs::sync_directory(parent.parent().unwrap())
     })
     .await
     .map_err(Error::internal)??;
@@ -479,7 +481,7 @@ mod tests {
         std::fs::remove_file(physical.join(OWNER)).unwrap();
         let secret = state.path().join("external-owner");
         std::fs::write(&secret, &run).unwrap();
-        std::os::unix::fs::symlink(secret, physical.join(OWNER)).unwrap();
+        crate::platform::os::unix::fs::symlink(secret, physical.join(OWNER)).unwrap();
         assert!(directory(state.path(), &run).is_err());
         let invalid = Arc::new(state.path().to_owned());
         assert!(directory(&invalid, "../outside").is_err());

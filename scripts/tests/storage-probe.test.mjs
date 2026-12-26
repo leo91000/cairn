@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import {
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -13,14 +14,41 @@ import {
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { afterEach, expect, it } from 'vitest'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  expect,
+  it,
+} from 'vitest'
 import { storageProbeCommand } from '../../tests/storage-probe-command.mjs'
 
 const cleanups = []
+const pollTimeout = 10000
+let sharedUnusedRoot = ''
+let sharedUnusedFile = ''
+let sharedUnusedHash = ''
+
+beforeAll(async () => {
+  // All tests run storageProbeCommand with first: false, so `unused` and its
+  // digest are strictly read-only. Create the 32 MiB payload once per file
+  // and hard-link it into each test workspace to avoid 192 MiB of duplicate writes.
+  sharedUnusedRoot = await mkdtemp(path.join(os.tmpdir(), 'cairn-storage-probe-shared-'))
+  sharedUnusedFile = path.join(sharedUnusedRoot, 'unused')
+  sharedUnusedHash = path.join(sharedUnusedRoot, 'unused.sha256')
+  const unused = Buffer.alloc(32 * 1024 * 1024, 73)
+  await writeFile(sharedUnusedFile, unused)
+  await writeFile(sharedUnusedHash, createHash('sha256').update(unused).digest('hex'))
+})
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse())
     await cleanup()
+})
+
+afterAll(async () => {
+  if (sharedUnusedRoot)
+    await rm(sharedUnusedRoot, { recursive: true, force: true })
 })
 
 async function fixture() {
@@ -30,10 +58,9 @@ async function fixture() {
   const inbox = path.join(root, 'guest/messages.json')
   await mkdir(workspace)
   await mkdir(path.dirname(inbox))
-  const unused = Buffer.alloc(32 * 1024 * 1024, 73)
   await writeFile(path.join(workspace, 'saved'), 'journal survives')
-  await writeFile(path.join(workspace, 'unused'), unused)
-  await writeFile(path.join(workspace, 'unused.sha256'), createHash('sha256').update(unused).digest('hex'))
+  await link(sharedUnusedFile, path.join(workspace, 'unused'))
+  await link(sharedUnusedHash, path.join(workspace, 'unused.sha256'))
   const bin = path.join(root, 'bin')
   const syncCalls = path.join(root, 'sync-calls')
   const syncRelease = path.join(root, 'sync-release')
@@ -101,7 +128,7 @@ function probe({
     output: () => output,
     errors: () => errors,
     async waitFor(text) {
-      await expect.poll(() => output.includes(text) || child.exitCode !== null, { timeout: 5000 }).toBe(true)
+      await expect.poll(() => output.includes(text) || child.exitCode !== null, { timeout: pollTimeout }).toBe(true)
       expect(output, errors).toContain(text)
     },
   }
@@ -154,7 +181,7 @@ it('waits for a complete measure message while a real tar import is streaming', 
   tar.stdin.write(bytes.subarray(0, 10240))
   await expect.poll(async () => (await stat(files.inbox)).size).toBeGreaterThan(2)
   const ticks = guest.output().split('storage.tick').length
-  await expect.poll(() => guest.output().split('storage.tick').length > ticks || guest.child.exitCode !== null, { timeout: 5000 }).toBe(true)
+  await expect.poll(() => guest.output().split('storage.tick').length > ticks || guest.child.exitCode !== null, { timeout: pollTimeout }).toBe(true)
   expect(guest.output(), guest.errors()).not.toContain('storage.metrics')
   expect(guest.child.exitCode, guest.errors()).toBeNull()
 

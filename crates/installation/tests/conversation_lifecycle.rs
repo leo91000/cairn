@@ -3,7 +3,7 @@ use cairn_contracts::EventKind;
 use common::account_fixture::AccountFixtures;
 use common::node_fixture::*;
 
-mod common;
+use crate::common;
 
 use common::relay_fixture::router;
 
