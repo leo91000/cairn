@@ -82,10 +82,11 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   link that names an agent or a project, or asks for none, still decides that part.
   The command palette offers its words to the agent the composer opens with. Describing a rule
   starts with the main agent and no project, on both.
-- The choice lasts until the page is reloaded or shows another installation. Android keeps it while
-  the app stays open on that installation, until a member opens an agent from the search. On Android
-  it also narrows the list of **Agents** and the conversations drawer, which has the same choice;
-  the web's list of agents and its conversation switcher keep every project.
+- The choice stays while the page is open on that installation; **Find in the Fil** on an agent's page
+  shows every project again, as that agent's work may be anywhere. On Android it stays while the app
+  shows that installation's pages: an outage, or a member opening an agent from the search, shows every
+  project again. There it also narrows the list of **Agents** and the conversations drawer, which has
+  the same choice; the web's list of agents and its conversation switcher keep every project.
 
 ## Web redesign, fifth step: machines (2026-12-25)
 
