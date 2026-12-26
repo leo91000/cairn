@@ -7,7 +7,7 @@
 //! If this host needs a private `/tmp`, put that mount around the whole test runner,
 //! not each native process. Session shutdown must reap the actual native child before
 //! a replacement resumes its persisted thread; a bubblewrap monitor can exit sooner.
-mod common;
+use crate::common;
 
 use axum::{Router, body::Bytes, routing::post};
 use cairn_installation::{claude_process, config::Config};

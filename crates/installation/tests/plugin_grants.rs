@@ -1,5 +1,5 @@
 //! Grant contracts through the authenticated API and actual plugin dispatcher.
-mod common;
+use crate::common;
 
 use axum::{Router, body::Body, http::StatusCode, routing::any};
 use cairn_installation::{
@@ -14,8 +14,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
 use fixture::{Fixture, contribution, running_conversation, support};
 

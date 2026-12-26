@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::TestRequest;
 
@@ -972,11 +972,16 @@ async fn public_svg_is_downloaded_as_an_attachment() {
 async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without_another_read() {
     use std::time::Duration;
 
-    let relay = RelayedInstallation::new(axum::Router::new()).await;
+    let app = common::Fixture::new().await;
+    app.relay.set_request_timeout(Duration::from_secs(3));
+    let relay = RelayedInstallation::with_app(axum::Router::new(), String::new(), app).await;
     let (run, artifact) =
         seeded_artifact(&relay, &vec![b'x'; 12_000_000], "application/octet-stream").await;
     let shared = visibility(&relay, &run, &artifact, "public").await;
     let public = shared["publicUrl"].as_str().unwrap();
+    // Provision stream accounts before opening stalled downloads so account setup
+    // cannot consume the download inactivity window.
+    let cookies = common::stream_accounts(&relay).await;
     let mut downloads = Vec::new();
     for _ in 0..4 {
         let response = relay
@@ -994,37 +999,41 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
         "Public downloads must have their own small capacity pool"
     );
 
-    let cookies = common::stream_accounts(&relay).await;
-    let mut live = Vec::new();
-    for index in 0..24 {
-        let response = relay
-            .app
-            .client
-            .get(format!("{}/chats/stream", relay.base))
-            .header("cookie", &cookies[index / 8])
-            .response()
-            .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "All live-stream slots must remain available"
-        );
-        live.push(response);
-    }
+    let live = futures_util::future::join_all((0..24).map(|index| {
+        let client = relay.app.client.clone();
+        let url = format!("{}/chats/stream", relay.base);
+        let cookie = cookies[index / 8].clone();
+        async move {
+            let response = client.get(url).header("cookie", &cookie).response().await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "All live-stream slots must remain available"
+            );
+            response
+        }
+    }))
+    .await;
+
+    assert_eq!(
+        relay.app.client.get(public).response_status().await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Stalled public downloads must still occupy their pool while all 24 live streams are open"
+    );
 
     relay.get("/chats").expect_status(StatusCode::OK).await;
     // Keep the stalled responses alive and never poll their bodies. Expiry must
     // be driven by the tunnel, not by a downstream HTTP body read.
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
-    let replacement = tokio::time::timeout(Duration::from_secs(25), async {
+    let replacement = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let response = relay.app.client.get(public).response().await;
             if response.status() == StatusCode::OK {
                 break response;
             }
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await

@@ -1,5 +1,5 @@
 //! Explicit measurements of real Store writes; never a timing gate.
-mod common;
+use crate::common;
 
 use cairn_installation::{runs::RunChanges, store::Store};
 use common::run_fixture::DbRunFixture;

@@ -66,15 +66,13 @@ describe('parallel CI coverage', () => {
     expect(quality.jobs.publish.if).toContain('inputs.validation-only != true')
   })
 
-  it('runs the native controller preflight in the full workspace graph with the same installation test selection', () => {
+  it('runs the full backend suite in one nextest pass without a duplicate preflight compile', () => {
     const steps = quality.jobs.backend.steps
-    const preflight = steps.find(step => step.name === 'Qualify native controller concurrency before building every test binary')
+    const nextestSteps = steps.filter(step => step.run?.includes('--nextest'))
+    expect(nextestSteps).toHaveLength(1)
     const suite = steps.find(step => step.name === 'Run backend tests across binaries with isolated credentials')
-
-    expect(preflight.run).toBe('node scripts/dev/test-backend.mjs --nextest --workspace --lib -E \'package(=cairn-installation) & (test(native::service::tests::) | test(nodes::files::tests::))\' --no-capture')
-    expect(preflight.if).toBe(suite.if)
-    expect(preflight['continue-on-error']).toBeUndefined()
-    expect(steps.indexOf(preflight)).toBeLessThan(steps.indexOf(suite))
+    expect(nextestSteps[0]).toBe(suite)
+    expect(suite.run).toContain('node scripts/dev/test-backend.mjs --nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
   it('keeps both post-suite measurements in the workspace test graph with exact case selection', () => {
@@ -179,8 +177,9 @@ describe('parallel CI coverage', () => {
     expect(backend.steps.some(step => step.name === 'Check Rust documentation examples')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')).toBe(false)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved Claude Code release against its native adapter')).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_plan_turns'))).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_plan_turns'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('--test cli_qualification'))).toBe(false)
     expect(backend.steps.some(step => step.name === 'Check all Rust targets for a backend-only qualification')).toBe(false)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')).toBe(true)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')).toBe(true)
@@ -246,17 +245,17 @@ describe('parallel CI coverage', () => {
     expect(step).toBeDefined()
     expect(step.run).toContain('set -o pipefail')
     expect(step.run).not.toContain('moto[server]')
-    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test native_nodes transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
+    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test integration native_nodes::transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
     expect(step.run).toContain('1 passed; 0 failed; 0 ignored;')
     expect(step.run).not.toContain('${{')
     expect(step.run).not.toContain('CAIRN_TEST_REUSED_BUILD')
     expect(step.run).not.toContain('--archive-file')
   })
 
-  it('qualifies the exact resolved CLIs in their own bounded job after the normal backend', () => {
+  it('qualifies the exact resolved CLIs in their own bounded job in parallel with backend', () => {
     const job = quality.jobs['cli-qualification']
     expect(job).toBeDefined()
-    expect(job.needs).toEqual(['resolve', 'backend'])
+    expect(job.needs).toBe('resolve')
     expect(job['timeout-minutes']).toBe(30)
     expect(job.env).toEqual({ CARGO_PROFILE_DEV_DEBUG: '0', CARGO_INCREMENTAL: '0' })
     expect(job.steps[0]).toEqual({ uses: 'actions/checkout@v7.0.1' })
@@ -306,8 +305,8 @@ describe('parallel CI coverage', () => {
     }
 
     /* eslint-enable no-template-curly-in-string */
-    expect(qualifications[3].run).toContain('--test native_plan_turns -- --ignored --test-threads 1')
-    expect(qualifications[4].run).toContain('--test native_side_questions -- --ignored --test-threads 1')
+    expect(qualifications[3].run).toContain('--test cli_qualification native_plan_turns:: -- --ignored --test-threads 1')
+    expect(qualifications[4].run).toContain('--test cli_qualification native_side_questions:: -- --ignored --test-threads 1')
     expect(quality.jobs.backend.steps.find(step => step.run?.includes('--nextest --test-threads')).run).toContain('--nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
@@ -342,7 +341,7 @@ describe('parallel CI coverage', () => {
             'validation-only': validationOnly,
             'backend-qualification': 'backend-migration',
           }
-          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success')
+          expect(runs('cli-qualification', full, backendResult, cliResult)).toBe(true)
           expect(runs('backend-migration-qualification', full, backendResult, cliResult)).toBe(backendResult === 'success' && cliResult === 'success')
           const backendOnly = { ...full, 'backend-only': true }
           expect(runs('cli-qualification', backendOnly, backendResult, cliResult, 'skipped')).toBe(false)
@@ -351,7 +350,7 @@ describe('parallel CI coverage', () => {
       }
     }
 
-    for (const diagnostic of ['backend', 'native']) {
+    for (const diagnostic of ['backend', 'native', 'storage']) {
       for (const backendOnly of [false, true]) {
         for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
           const inputs = { 'ci-diagnostic': diagnostic, 'backend-only': backendOnly }
@@ -636,7 +635,25 @@ describe('parallel CI coverage', () => {
     const containers = job.steps.findIndex(step => step.run?.includes('python3 tests/installation_update_containers.py'))
     expect(web).toBeGreaterThan(-1)
     expect(containers).toBeGreaterThan(web)
-    expect(job.steps[containers].run).toContain('pnpm test:backend --workspace --example native_storage_qualifier')
+    const nodeRuns = job.steps.map(step => step.run ?? '').join('\n')
+    for (const required of [
+      'pnpm validate:pr deploy',
+      'python3 scripts/tests/guest_projects_test.py',
+      'bash tests/installation-installer-container.sh',
+      'python3 tests/installation_update_containers.py',
+      'pnpm test:backend --workspace --example native_storage_qualifier',
+      'node scripts/ci/qualify-native-quota.mjs',
+    ]) {
+      expect(nodeRuns, required).toContain(required)
+    }
+
+    // Unit/integration tests already executed by the backend job must not be duplicated in node-checks.
+    for (const duplicate of ['--lib', '--test worker', 'storage::', 'native::directory::', 'microvm::pool::', 'runner::'])
+      expect(nodeRuns, duplicate).not.toContain(duplicate)
+
+    const quotaScript = readFileSync(new URL('../ci/qualify-native-quota.mjs', import.meta.url), 'utf8')
+    expect(quotaScript).toContain('\'--workspace\', \'--lib\', \'--no-run\'')
+    expect(quotaScript).toContain('\'--workspace\', \'--bin\', \'cairn\'')
   })
 
   it('runs every network topology exactly once on independent hosts', () => {
@@ -919,5 +936,64 @@ describe('parallel CI coverage', () => {
     expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
+
+  it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {
+    const installationToml = readFileSync(new URL('../../crates/installation/Cargo.toml', import.meta.url), 'utf8')
+    const beaconToml = readFileSync(new URL('../../crates/beacon/Cargo.toml', import.meta.url), 'utf8')
+    expect(installationToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect(beaconToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect([...installationToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+      'cli_qualification',
+      'worker',
+      'project_measurement',
+    ])
+    expect([...beaconToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+    ])
+
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    for (const stub of [
+      'crates/installation/tests/integration.rs',
+      'crates/installation/tests/cli_qualification.rs',
+      'crates/installation/tests/worker.rs',
+      'crates/installation/tests/project_measurement.rs',
+      'crates/beacon/tests/integration.rs',
+    ]) {
+      expect(dockerfile.split(stub).length - 1, stub).toBe(2)
+    }
+
+    // With autotests = false, every top-level tests/*.rs file must be either an
+    // explicit [[test]] entrypoint or declared as an un-aliased module inside one of them.
+    for (const [crateDir, entrypoints] of [
+      ['../../crates/installation/tests/', ['integration.rs', 'cli_qualification.rs', 'worker.rs', 'project_measurement.rs']],
+      ['../../crates/beacon/tests/', ['integration.rs']],
+    ]) {
+      const directory = new URL(crateDir, import.meta.url)
+      const files = readdirSync(directory).filter(file => file.endsWith('.rs')).sort()
+      const registered = new Set(entrypoints)
+      for (const entrypoint of entrypoints) {
+        const lines = readFileSync(new URL(entrypoint, directory), 'utf8').split('\n')
+        for (let i = 0; i < lines.length; i++) {
+          const match = /^mod\s+([a-z0-9_]+);/.exec(lines[i])
+          if (!match)
+            continue
+          const previous = lines[i - 1]?.trim() ?? ''
+          if (previous.startsWith('#[path'))
+            continue
+          registered.add(`${match[1]}.rs`)
+        }
+      }
+
+      const orphaned = files.filter(file => !registered.has(file))
+      expect(orphaned, crateDir).toEqual([])
+    }
+
+    const guestProjectsScript = readFileSync(new URL('./guest_projects_test.py', import.meta.url), 'utf8')
+    expect(guestProjectsScript).toContain('"cairn-installation"')
+    expect(guestProjectsScript).toContain('"integration"')
+    expect(guestProjectsScript).toContain('guest_projects::')
+    expect(guestProjectsScript).toContain('guest_projects::policy_persistence_')
   })
 })
