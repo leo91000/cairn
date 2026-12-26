@@ -1106,16 +1106,16 @@ abstract class NodePlacementCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Node : Runner du master").performClick()
+            compose.onNodeWithText("Machine : Runner du master").performClick()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
             compose
                 .onNodeWithText(
-                    "La reprise est automatique après la libération, dès que la node est disponible."
+                    "La reprise est automatique après la libération, dès que la machine est disponible."
                 )
                 .assertExists()
             capture("exclusive-suspended-run")
-            compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
+            compose.onNodeWithContentDescription("Fermer Machine d’exécution").performClick()
             compose.runOnIdle { execution.value = execution.value.copy(status = "failed") }
             compose.onNodeWithText("Suspendue pour une réservation exclusive").assertDoesNotExist()
         }
@@ -1193,9 +1193,12 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithText("Disque local").assertExists()
             compose.waitUntil(20000) {
-                compose.onAllNodesWithText("Node : Bureau GPU").fetchSemanticsNodes().isNotEmpty()
+                compose
+                    .onAllNodesWithText("Machine : Bureau GPU")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
-            compose.onNodeWithText("Node : Bureau GPU").performClick()
+            compose.onNodeWithText("Machine : Bureau GPU").performClick()
             compose
                 .onNodeWithText("Dernière exécution : Natif protégé · GPU partagé")
                 .assertExists()
@@ -1214,7 +1217,7 @@ abstract class NodePlacementCases {
                 compose.mainClock.advanceTimeBy(500)
                 elapse(500)
                 compose
-                    .onAllNodesWithText("Mode de node confirmé : Natif administrateur")
+                    .onAllNodesWithText("Mode de la machine confirmé : Natif administrateur")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
@@ -1350,13 +1353,13 @@ abstract class NodePlacementCases {
             }
             compose.waitUntil(20000) {
                 compose
-                    .onAllNodesWithText("Node : Mon serveur", substring = true)
+                    .onAllNodesWithText("Machine : Mon serveur", substring = true)
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Node : Mon serveur").performClick()
+            compose.onNodeWithText("Machine : Mon serveur").performClick()
             compose.onNodeWithText("Image disque locale de la VM").assertExists()
-            compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
+            compose.onNodeWithText("182,5 Mio sur cette machine").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
             compose.onNodeWithText("Préférer").performClick()
@@ -1411,13 +1414,13 @@ abstract class NodePlacementCases {
             compose.waitUntil(10000) { moved.isNotEmpty() }
             assertEquals(true, moved[0]["discardWorkingFiles"]?.jsonPrimitive?.boolean)
             compose.waitUntil(10000) {
-                compose.onAllNodesWithText("Changer de node ?").fetchSemanticsNodes().isEmpty()
+                compose.onAllNodesWithText("Changer de machine ?").fetchSemanticsNodes().isEmpty()
             }
             compose.runOnIdle { expired.value = true }
             compose.onNodeWithText("Déplacer…").performScrollTo().performClick()
             compose.onNodeWithText("Déplacer maintenant").performScrollTo().performClick()
             compose.waitUntil(10000) { moved.size == 2 }
-            compose.onNodeWithText("Changer de node ?").assertDoesNotExist()
+            compose.onNodeWithText("Changer de machine ?").assertDoesNotExist()
             assertNotEquals(true, moved[1]["discardWorkingFiles"]?.jsonPrimitive?.booleanOrNull)
         }
     }

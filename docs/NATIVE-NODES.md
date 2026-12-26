@@ -55,7 +55,7 @@ Revoking it from there also returns conversations fixed
 to or preferring that node to automatic placement; a plain revocation keeps those
 explicit choices waiting. Switch each agent's backend on its page and allow the
 new node. Existing conversations show **Migrate this conversation…** under
-**Execution machine** on web and « Node d’exécution » on Android. Confirming discards the working files:
+**Execution machine** on web and « Machine d’exécution » on Android. Confirming discards the working files:
 the environment expires and its first empty environment starts on the selected
 node. History, attachments and artifacts remain. The current turn stops, questions
 close, and queued messages and waits keep their continuations. An agent changing
