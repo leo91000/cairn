@@ -265,7 +265,7 @@ the next occurrence and the rule's blocks unchanged.
 ### Trying a rule
 
 `try_hook_rule` shows what a definition would do, without running any of its actions
-([ADR-0109](adr/0109-recent-events-to-try-rules.md)). It takes a `definition`, saved or
+([ADR-0110](adr/0110-recent-events-to-try-rules.md)). It takes a `definition`, saved or
 not, and refuses one with a problem. Source for the legacy builder goes through
 `validate_hook_rule` first, which returns its definition.
 Up to 20 events are tried, newest first:

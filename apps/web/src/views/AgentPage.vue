@@ -837,7 +837,7 @@ async function requestSave() {
         hookRules: current?.hookRules ?? [],
       }
       // Plugin grant changes are powers too, so the audience line follows them.
-      lines = [...lines, audienceReviewLine(audience, reviewed.access.agentAdministration)]
+      lines = [...lines, audienceReviewLine(audience, reviewed.access.installation)]
     }
     catch (e) {
       failed(e)
@@ -1844,7 +1844,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
     <AgentReview
       v-if="review"
       :lines="review.lines"
-      :administration="!!draft.access.agentAdministration"
+      :administration="draft.access.installation"
       :delegations="review.delegations"
       :busy="busy"
       :error="reviewError"

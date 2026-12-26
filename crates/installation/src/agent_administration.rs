@@ -94,6 +94,68 @@ pub(crate) async fn requested(s: &Service, bearer: Option<&str>) -> Result<bool>
     Ok(run["snapshot"]["agent"]["access"]["agentAdministration"] == true)
 }
 
+/// A different resource ID can still be a reduction, for example a thread
+/// inside a granted channel. Use the grant path only when the caller can
+/// administer both sides. Otherwise let the plugin prove live ancestry.
+/// The publication transaction independently rechecks every grant.
+pub(crate) async fn can_grant_plugins(
+    s: &Service,
+    bearer: Option<&str>,
+    input: &cairn_contracts::ReplaceAgentPluginGrantsInput,
+) -> Result<bool> {
+    let Some(token) = bearer.map(str::to_owned) else {
+        return Ok(false);
+    };
+    let _authors = s.memberships.authors.lock().await;
+    let eligibility = Eligibility::observe(s).await?;
+    let input = input.clone();
+    s.store
+        .read(move |db| {
+            let target = required(db.agent(&input.agent_id.to_string())?, "Agent not found")?;
+            let check = Administrator::load(db, &token, &eligibility).and_then(|caller| {
+                caller.check_target(db, &target)?;
+                caller.check_plugins(&input.grants, &input.run_credential_instances)
+            });
+            match check {
+                Ok(()) => Ok(true),
+                Err(error) if error.status == 403 => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+}
+
+/// Keep ordinary edits and reductions available without owner provenance.
+/// The publication transaction repeats this test against the revision it writes.
+pub(crate) fn expands(current: Option<&Agent>, next: &AgentSettings) -> bool {
+    let before = current.map(|agent| &agent.settings);
+    let mut ceiling = before.map_or_else(
+        || cairn_contracts::AccessPolicy {
+            projects: Some(Vec::new()),
+            skills: Some(Vec::new()),
+            mcps: Some(Vec::new()),
+            nodes: Some(Vec::new()),
+            ..Default::default()
+        },
+        |settings| settings.access.clone(),
+    );
+    let access = &next.access;
+    ceiling
+        .mcp_tools
+        .retain(|id, _| access.mcps.as_ref().is_none_or(|ids| ids.contains(id)));
+    !covers(&ceiling, access)
+        || !selection_covers(ceiling.nodes.as_deref(), access.nodes.as_deref())
+        || access.backend == "native" && before.is_none_or(|old| old.access.backend != "native")
+        || next
+            .plugins
+            .iter()
+            .any(|id| before.is_none_or(|old| !old.plugins.contains(id)))
+        || next
+            .exclusive_nodes
+            .iter()
+            .any(|id| before.is_none_or(|old| !old.exclusive_nodes.contains(id)))
+}
+
 fn denied() -> Error {
     Error::forbidden(
         "Agent administration requires a direct conversation written only by the owner and an unshared target within the calling agent's permissions.",
@@ -146,6 +208,7 @@ pub(crate) struct Administrator {
     frozen: AgentSettings,
     plugins: AgentPluginGrants,
     grant_digest: String,
+    owner: String,
 }
 
 impl Administrator {
@@ -155,12 +218,12 @@ impl Administrator {
         let id = text(snapshot, "id");
         let current = required(db.agent(id)?, "Calling agent no longer exists.")?;
         let frozen = serde_json::from_value::<Agent>(snapshot.clone())?.settings;
-        if current.settings.access.agent_administration != Some(true)
-            || frozen.access.agent_administration != Some(true)
+        let person = eligibility.check(db, bearer).map_err(|_| denied())?;
+        // Installation access was checked against both policies by authorize_in.
+        // Never switch an in-flight turn between ordinary and native review modes.
+        if current.settings.access.agent_administration != frozen.access.agent_administration
             || !run["nativeParentChatId"].is_null()
-            || !eligibility
-                .check(db, bearer)
-                .is_ok_and(|person| person.owner)
+            || !person.owner
         {
             return Err(denied());
         }
@@ -170,18 +233,24 @@ impl Administrator {
             current,
             frozen,
             plugins,
+            owner: person.account,
             grant_digest: crate::mcps::grant_key(bearer),
         })
     }
 
     pub(crate) fn check_target(&self, db: &Db<'_>, target: &Agent) -> Result<()> {
-        self.check_identity(db, &target.id.to_string())?;
+        self.check_identity(db, &target.id.to_string(), Some(&self.owner))?;
         self.check_settings(db, &target.settings, &[])?;
         let grants = db.agent_plugin_grants(&target.id.to_string())?;
-        self.check_plugins(&grants)
+        self.check_plugins(&grants.grants, &grants.run_credential_instances)
     }
 
-    pub(crate) fn check_identity(&self, db: &Db<'_>, id: &str) -> Result<()> {
+    pub(crate) fn check_identity(
+        &self,
+        db: &Db<'_>,
+        id: &str,
+        rule_owner: Option<&str>,
+    ) -> Result<()> {
         // Browser sessions are per identity. Even an administrator with its
         // own browser must not redirect an authenticated profile.
         let has_session = db.0.query_row(
@@ -196,7 +265,7 @@ impl Administrator {
                 .plugin_instances()?
                 .iter()
                 .any(|instance| instance.agent_id == id)
-            || !crate::rules::agent_audience_names(db, id)?.is_empty()
+            || !crate::rules::other_agent_audience_names(db, id, rule_owner)?.is_empty()
         {
             return Err(denied());
         }
@@ -224,14 +293,17 @@ impl Administrator {
         Ok(())
     }
 
-    fn check_plugins(&self, grants: &AgentPluginGrants) -> Result<()> {
-        if grants.grants.iter().any(|grant| {
+    fn check_plugins(
+        &self,
+        grants: &[cairn_contracts::PluginInstanceGrant],
+        suppliers: &[cairn_contracts::PluginInstanceId],
+    ) -> Result<()> {
+        if grants.iter().any(|grant| {
             !self.plugins.grants.iter().any(|held| {
                 held.instance_id == grant.instance_id
                     && crate::plugins::grants::access_covers(&held.access, &grant.access)
             })
-        }) || grants
-            .run_credential_instances
+        }) || suppliers
             .iter()
             .any(|supplier| !self.plugins.run_credential_instances.contains(supplier))
         {

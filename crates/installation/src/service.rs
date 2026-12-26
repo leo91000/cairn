@@ -241,8 +241,15 @@ impl Service {
         // File-backed skills are prepared before the publication transaction.
         self.require_access_targets(&agent.settings.access).await?;
         let bearer = authorize.installation_bearer().map(str::to_owned);
-        let administrating =
+        let native_administrator =
             crate::agent_administration::requested(self, bearer.as_deref()).await?;
+        let administrating = native_administrator
+            || if bearer.is_some() {
+                let current = self.store.agent(&agent.id.to_string()).await?;
+                crate::agent_administration::expands(current.as_ref(), &agent.settings)
+            } else {
+                false
+            };
         let writer = if administrating {
             crate::conversation_writers::EntryWriter::AdministeringAgent
         } else {
@@ -250,7 +257,7 @@ impl Service {
         };
         if editor == AgentEditor::Installation
             && (!review.reapprove_delegations.is_empty()
-                || !administrating && !review.native_node_reviews.is_empty())
+                || !native_administrator && !review.native_node_reviews.is_empty())
         {
             return Err(Error::forbidden(
                 "Only the installation owner can approve native nodes or plugin delegations.",
@@ -364,32 +371,15 @@ impl Service {
                     }
                 } else {
                     // A deleted UUID can still be referenced by a conversation or rule.
-                    caller.check_identity(db, &agent.id.to_string())?;
+                    caller.check_identity(db, &agent.id.to_string(), None)?;
                 }
                 caller.check_settings(db, &agent.settings, &review.native_node_reviews)?;
             } else if editor == AgentEditor::Installation {
-                let mut before_access = current.as_ref().map_or_else(|| cairn_contracts::AccessPolicy {
-                    projects: Some(Vec::new()),
-                    skills: Some(Vec::new()),
-                    mcps: Some(Vec::new()),
-                    nodes: Some(Vec::new()),
-                    ..cairn_contracts::AccessPolicy::default()
-                }, |profile| profile.settings.access.clone());
-                // A tool ceiling only applies to connections retained by the proposed policy.
-                // Removing a connection also removes its tool entry, without granting all tools.
-                before_access.mcp_tools.retain(|connection, _| {
-                    agent.settings.access.mcps.as_ref().is_none_or(|connections| connections.contains(connection))
-                });
-                let edited = &agent.settings.access;
-                let expands = !crate::agent_grants::covers(&before_access, edited)
-                    || !crate::agent_grants::selection_covers(before_access.nodes.as_deref(), edited.nodes.as_deref());
+                if crate::agent_administration::expands(current.as_ref(), &agent.settings) {
+                    return Err(Error::forbidden("Expanding agent permissions requires a direct installation conversation with the owner."));
+                }
                 let previous_plugins = current.as_ref().map(|a| a.settings.plugins.as_slice()).unwrap_or_default();
                 let previous_exclusive = current.as_ref().map(|a| a.settings.exclusive_nodes.as_slice()).unwrap_or_default();
-                if expands || agent.settings.access.backend == "native" && current.as_ref().is_none_or(|a| a.settings.access.backend != "native")
-                    || agent.settings.plugins.iter().any(|id| !previous_plugins.contains(id))
-                    || agent.settings.exclusive_nodes.iter().any(|id| !previous_exclusive.contains(id)) {
-                    return Err(Error::forbidden("Only the installation owner can expand agent permissions."));
-                }
                 // Owner-managed live grants remain authoritative; profile replacement
                 // never revokes them through an installation agent.
                 agent.settings.plugins = previous_plugins.to_vec();
@@ -404,7 +394,7 @@ impl Service {
                 .transpose()?;
             let plugin_instruction_digests =
                 crate::conversation_writers::plugin_instruction_digests(db)?;
-            let agent = crate::agent_grants::save_profile(db, agent, owner_review || administrating, &review.native_node_reviews, &writer)?;
+            let agent = crate::agent_grants::save_profile(db, agent, owner_review || native_administrator, &review.native_node_reviews, &writer)?;
             let agent_id = agent.id.to_string();
             crate::conversation_writers::record_instructions(db, &agent_id, &before, &agent.settings.instructions, &writer)?;
             // An engine change can move conversations from the profile to a native

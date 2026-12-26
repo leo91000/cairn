@@ -720,7 +720,7 @@ internal fun PowersSection(
         Text("Droits élevés", color = content, style = MaterialTheme.typography.titleSmall)
         SwitchRow(
             "Gérer l’installation Cairn",
-            "Gérer les projets, skills, connexions MCP et conversations de toute l’installation, même avec des accès restreints. Ce droit seul permet de créer des profils vides et de réduire les permissions.",
+            "Gérer les projets, skills, connexions MCP et conversations de toute l’installation. Dans une conversation directe dont vous êtes le seul auteur, cet agent peut créer des agents et transmettre ses propres droits, y compris les identifiants de plugins, aux agents inactifs utilisés uniquement par vous et vos règles. Les droits accordés restent en place après révocation.",
             access.installation,
             enabled = !saving && access.agentAdministration != true,
             power = true,
@@ -728,8 +728,8 @@ internal fun PowersSection(
             change { it.copy(installation = on) }
         }
         SwitchRow(
-            "Créer et administrer des agents",
-            "Nécessite la gestion de l’installation. Dans une nouvelle conversation dont vous êtes le seul auteur, cet agent peut accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
+            "Accorder les droits administrateur natifs",
+            "Dans une conversation directe dont vous êtes le seul auteur, cet agent peut aussi accorder sudo sans mot de passe sur les machines natives approuvées. Ce mode limite toutes les modifications aux agents dont il couvre les accès. Le retrait de ce pouvoir laisse les droits déjà accordés en place.",
             access.agentAdministration == true,
             enabled = !saving && access.installation,
             power = true,
@@ -812,7 +812,7 @@ internal fun PowersSection(
         TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Régler par machine ›") }
     }
     Note(
-        "Seul le propriétaire peut accorder ou retirer le pouvoir d’administrer des agents et les accès des comptes."
+        "Seul le propriétaire peut autoriser cet agent à transmettre les droits administrateur natifs et gérer les accès des comptes."
     )
     Panel {
         Text("Toujours disponible", style = MaterialTheme.typography.titleMedium)

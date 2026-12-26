@@ -9,6 +9,14 @@ S3 when selected and offers separate protected native and VM switches. Both
 apps explain the risk of running binaries published by isolated tasks. Both use revision checks and record only the
 settings section in analytics. Machine credentials stay outside the apps.
 
+## Agent management in owner conversations (2026-12-26)
+
+Both apps explain that installation management includes granting the caller's
+own access in direct owner conversations, including agents used by the owner's
+rules. Both label the additional owner-only switch for native administrator
+access and retain the existing confirmation and save analytics.
+See [ADR-0109](../../../docs/adr/0109-installation-agent-management.md).
+
 ## Private agent administration (2026-12-23)
 
 Both apps expose the owner-only administration switch beside installation
