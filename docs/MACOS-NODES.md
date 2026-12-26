@@ -104,7 +104,7 @@ sudo tail -50 /var/log/cairn-node-gateway.log
 
 - **“has no release for Macs”**: the installation is older than this feature, or its image
   was built without the macOS files. Update it.
-- **“runs conversations only in Native administrator mode”**: do step 4 above.
+- **“macOS nodes run conversations only in Native administrator mode”**: do step 4 above.
 
 ## Build and qualify
 

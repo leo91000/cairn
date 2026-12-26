@@ -83,7 +83,7 @@ COPY live/browser.py ./live/browser.py
 COPY crates/node-transport/src ./crates/node-transport/src
 COPY crates/protocol/src ./crates/protocol/src
 # Not the macOS release files, which would rebuild everything below.
-COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/docker-administrator ./deploy/nodes/
+COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/*.ps1 deploy/nodes/docker-administrator ./deploy/nodes/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/direct-peer/src/lib.rs crates/installation-core/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
@@ -155,7 +155,7 @@ COPY crates/node-gateway/src ./crates/node-gateway/src
 COPY crates/node-transport/src ./crates/node-transport/src
 COPY deploy/installations ./deploy/installations
 # Not the macOS release files, which would rebuild everything below.
-COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/docker-administrator ./deploy/nodes/
+COPY deploy/nodes/*.py deploy/nodes/*.sh deploy/nodes/*.ps1 deploy/nodes/docker-administrator ./deploy/nodes/
 # Beacon serves the node gateway to machines added without a manager address.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/contracts/src/lib.rs crates/plugin-api/src/lib.rs crates/beacon/src/main.rs crates/beacon/src/lib.rs crates/protocol/src/lib.rs \

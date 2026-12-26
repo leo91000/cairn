@@ -113,7 +113,7 @@ const adding = ref(false)
 const enrollment = ref<NodeEnrollment | null>(null)
 const enrollmentCommand = computed(() => {
   const origin = enrollment.value?.managerUrl
-  return origin && enrollment.value?.os !== 'windows' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
+  return origin && enrollment.value?.os === 'linux' ? `sudo cairn node-enroll '${origin.replaceAll('\'', '\'\\\'\'')}' /var/lib/cairn-node/data/node` : ''
 })
 // Machines known when the code was created, to recognise the newly connected one.
 const error = ref('')

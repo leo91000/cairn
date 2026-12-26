@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import process from 'node:process'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
@@ -1162,6 +1163,23 @@ describe('parallel CI coverage', () => {
     expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
+
+  it('copies every embedded machine script into the images that compile it', () => {
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    const copies = dockerfile.split('\n').filter(line => line.startsWith('COPY deploy/nodes/') && line.endsWith(' ./deploy/nodes/'))
+    const patterns = copies.map(line => line.split(' ').slice(1, -1))
+
+    const crates = new URL('../../crates/', import.meta.url)
+    const embedded = new Set(readdirSync(crates, { recursive: true })
+      .filter(file => /^[^/]+\/src\/.*\.rs$/.test(file))
+      .flatMap(file => [...readFileSync(new URL(file, crates), 'utf8').matchAll(/include_(?:str|bytes)!\(\s*"[^"]*(deploy\/nodes\/[^"]+)"/g)])
+      .map(match => match[1]))
+
+    expect(copies).toHaveLength(2)
+    expect(embedded).toContain('deploy/nodes/native-install.ps1')
+    for (const sources of patterns)
+      expect([...embedded].filter(file => !sources.some(source => path.matchesGlob(file, source)))).toEqual([])
   })
 
   it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {
