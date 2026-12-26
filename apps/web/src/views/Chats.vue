@@ -1188,8 +1188,8 @@ watch(agentId, validateProject, { flush: 'sync' })
 // A model belongs to its coding agent: another agent's starts on its own.
 watch(agentId, (next, before) => {
   const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
-  // An agent deleted since no longer tells its own.
-  const previous = codingAgent(before) ?? catalogProvider.value
+  // Its agent may have been edited or deleted since the choice.
+  const previous = catalogProvider.value || codingAgent(before)
   if (route.params.id || askedProvider.value || codingAgent(next) === previous)
     return
 

@@ -231,6 +231,7 @@ test('a model chosen before the agents are read keeps its coding agent until it 
 
 test('a chosen model keeps its coding agent when its agent moves to another one', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Reviewer', provider: 'codex' })
+  workspace.service.agent({ name: 'Codex reviewer', provider: 'codex' })
   await useRelayForHttpMocks(page)
   await openHome(page)
   await page.getByRole('link', { name: 'New conversation' }).first().click()
@@ -244,6 +245,9 @@ test('a chosen model keeps its coding agent when its agent moves to another one'
   const read = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/api/agents'))
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
   expect(await (await read).text()).toContain('"provider":"claude"')
+  await expect(picker).toHaveAccessibleName(/Codex · Deep thinker/)
+  // Another agent of the catalog's coding agent keeps it too.
+  await chooseTarget(page, 'Agent', 'Codex reviewer')
   await expect(picker).toHaveAccessibleName(/Codex · Deep thinker/)
   const sent = page.waitForRequest(/\/api\/chats\/[^/]+\/messages$/)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Check the backups')

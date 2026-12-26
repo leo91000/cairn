@@ -326,7 +326,8 @@ phone.
   without leaving the text. As on the web, each has its own choice, which closes
   once made. A model, reasoning level or speed already chosen is dropped when the
   new agent uses another coding agent, unless the coding agent was chosen too, or
-  the choice came from a catalog shown while the agent was not read. Without
+  the choice came from a catalog that was not the agent's own, or that was shown while
+  the agent was not read. Without
   such a choice, a message sent or edited before the agent is read leaves its coding
   agent to the server, unless the edited message already named one. A choice also keeps
   its coding agent when the conversation, or its agent, moves to another one after it.

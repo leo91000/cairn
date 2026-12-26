@@ -147,8 +147,8 @@ private constructor(
     /** A model belongs to its coding agent: another agent's starts on its own. */
     fun changeAgent(next: String, agents: List<Agent>) {
         fun providerOf(id: String) = agents.find { it.id == id }?.provider
-        // An agent deleted since no longer tells its own.
-        val previous = providerOf(agent) ?: catalog.ifEmpty { null }
+        // Its agent may have been edited or deleted since the choice.
+        val previous = catalog.ifEmpty { providerOf(agent) }
         val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
         agent = next
         if (kept) return

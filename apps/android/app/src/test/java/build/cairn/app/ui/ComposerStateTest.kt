@@ -224,6 +224,17 @@ class ComposerStateTest {
         composer.changeAgent(second, agents.filter { it.id != first })
         assertEquals("gpt-5.5", composer.model)
 
+        // An agent edited since moved to another coding agent.
+        val moved = agents.map { if (it.id == first) agent(first, "claude") else it }
+        composer.changeAgent(first, agents)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(second, moved)
+        assertEquals("gpt-5.5", composer.model)
+        composer.changeAgent(first, moved)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(claude, moved)
+        assertEquals("", composer.model)
+
         // A coding agent chosen for the message stays with its model.
         composer.provider = "codex"
         composer.model = "gpt-5.5"
