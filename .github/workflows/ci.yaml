@@ -79,6 +79,9 @@ jobs:
     if: inputs.backend-only != true && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       codex: ${{ steps.tools.outputs.codex }}
       gh: ${{ steps.tools.outputs.gh }}
@@ -95,8 +98,12 @@ jobs:
       served-codex: ${{ steps.served.outputs.codex }}
       served-claude: ${{ steps.served.outputs.claude }}
       served-opencode: ${{ steps.served.outputs.opencode }}
+      android_direct_run: ${{ steps.android-direct.outputs.should_run }}
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - uses: ./.github/actions/setup-pnpm
         with:
           install: false
@@ -110,6 +117,11 @@ jobs:
         env:
           CAIRN_BEACON_ORIGIN: ${{ vars.CAIRN_BEACON_ORIGIN }}
         run: node scripts/release/served-tools.mjs
+      - name: Detect Android direct-bench changes since the last successful release
+        id: android-direct
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/android/android-changes.mjs --mode android-direct
   build:
     # Browser tests need only these binaries and the frontend, not the whole quality job.
     needs: resolve
@@ -940,6 +952,7 @@ jobs:
           retention-days: 14
   android-direct-build:
     needs: resolve
+    if: needs.resolve.outputs.android_direct_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -962,6 +975,7 @@ jobs:
   android-direct:
     name: Android direct-relay device bench (${{ matrix.scenario }})
     needs: [resolve, build, android-direct-build]
+    if: needs.resolve.outputs.android_direct_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -1277,7 +1291,7 @@ jobs:
     # The Intel nested Android test needs hardware GitHub does not provide; it runs locally
     # before releases when Android or runner changes need it (docs/DEPLOYMENT.md) and does not gate CI.
     needs: [resolve, build, quality, rust-check, backend, cli-qualification, backend-migration-qualification, node-checks, browser, network-bench, native-runtime, android-direct-build, android-direct, image, beacon-image]
-    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success' && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
+    if: always() && !cancelled() && inputs.validation-only != true && needs.quality.result == 'success' && needs.rust-check.result == 'success' && needs.backend.result == 'success' && needs.cli-qualification.result == 'success' && (inputs.backend-qualification != 'backend-migration' || needs.backend-migration-qualification.result == 'success') && needs.node-checks.result == 'success' && needs.build.result == 'success' && needs.browser.result == 'success' && needs.network-bench.result == 'success' && needs.native-runtime.result == 'success' && (needs.resolve.outputs.android_direct_run == 'false' || (needs.android-direct-build.result == 'success' && needs.android-direct.result == 'success')) && needs.image.result == 'success' && needs.image.outputs.published == 'true' && needs.beacon-image.result == 'success' && needs.beacon-image.outputs.published == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
