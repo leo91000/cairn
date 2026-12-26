@@ -179,8 +179,9 @@ describe('parallel CI coverage', () => {
     expect(backend.steps.some(step => step.name === 'Check Rust documentation examples')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')).toBe(false)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved Claude Code release against its native adapter')).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_plan_turns'))).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_plan_turns'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('--test cli_qualification'))).toBe(false)
     expect(backend.steps.some(step => step.name === 'Check all Rust targets for a backend-only qualification')).toBe(false)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')).toBe(true)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')).toBe(true)
@@ -246,7 +247,7 @@ describe('parallel CI coverage', () => {
     expect(step).toBeDefined()
     expect(step.run).toContain('set -o pipefail')
     expect(step.run).not.toContain('moto[server]')
-    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test native_nodes transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
+    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test integration native_nodes::transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
     expect(step.run).toContain('1 passed; 0 failed; 0 ignored;')
     expect(step.run).not.toContain('${{')
     expect(step.run).not.toContain('CAIRN_TEST_REUSED_BUILD')
@@ -306,8 +307,8 @@ describe('parallel CI coverage', () => {
     }
 
     /* eslint-enable no-template-curly-in-string */
-    expect(qualifications[3].run).toContain('--test native_plan_turns -- --ignored --test-threads 1')
-    expect(qualifications[4].run).toContain('--test native_side_questions -- --ignored --test-threads 1')
+    expect(qualifications[3].run).toContain('--test cli_qualification native_plan_turns:: -- --ignored --test-threads 1')
+    expect(qualifications[4].run).toContain('--test cli_qualification native_side_questions:: -- --ignored --test-threads 1')
     expect(quality.jobs.backend.steps.find(step => step.run?.includes('--nextest --test-threads')).run).toContain('--nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
@@ -919,5 +920,64 @@ describe('parallel CI coverage', () => {
     expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
+
+  it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {
+    const installationToml = readFileSync(new URL('../../crates/installation/Cargo.toml', import.meta.url), 'utf8')
+    const beaconToml = readFileSync(new URL('../../crates/beacon/Cargo.toml', import.meta.url), 'utf8')
+    expect(installationToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect(beaconToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect([...installationToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+      'cli_qualification',
+      'worker',
+      'project_measurement',
+    ])
+    expect([...beaconToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+    ])
+
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    for (const stub of [
+      'crates/installation/tests/integration.rs',
+      'crates/installation/tests/cli_qualification.rs',
+      'crates/installation/tests/worker.rs',
+      'crates/installation/tests/project_measurement.rs',
+      'crates/beacon/tests/integration.rs',
+    ]) {
+      expect(dockerfile.split(stub).length - 1, stub).toBe(2)
+    }
+
+    // With autotests = false, every top-level tests/*.rs file must be either an
+    // explicit [[test]] entrypoint or declared as an un-aliased module inside one of them.
+    for (const [crateDir, entrypoints] of [
+      ['../../crates/installation/tests/', ['integration.rs', 'cli_qualification.rs', 'worker.rs', 'project_measurement.rs']],
+      ['../../crates/beacon/tests/', ['integration.rs']],
+    ]) {
+      const directory = new URL(crateDir, import.meta.url)
+      const files = readdirSync(directory).filter(file => file.endsWith('.rs')).sort()
+      const registered = new Set(entrypoints)
+      for (const entrypoint of entrypoints) {
+        const lines = readFileSync(new URL(entrypoint, directory), 'utf8').split('\n')
+        for (let i = 0; i < lines.length; i++) {
+          const match = /^mod\s+([a-z0-9_]+);/.exec(lines[i])
+          if (!match)
+            continue
+          const previous = lines[i - 1]?.trim() ?? ''
+          if (previous.startsWith('#[path'))
+            continue
+          registered.add(`${match[1]}.rs`)
+        }
+      }
+
+      const orphaned = files.filter(file => !registered.has(file))
+      expect(orphaned, crateDir).toEqual([])
+    }
+
+    const guestProjectsScript = readFileSync(new URL('./guest_projects_test.py', import.meta.url), 'utf8')
+    expect(guestProjectsScript).toContain('"cairn-installation"')
+    expect(guestProjectsScript).toContain('"integration"')
+    expect(guestProjectsScript).toContain('guest_projects::')
+    expect(guestProjectsScript).toContain('guest_projects::policy_persistence_')
   })
 })

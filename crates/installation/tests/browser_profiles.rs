@@ -1,7 +1,7 @@
 //! Integration tests for managed Patchright browser access, encrypted persistent
 //! browser profiles, Plan-turn enforcement, delegation coverage, and UI/MCP parity
 //! (ADR-0101).
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};

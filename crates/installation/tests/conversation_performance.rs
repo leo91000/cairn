@@ -1,6 +1,6 @@
 //! Explicit, credential-free benchmarks of the real conversation list interface.
 //! Run alone through scripts/dev/test-backend.mjs with --ignored --nocapture.
-mod common;
+use crate::common;
 
 use axum::body::Body;
 use cairn_installation::{config::MAIN_AGENT_ID, service::Service};

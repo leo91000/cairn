@@ -1,8 +1,7 @@
 //! Run two fresh app-servers through the chat adapter against a loopback Responses API.
 //! CODEX_NATIVE_BIN creates the thread and CODEX_NATIVE_RESUME_BIN reopens it.
-#[path = "common/codex_model.rs"]
-mod codex_model;
-mod common;
+use crate::codex_model;
+use crate::common;
 
 use axum::{Json, Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
 use cairn_installation::{

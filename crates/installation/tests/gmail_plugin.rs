@@ -2,7 +2,7 @@
 use common::AgentFixture;
 use common::ChatRunFixture;
 
-mod common;
+use crate::common;
 
 use axum::{
     Router,

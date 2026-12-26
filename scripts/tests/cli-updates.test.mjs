@@ -174,7 +174,7 @@ describe('application image tool versions', () => {
     expect(opencode.run).toContain('--version)" = "opencode v$1"')
     expect(opencode.shell).toBe('bash')
     expect(opencode.run).toContain('OPENCODE_V1_BIN="$previous" native native_cli_imports_v1_sessions')
-    expect(opencode.run).toContain('grep -Fxq "test $1 ... ok"')
+    expect(opencode.run).toContain('grep -Fxq "test opencode::$1 ... ok"')
     expect(opencode.env).toEqual({
       OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
       SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
@@ -189,6 +189,7 @@ describe('application image tool versions', () => {
     for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
       expect(opencode.run).toContain(test)
     const codex = qualification.steps.find(step => step.name === 'Qualify the resolved Codex release against its native adapter')
+    expect(codex.run).toContain('grep -Fxq "test $1::$2 ... ok"')
     expect(codex.run).toContain('rollback-target codex "$SERVED_CODEX" "$CODEX_VERSION"')
     expect(codex.run).toContain('native codex native_codex_loads_the_requested_context_window_and_compaction_threshold')
     expect(codex.run).toContain('CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy')
@@ -203,7 +204,7 @@ describe('application image tool versions', () => {
       ANTIGRAVITY_SHA512: expression('needs.resolve.outputs.antigravity-sha512'),
     })
     expect(antigravity.run).toContain('sha512sum --check -')
-    expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test antigravity -- --ignored')
+    expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored')
     expect(antigravity.run).toContain('ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy"')
     // Images require both the backend workload and its separate CLI qualifications.
     for (const name of ['backend', 'cli-qualification']) {

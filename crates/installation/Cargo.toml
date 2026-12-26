@@ -4,6 +4,7 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 publish = { workspace = true }
+autotests = false
 
 [features]
 # Built only into the disposable worker test fixture by the backend launcher.
@@ -15,6 +16,22 @@ path = "src/main.rs"
 
 [[example]]
 name = "native_storage_qualifier"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "cli_qualification"
+path = "tests/cli_qualification.rs"
+
+[[test]]
+name = "worker"
+path = "tests/worker.rs"
+
+[[test]]
+name = "project_measurement"
+path = "tests/project_measurement.rs"
 
 [dependencies]
 cairn-code-mode = { workspace = true }
