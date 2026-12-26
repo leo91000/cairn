@@ -89,6 +89,7 @@ export type AnalyticsEventName
     | 'conversation_share_link_created'
     | 'conversation_share_link_revoked'
     | 'conversation_wait_resumed'
+    | 'conversation_followup_updated'
     | 'conversation_goal_set'
     | 'conversation_goal_updated'
     | 'artifact_opened'

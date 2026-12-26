@@ -433,3 +433,69 @@ test('a native member codes a person condition and a channel through the executi
     await memberContext.close()
   }
 })
+
+test('native scheduled messages can be confirmed, edited and cancelled', async ({ workspace }, info) => {
+  test.setTimeout(420000)
+  const emailSentAt = Date.now()
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = `/api/chats/${chat.id}`
+  const title = 'Suivi du déploiement'
+  workspace.service.store.put('chats', { ...chat, title })
+  workspace.service.chatRun(chat.id, title)
+  const reply = 'Le correctif est en ligne. Je te propose de vérifier le taux d’erreur dans 24 heures.'
+  workspace.service.store.event(chat.id, 'item.completed', reply, { item: { id: 'report', type: 'agent_message', text: reply } })
+  await workspace.api(`${path}/followups`, 'POST', {
+    id: crypto.randomUUID(),
+    at: Date.now() + 86400000,
+    action: 'suggest',
+    text: 'Comparer le taux d’erreur du paiement à celui de la veille.',
+  })
+  const port = new URL(workspace.url).port
+  await adb('reverse', `tcp:${port}`, `tcp:${port}`)
+  await adb('shell', 'am', 'force-stop', 'build.cairn.app')
+  if (process.env.CAIRN_RULES_ANDROID_RESET === '1')
+    await adb('shell', 'pm', 'clear', 'build.cairn.app')
+  await adb('shell', 'am', 'start', '-n', 'build.cairn.app/.MainActivity')
+  await fill('Adresse e-mail', workspace.emailProof().email)
+  await expect.poll(() => Date.now() - emailSentAt, { timeout: 70000, intervals: [2000] }).toBeGreaterThan(62000)
+  await tap('Recevoir un code')
+  await fill('Code reçu par e-mail', () => workspace.emailProof().code, true)
+  await declinePasskey()
+  await tap('Récentes')
+  await tap(title)
+  await expect.poll(screen, { timeout: 20000 }).toContain('Suggestion')
+  await capture(info.outputPath('android-suggestion.png'))
+  await tap('Programmer')
+  await expect.poll(screen, { timeout: 20000 }).toContain('Programmé')
+  await capture(info.outputPath('android-scheduled.png'))
+  await tap('Modifier')
+  await tap('Dans 7 j')
+  await capture(info.outputPath('android-editor.png'))
+  for (const [label, picker] of [['Changer l’heure', 'TimePicker'], ['Changer la date', 'DatePicker']] as const) {
+    await tap(label)
+    await expect.poll(async () => (await screen()).includes(`android.widget.${picker}`), { timeout: 10000 }).toBe(true)
+    await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  }
+
+  await tap('Enregistrer')
+  await expect.poll(async () => (await workspace.api(path)).scheduledTimes?.[0]).toBeGreaterThan(Date.now() + 6 * 86400000)
+  await tap('Conversations')
+  await tap('Règles')
+  await expect.poll(screen, { timeout: 20000 }).toContain('Messages programmés')
+  await expect.poll(async () => Boolean(positionIn(await screen(), 'Créer')), { timeout: 20000 }).toBe(true)
+  await scrollTo(title)
+  await expect.poll(screen, { timeout: 20000 }).toContain('Programmé')
+  await tap('Annuler')
+  await expect.poll(async () => (await workspace.api(path)).followups ?? []).toHaveLength(0)
+
+  await expect.poll(screen, { timeout: 20000 }).not.toContain('Programmé ·')
+  if (positionIn(await screen(), 'Développer la saisie'))
+    await tap('Développer la saisie')
+  await tap('Programmer un message')
+  await fill('Message', 'Check the deployment again')
+  await tap('Dans 1 h')
+  await tap('Programmer')
+  await expect.poll(async () => (await workspace.api(path)).followups?.[0]?.text).toBe('Check the deployment again')
+  await tap('Annuler')
+  await expect.poll(async () => (await workspace.api(path)).followups ?? []).toHaveLength(0)
+})

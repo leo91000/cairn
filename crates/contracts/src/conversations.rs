@@ -254,6 +254,41 @@ pub struct UpdateChatGoalInput {
     pub action: ChatGoalAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFollowup {
+    pub id: String,
+    pub revision: String,
+    pub text: String,
+    #[ts(type = "number")]
+    #[schemars(range(min = 1_i64, max = 253402300799999_i64))]
+    pub at: i64,
+    pub suggestion: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateChatFollowupInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[schemars(pattern("^(schedule|suggest|send|cancel)$"))]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(length(min = 1, max = 4000))]
+    pub text: Option<String>,
+    /// Unix milliseconds, in the future.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    #[schemars(range(min = 1_i64, max = 253402300799999_i64))]
+    pub at: Option<i64>,
+}
+
 /// Where a scheduled wait whose result or deadline arrived stands while the turn that
 /// scheduled it has not ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -334,6 +369,13 @@ pub struct ChatRuleOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {
+    /// Confirmed send times for the calendar. Message bodies are detail-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number[]")]
+    pub scheduled_times: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub followups: Option<Vec<ChatFollowup>>,
     pub id: String,
     /// Resolved selection for the next implicit message, including changed defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -117,6 +117,7 @@ impl Service {
 
     pub async fn chat_tick(&self, active: &HashSet<String>) -> Result<()> {
         self.expire_attachment_uploads().await?;
+        followups::dispatch(self).await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
         let (chats, side_open) = self
             .store

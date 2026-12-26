@@ -480,6 +480,14 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
         }
+        ("POST", ["chats", id, "followups"]) => {
+            let mut args = input.body.clone();
+            if !args.is_object() {
+                return Err(Error::bad("Expected a scheduled message."));
+            }
+            args["chatId"] = (*id).into();
+            chat_command(s, input, "update_chat_followup", args).await?
+        }
         ("POST", ["chats", id, "goal"]) => {
             chat_command(
                 s,

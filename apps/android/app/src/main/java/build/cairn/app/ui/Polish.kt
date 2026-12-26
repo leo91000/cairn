@@ -352,6 +352,22 @@ internal object CairnIcons {
             lineTo(17.5f, 7f)
             lineTo(13.5f, 7f)
         }
+    val Calendar =
+        line("Calendar") {
+            moveTo(4f, 5f)
+            lineTo(20f, 5f)
+            lineTo(20f, 20f)
+            lineTo(4f, 20f)
+            close()
+            moveTo(4f, 10f)
+            lineTo(20f, 10f)
+            moveTo(8f, 3f)
+            lineTo(8f, 7f)
+            moveTo(16f, 3f)
+            lineTo(16f, 7f)
+            moveTo(8f, 15f)
+            lineTo(11f, 15f)
+        }
     val Clock =
         line("Clock") {
             moveTo(12f, 3.5f)

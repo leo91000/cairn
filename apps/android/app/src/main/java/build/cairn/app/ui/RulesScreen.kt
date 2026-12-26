@@ -51,6 +51,7 @@ fun RulesScreen(
     initialRule: String = "",
     agentFilter: String = "",
     instanceFilter: String = "",
+    scheduledChats: List<Chat> = emptyList(),
     openConversation: (String) -> Unit = {},
     search: () -> Unit = {},
     openAccount: () -> Unit = {},
@@ -352,6 +353,13 @@ fun RulesScreen(
             ) { padding ->
                 // The chosen week survives a rule opened over the list.
                 pages.SaveableStateProvider("list") {
+                    val datedChats = scheduledChats.filter {
+                        !mine &&
+                            (scopeCleared ||
+                                (instanceFilter.isBlank() &&
+                                    (agentFilter.isBlank() || it.agentId == agentFilter))) &&
+                            !it.scheduledTimes.isNullOrEmpty()
+                    }
                     RuleAgenda(
                         tab,
                         visible,
@@ -365,6 +373,8 @@ fun RulesScreen(
                         padding.modifier,
                         lists.getValue(tab),
                         padding.content,
+                        datedChats,
+                        openConversation,
                     ) {
                         item(key = "top") {
                             Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
@@ -410,7 +420,12 @@ fun RulesScreen(
                                     )
                             }
                         }
-                        if (visible.isEmpty() && !loading && error.isEmpty())
+                        if (
+                            visible.isEmpty() &&
+                                (tab != RuleTab.Week || datedChats.isEmpty()) &&
+                                !loading &&
+                                error.isEmpty()
+                        )
                             item(key = "none") { NoRule(rules.isEmpty(), create) }
                     }
                 }

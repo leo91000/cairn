@@ -1,5 +1,6 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
+pub(crate) mod followups;
 pub(crate) mod goals;
 pub(crate) mod wait_activity;
 
@@ -340,6 +341,8 @@ fn conversation_view_with_run(
     }
     let goal = goals::view(db, &chat.id)?;
     let mut view = Chat {
+        scheduled_times: followups::times(db, &chat.id)?,
+        followups: None,
         next_selection: None,
         answers_held: None,
         turn_returned: run
@@ -630,6 +633,10 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["pendingQuestions"] = 0.into();
         result["pendingSideQuestions"] = 0.into();
         return Ok(result);
+    }
+    let followups = followups::list(db, id)?;
+    if !followups.is_empty() {
+        result["followups"] = serde_json::to_value(followups)?;
     }
     result["questions"] = serde_json::to_value(questions(db, id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;

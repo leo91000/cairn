@@ -14,6 +14,8 @@ data class Agent(
     val createdAt: Long,
     val description: String = "",
     val exclusiveNodes: List<String>,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val followupMode: String? = null,
     val id: String,
     val instructions: String = "",
     val model: String = "",
@@ -29,6 +31,7 @@ data class Agent(
     init {
         require(createdAt in 0L..9007199254740991L)
         require(exclusiveNodes.size <= 100)
+        followupMode?.let { require(Regex("^(autonomous|ask|disabled)\$").containsMatchIn(it)) }
         java.util.UUID.fromString(id)
         require(nodePriorities.size <= 100)
         require(plugins.size <= 100)

@@ -270,6 +270,12 @@ function connectionName(id: string) {
 }
 
 const provider = computed(() => codingAgents[draft.value.provider] ?? codingAgents.codex)
+const followupModes = [
+  { value: 'autonomous', title: 'Autonomous', detail: 'Schedule useful checks automatically. You can edit or cancel them.' },
+  { value: 'ask', title: 'Ask first', detail: 'Suggest a time and wait for your confirmation.' },
+  { value: 'disabled', title: 'Disabled', detail: 'Only you can schedule a follow-up.' },
+] as const
+
 const modes = computed(() => sandboxOptionsFor(backendOf(access.value)))
 const sandbox = computed(() => modes.value.find(option => option.value === access.value.sandbox) ?? modes.value[0]!)
 // Only grants that take effect: the agent may run there and the runtime supports exclusive reservations.
@@ -1063,7 +1069,7 @@ async function commit(reapprove: string[], reviewed = review.value?.reviewed ?? 
   try {
     await refresh()
     completed = true
-    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider, agent_administration: !!result.access.agentAdministration })
+    analytics.track(isNew.value ? 'agent_created' : 'agent_updated', { coding_agent: result.provider, agent_administration: !!result.access.agentAdministration, followup_mode: result.followupMode ?? 'autonomous' })
     notify(isNew.value ? 'Agent created' : 'Agent saved')
   }
   catch (e) {
@@ -1707,6 +1713,31 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               <p v-if="!isNew" class="text-xs text-muted">
                 Context, native features and advanced options. Installation defaults apply until personalized.
               </p>
+            </section>
+            <section aria-labelledby="followup-setting" class="grid min-w-0 gap-3">
+              <h2 id="followup-setting" class="text-base! font-bold!">
+                Conversation follow-ups
+              </h2>
+              <div role="radiogroup" aria-labelledby="followup-setting" class="overflow-hidden rounded-2xl border border-line bg-surface">
+                <label
+                  v-for="mode in followupModes"
+                  :key="mode.value"
+                  class="flex! min-h-17 cursor-pointer flex-row! items-center gap-3! border-b border-line px-4 py-3 last:border-0 hover:bg-hover has-checked:bg-soft"
+                >
+                  <input
+                    type="radio"
+                    name="followupMode"
+                    :aria-label="mode.title"
+                    :checked="(draft.followupMode ?? 'autonomous') === mode.value"
+                    class="size-4 w-4! shrink-0 accent-accent"
+                    @change="draft.followupMode = mode.value"
+                  >
+                  <span class="grid gap-0.5">
+                    <span class="text-sm font-semibold text-ink">{{ mode.title }}</span>
+                    <span class="text-[13px] leading-5 font-normal text-muted">{{ mode.detail }}</span>
+                  </span>
+                </label>
+              </div>
             </section>
             <section aria-labelledby="agent-section-advanced" class="grid min-w-0 gap-3">
               <h2 id="agent-section-advanced" tabindex="-1" class="text-base! font-bold! outline-none">

@@ -155,6 +155,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
         if has_turn
             || crate::worker::control::pending_continuation(db, &child.id)?
             || crate::chats::continuation::has_pending_input(db, &child)?
+            || crate::chats::followups::has_scheduled(db, &child.id)?
         {
             delegated_busy = true;
             crate::chats::hold_queued_answers(db, &child.id)?;
@@ -226,6 +227,7 @@ pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, V
     chat.wakeup = None;
     crate::chats::continuation::clear_takeover(db, &chat.id)?;
     revoke_chat_access(db, id)?;
+    crate::chats::followups::clear(db, id)?;
     chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
     db.audit("chat.deleted", &json!({ "id": id }))?;

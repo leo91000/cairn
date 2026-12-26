@@ -106,6 +106,7 @@ import build.cairn.contracts.resumeChat
 import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
+import build.cairn.contracts.updateChatFollowup
 import build.cairn.contracts.updateChatGoal
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -285,6 +286,7 @@ internal fun ChatPage(
             "effort" -> ResumeReasoningIntent.Effort(reasoningIntentValue)
             else -> ResumeReasoningIntent.Untouched
         }
+    var followupEditor by remember(id) { mutableStateOf<FollowupEditor?>(null) }
     var attaching by rememberSaveable(id) { mutableStateOf(false) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
@@ -2207,6 +2209,36 @@ internal fun ChatPage(
                             }
                             SideQuestionAnnouncement(sideStatus)
                         }
+                        if (chat != null) {
+                            ChatFollowups(
+                                chat,
+                                readOnly || noAgent,
+                                state.busy,
+                                followupEditor,
+                                { followupEditor = it },
+                            ) { input ->
+                                val editing = followupEditor
+                                val suggestion =
+                                    chat.followups.orEmpty().any {
+                                        it.id == input.id && it.suggestion
+                                    }
+                                vm.perform {
+                                    api.updateChatFollowup(input)
+                                    Analytics.track(
+                                        "conversation_followup_updated",
+                                        mapOf("action" to input.action, "suggestion" to suggestion),
+                                    )
+                                    if (
+                                        editing != null &&
+                                            editing.item == null &&
+                                            composer.text == editing.draft &&
+                                            composer.editing == null
+                                    )
+                                        composer.field.clearText()
+                                    followupEditor = null
+                                }
+                            }
+                        }
                         val goal = chat?.goal
                         val goalState = chat?.let(::goalState)
                         if (goal != null && goalState != null)
@@ -2618,6 +2650,24 @@ internal fun ChatPage(
                                         val hasDraft =
                                             composer.text.isNotBlank() ||
                                                 composer.attachments.isNotEmpty()
+                                        if (
+                                            chat != null &&
+                                                !compact &&
+                                                composer.editing == null &&
+                                                !readOnly &&
+                                                !noAgent &&
+                                                !planRequested &&
+                                                composer.attachments.isEmpty() &&
+                                                goalCommand(composer.text) == null
+                                        )
+                                            RoundAction(
+                                                "Programmer un message",
+                                                CairnIcons.Calendar,
+                                                size = 40.dp,
+                                                enabled = !state.busy && live.error == null,
+                                            ) {
+                                                followupEditor = FollowupEditor(composer.text)
+                                            }
                                         // During a reply, sending joins the agent's turn; the
                                         // clock queues the message for the next one.
                                         if (

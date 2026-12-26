@@ -2122,3 +2122,82 @@ test('a refused pause on a phone gives way to the reason', async ({ page, worksp
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
   }
 })
+
+test('schedule a message, review a suggestion and return from the calendar', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = `/api/chats/${chat.id}`
+  test.setTimeout(60000)
+  await workspace.api(`${path}/messages`, 'POST', { id: randomUUID(), text: 'Checkout · Error rate' })
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 20000 }).toBe('succeeded')
+  const reply = 'The fix is live. I suggest checking the error rate again after a full day of traffic.'
+  workspace.service.store.event(chat.id, 'item.completed', reply, { item: { id: 'report', type: 'agent_message', text: reply } })
+  const followup = 'Compare the checkout error rate with yesterday’s baseline and report any regression.'
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill(followup)
+  await page.getByRole('button', { name: 'Schedule message' }).click()
+  const modal = page.getByRole('dialog', { name: 'Schedule message' })
+  await modal.getByText('In 24 hours').click()
+  await page.screenshot({ path: test.info().outputPath('editor.png'), animations: 'disabled' })
+  await modal.getByRole('button', { name: 'Schedule message' }).click()
+  const bar = page.getByTestId('chat-followups')
+  await expect(bar).toContainText(followup)
+  await expect(composer).toHaveValue('')
+  await bar.getByText('Edit', { exact: true }).click()
+  await modal.getByText('In 1 week').click()
+  await modal.getByRole('button', { name: 'Schedule message' }).click()
+  await expect(modal).toHaveCount(0)
+  await page.reload()
+  await expect(bar).toContainText(followup)
+  await bar.getByText('Cancel', { exact: true }).click()
+  await expect(bar).toHaveCount(0)
+  await workspace.api(`${path}/followups`, 'POST', {
+    id: randomUUID(),
+    at: Date.now() + 86400000,
+    action: 'suggest',
+    text: followup,
+  })
+  await expect(bar).toContainText('Suggested')
+  await page.screenshot({ path: test.info().outputPath('suggestion.png'), animations: 'disabled' })
+  await bar.getByText('Schedule', { exact: true }).click()
+  await expect(bar).toContainText('Scheduled')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(bar).toBeVisible()
+  await page.screenshot({ path: test.info().outputPath('scheduled.png'), animations: 'disabled' })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(workspacePath('/rules'))
+  const calendar = page.getByRole('region', { name: 'Week', exact: true })
+  if (await page.evaluate(() => new Date().getDay() === 0))
+    await calendar.getByRole('button', { name: 'Next week' }).click()
+  const link = calendar.getByRole('link', { name: /Scheduled message/ })
+  await expect(link).toBeVisible()
+  await page.screenshot({ path: test.info().outputPath('calendar.png'), animations: 'disabled' })
+  await link.click()
+  await bar.getByText('Send now', { exact: true }).click()
+  await expect(bar).toHaveCount(0)
+  await expect(page.locator('.user-bubble').filter({ hasText: followup })).toHaveCount(1)
+})
+
+test('a scheduled message starts a turn after its deadline despite intervening conversation', async ({ workspace }) => {
+  test.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = `/api/chats/${chat.id}`
+  const at = Date.now() + 5000
+  const text = 'Check the error rate again.'
+  await workspace.api(`${path}/followups`, 'POST', {
+    id: randomUUID(),
+    at,
+    action: 'schedule',
+    text,
+  })
+  await workspace.api(`${path}/messages`, 'POST', { id: randomUUID(), text: 'Start here.' })
+  await expect.poll(() => {
+    const current = workspace.service.chats.detail(chat.id)
+    return current.messages.some(message => message.text === text && message.status === 'delivered') && current.execution?.status === 'succeeded'
+  }, { timeout: 45000 }).toBe(true)
+  const detail = workspace.service.chats.detail(chat.id)
+  expect(detail.messages.map(message => message.text)).toEqual(['Start here.', text])
+  expect(detail.messages[1].createdAt).toBeGreaterThanOrEqual(at)
+  expect((await workspace.api(path)).followups ?? []).toHaveLength(0)
+})

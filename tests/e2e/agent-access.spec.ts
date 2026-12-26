@@ -2200,3 +2200,24 @@ contextRouteTest('shared context finishes its routes before the next test', asyn
   expect(routeServer.finished).toBe(3)
   await page.goto(routeServer.url)
 })
+
+isolatedWorkspaceTest('existing agents default to autonomous follow-ups and retain each choice', async ({ page, workspace }, info) => {
+  const agent = workspace.service.agent({ name: 'Checkout monitor' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  await openAgentSection(page, 'Limits')
+  const group = page.getByRole('radiogroup', { name: 'Conversation follow-ups' })
+  await expect(group.getByRole('radio', { name: 'Autonomous' })).toBeChecked()
+  await group.evaluate(element => element.scrollIntoView({ block: 'center' }))
+  await page.locator('section[aria-labelledby="followup-setting"]').screenshot({ path: info.outputPath('mode.png'), animations: 'disabled' })
+  for (const [label, mode] of [['Ask first', 'ask'], ['Disabled', 'disabled'], ['Autonomous', 'autonomous']]) {
+    const option = group.getByRole('radio', { name: label })
+    await option.check()
+    await saveAgent(page)
+    await page.reload()
+    await openAgentSection(page, 'Limits')
+    await expect(option).toBeChecked()
+    const saved = (await workspace.api('/api/agents')).find((entry: { id: string }) => entry.id === agent.id)
+    expect(saved.followupMode).toBe(mode)
+  }
+})

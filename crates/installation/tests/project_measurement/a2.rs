@@ -59,6 +59,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Agent> {
             reasoning: row.get(5)?,
             speed: row.get(6)?,
             instructions: row.get(7)?,
+            followup_mode: None,
             timeout_minutes: row.get(8)?,
             access: decode(9, &row.get::<_, String>(9)?)?,
             exclusive_nodes: decode(10, &row.get::<_, String>(10)?)?,

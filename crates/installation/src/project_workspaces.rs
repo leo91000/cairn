@@ -370,6 +370,10 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                 "Outcome saved.".into()
             })
         }
+        "schedule_followup" => ToolResult::from_result(
+            crate::chats::followups::for_agent(s, bearer, args).await,
+            summary,
+        ),
         "update_goal" => {
             ToolResult::from_result(crate::chats::goals::report(s, bearer, args).await, |_| {
                 "Goal updated. End this turn after your final reply.".into()
@@ -467,7 +471,7 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         return Err(Error::not_found("Unknown workspace operation."));
     }
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
-    let (conditions, planning, live) = match authorize(s, bearer).await {
+    let (conditions, planning, live, followups) = match authorize(s, bearer).await {
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");
             let conditions = crate::plugins::conditions::schemas(s, agent_id)
@@ -477,9 +481,12 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
                 conditions,
                 crate::chats::planning(&run),
                 crate::live_sessions::offered(s, &run).await,
+                s.store.agent(agent_id).await?.is_some_and(|agent| {
+                    agent.settings.followup_mode.as_deref() != Some("disabled")
+                }),
             )
         }
-        Err(_) => (Vec::new(), false, false),
+        Err(_) => (Vec::new(), false, false, true),
     };
     let token = bearer.to_owned();
     let delegates = s
@@ -505,6 +512,9 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
     ];
+    if followups {
+        tools.push(crate::chats::followups::tool());
+    }
     if live {
         tools.push(crate::live_sessions::tool());
     }

@@ -132,6 +132,12 @@ pub struct AgentSettings {
     #[serde(default)]
     #[schemars(range(min = 0, max = 720))]
     pub timeout_minutes: u16,
+    /// How this agent schedules one-time messages. Defaults to autonomous.
+    /// Omit on replacement to keep the previous choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String", pattern("^(autonomous|ask|disabled)$"))]
+    #[ts(optional, type = "\"autonomous\" | \"ask\" | \"disabled\"")]
+    pub followup_mode: Option<String>,
     pub access: AccessPolicy,
     #[schemars(with = "Vec<Uuid>", length(max = 100))]
     pub exclusive_nodes: Vec<String>,
@@ -158,6 +164,12 @@ impl AgentSettings {
             || self.instructions.chars().count() > 20000
         {
             return Err("Agent text exceeds its maximum length.");
+        }
+        if !matches!(
+            self.followup_mode.as_deref(),
+            None | Some("autonomous" | "ask" | "disabled")
+        ) {
+            return Err("Choose a supported follow-up mode.");
         }
         if self.timeout_minutes > 720 {
             return Err("Choose a time limit between 0 and 720 minutes.");
