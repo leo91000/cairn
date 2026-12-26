@@ -846,11 +846,57 @@ describe('parallel CI coverage', () => {
 
   it('keeps Android unit tests, lint and all device shards as publication prerequisites', () => {
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
-    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4, 5, 6, 7, 8]')
+    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4]')
+    const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
+    expect(emulator.with.script).toContain('--not-annotation build.cairn.app.ui.RobolectricTwin')
     for (const job of ['check', 'device', 'device-report', 'release']) {
       expect(android.jobs.publish.needs).toContain(job)
       expect(android.jobs.publish.if).toContain(`needs.${job}.result == 'success'`)
     }
+
+    // Every @RobolectricTwin class must be backed by a Robolectric test in src/test/
+    // with no device-only @Test methods, and must not suppress any required CI capture.
+    const androidTestUiDir = new URL('../../apps/android/app/src/androidTest/java/build/cairn/app/ui/', import.meta.url)
+    const scrollTestUiDir = new URL('../../apps/android/app/src/scrollTest/java/build/cairn/app/ui/', import.meta.url)
+    const robolectricUiDir = new URL('../../apps/android/app/src/test/java/build/cairn/app/ui/', import.meta.url)
+    const robolectricBases = new Set()
+    for (const file of readdirSync(robolectricUiDir)) {
+      if (!file.endsWith('.kt'))
+        continue
+      const source = readFileSync(new URL(file, robolectricUiDir), 'utf8')
+      for (const match of source.matchAll(/class\s+\w+(?:\([^)]*\))?\s*:\s*(\w+)/g))
+        robolectricBases.add(match[1])
+    }
+
+    const reportStep = android.jobs['device-report'].steps.find(step => step.env?.CAPTURES)
+    const requiredCaptureDirs = [...new Set(reportStep.env.CAPTURES.split(',').map(entry => entry.split('/')[0]))]
+    const nonTwinCaptureDirs = new Set()
+    for (const file of readdirSync(androidTestUiDir)) {
+      if (!file.endsWith('DeviceTest.kt'))
+        continue
+      const source = readFileSync(new URL(file, androidTestUiDir), 'utf8')
+      const baseMatch = /class\s+\w+\s*:\s*(\w+)/.exec(source)
+      if (source.includes('@RobolectricTwin')) {
+        expect(baseMatch, `${file} must extend a shared *Cases class`).not.toBeNull()
+        expect(robolectricBases.has(baseMatch[1]), `${file} base ${baseMatch[1]} must run under Robolectric`).toBe(true)
+        expect(source, `${file} must not define device-only @Test methods`).not.toMatch(/@Test\b/)
+      }
+      else {
+        let combined = source
+        if (baseMatch) {
+          const baseFile = new URL(`${baseMatch[1]}.kt`, scrollTestUiDir)
+          if (existsSync(baseFile))
+            combined += `\n${readFileSync(baseFile, 'utf8')}`
+        }
+
+        for (const dir of requiredCaptureDirs) {
+          if (combined.includes(`"${dir}/`) || combined.includes(`"${dir}"`))
+            nonTwinCaptureDirs.add(dir)
+        }
+      }
+    }
+
+    expect([...nonTwinCaptureDirs].sort()).toEqual([...requiredCaptureDirs].sort())
   })
 
   it('uses Lavapipe for the Android device suites on headless runners', () => {

@@ -226,11 +226,12 @@ artifact when tests are added or slow down. Stale timings only unbalance shards:
 every test still runs. The runner prints each test as it ends and stops a shard
 whose current test reports nothing for five minutes: that test is recorded as an
 error and the shard log names the tests that did not run, so a stuck journey fails
-with its name instead of hitting the job limit. Tags and manual runs execute every device test.
-Local runs can skip classes marked `@RobolectricTwin`, whose journeys already run in
+with its name instead of hitting the job limit. Both CI and local emulator runs
+skip classes marked `@RobolectricTwin`, whose journeys already run in
 `testDebugUnitTest`, with `--not-annotation build.cairn.app.ui.RobolectricTwin`.
-Leave the annotation off a device test that checks something Robolectric cannot,
-such as the Keystore, real gestures, system insets or permissions.
+Leave the annotation off a device test that produces a required CI capture or
+checks something Robolectric cannot, such as the Keystore, real gestures, WebView
+rendering, system insets or permissions.
 
 Optional native UI test captures (fixture data only):
 
