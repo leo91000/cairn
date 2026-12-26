@@ -277,11 +277,6 @@ jobs:
         uses: ./.github/actions/backend-durable-evidence
         env:
           BACKEND_DIAGNOSTIC_SELECTOR: ${{ inputs.backend-diagnostic-selector || 'full' }}
-      - name: Qualify native controller concurrency before building every test binary
-        if: inputs.ci-diagnostic != 'backend'
-        run: >-
-          node scripts/dev/test-backend.mjs --nextest --workspace --lib
-          -E 'package(=cairn-installation) & (test(native::service::tests::) | test(nodes::files::tests::))' --no-capture
       - name: Run backend tests across binaries with isolated credentials
         if: inputs.ci-diagnostic != 'backend'
         timeout-minutes: 30
@@ -314,8 +309,8 @@ jobs:
         with:
           phase: after-build
   cli-qualification:
-    needs: [resolve, backend]
-    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success' && needs.backend.result == 'success'
+    needs: resolve
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -578,10 +573,6 @@ jobs:
           python3 scripts/tests/guest_projects_test.py
           bash tests/installation-installer-container.sh
           python3 tests/installation_update_containers.py
-          for selected in 'storage::' 'native::directory::' 'microvm::pool::' 'runner::'; do
-            pnpm test:backend --workspace --lib "$selected"
-          done
-          pnpm test:backend -p cairn-installation --test worker
           pnpm test:backend --workspace --example native_storage_qualifier
       - name: Qualify native directory quotas on a private disposable ext4 filesystem
         env:
