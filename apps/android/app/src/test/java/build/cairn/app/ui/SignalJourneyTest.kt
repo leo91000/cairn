@@ -1191,7 +1191,8 @@ class SignalJourneyTest {
             compose.onNodeWithContentDescription("Agents").performClick()
             waitTag("agent-row")
             compose.onNodeWithText("Designer").performClick()
-            waitTag("agent-activity")
+            // The section exists while the conversations load; its title comes with them.
+            waitText("Maintenant")
             compose.onNodeWithTag("agent-overview").performScrollToKey("activity:recent")
             compose.onNodeWithText("Tout voir").performClick()
             compose.onNodeWithTag("agent-overview").performScrollToKey("activity:rules")

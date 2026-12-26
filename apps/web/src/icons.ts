@@ -153,3 +153,11 @@ export const PanelLeft = 'i-lucide-panel-left' as const
 export const PanelRight = 'i-lucide-panel-right' as const
 export const CircleSlash = 'i-lucide-circle-slash' as const
 export const SkipForward = 'i-lucide-skip-forward' as const
+
+export const Bell = 'i-lucide-bell' as const
+export const Fingerprint = 'i-lucide-fingerprint' as const
+export const House = 'i-lucide-house' as const
+export const Smartphone = 'i-lucide-smartphone' as const
+export const SunMoon = 'i-lucide-sun-moon' as const
+export const UserPlus = 'i-lucide-user-plus' as const
+export const UserRound = 'i-lucide-user-round' as const

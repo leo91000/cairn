@@ -5,26 +5,35 @@ import {
   computed,
   inject,
   nextTick,
+  ref,
   useId,
+  watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ownerPage, state } from '../api'
 import { accountKeyboardFocusParam, installationHost } from '../beacon-location'
 import {
+  Bell,
   BookOpen,
   ChevronRight,
   FolderGit2,
+  History,
+  House,
+  KeyRound,
   Plug,
   Robot,
   Server,
-  Settings2,
-  ShieldAlert,
+  ShieldCheck,
+  SunMoon,
+  TriangleAlert,
+  UserRound,
   Users,
 } from '../icons'
 import { installationKey } from '../installation-context'
-import { plainLinkActivation } from '../navigation-focus'
+import { keepFocusOn, plainLinkActivation } from '../navigation-focus'
 import { workspaceNavigationTarget } from '../router'
 import { focusSettingsDestinationKey, integrationPaths, settingsKeyboardDestination } from '../settings-paths'
+import { installationUnread, settingsSectionId, settingsSectionRequest } from '../settings-sections'
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn. Beside the rail each `scope` is its own
@@ -50,9 +59,14 @@ interface Item {
   icon: IconName
   matches?: string[]
   danger?: boolean
+  /** A part of the page, listed beside it on wide screens. */
+  section?: string
+  owner?: boolean
+  /** Shown once the installation has answered. */
+  answered?: boolean
 }
 
-const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
+const groups = computed(() => ([
   {
     title: props.scope === 'all' ? 'Workspace' : '',
     items: [
@@ -69,33 +83,82 @@ const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
     ],
   },
   {
-    title: 'Installation',
-    items: [{
-      to: '/settings/installation',
-      label: 'Installation',
-      icon: Settings2,
-      matches: ['/settings/coding-agents'],
-    }],
-  },
-  {
     title: 'You',
-    items: [{ to: '/settings/account', label: 'Account', icon: Users }],
+    items: [
+      { to: '/settings/account', label: 'Account', icon: UserRound },
+      {
+        to: '/settings/account',
+        section: 'sign-in',
+        label: 'Sign-in and devices',
+        icon: ShieldCheck,
+      },
+      {
+        to: '/settings/account',
+        section: 'notifications',
+        label: 'Notifications',
+        icon: Bell,
+      },
+      {
+        to: '/settings/account',
+        section: 'appearance',
+        label: 'Appearance',
+        icon: SunMoon,
+      },
+    ],
   },
   {
-    title: '',
-    items: [{
-      to: '/settings/sensitive',
-      label: 'Sensitive zone',
-      icon: ShieldAlert,
-      danger: true,
-    }],
+    title: installation?.current.value?.name ?? 'Installation',
+    items: [
+      {
+        to: '/settings/installation',
+        label: 'Installation',
+        icon: House,
+        matches: ['/settings/coding-agents'],
+      },
+      {
+        to: '/settings/installation',
+        section: 'people',
+        label: 'People',
+        icon: Users,
+        owner: true,
+      },
+      {
+        to: '/settings/installation',
+        section: 'tokens',
+        label: 'Access tokens',
+        icon: KeyRound,
+        owner: true,
+        answered: true,
+      },
+      {
+        to: '/settings/installation',
+        section: 'changes',
+        label: 'Recent changes',
+        icon: History,
+        owner: true,
+        answered: true,
+      },
+      {
+        to: '/settings/sensitive',
+        label: 'Sensitive zone',
+        icon: TriangleAlert,
+        danger: true,
+      },
+    ],
   },
-].filter((_, index) => props.scope === 'all' || (props.scope === 'space') === (index === 0)).map(group => ({
+] satisfies Array<{ title: string, items: Item[] }> as Array<{ title: string, items: Item[] }>).filter((_, index) => props.scope === 'all' || (props.scope === 'space') === (index === 0)).map(group => ({
   ...group,
   // Beside the rail, agents have their own place.
   items: group.items.filter(item => (props.scope === 'all' || item.to !== '/agents') && (state.installationRole === 'owner' || !ownerPage(item.to))
-    && (!recoveryOnly.value || item.to.startsWith('/settings'))),
+    && (!recoveryOnly.value || item.to.startsWith('/settings')) && (!item.section || listed(item))),
 })).filter(group => group.items.length))
+
+/** The parts their page shows now: the installation's own need its answers, and most need a Cairn account. */
+function listed(item: Item) {
+  return props.variant === 'sidebar' && (!item.owner || state.installationRole === 'owner')
+    && (!item.answered || (!recoveryOnly.value && !installationUnread.value))
+    && (item.section === 'appearance' || Boolean(installation?.current.value))
+}
 
 // Each place of the space says how it is doing under its name.
 const roomy = computed(() => props.scope === 'space')
@@ -105,7 +168,38 @@ function noteId(item: Item) {
   return `${id}${item.to.replace('/', '-')}`
 }
 
+const list = ref<HTMLElement>()
+// A part leaves the list once its page could not be read: the keyboard goes to the entry of that page.
+watch(installationUnread, async (unread) => {
+  const held = document.activeElement
+  if (!unread || !(held instanceof HTMLElement) || !list.value?.contains(held))
+    return
+
+  const path = held.dataset.responsiveNav
+  await nextTick()
+  keepFocusOn(held, list.value?.querySelector<HTMLElement>(`[data-responsive-nav="${path}"]`))
+})
+
+const namedSection = computed(() => settingsSectionId(route.path === '/settings' ? 'account' : route.path.slice('/settings/'.length), route.hash))
+// An address can name a part that is not listed now: its page is then the current entry.
+const openSection = computed(() => {
+  const id = namedSection.value
+  return groups.value.some(group => group.items.some(item => item.section === id)) ? id : undefined
+})
+
+/** Moving within a page keeps its address parameters: they say where the person came from, with which drafts. */
+function link(item: Item) {
+  return {
+    path: item.to,
+    query: item.to.startsWith('/settings/') && route.path === item.to ? route.query : {},
+    hash: item.section ? `#${item.section}` : '',
+  }
+}
+
 function active(item: Item) {
+  if (props.variant === 'sidebar' && item.to.startsWith('/settings/') && item.section !== (item.to === '/settings/sensitive' ? undefined : openSection.value))
+    return false
+
   return [item.to, ...item.matches ?? []].some(path => route.path === path || route.path.startsWith(`${path}/`))
     || (item.to === '/settings/account' && route.path === '/settings' && props.variant === 'sidebar')
 }
@@ -119,13 +213,30 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
   const keyboard = event.detail === 0 && plainLinkActivation(event)
   if (keyboard && installationHost && item.to === '/settings/account') {
     event.preventDefault()
-    await router.push({ path: item.to, query: { [accountKeyboardFocusParam]: '1' } })
+    const target = link(item)
+    await router.push({ ...target, query: { ...target.query, [accountKeyboardFocusParam]: '1' } })
+    return
+  }
+
+  if (item.section && plainLinkActivation(event)) {
+    const target = workspaceNavigationTarget(router.resolve(link(item)), keyboard)
+    if (typeof target === 'string') {
+      await navigate(event)
+    }
+    else {
+      event.preventDefault()
+      await router.push(target)
+    }
+
+    if (route.path === item.to && settingsSectionId(item.to.slice('/settings/'.length), route.hash) === item.section)
+      settingsSectionRequest.value = { id: item.section, keyboard }
+
     return
   }
 
   const focusInPage = keyboard && (props.variant === 'sidebar' || !item.to.startsWith('/settings/'))
   const destination = focusInPage ? settingsKeyboardDestination(item.to, route.path) : item.to
-  if (focusInPage && destination === route.path) {
+  if (focusInPage && destination === route.path && !namedSection.value) {
     event.preventDefault()
     focusDestination?.()
     return
@@ -148,17 +259,27 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
 </script>
 
 <template>
-  <nav :aria-label="scope === 'space' ? 'Space sections' : 'Settings sections'" class="grid grid-cols-1 content-start" :class="variant === 'page' ? 'gap-5' : 'gap-3'">
+  <nav
+    ref="list"
+    :aria-label="scope === 'space' ? 'Space sections' : 'Settings sections'"
+    class="grid grid-cols-1 content-start"
+    :class="variant === 'page' ? 'gap-5' : groups[0]?.title ? 'gap-4 pt-2.5' : 'gap-3'"
+  >
     <div v-for="(group, index) in groups" :key="index">
-      <p v-if="group.title" class="mb-1 text-xs font-semibold text-muted" :class="variant === 'page' ? 'px-4' : 'px-2.5'">
+      <p
+        v-if="group.title"
+        class="mb-1 truncate text-xs font-semibold text-muted"
+        :class="variant === 'page' ? 'px-4' : 'px-2.5'"
+        :title="group.title"
+      >
         {{ group.title }}
       </p>
       <div :class="variant === 'page' ? 'overflow-hidden rounded-card border border-line bg-surface' : 'grid gap-px'">
         <RouterLink
           v-for="item in group.items"
-          :key="item.to"
+          :key="`${item.to}#${item.section ?? ''}`"
           v-slot="{ href, navigate }"
-          :to="item.to"
+          :to="link(item)"
           custom
         >
           <a
@@ -171,7 +292,7 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
                 : active(item) ? 'bg-surface font-semibold text-ink shadow-card' : variant === 'page' ? 'text-ink' : 'text-ink/85 hover:bg-table-hover hover:text-ink',
               navigationDisabled ? 'pointer-events-none opacity-50' : '',
             ]"
-            :aria-current="active(item) ? 'page' : undefined"
+            :aria-current="active(item) ? item.section ? 'location' : 'page' : undefined"
             :aria-disabled="navigationDisabled ? 'true' : undefined"
             :tabindex="navigationDisabled ? -1 : undefined"
             :aria-label="notes?.[item.to] ? item.label : undefined"

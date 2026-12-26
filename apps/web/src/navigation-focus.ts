@@ -1,9 +1,11 @@
-import type { Ref } from 'vue'
+import type { InjectionKey, Ref } from 'vue'
 import type { FilSection } from './signal'
 import {
+  inject,
   nextTick,
   onBeforeUpdate,
   onUpdated,
+  provide,
   ref,
   watch,
   watchPostEffect,
@@ -95,9 +97,10 @@ export function focusIsClipped(target: Element, { scrollPadding = false }: Focus
   return bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom
 }
 
+/** Browsers take the keyboard from a disabled control a little later: it no longer holds it. */
 export function focusIsUnclaimed(document: Document) {
   const active = document.activeElement
-  return !active || active === document.body || active === document.documentElement
+  return !active || active === document.body || active === document.documentElement || active.matches(':disabled')
 }
 
 export function restoreUnclaimedFocus(document: Document, target: HTMLElement | null | undefined) {
@@ -125,14 +128,15 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
 
 /**
  * Controls disabled while a dialog acts lose the keyboard: the one just used gets it back,
- * or `fallback` when it stays disabled or left.
+ * or `fallback` when it stays disabled or left. With `part`, only for controls inside it:
+ * one that loads on its own does not call the keyboard from elsewhere.
  */
-export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined) {
+export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined, part?: () => Element | null | undefined) {
   let held: Element | null = null
   // Read before the page updates and drops the focus.
   watch(busy, (acting) => {
     if (acting)
-      held = document.activeElement
+      held = !part || part()?.contains(document.activeElement) ? document.activeElement : null
   })
   watch(busy, (acting) => {
     if (!acting && held !== document.body)
@@ -140,23 +144,106 @@ export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | 
   }, { flush: 'post' })
 }
 
+interface SteadyClaim {
+  held: HTMLElement
+  next: () => HTMLElement | null | undefined
+  depth: number
+}
+
+const steadyDepth: InjectionKey<number> = Symbol('steady focus depth')
+let steadyClaims: SteadyClaim[] = []
+
+function settleSteadyClaims() {
+  const claims = steadyClaims.toSorted((a, b) => b.depth - a.depth)
+  steadyClaims = []
+  for (const { held, next } of claims)
+    keepFocusOn(held, held.isConnected ? null : next())
+}
+
 /**
  * What changes elsewhere moves, replaces or removes parts of the page, and the browser drops the focus they held.
  * A part that only moved keeps it. For one that left, `place` tells before the update where the keyboard goes after it,
- * or nothing when it does not know the part. Dialogs look after their own focus.
+ * or nothing when it does not know the part. A card and the page around it can update together: the card, which knows
+ * the part better, answers first. Dialogs look after their own focus.
  */
 export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement | null | undefined) | undefined) {
-  let held: HTMLElement | undefined
-  let next: (() => HTMLElement | null | undefined) | undefined
+  const depth = inject(steadyDepth, 0) + 1
+  provide(steadyDepth, depth)
   onBeforeUpdate(() => {
+    // The page around this part may have moved it already, and the browser dropped its focus.
+    const focused = document.activeElement
+    const active = !focused || focused === document.body ? steadyClaims[0]?.held : focused
+    if (!(active instanceof HTMLElement) || active.closest('dialog'))
+      return
+
+    const next = place(active)
+    if (!next)
+      return
+
+    // An update that never finishes does not leave its claim to a later one.
+    if (!steadyClaims.length)
+      void nextTick(() => steadyClaims = [])
+    steadyClaims.push({ held: active, next, depth })
+  })
+  onUpdated(settleSteadyClaims)
+}
+
+const sectionFocus: InjectionKey<{ before: () => void, after: () => void }> = Symbol('section focus')
+
+/**
+ * A section whose controls are disabled while it saves, or leave once used, keeps the keyboard:
+ * on the control just used when it comes back, otherwise on the title of the section once it is gone.
+ * One that stays there but disabled is for the part that saves: see `useBusyFocus`.
+ */
+export function useSectionFocus(section: Readonly<Ref<HTMLElement | null | undefined>>, title: () => HTMLElement | null | undefined) {
+  let held: HTMLElement | undefined
+  let updating = false
+  // The section and its rows update one after the other: only the first of them still sees where the keyboard was.
+  const before = () => {
+    if (updating)
+      return
+
+    updating = true
     const active = document.activeElement
-    held = active instanceof HTMLElement && !active.closest('dialog') ? active : undefined
-    next = held && place(held)
-  })
-  onUpdated(() => {
-    if (held && next)
-      keepFocusOn(held, held.isConnected ? null : next())
-  })
+    if (active instanceof HTMLElement && section.value?.contains(active) && !active.closest('dialog'))
+      held = active
+    else if (!focusIsUnclaimed(document) || !held?.matches(':disabled'))
+      held = undefined
+  }
+
+  const after = () => {
+    updating = false
+    if (!held || (held.isConnected && held.matches(':disabled')))
+      return
+
+    keepFocusOn(held, held.isConnected ? null : title())
+    held = undefined
+  }
+
+  onBeforeUpdate(before)
+  onUpdated(after)
+  provide(sectionFocus, { before, after })
+}
+
+/** A row draws its own controls, so it updates without its section, which still looks after the keyboard. */
+export function useSectionRowFocus() {
+  const section = inject(sectionFocus, undefined)
+  if (!section)
+    return
+
+  onBeforeUpdate(section.before)
+  onUpdated(section.after)
+}
+
+/** A panel replaced by the confirmation of an identity, and back, leaves the keyboard on the title of what it shows. */
+export function useSwappedFocus(swapped: () => unknown, root: Readonly<Ref<HTMLElement | null | undefined>>) {
+  watch(swapped, async () => {
+    // What was only hidden is shown again after the update.
+    await nextTick()
+    const shown = [...root.value?.querySelectorAll<HTMLElement>('[data-confirmation-title], [data-section-title]') ?? []]
+    if (focusIsUnclaimed(document))
+      shown.some(focusAndReveal)
+  }, { flush: 'post' })
 }
 
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
@@ -257,6 +344,8 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
     return
   }
 
+  if (path === '/settings/account' && focusHeading(main, '[data-account-panel] h2'))
+    return
   if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
     return
   if (path === '/settings/sensitive' && focusHeading(main, '[data-sensitive-panel] h2'))

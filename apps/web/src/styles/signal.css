@@ -169,20 +169,20 @@
 .signal-pop-leave-active { transition: opacity 0.14s linear, transform 0.14s linear; }
 .signal-pop-enter-from, .signal-pop-leave-to { opacity: 0; transform: scale(0.96) translateY(-6px); }
 
-/* « Signal Pur » auth & OAuth stage: calm paper/obsidian canvas, subtle blue+amber beacon glow, crisp card. */
+/* Outside the workspace: signing in, authorizing an assistant, coming back from a provider. */
 .auth-stage {
-  position: relative;
   overflow-x: clip;
-  background:
-    radial-gradient(640px 380px at 50% 14%, light-dark(rgba(20, 54, 90, 0.08), rgba(47, 110, 199, 0.16)), transparent 70%),
-    radial-gradient(420px 260px at 58% 10%, light-dark(rgba(184, 101, 10, 0.09), rgba(242, 169, 59, 0.1)), transparent 68%),
-    var(--color-canvas);
 }
-.auth-stage-card {
-  box-shadow: light-dark(
-    0 14px 40px -18px rgba(22, 21, 29, 0.16),
-    0 22px 54px -20px rgba(0, 0, 0, 0.7)
-  );
+.auth-field input {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--color-ink);
+  box-shadow: none;
+}
+.auth-field:focus-within {
+  border-color: var(--color-accent);
+  box-shadow: var(--shadow-focus);
 }
 .auth-divider {
   display: flex;

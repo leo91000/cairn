@@ -63,7 +63,7 @@ export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceU
       if (returnFromAccount) {
         await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
         await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-        await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+        await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
         const response = page.waitForResponse(permissions)
         hold.resolve()
         await (await response).finished()
@@ -120,7 +120,7 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
 
     await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
 
     if (new URL(page.url()).origin === new URL(workspaceUrl).origin) {
       // The path-based Account page shares the workspace document. Let access resolve here.
@@ -206,7 +206,7 @@ export async function expectClearedDraftStaysCleared(page: Page, workspaceUrl: s
   const text = 'Plan before explicitly clearing the draft'
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
-  const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+  const profile = page.getByRole('region', { name: 'Profile', exact: true })
   const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
   await expect(plan).toBeEnabled()
   await fillSessionStorage(page)

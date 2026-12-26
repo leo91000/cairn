@@ -16,6 +16,8 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const inputId = useId()
 const grid = ref<HTMLDivElement>()
+const input = ref<HTMLInputElement>()
+defineExpose({ focus: () => input.value?.focus() })
 const focused = ref(false)
 const selection = ref({ start: 0, end: 0 })
 const characters = computed(() => Array.from({ length: props.length }, (_, index) => props.modelValue[index] ?? ''))
@@ -69,28 +71,28 @@ function onInput(event: Event) {
 
 <template>
   <div class="grid gap-2">
-    <label :for="inputId" class="text-xs font-semibold text-ink">
+    <label :for="inputId" class="sr-only">
       {{ label }}
     </label>
     <div class="relative" dir="ltr">
       <div
         ref="grid"
-        class="grid gap-2 phone:gap-1.5"
+        class="grid gap-2 phone:gap-1.25"
         :style="{ gridTemplateColumns: `repeat(${length}, minmax(0, 1fr))` }"
         aria-hidden="true"
       >
         <div
           v-for="(char, index) in characters"
           :key="index"
-          class="relative grid h-12 place-items-center rounded-[11px] border font-heading text-lg font-bold transition-[border-color,background-color,box-shadow] phone:h-11 phone:text-base"
+          class="relative grid h-14.5 place-items-center rounded-2xl border font-heading text-2xl font-bold transition-[border-color,background-color,box-shadow] phone:h-12.5 phone:rounded-[13px] phone:text-xl"
           :class="[
             focused && index >= selection.start && index < selection.end
               ? 'border-accent bg-soft'
               : focused && !hasSelection && index === caretIndex
                 ? 'border-accent bg-surface shadow-(--shadow-focus)'
                 : char
-                  ? 'border-line bg-surface'
-                  : 'border-control bg-inset',
+                  ? 'border-control bg-surface'
+                  : 'border-line bg-surface',
             disabled ? 'opacity-50' : '',
           ]"
         >
@@ -105,6 +107,7 @@ function onInput(event: Event) {
       <!-- A single real input overlays the visual cells so autofill, paste, keyboard navigation and tests work natively. -->
       <input
         :id="inputId"
+        ref="input"
         :value="modelValue"
         type="text"
         inputmode="numeric"

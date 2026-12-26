@@ -346,7 +346,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     const tokenDialog = page.getByRole('dialog')
     await expect(tokenDialog).toContainText('This token is shown once')
     await tokenDialog.getByRole('button', { name: 'Close dialog', exact: true }).click()
-    await page.getByText('Browser MCP client', { exact: true }).locator('..').locator('..').getByRole('button', { name: 'Revoke', exact: true }).click()
+    await page.getByRole('button', { name: 'Revoke Browser MCP client', exact: true }).click()
     await expect(page.getByText('Browser MCP client', { exact: true })).toHaveCount(0)
 
     const callbackUrl = `http://127.0.0.1:${mailPort}/test-callback`
@@ -369,7 +369,7 @@ test('selects installations, remembers the last one and honours deep workspace U
       resource: `${url}/mcp`,
     })
     await page.goto(`${url}/oauth/authorize?${parameters}`)
-    await expect(page.getByRole('heading', { name: 'Connect an assistant', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: /^Let “Browser OAuth client” into / })).toBeVisible()
     await page.getByRole('combobox', { name: 'Installation', exact: true }).click()
     await page.getByRole('option', { name: homeName, exact: true }).click()
     await page.getByRole('button', { name: 'Allow access', exact: true }).click()
@@ -390,7 +390,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     const oauthToken = (await exchange.json()).access_token
     await page.goto(firstUrl.replace(/agents$/, 'settings/installation'))
     await expect(page.getByText('Browser OAuth client', { exact: true })).toBeVisible()
-    await revokeMcpClient(page, () => page.getByText('Browser OAuth client', { exact: true }).locator('..').locator('..').getByRole('button', { name: 'Revoke', exact: true }).click(), url)
+    await revokeMcpClient(page, () => page.getByRole('button', { name: 'Revoke Browser OAuth client', exact: true }).click(), url)
     await expect(page.getByText('Browser OAuth client', { exact: true })).toHaveCount(0)
     expect((await page.request.post(`${url}/mcp`, { headers: { authorization: `Bearer ${oauthToken}` }, data: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).status()).toBe(401)
     await page.goto(homeUrl)
@@ -490,14 +490,14 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(page.getByText('Delete confirmation', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Account security', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Delete account', exact: true }).click()
     await expect(page.getByText('Your installations become unclaimed. Their data stays on their machines; all members lose access.')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Confirm account deletion', exact: true })).toBeDisabled()
     await page.getByLabel('Account email to confirm deletion', { exact: true }).fill('wrong@example.test')
     await expect(page.getByRole('button', { name: 'Confirm account deletion', exact: true })).toBeDisabled()
     await page.getByRole('button', { name: 'Cancel deletion', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Active sessions' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Where you are signed in' })).toBeVisible()
     await page.getByRole('button', { name: 'Delete account', exact: true }).click()
     await page.getByLabel('Account email to confirm deletion', { exact: true }).fill(email)
     await expect(page.getByRole('button', { name: 'Confirm account deletion', exact: true })).toBeDisabled()

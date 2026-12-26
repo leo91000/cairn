@@ -98,6 +98,7 @@ async function navigationSetup() {
     },
     './client-performance-runtime': { startClientPerformance: () => ({ stop() {} }) },
     './draft-transfer': { transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' },
+    './navigation-focus': { useBusyFocus() {} },
     './workspace-drafts': workspaceDrafts,
   }
   const run = (source: string) => {

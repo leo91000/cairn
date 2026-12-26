@@ -1763,7 +1763,7 @@ test('returning from Account reconciles a provisional slug draft and reload keep
 
     await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     const list = page.waitForResponse(response => /\/api\/chats\/stream(?:\?|$)/.test(response.url()) && response.ok())
     hold.resolve()
     await list

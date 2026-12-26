@@ -31,5 +31,9 @@ onMounted(async () => {
     :title="cardTitle"
     :message="message"
     :error="error"
-  />
+  >
+    <template v-if="!props.embedded && cardState !== 'loading'" #actions>
+      <a href="/" class="mx-auto inline-flex min-h-11 items-center rounded-full border border-line bg-surface px-5 text-sm font-semibold text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">Open Cairn</a>
+    </template>
+  </OAuthStatusCard>
 </template>

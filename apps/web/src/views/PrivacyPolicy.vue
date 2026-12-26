@@ -113,214 +113,218 @@ const cookies = [
 </script>
 
 <template>
-  <main class="min-h-dvh bg-canvas px-6 py-10 text-ink phone:px-4 phone:py-6">
-    <div class="mx-auto flex max-w-3xl items-center justify-between gap-4">
+  <main class="min-h-dvh bg-table p-2.5 text-ink phone:p-0">
+    <div class="flex items-center justify-between gap-4 px-6 pt-2 pb-4.5 phone:px-4 phone:pt-4">
       <a href="/" class="rounded-md">
         <BrandWordmark />
       </a>
       <ThemeControl compact />
     </div>
-    <article class="mx-auto mt-10 max-w-3xl break-words phone:mt-8">
-      <h1>Privacy Policy</h1>
-      <p class="mt-2 text-sm text-muted">
-        Last updated <time datetime="2026-12-19">December 19, 2026</time>
-      </p>
+    <article class="rounded-[22px] bg-canvas px-6 py-14 text-[15px] phone:rounded-b-none phone:px-4 phone:py-8">
+      <div class="mx-auto max-w-170 break-words">
+        <h1 class="text-[40px]! leading-tight! font-extrabold! tracking-[-0.04em]! phone:text-[30px]!">
+          Privacy Policy
+        </h1>
+        <p class="mt-2 text-sm text-muted">
+          Last updated <time datetime="2026-12-19">December 19, 2026</time>
+        </p>
 
-      <section aria-labelledby="privacy-who" class="mt-8 grid gap-3">
-        <h2 id="privacy-who">
-          Who we are
-        </h2>
-        <p>
-          Cairn lets you run coding agents on your own machines and follow their work from the web and the mobile app.
-          Beacon is the Cairn service hosted at cairn.build: it provides Cairn accounts, the interface and access to your installations.
-          This policy describes the personal data Beacon handles and why.
-        </p>
-        <p>
-          Beacon is operated by Léo Coletta. For any question or request about your data, write to
-          <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-performance" class="mt-10 grid gap-3">
-        <h2 id="privacy-performance">
-          Performance diagnostics
-        </h2>
-        <p>
-          The web and Android apps send technical performance reports to Beacon by default while you are signed in and the app is in the foreground.
-          You can turn sending off in performance settings and inspect, copy or reset the local report.
-          Reports are linked to your Cairn account, kept for 14 days and deleted when your account is deleted.
-          Turning sending off stops future reports; it does not delete reports already received.
-        </p>
-        <p>
-          Reports contain aggregated durations and fixed screen categories, connection type and client build information.
-          Android includes phone model, Android version, Java memory and frame timings; web includes browser family,
-          API delays, failures and pending counts, JSON/Markdown timings and browser responsiveness measurements.
-          They contain no conversation content, conversation or installation identifiers, URLs, email addresses, cookies, tokens, exceptions or stack traces.
-          Only your own reports are available through your account; the operator can analyze them to investigate slow behavior.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-analytics" class="mt-10 grid gap-3">
-        <h2 id="privacy-analytics">
-          Product analytics
-        </h2>
-        <p>
-          When configured on Beacon, the web app, Android app and Beacon send explicit product usage events to PostHog through Beacon’s first-party endpoint (without loading third-party scripts, autocapture or session recording).
-          Events are linked to your Cairn account identifier and email address so we can understand feature usage and improve Cairn.
-        </p>
-        <p>
-          Events record fixed screen names and structured actions (such as creating a conversation, configuring an agent or switching transport route) with non-sensitive metadata like counts, flags and provider names.
-          They never include conversation content, prompts, titles, repository names, raw URLs with conversation or installation identifiers, or secrets.
-          You can turn product analytics off at any time in your settings on web and Android; turning it off stops future client and Beacon events from that device.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-installation" class="mt-10 grid gap-3">
-        <h2 id="privacy-installation">
-          What stays on your installation
-        </h2>
-        <p>
-          An installation is the part of Cairn you deploy on your own machines.
-          Your conversations, projects, files, coding-agent accounts and secrets are stored there, not on Beacon. When you are a member of an installation shared with you, they are stored on its owner’s machines.
-        </p>
-        <ul class="grid list-disc gap-2 pl-5">
-          <li>
-            <strong>Direct connection.</strong> When your network allows it, your device and your installation exchange data directly, without passing through Beacon.
-            Beacon only puts them in touch: it passes on a short-lived authorization and the connection parameters, including network addresses, but never conversation content.
-          </li>
-          <li>
-            <strong>Relay.</strong> When a direct connection is not possible, Beacon relays the exchange between your device and your installation.
-            Relayed content passes through Beacon’s memory on its way; Beacon does not store it or write it to its logs.
-          </li>
-          <li>
-            <strong>Your machines.</strong> A machine you add to your installation without a manager address is put in touch with it the same way and connects to it directly when the networks allow it.
-            Otherwise Beacon relays their exchanges, including conversation disks, encrypted end to end to your installation: Beacon cannot read them and does not store them.
-          </li>
-        </ul>
-      </section>
-
-      <section aria-labelledby="privacy-stored" class="mt-10 grid gap-3">
-        <h2 id="privacy-stored">
-          What Beacon stores
-        </h2>
-        <p>Beacon keeps the following in its database. Each item lists what is stored, why, and for how long.</p>
-        <dl class="grid gap-4">
-          <div v-for="record in records" :key="record.name" class="grid gap-1.5 rounded-xl border border-line bg-surface p-4 phone:p-3">
-            <dt class="font-semibold">
-              {{ record.name }}
-            </dt>
-            <dd class="grid gap-1.5 text-sm">
-              <p>{{ record.what }}</p>
-              <p><span class="text-muted">Purpose: </span>{{ record.why }}</p>
-              <p><span class="text-muted">Retention: </span>{{ record.kept }}</p>
-            </dd>
-          </div>
-        </dl>
-        <p>
-          Beacon does not write IP addresses, email addresses or request content to its application logs.
-          The reverse proxy in front of Beacon does not keep access logs.
-          Database backups taken before Beacon updates may still contain deleted data until those backups are removed.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-cookies" class="mt-10 grid gap-3">
-        <h2 id="privacy-cookies">
-          Cookies and browser storage
-        </h2>
-        <p>Beacon sets only first-party cookies needed to sign you in. They are not readable by scripts.</p>
-        <ul class="grid list-disc gap-2 pl-5">
-          <li v-for="cookie in cookies" :key="cookie.name">
-            <code>{{ cookie.name }}</code>: {{ cookie.use }} Lasts {{ cookie.kept }}.
-          </li>
-        </ul>
-        <p>
-          There are no advertising cookies, and the Cairn interface loads no third-party scripts.
-          When product analytics are enabled, PostHog stores its device identifier in your browser’s local storage rather than a cookie and sends events only through Beacon’s first-party endpoint.
-          The interface also keeps preferences, such as your appearance choice and the last installation you opened, and some cached data in your browser’s storage on your device.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-providers" class="mt-10 grid gap-3">
-        <h2 id="privacy-providers">
-          Service providers
-        </h2>
-        <p>Beacon uses these providers to run the service:</p>
-        <ul class="grid list-disc gap-2 pl-5">
-          <li v-for="provider in providers" :key="provider.name">
-            <strong>{{ provider.name }}.</strong> {{ provider.use }}
-          </li>
-        </ul>
-        <p>Beacon and its database run on a dedicated server rented from Scaleway in France, operated by Léo Coletta. Personal data is not sold or used for advertising.</p>
-      </section>
-
-      <section aria-labelledby="privacy-google" class="mt-10 grid gap-3">
-        <h2 id="privacy-google">
-          Google user data
-        </h2>
-        <p>
-          Cairn’s use and transfer of information received from Google APIs adheres to the
-          <a class="text-accent underline underline-offset-2" href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer">Google API Services User Data Policy</a>,
-          including the Limited Use requirements.
-        </p>
-        <p>
-          From Google Sign-In, Cairn uses your Google account identifier and email address. It uses them only to sign you in to your Cairn account and to identify that account, as described above.
-          They are not sold, not used for advertising, and not transferred to others except as this policy describes, for example when owners of installations you join see your email address.
-        </p>
-      </section>
-
-      <section aria-labelledby="privacy-rights" class="mt-10 grid gap-3">
-        <h2 id="privacy-rights">
-          Your choices
-        </h2>
-        <ul class="grid list-disc gap-2 pl-5">
-          <li>Your account settings show your email address, sign-in methods, active sessions and the audit log. You can remove sign-in methods, revoke sessions and turn notifications off there.</li>
-          <li>
-            <strong>Delete your account</strong> from Account security in your account settings. Deletion removes your account, sign-in methods, sessions, notification devices, memberships, external app authorizations and pending invitations to your address.
-            Installations you own become unclaimed: their data stays on their machines and Beacon keeps their record so they can be claimed again.
-            Audit entries that mention your account identifier remain until their 90 days are over, and abuse-protection counters for about two days.
-          </li>
-          <li>
-            For a copy of your data or any other request, write to
+        <section aria-labelledby="privacy-who" class="mt-8 grid gap-3">
+          <h2 id="privacy-who" class="text-[20px]! font-bold!">
+            Who we are
+          </h2>
+          <p>
+            Cairn lets you run coding agents on your own machines and follow their work from the web and the mobile app.
+            Beacon is the Cairn service hosted at cairn.build: it provides Cairn accounts, the interface and access to your installations.
+            This policy describes the personal data Beacon handles and why.
+          </p>
+          <p>
+            Beacon is operated by Léo Coletta. For any question or request about your data, write to
             <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
-          </li>
-        </ul>
-      </section>
+          </p>
+        </section>
 
-      <section aria-labelledby="privacy-legal" class="mt-10 grid gap-3">
-        <h2 id="privacy-legal">
-          Legal basis and your rights
-        </h2>
-        <p>
-          The controller of the personal data described here is Léo Coletta, who can be reached at
-          <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
-          Beacon relies on two legal bases under the GDPR:
-        </p>
-        <ul class="grid list-disc gap-2 pl-5">
-          <li>
-            <strong>Providing the service you ask for</strong> (contract): your account, sign-in, sessions, installations, members and invitations, the notifications you turn on, external app authorizations, and sign-in and invitation emails.
-          </li>
-          <li>
-            <strong>Legitimate interest in keeping the service secure</strong>: abuse protection and the audit log.
-          </li>
-        </ul>
-        <p>
-          You have the right to access, correct and erase your personal data, to restrict or object to its processing, and to receive it in a portable format.
-          To exercise these rights, write to
-          <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
-          Account deletion remains available in your account settings.
-        </p>
-        <p>
-          You also have the right to lodge a complaint with the CNIL, the French data protection authority
-          (<a class="text-accent underline underline-offset-2" href="https://www.cnil.fr" rel="noopener noreferrer">https://www.cnil.fr</a>).
-        </p>
-      </section>
+        <section aria-labelledby="privacy-performance" class="mt-10 grid gap-3">
+          <h2 id="privacy-performance" class="text-[20px]! font-bold!">
+            Performance diagnostics
+          </h2>
+          <p>
+            The web and Android apps send technical performance reports to Beacon by default while you are signed in and the app is in the foreground.
+            You can turn sending off in performance settings and inspect, copy or reset the local report.
+            Reports are linked to your Cairn account, kept for 14 days and deleted when your account is deleted.
+            Turning sending off stops future reports; it does not delete reports already received.
+          </p>
+          <p>
+            Reports contain aggregated durations and fixed screen categories, connection type and client build information.
+            Android includes phone model, Android version, Java memory and frame timings; web includes browser family,
+            API delays, failures and pending counts, JSON/Markdown timings and browser responsiveness measurements.
+            They contain no conversation content, conversation or installation identifiers, URLs, email addresses, cookies, tokens, exceptions or stack traces.
+            Only your own reports are available through your account; the operator can analyze them to investigate slow behavior.
+          </p>
+        </section>
 
-      <section aria-labelledby="privacy-changes" class="mt-10 grid gap-3">
-        <h2 id="privacy-changes">
-          Changes
-        </h2>
-        <p>When Beacon’s handling of personal data changes, this page and its date are updated.</p>
-      </section>
+        <section aria-labelledby="privacy-analytics" class="mt-10 grid gap-3">
+          <h2 id="privacy-analytics" class="text-[20px]! font-bold!">
+            Product analytics
+          </h2>
+          <p>
+            When configured on Beacon, the web app, Android app and Beacon send explicit product usage events to PostHog through Beacon’s first-party endpoint (without loading third-party scripts, autocapture or session recording).
+            Events are linked to your Cairn account identifier and email address so we can understand feature usage and improve Cairn.
+          </p>
+          <p>
+            Events record fixed screen names and structured actions (such as creating a conversation, configuring an agent or switching transport route) with non-sensitive metadata like counts, flags and provider names.
+            They never include conversation content, prompts, titles, repository names, raw URLs with conversation or installation identifiers, or secrets.
+            You can turn product analytics off at any time in your settings on web and Android; turning it off stops future client and Beacon events from that device.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-installation" class="mt-10 grid gap-3">
+          <h2 id="privacy-installation" class="text-[20px]! font-bold!">
+            What stays on your installation
+          </h2>
+          <p>
+            An installation is the part of Cairn you deploy on your own machines.
+            Your conversations, projects, files, coding-agent accounts and secrets are stored there, not on Beacon. When you are a member of an installation shared with you, they are stored on its owner’s machines.
+          </p>
+          <ul class="grid list-disc gap-2 pl-5">
+            <li>
+              <strong>Direct connection.</strong> When your network allows it, your device and your installation exchange data directly, without passing through Beacon.
+              Beacon only puts them in touch: it passes on a short-lived authorization and the connection parameters, including network addresses, but never conversation content.
+            </li>
+            <li>
+              <strong>Relay.</strong> When a direct connection is not possible, Beacon relays the exchange between your device and your installation.
+              Relayed content passes through Beacon’s memory on its way; Beacon does not store it or write it to its logs.
+            </li>
+            <li>
+              <strong>Your machines.</strong> A machine you add to your installation without a manager address is put in touch with it the same way and connects to it directly when the networks allow it.
+              Otherwise Beacon relays their exchanges, including conversation disks, encrypted end to end to your installation: Beacon cannot read them and does not store them.
+            </li>
+          </ul>
+        </section>
+
+        <section aria-labelledby="privacy-stored" class="mt-10 grid gap-3">
+          <h2 id="privacy-stored" class="text-[20px]! font-bold!">
+            What Beacon stores
+          </h2>
+          <p>Beacon keeps the following in its database. Each item lists what is stored, why, and for how long.</p>
+          <dl class="grid gap-4">
+            <div v-for="record in records" :key="record.name" class="grid gap-1.5 rounded-[20px] border border-line bg-surface p-5 phone:p-4">
+              <dt class="font-semibold">
+                {{ record.name }}
+              </dt>
+              <dd class="grid gap-1.5 text-sm">
+                <p>{{ record.what }}</p>
+                <p><span class="text-muted">Purpose: </span>{{ record.why }}</p>
+                <p><span class="text-muted">Retention: </span>{{ record.kept }}</p>
+              </dd>
+            </div>
+          </dl>
+          <p>
+            Beacon does not write IP addresses, email addresses or request content to its application logs.
+            The reverse proxy in front of Beacon does not keep access logs.
+            Database backups taken before Beacon updates may still contain deleted data until those backups are removed.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-cookies" class="mt-10 grid gap-3">
+          <h2 id="privacy-cookies" class="text-[20px]! font-bold!">
+            Cookies and browser storage
+          </h2>
+          <p>Beacon sets only first-party cookies needed to sign you in. They are not readable by scripts.</p>
+          <ul class="grid list-disc gap-2 pl-5">
+            <li v-for="cookie in cookies" :key="cookie.name">
+              <code>{{ cookie.name }}</code>: {{ cookie.use }} Lasts {{ cookie.kept }}.
+            </li>
+          </ul>
+          <p>
+            There are no advertising cookies, and the Cairn interface loads no third-party scripts.
+            When product analytics are enabled, PostHog stores its device identifier in your browser’s local storage rather than a cookie and sends events only through Beacon’s first-party endpoint.
+            The interface also keeps preferences, such as your appearance choice and the last installation you opened, and some cached data in your browser’s storage on your device.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-providers" class="mt-10 grid gap-3">
+          <h2 id="privacy-providers" class="text-[20px]! font-bold!">
+            Service providers
+          </h2>
+          <p>Beacon uses these providers to run the service:</p>
+          <ul class="grid list-disc gap-2 pl-5">
+            <li v-for="provider in providers" :key="provider.name">
+              <strong>{{ provider.name }}.</strong> {{ provider.use }}
+            </li>
+          </ul>
+          <p>Beacon and its database run on a dedicated server rented from Scaleway in France, operated by Léo Coletta. Personal data is not sold or used for advertising.</p>
+        </section>
+
+        <section aria-labelledby="privacy-google" class="mt-10 grid gap-3">
+          <h2 id="privacy-google" class="text-[20px]! font-bold!">
+            Google user data
+          </h2>
+          <p>
+            Cairn’s use and transfer of information received from Google APIs adheres to the
+            <a class="text-accent underline underline-offset-2" href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer">Google API Services User Data Policy</a>,
+            including the Limited Use requirements.
+          </p>
+          <p>
+            From Google Sign-In, Cairn uses your Google account identifier and email address. It uses them only to sign you in to your Cairn account and to identify that account, as described above.
+            They are not sold, not used for advertising, and not transferred to others except as this policy describes, for example when owners of installations you join see your email address.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-rights" class="mt-10 grid gap-3">
+          <h2 id="privacy-rights" class="text-[20px]! font-bold!">
+            Your choices
+          </h2>
+          <ul class="grid list-disc gap-2 pl-5">
+            <li>Your account settings show your email address, sign-in methods, where you are signed in and your access history. You can remove sign-in methods, sign out devices and turn notifications off there.</li>
+            <li>
+              <strong>Delete your account</strong> with Delete account in your account settings. Deletion removes your account, sign-in methods, sessions, notification devices, memberships, external app authorizations and pending invitations to your address.
+              Installations you own become unclaimed: their data stays on their machines and Beacon keeps their record so they can be claimed again.
+              Audit entries that mention your account identifier remain until their 90 days are over, and abuse-protection counters for about two days.
+            </li>
+            <li>
+              For a copy of your data or any other request, write to
+              <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
+            </li>
+          </ul>
+        </section>
+
+        <section aria-labelledby="privacy-legal" class="mt-10 grid gap-3">
+          <h2 id="privacy-legal" class="text-[20px]! font-bold!">
+            Legal basis and your rights
+          </h2>
+          <p>
+            The controller of the personal data described here is Léo Coletta, who can be reached at
+            <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
+            Beacon relies on two legal bases under the GDPR:
+          </p>
+          <ul class="grid list-disc gap-2 pl-5">
+            <li>
+              <strong>Providing the service you ask for</strong> (contract): your account, sign-in, sessions, installations, members and invitations, the notifications you turn on, external app authorizations, and sign-in and invitation emails.
+            </li>
+            <li>
+              <strong>Legitimate interest in keeping the service secure</strong>: abuse protection and the audit log.
+            </li>
+          </ul>
+          <p>
+            You have the right to access, correct and erase your personal data, to restrict or object to its processing, and to receive it in a portable format.
+            To exercise these rights, write to
+            <a class="text-accent underline underline-offset-2" href="mailto:privacy@cairn.build">privacy@cairn.build</a>.
+            Account deletion remains available in your account settings.
+          </p>
+          <p>
+            You also have the right to lodge a complaint with the CNIL, the French data protection authority
+            (<a class="text-accent underline underline-offset-2" href="https://www.cnil.fr" rel="noopener noreferrer">https://www.cnil.fr</a>).
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-changes" class="mt-10 grid gap-3">
+          <h2 id="privacy-changes" class="text-[20px]! font-bold!">
+            Changes
+          </h2>
+          <p>When Beacon’s handling of personal data changes, this page and its date are updated.</p>
+        </section>
+      </div>
     </article>
   </main>
 </template>

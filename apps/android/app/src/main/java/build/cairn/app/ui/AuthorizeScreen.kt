@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -16,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -116,6 +118,10 @@ internal fun AuthorizeScreen(
     var confirming by remember { mutableStateOf(false) }
     var proofExpired by remember { mutableStateOf(false) }
     var editingUrl by remember { mutableStateOf(false) }
+    // Everything asked for is given unless the person takes some of it back, for this link only.
+    var refused by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var refusedFor by rememberSaveable { mutableStateOf("") }
+    fun granted(preview: ConsentPreview) = preview.scopes.filter { it !in refused }
     fun decided() =
         consentState.completed?.takeIf {
             it.url == url && it.accountId == state.session.account?.id
@@ -125,9 +131,13 @@ internal fun AuthorizeScreen(
     fun loadPreview(targetUrl: String) {
         vm.perform {
             val (parsed, loaded) = previewMcpConsent(targetUrl)
-            review = ReviewedMcpConsent(targetUrl, parsed, loaded)
+            // A right asked for twice is one choice.
+            val asked = loaded.copy(scopes = loaded.scopes.distinct())
+            review = ReviewedMcpConsent(targetUrl, parsed, asked)
             url = targetUrl
             editingUrl = false
+            if (refusedFor != targetUrl) refused = emptyList()
+            refusedFor = targetUrl
             consentState.completed = null
             confirmationRequired = loaded.confirmationRequired
             confirming = false
@@ -153,9 +163,14 @@ internal fun AuthorizeScreen(
         approved: Boolean,
         installationId: String,
     ) {
+        val given = if (approved) granted(reviewed.preview) else reviewed.preview.scopes
+        // The consent reads the request again: fewer rights are a request for only these.
+        val parameters =
+            if (given.size == reviewed.preview.scopes.size) reviewed.parameters
+            else reviewed.parameters + ("scope" to given.joinToString(" "))
         val result =
             try {
-                recordMcpConsent(reviewed.parameters, approved, installationId)
+                recordMcpConsent(parameters, approved, installationId)
             } catch (error: ApiException) {
                 if (!approved || !identityProofMissing(error)) throw error
                 // The proof aged out since the preview: ask for it instead of failing.
@@ -168,7 +183,7 @@ internal fun AuthorizeScreen(
             CompletedMcpConsent(
                 reviewed.url,
                 state.session.account?.id,
-                reviewed.preview,
+                reviewed.preview.copy(scopes = given),
                 installationId,
                 approved,
                 result.redirect,
@@ -236,12 +251,18 @@ internal fun AuthorizeScreen(
                                 decide(false, chosen?.id.orEmpty())
                             }
                         }
+                    val given = granted(checkNotNull(details)).size
                     val approve =
                         @Composable {
                             MainAction(
-                                "Autoriser",
+                                when (given) {
+                                    0,
+                                    details.scopes.size -> "Autoriser"
+                                    1 -> "Autoriser 1 droit"
+                                    else -> "Autoriser $given droits"
+                                },
                                 CairnIcons.Key.takeIf { confirmationRequired },
-                                enabled = !state.busy && chosen != null,
+                                enabled = !state.busy && chosen != null && given > 0,
                             ) {
                                 decide(true, chosen?.id.orEmpty())
                             }
@@ -294,7 +315,11 @@ internal fun AuthorizeScreen(
                 Request(
                     details,
                     chosen,
+                    granted(details),
                     state.busy,
+                    allow = { scope, allowed ->
+                        refused = if (allowed) refused - scope else refused + scope
+                    },
                     choose = { selectedInstallationId = it },
                 )
         }
@@ -313,7 +338,7 @@ internal fun AuthorizeScreen(
                 // Apart from each other: a client names itself, and could write a sentence.
                 Fact("Assistant", assistantName(reviewed.preview.client))
                 Fact("Installation", chosen.name)
-                Fact("Il pourra", permissions(reviewed.preview.scopes))
+                Fact("Il pourra", permissions(granted(reviewed.preview)))
                 Fact(
                     "Réponse envoyée à",
                     recipient(reviewed.preview.client.redirect_uri),
@@ -398,7 +423,9 @@ private fun LinkStep(
 private fun Request(
     details: ConsentPreview,
     chosen: Installation?,
+    granted: List<String>,
     busy: Boolean,
+    allow: (String, Boolean) -> Unit,
     choose: (String) -> Unit,
 ) {
     val client = details.client
@@ -448,10 +475,19 @@ private fun Request(
     SignalSection("Il pourra")
     details.scopes.forEachIndexed { index, scope ->
         val info = presentScope(scope)
+        val allowed = scope in granted
+        // A single right is the whole question: refusing answers it.
+        val choice = details.scopes.size > 1
         if (index > 0) RowDivider()
         Row(
             Modifier.fillMaxWidth()
-                .semantics(mergeDescendants = true) {}
+                .then(
+                    if (choice)
+                        Modifier.toggleable(allowed, enabled = !busy, role = Role.Switch) {
+                            allow(scope, it)
+                        }
+                    else Modifier.semantics(mergeDescendants = true) {}
+                )
                 .heightIn(min = 60.dp)
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -460,18 +496,24 @@ private fun Request(
             RowMark(info.icon)
             // Never cut short, whatever the text size: this is what is being granted.
             Column(Modifier.weight(1f)) {
-                Text(
-                    info.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        info.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (info.elevated) ElevatedPill()
+                }
                 Text(
                     info.description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (info.elevated) ElevatedPill()
+            if (choice) Switch(allowed, null, enabled = !busy)
             else Icon(CairnIcons.Check, null, Modifier.size(19.dp), tint = signal.success)
         }
     }

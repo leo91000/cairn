@@ -45,7 +45,7 @@ onMounted(async () => {
     :error="error"
   >
     <template v-if="error" #actions>
-      <UiButton variant="primary" class="w-full" @click="router.replace('/mcps')">
+      <UiButton variant="primary" class="mx-auto rounded-full" @click="router.replace('/mcps')">
         Back to MCP servers
       </UiButton>
     </template>
