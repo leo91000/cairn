@@ -879,18 +879,24 @@ async fn managed_codex_workspace_credits_wait_only_until_the_original_deadline()
     let (mut fixture, state, server) = jobs_fixture(None).await;
     fixture.clock = Some(FixtureClock::new(fixture.root.path()));
     let service = &fixture.service;
+    // Creating an agent while a Codex account is active starts a portrait job in
+    // this test process. It refreshes the same account as the worker process, and
+    // the two refreshes share one credential workspace without a common lock:
+    // one can delete it under the other and leave the account in its error state.
+    // The frozen clock then never makes the account due again. Updating the
+    // existing agent starts no portrait job.
     let agent = service
         .agent_fixture(
             json!({
-                "name": "Time-limited Codex",
                 "provider": "codex",
                 "timeoutMinutes": 1,
                 "access": { "sandbox": "yolo", "backend": "firecracker" },
             }),
-            None,
+            Some(MAIN_AGENT_ID),
         )
         .await
         .unwrap();
+    assert_ne!(agent["avatar"]["status"], "generating", "{agent}");
     let chat = service
         .chat_create(json!({ "agentId": agent["id"] }))
         .await

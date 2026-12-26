@@ -13,6 +13,12 @@ use std::{
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+/// Bounds an installation relay connection becoming usable on the shared
+/// HTTP/Postgres host. It is an infrastructure watchdog, not an authorization or
+/// revocation deadline: it leaves room for a scheduling stall while still
+/// requiring a real successful request.
+pub const RELAY_STARTUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
+
 /// Only transport and decoding failures are unexpected for every request.
 /// HTTP errors are ordinary responses, including in the JSON helpers.
 pub trait TestRequest: Sized {
@@ -585,10 +591,7 @@ impl RelayedInstallation {
             direct,
             root,
         };
-        // This bounds fixture startup on the shared HTTP/Postgres host, not an
-        // authorization or revocation deadline. Keep enough infrastructure slack
-        // for a scheduling stall while still requiring a real successful request.
-        tokio::time::timeout(Duration::from_secs(35), async {
+        tokio::time::timeout(RELAY_STARTUP_LIMIT, async {
             loop {
                 let response = fixture.get("/chats").send().await.unwrap();
                 if response.status() == reqwest::StatusCode::OK {

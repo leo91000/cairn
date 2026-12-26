@@ -132,13 +132,15 @@ async fn filter_tunnel_with_pause(
         relay.stop.clone(),
         relay.direct.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Reconnecting through the proxy is fixture setup, bounded like the first
+    // relay connection rather than by a behavior deadline.
+    tokio::time::timeout(common::RELAY_STARTUP_LIMIT, async {
         while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("installation must become accessible through the filtering proxy");
     server
 }
 

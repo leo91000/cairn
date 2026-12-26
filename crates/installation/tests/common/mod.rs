@@ -112,21 +112,28 @@ pub async fn serve_locally(app: Router) -> (String, JoinHandle<()>) {
 }
 
 /// Polls `probe` until it yields a value, failing the test after `timeout`.
-pub async fn eventually<T>(
+/// The failure names the caller, so a timeout identifies the wait that expired.
+#[track_caller]
+pub fn eventually<T>(
     timeout: Duration,
     interval: Duration,
     mut probe: impl AsyncFnMut() -> Option<T>,
-) -> T {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if let Some(value) = probe().await {
-                return value;
+) -> impl Future<Output = T> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(value) = probe().await {
+                    return value;
+                }
+                tokio::time::sleep(interval).await;
             }
-            tokio::time::sleep(interval).await;
-        }
-    })
-    .await
-    .expect("the awaited condition never held")
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the awaited condition never held within {timeout:?} (waited at {caller})")
+        })
+    }
 }
 
 /// Changes the configuration of a freshly created service.
