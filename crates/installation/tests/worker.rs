@@ -140,6 +140,21 @@ struct Fixture {
     quiescence_observed: Option<Arc<tokio::sync::Notify>>,
 }
 
+impl Drop for Fixture {
+    /// Ends a worker left running before its temporary root, which holds the
+    /// fixture clock it reads on every timestamp, is removed.
+    fn drop(&mut self) {
+        let Some(process) = &mut self.process else {
+            return;
+        };
+        let _ = process.start_kill();
+        let until = std::time::Instant::now() + WORKER_FIXTURE_TIMEOUT;
+        while matches!(process.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 struct FixtureClock {
     value: PathBuf,
     millis: i64,
@@ -463,6 +478,12 @@ impl Fixture {
 
     fn run_directory(&self, run: &str) -> PathBuf {
         self.service.config.data_dir.join("runs").join(run)
+    }
+
+    /// Lets the open `fixture:slow-finish` turn of `run` complete.
+    fn finish_slow_turn(&self, run: &str) {
+        let release = self.run_directory(run).join("codex/fixture-finish-release");
+        std::fs::write(release, "").unwrap();
     }
 
     async fn checkpoint(&self, run: &str) -> Value {
