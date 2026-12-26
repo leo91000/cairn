@@ -179,8 +179,9 @@ describe('parallel CI coverage', () => {
     expect(backend.steps.some(step => step.name === 'Check Rust documentation examples')).toBe(true)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')).toBe(false)
     expect(backend.steps.some(step => step.name === 'Qualify the resolved Claude Code release against its native adapter')).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_plan_turns'))).toBe(false)
-    expect(backend.steps.some(step => step.run?.includes('--test native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_plan_turns'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('native_side_questions'))).toBe(false)
+    expect(backend.steps.some(step => step.run?.includes('--test cli_qualification'))).toBe(false)
     expect(backend.steps.some(step => step.name === 'Check all Rust targets for a backend-only qualification')).toBe(false)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')).toBe(true)
     expect(backend.steps.some(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')).toBe(true)
@@ -948,7 +949,7 @@ describe('parallel CI coverage', () => {
     }
 
     // With autotests = false, every top-level tests/*.rs file must be either an
-    // explicit [[test]] entrypoint or declared as a module inside one of them.
+    // explicit [[test]] entrypoint or declared as an un-aliased module inside one of them.
     for (const [crateDir, entrypoints] of [
       ['../../crates/installation/tests/', ['integration.rs', 'cli_qualification.rs', 'worker.rs', 'project_measurement.rs']],
       ['../../crates/beacon/tests/', ['integration.rs']],
@@ -957,13 +958,26 @@ describe('parallel CI coverage', () => {
       const files = readdirSync(directory).filter(file => file.endsWith('.rs')).sort()
       const registered = new Set(entrypoints)
       for (const entrypoint of entrypoints) {
-        const content = readFileSync(new URL(entrypoint, directory), 'utf8')
-        for (const match of content.matchAll(/^mod\s+([a-z0-9_]+);/gm))
+        const lines = readFileSync(new URL(entrypoint, directory), 'utf8').split('\n')
+        for (let i = 0; i < lines.length; i++) {
+          const match = /^mod\s+([a-z0-9_]+);/.exec(lines[i])
+          if (!match)
+            continue
+          const previous = lines[i - 1]?.trim() ?? ''
+          if (previous.startsWith('#[path'))
+            continue
           registered.add(`${match[1]}.rs`)
+        }
       }
 
       const orphaned = files.filter(file => !registered.has(file))
       expect(orphaned, crateDir).toEqual([])
     }
+
+    const guestProjectsScript = readFileSync(new URL('./guest_projects_test.py', import.meta.url), 'utf8')
+    expect(guestProjectsScript).toContain('"cairn-installation"')
+    expect(guestProjectsScript).toContain('"integration"')
+    expect(guestProjectsScript).toContain('guest_projects::')
+    expect(guestProjectsScript).toContain('guest_projects::policy_persistence_')
   })
 })

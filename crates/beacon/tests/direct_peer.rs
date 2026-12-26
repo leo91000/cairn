@@ -2082,7 +2082,7 @@ fn a_panicking_peer_task_releases_its_authorization_and_preserves_other_peers() 
         .args([
             "--ignored",
             "--exact",
-            "panicking_peer_task_child",
+            "direct_peer::panicking_peer_task_child",
             "--nocapture",
             "--test-threads=1",
         ])

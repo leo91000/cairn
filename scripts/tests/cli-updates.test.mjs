@@ -189,6 +189,7 @@ describe('application image tool versions', () => {
     for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
       expect(opencode.run).toContain(test)
     const codex = qualification.steps.find(step => step.name === 'Qualify the resolved Codex release against its native adapter')
+    expect(codex.run).toContain('grep -Fxq "test $1::$2 ... ok"')
     expect(codex.run).toContain('rollback-target codex "$SERVED_CODEX" "$CODEX_VERSION"')
     expect(codex.run).toContain('native codex native_codex_loads_the_requested_context_window_and_compaction_threshold')
     expect(codex.run).toContain('CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy')
