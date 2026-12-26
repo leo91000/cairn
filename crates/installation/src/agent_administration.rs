@@ -285,6 +285,7 @@ impl Administrator {
                 || chat.requested_by.is_some()
                 || chat.wakeup.is_some()
                 || db.has_pending_messages(&chat.id)?
+                || crate::chats::followups::has_scheduled(db, &chat.id)?
                 || !crate::agent_access::chat_members(db, chat)?.is_empty()
             {
                 return Err(denied());

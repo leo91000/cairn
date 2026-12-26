@@ -953,6 +953,7 @@ private fun WorkspaceApp(
                                         entry.arguments?.getString("rule").orEmpty(),
                                         agent,
                                         instance,
+                                        scheduledChats = conversations.state?.chats.orEmpty(),
                                         openConversation = { nav.navigate("chat/${segment(it)}") },
                                         search = { nav.navigate("search") },
                                         openAccount = {

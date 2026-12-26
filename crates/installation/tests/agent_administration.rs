@@ -126,6 +126,50 @@ async fn installation_access_can_provision_an_agent_and_add_skills_to_an_owners_
     let mut excessive = edit.clone();
     excessive["settings"]["access"]["browser"] = true.into();
     denied(&f, &bearer, "replace_agent", excessive).await;
+
+    // A scheduled owner turn cannot grant permissions on the owner's behalf.
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": manager }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id");
+    let at = now() + 1_000;
+    let (status, saved) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/followups"),
+            json!({ "id": id(), "action": "schedule", "at": at, "text": "Review changes." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    while now() < at {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let scheduled = fixture::running_conversation(&f.s, chat).await;
+    denied(&f, &scheduled, "replace_agent", edit.clone()).await;
+
+    // A target waiting for a future message is not idle until it is cancelled.
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": target }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let path = format!("/api/chats/{}/followups", text(&chat, "id"));
+    let (status, pending) = f.post(
+        OWNER,
+        &path,
+        json!({ "id": id(), "action": "schedule", "at": now() + 60_000, "text": "Check the PR." }),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    denied(&f, &bearer, "replace_agent", edit.clone()).await;
+    let (status, cancelled) = f
+        .post(
+            OWNER,
+            &path,
+            json!({ "id": pending["id"], "revision": pending["revision"], "action": "cancel" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+
     let updated = call(&f, &bearer, "replace_agent", edit.clone()).await;
     assert_eq!(updated["access"]["skills"], json!([skill]));
     denied(&f, &bearer, "replace_agent", edit).await;

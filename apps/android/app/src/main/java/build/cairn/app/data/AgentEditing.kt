@@ -131,7 +131,11 @@ fun agentChanges(original: Agent, draft: AgentDraft): List<AgentSection> {
                 edited.speed != original.speed
         )
             add(AgentSection.Engine)
-        if (draft.timeout.trim() != original.timeoutMinutes.toString()) add(AgentSection.Advanced)
+        if (
+            draft.timeout.trim() != original.timeoutMinutes.toString() ||
+                (edited.followupMode ?: "autonomous") != (original.followupMode ?: "autonomous")
+        )
+            add(AgentSection.Advanced)
         if (after.projects != before.projects) add(AgentSection.Projects)
         if (after.skills != before.skills) add(AgentSection.Skills)
         // Tool choices compare as sets: their order is not a change.
@@ -910,6 +914,7 @@ fun rebaseAgent(
         speed = pick(base.speed, mine.speed, theirs.speed),
         provider = pick(base.provider, mine.provider, theirs.provider),
         instructions = pick(base.instructions, mine.instructions, theirs.instructions),
+        followupMode = pick(base.followupMode, mine.followupMode, theirs.followupMode),
         timeoutMinutes = pick(base.timeoutMinutes, mine.timeoutMinutes, theirs.timeoutMinutes),
         exclusiveNodes = exclusive,
         nodePriorities =
@@ -1027,6 +1032,7 @@ fun agentSettings(agent: Agent, mcpIds: Set<String>? = null): build.cairn.contra
         speed = agent.speed,
         instructions = agent.instructions,
         timeoutMinutes = agent.timeoutMinutes,
+        followupMode = agent.followupMode,
         access = agent.access.withGrantedTools(mcpIds),
         exclusiveNodes = agent.exclusiveNodes,
         nodePriorities = agent.nodePriorities,
