@@ -336,7 +336,9 @@ private constructor(
                 speed = speed,
                 attachmentIds = attachments.map { it.attachment.id },
             )
-        val asked = wireJson.encodeToJsonElement(chosen.copy(provider = ""))
+        // The mode is no part of the key: the first try may have started the turn that a second
+        // one joins.
+        val asked = wireJson.encodeToJsonElement(chosen.copy(mode = "queue", provider = ""))
         val key = "$chatId/${editing.orEmpty()}/$asked/$planApproval/${objective != null}"
         // Another coding agent makes another message. A first try left it to the server when the
         // agent was not read, as this one may: without a choice, it is the same message.

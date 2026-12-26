@@ -371,6 +371,20 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a retry that joins the turn its first try started is the same message`() {
+        val composer = composer()
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        composer.sendAndWait(context(CREATED))
+        composer.sendAndWait(context(CREATED), mode = "steer")
+
+        val tries = posts("/chats/$CREATED/messages")
+        assertEquals(listOf("queue", "steer"), tries.map { it["mode"]!!.jsonPrimitive.content })
+        assertEquals(1, sentIds().distinct().size)
+    }
+
+    @Test
     fun `a message changed after a failure goes out under another identifier`() {
         val composer = composer()
         answer = { method, path ->

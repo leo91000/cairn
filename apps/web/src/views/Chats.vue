@@ -1450,11 +1450,13 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
-    // Retain the id after a network failure only for the same target and content.
+    // Retain the id after a network failure only for the same target and content. The mode is
+    // no part of it: the first try may have started the turn that a second one joins.
     const submissionKey = JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
       ...content,
+      mode: '',
       provider: '',
     })
     // Another coding agent makes another message. A first try left it to the server when the
@@ -1466,6 +1468,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
         key: submissionKey,
         message: { id: crypto.randomUUID(), ...content },
       }
+    }
+    else {
+      submission.message.mode = mode
     }
 
     if (direct) {
