@@ -95,6 +95,12 @@ class Manager(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        name = self.path.removeprefix('/internal/nodes/')
+        if name not in ('native-host.py', 'macos-host.py'):
+            return self.respond(404)
+        return self.respond(200, (REPOSITORY / 'deploy/nodes' / name).read_bytes())
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
         state = self.server.state
@@ -401,7 +407,7 @@ def check_privileges():
         status = path.lstat()
         assert status.st_uid == 0 and not status.st_mode & 0o022, path
     installed = host.SUPERVISOR / 'macos-host.py'
-    refused = sudo('env', 'SUDO_USER=nobody', sys.executable, installed, 'restart', check=False)
+    refused = sudo('env', 'SUDO_USER=nobody', *host.PYTHON, installed, 'restart', check=False)
     assert refused.returncode != 0 and 'Run this command from that account' in refused.stderr, refused.stderr
 
     data = host.ROOT / 'data'
@@ -493,10 +499,10 @@ def main():
     manager.state = dict(artifacts=artifacts, release=release(artifacts, 'synthetic-1'), maintenance=[])
     threading.Thread(target=manager.serve_forever, daemon=True).start()
     origin = f'http://127.0.0.1:{manager.server_port}'
-    installer = REPOSITORY / 'deploy/nodes/macos-host.py'
+    installer = REPOSITORY / 'deploy/nodes/native-install.sh'
 
     def install():
-        result = subprocess.run(['sudo', '-n', sys.executable, str(installer), 'install', origin], input=CODE + '\n',
+        result = subprocess.run(['sudo', '-n', 'bash', str(installer), origin], input=CODE + '\n',
                                 capture_output=True, text=True, timeout=400, start_new_session=True)
         print(result.stdout + result.stderr, flush=True)
         assert result.returncode == 0
@@ -528,7 +534,7 @@ def main():
             print('--- node log\n' + host.LOG.read_text(errors='replace')[-20000:], flush=True)
 
     def remove():
-        print(sudo(sys.executable, installer, 'uninstall', '--delete-data').stdout, flush=True)
+        print(sudo(*host.PYTHON, host.SUPERVISOR / 'macos-host.py', 'uninstall', '--delete-data').stdout, flush=True)
         assert not host.ROOT.exists() and not host.SUPERVISOR.exists() and not host.LOG.exists()
         assert not host.volumes()[1], 'The data volume remains.'
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Explicit native enrollment; no drivers, desktop services or global packages change.
+# macOS keeps the caller's PATH under sudo. Root must not run programs from it.
+[[ $OSTYPE != darwin* ]] || export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 fail() { echo "Cairn native node installer: $*" >&2; exit 1; }
 [[ $(id -u) == 0 ]] || fail 'Run this installer with sudo.'
 CAIRN_PLATFORM=$(uname -s)-$(uname -m)
@@ -21,7 +23,7 @@ case $CAIRN_PLATFORM in
   *) fail 'Linux x86-64 or a Mac with Apple silicon is required.' ;;
 esac
 CAIRN_NATIVE_ORIGIN=${1:?Pass the direct manager HTTPS origin.}
-CAIRN_NATIVE_ORIGIN=$(python3 - "$CAIRN_NATIVE_ORIGIN" <<'PY'
+CAIRN_NATIVE_ORIGIN=$(python3 -I - "$CAIRN_NATIVE_ORIGIN" <<'PY'
 import sys
 import urllib.parse
 value = urllib.parse.urlsplit(sys.argv[1])
@@ -38,7 +40,7 @@ if [[ $CAIRN_PLATFORM == Darwin-arm64 ]]; then
       || fail "Cannot download the node supervisor from $CAIRN_NATIVE_ORIGIN. The installation may be too old for macOS nodes."
   done
   # The supervisor asks for the enrollment code on the terminal.
-  /usr/bin/python3 -B "$CAIRN_NATIVE_TEMP/macos-host.py" install "$CAIRN_NATIVE_ORIGIN"
+  /usr/bin/python3 -I -B "$CAIRN_NATIVE_TEMP/macos-host.py" install "$CAIRN_NATIVE_ORIGIN"
   exit
 fi
 

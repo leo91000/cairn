@@ -7,7 +7,7 @@ use super::{
 };
 use crate::host::{self, Process};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Read},
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -20,12 +20,16 @@ use std::{
 const WAKE: Duration = Duration::from_millis(20);
 /// A full inventory reads two records for every process on the Mac.
 const INVENTORY: Duration = Duration::from_millis(100);
+/// Consecutive inventories without a member that prove the end of a group. A member can
+/// fork and exit while one inventory runs, which then sees neither process.
+const EMPTY_INVENTORIES: u8 = 3;
 
 /// Every process that this job ever started. Darwin does not reuse the identifiers
 /// in `lineage` before the next boot, but it reuses the number of an empty group.
 struct Family {
     lineage: HashSet<u64>,
-    groups: HashSet<u32>,
+    /// Each group, with its number of consecutive empty inventories.
+    groups: HashMap<u32, u8>,
     /// The root's number cannot be reused until the root is collected.
     uncollected_root: Option<u32>,
 }
@@ -37,7 +41,7 @@ impl Family {
                 .map(|process| process.unique)
                 .into_iter()
                 .collect(),
-            groups: HashSet::from([root]),
+            groups: HashMap::from([(root, 0)]),
             uncollected_root: Some(root),
         }
     }
@@ -47,23 +51,33 @@ impl Family {
     }
 
     /// Forgets the groups that ended. Darwin gives a number to a new process only
-    /// once no group uses it, so an unrelated process with that number, or an empty
-    /// group, proves the end.
+    /// once no group uses it, so an unrelated process with that number proves the end.
+    /// A group that stays empty ended too.
     fn forget_ended_groups(&mut self, processes: &[Process]) {
         let mut groups = std::mem::take(&mut self.groups);
-        groups.retain(|group| {
-            self.uncollected_root == Some(*group)
-                || (processes.iter().any(|process| process.group == *group)
-                    && processes
-                        .iter()
-                        .filter(|process| process.pid as u32 == *group)
-                        .all(|leader| self.descends(leader)))
+        groups.retain(|group, empty| {
+            if self.uncollected_root == Some(*group) {
+                return true;
+            }
+            if processes
+                .iter()
+                .any(|process| process.pid as u32 == *group && !self.descends(process))
+            {
+                return false;
+            }
+
+            if processes.iter().any(|process| process.group == *group) {
+                *empty = 0;
+            } else {
+                *empty += 1;
+            }
+            *empty < EMPTY_INVENTORIES
         });
         self.groups = groups;
     }
 
     fn owns(&self, process: &Process) -> bool {
-        self.descends(process) || self.groups.contains(&process.group)
+        self.descends(process) || self.groups.contains_key(&process.group)
     }
 
     /// The living members. Repeats until a pass finds no new relative, because
@@ -80,7 +94,7 @@ impl Family {
                 if self.owns(process) && self.lineage.insert(process.unique) {
                     // A member that leads a group brings its whole group along.
                     if process.group == process.pid as u32 {
-                        self.groups.insert(process.group);
+                        self.groups.insert(process.group, 0);
                     }
                 }
             }
@@ -363,7 +377,7 @@ mod tests {
     fn a_reused_group_number_does_not_join_the_job() {
         let mut family = Family {
             lineage: HashSet::from([10, 11]),
-            groups: HashSet::from([100, 200, 300, 400]),
+            groups: HashMap::from([(100, 0), (200, 0), (300, 0)]),
             uncollected_root: Some(100),
         };
 
@@ -374,12 +388,30 @@ mod tests {
             process(300, 30, 1, 300),
             process(301, 31, 30, 300),
         ]);
-        assert_eq!(family.groups, HashSet::from([100, 200]));
+        assert_eq!(family.groups, HashMap::from([(100, 0), (200, 0)]));
         assert!(family.owns(&process(201, 21, 20, 200)));
         assert!(!family.owns(&process(301, 31, 30, 300)));
+    }
 
-        family.uncollected_root = None;
+    #[test]
+    fn a_group_ends_after_several_empty_inventories() {
+        let mut family = Family {
+            lineage: HashSet::from([10]),
+            groups: HashMap::from([(100, 0), (200, 0)]),
+            uncollected_root: Some(100),
+        };
+
+        // Its member forked and exited during one inventory. The child comes next.
         family.forget_ended_groups(&[]);
-        assert!(family.groups.is_empty());
+        let child = process(202, 22, 21, 200);
+        assert!(family.owns(&child));
+        family.forget_ended_groups(&[child]);
+
+        for _ in 1..EMPTY_INVENTORIES {
+            family.forget_ended_groups(&[]);
+            assert!(family.owns(&child));
+        }
+        family.forget_ended_groups(&[]);
+        assert_eq!(family.groups, HashMap::from([(100, 0)]));
     }
 }

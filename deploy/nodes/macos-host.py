@@ -52,6 +52,8 @@ GATEWAY_FILES = (Path('/opt/cairn-gateway'), Path('/var/lib/cairn-gateway'))
 GATEWAY_LOG = Path('/var/log/cairn-node-gateway.log')
 MINIMUM_VERSION = (14, 0)
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+# Isolated: root must not load Python modules from the owner's account.
+PYTHON = ('/usr/bin/python3', '-I')
 
 
 class InstallError(ValueError):
@@ -325,9 +327,10 @@ node.verify_workload_tools = verify_workload_tools
 
 
 def as_owner(account, *args, **options):
-    """Runs one step of this file without root."""
-    return subprocess.run(['/usr/bin/sudo', '-H', '-u', account.pw_name, '--', sys.executable, str(SOURCE), *args],
-                          check=False, **options)
+    """Runs one step of this file without root. The account cannot read the installer's
+    temporary directory, so this uses the installed copy."""
+    return subprocess.run(['/usr/bin/sudo', '-H', '-u', account.pw_name, '--', *PYTHON, str(SUPERVISOR / SOURCE.name),
+                           *args], check=False, **options)
 
 
 def enroll(manager):
@@ -358,7 +361,7 @@ def start_supervisor(account):
     os.chown(LOG, account.pw_uid, account.pw_gid)
     load_service({
         'Label': SERVICE,
-        'ProgramArguments': [sys.executable, str(SUPERVISOR / SOURCE.name), 'run'],
+        'ProgramArguments': [*PYTHON, str(SUPERVISOR / SOURCE.name), 'run'],
         'UserName': account.pw_name,
         'EnvironmentVariables': {'HOME': account.pw_dir, 'PATH': SYSTEM_PATH},
         'RunAtLoad': True,
@@ -391,7 +394,7 @@ def install(manager):
         # A restart stops the executions in progress, so leave its time to the owner.
         if command('/bin/launchctl', 'print', 'system/' + SERVICE, check=False).returncode == 0:
             print('This Mac was already enrolled; its supervisor was updated. When the node is idle, load it with: '
-                  f'sudo {sys.executable} {SUPERVISOR / SOURCE.name} restart')
+                  f'sudo {" ".join(PYTHON)} {SUPERVISOR / SOURCE.name} restart')
             return
         start_supervisor(account)
         print('This Mac was already enrolled; its node was started again.')

@@ -77,7 +77,7 @@ const uninstallCommands = {
   firecracker: `sudo systemctl disable --now cairn-node; sudo docker rm -f cairn-execution-node; sudo rm -rf /etc/systemd/system/cairn-node.service /opt/cairn-node /var/lib/cairn-node; sudo sh -c 'if [ ! -e /var/lib/cairn-native ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi'`,
   native: nativeUninstallCommand,
 }
-const macosUninstallCommand = 'sudo python3 /opt/cairn-native/macos-host.py uninstall --delete-data'
+const macosUninstallCommand = 'sudo /usr/bin/python3 -I /opt/cairn-native/macos-host.py uninstall --delete-data'
 
 function isMac(node: ExecutionNode) {
   return node.capabilities.os === 'macos'

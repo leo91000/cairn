@@ -75,6 +75,8 @@ PLIST
 
 main() {
   set -euo pipefail
+  # macOS keeps the caller's PATH under sudo. Root must not run programs from it.
+  [[ $OSTYPE != darwin* ]] || export PATH=/usr/bin:/bin:/usr/sbin:/sbin
   CAIRN_BEACON_ORIGIN=__CAIRN_BEACON_ORIGIN__
   CAIRN_GATEWAY_SHA256=__CAIRN_GATEWAY_SHA256__
   CAIRN_GATEWAY_MACOS_SHA256=__CAIRN_GATEWAY_MACOS_SHA256__
@@ -146,7 +148,7 @@ main() {
     sleep 1
   done
   if [[ $CAIRN_STATUS != 200 ]]; then
-    CAIRN_REASON=$(python3 -c 'import json,sys
+    CAIRN_REASON=$(python3 -I -c 'import json,sys
 try: print(json.load(open(sys.argv[1])).get("error", ""))
 except Exception: print("")' "$CAIRN_INSTALLER_TEMP")
     [[ $CAIRN_STATUS != 000 ]] || CAIRN_REASON='The node gateway did not start. Inspect: '"$CAIRN_LOGS"

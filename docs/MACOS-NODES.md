@@ -79,7 +79,7 @@ Run the installation command again to update the supervisor or the gateway. This
 stop work in progress. Use the account that installed the node. Then load the new supervisor when the machine is idle:
 
 ```sh
-sudo python3 /opt/cairn-native/macos-host.py restart
+sudo /usr/bin/python3 -I /opt/cairn-native/macos-host.py restart
 ```
 
 ## Remove
@@ -87,7 +87,7 @@ sudo python3 /opt/cairn-native/macos-host.py restart
 Revoke the machine in Cairn, then run on the Mac:
 
 ```sh
-sudo python3 /opt/cairn-native/macos-host.py uninstall --delete-data
+sudo /usr/bin/python3 -I /opt/cairn-native/macos-host.py uninstall --delete-data
 ```
 
 This erases the volume and its conversations. Without `--delete-data`, only the node
