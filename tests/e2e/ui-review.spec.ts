@@ -37,21 +37,21 @@ isolatedWorkspaceTest('workspace lists keep their content and actions inside the
   await expect(installed.getByText('Set up', { exact: true }).first()).toBeInViewport({ ratio: 1 })
   await assertFits()
 
-  const tabs = page.getByRole('navigation', { name: 'Integrations', exact: true })
-  await tabs.getByRole('link', { name: 'Connections', exact: true }).click()
+  const tabs = page.getByRole('navigation', { name: 'Connections', exact: true })
+  await tabs.getByRole('link', { name: 'All', exact: true }).click()
   const account = main.getByRole('button', { name: /^Laptop account,/ })
   await expect(account).toBeInViewport({ ratio: 1 })
   await assertFits()
 
-  await tabs.getByRole('link', { name: 'MCPs', exact: true }).click()
+  await tabs.getByRole('link', { name: 'MCP servers', exact: true }).click()
   const mcp = main.locator('.mcp-row').filter({ hasText: 'Laptop tools' })
   await expect(mcp.getByRole('link', { name: 'Laptop tools', exact: true })).toBeInViewport({ ratio: 1 })
   await expect(mcp.getByRole('button', { name: 'Test', exact: true }).filter({ visible: true })).toBeInViewport({ ratio: 1 })
   await assertFits()
 
   await openSettings(page, 'Projects')
-  const project = main.locator('.resource-card').filter({ hasText: 'Design system' })
-  await expect(project.getByRole('link', { name: 'Start chat' })).toBeInViewport({ ratio: 1 })
+  const project = main.getByTestId('project-card').filter({ hasText: 'Design system' })
+  await expect(project.getByRole('link', { name: 'New task in Design system', exact: true })).toBeInViewport({ ratio: 1 })
   await assertFits()
 })
 
@@ -150,7 +150,7 @@ test('keeps projects compact and agent summaries readable with several resources
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
-  for (const [resource, cards] of [['projects', '.resource-card'], ['agents', 'li[data-agent-card]']] as const) {
+  for (const [resource, cards] of [['projects', '.project-card'], ['agents', 'li[data-agent-card]']] as const) {
     await page.goto(workspacePath(`/${resource}`))
     await expect(page.locator(cards)).toHaveCount(4)
     for (const colorScheme of ['dark', 'light'] as const) {
@@ -159,8 +159,9 @@ test('keeps projects compact and agent summaries readable with several resources
         await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 })
         await expectSingleScroll(page)
         if (width === 1440 && resource === 'projects') {
-          const rows = await page.locator('.resource-card').evaluateAll(elements => elements.map(element => element.getBoundingClientRect().height))
-          expect(rows.every(height => height < 110)).toBe(true)
+          // Every project is in view without scrolling: the cards share the width.
+          for (const card of await page.locator(cards).all())
+            await expect(card).toBeInViewport({ ratio: 1 })
         }
 
         await page.screenshot({ animations: 'disabled', path: testInfo.outputPath(`compact-${resource}-${colorScheme}-${width}.png`) })
@@ -172,7 +173,7 @@ test('keeps projects compact and agent summaries readable with several resources
   await page.getByRole('button', { name: 'Web app', exact: true }).click()
   await expect(page.getByRole('dialog').getByLabel('Project directory')).toHaveValue(projects[0]!.path)
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await page.locator('article').filter({ has: page.getByRole('heading', { name: 'Web app', exact: true }) }).getByRole('link', { name: 'Start chat' }).click()
+  await page.getByRole('link', { name: 'New task in Web app', exact: true }).click()
   const availableProjects = page.getByRole('group', { name: 'Project', exact: true })
   const webApp = availableProjects.getByRole('radio', { name: 'Web app', exact: true })
   const api = availableProjects.getByRole('radio', { name: 'API', exact: true })

@@ -8,7 +8,13 @@ import type {
 } from '../../../packages/contracts/accounts'
 import type { AccountMutationOutput } from '../../../packages/contracts/generated/typescript/AccountMutationOutput'
 import type { IconName } from './icons'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from 'vue'
 import { providers } from '../../../packages/contracts/accounts'
 import { cancelCodingAgentAccountSignIn } from '../../../packages/contracts/generated/cancelCodingAgentAccountSignIn'
 import { connectCodingAgentAccount } from '../../../packages/contracts/generated/connectCodingAgentAccount'
@@ -28,6 +34,7 @@ import {
   BrandOpenAI,
   BrandOpenCode,
 } from './icons'
+import { keepFocusOn } from './navigation-focus'
 
 /** Each coding agent's brand mark and colors. */
 export const brands: Record<Provider, {
@@ -173,6 +180,13 @@ export function resetsIn(seconds: number | null | undefined, now = Date.now()) {
   return new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(seconds * 1000)
 }
 
+/** When a quota starts again. One read before that moment stays as it was until it is read again. */
+export function resetLabel(seconds: number | null | undefined, now = Date.now()) {
+  if (!seconds)
+    return ''
+  return seconds * 1000 <= now ? 'Reset time passed' : `Resets ${resetsIn(seconds, now)}`
+}
+
 /** Accounts of every coding agent and the sign-in in progress, kept current while mounted. */
 function requireCompleted(result: AccountMutationOutput) {
   if (result.kind === 'humanRequired')
@@ -183,9 +197,13 @@ export function useAccounts() {
   const accounts = ref<Account[]>([])
   const signIn = ref<SignIn | null>(null)
   const required = ref<Provider[]>([])
+  // Until one read succeeds, an empty list is not the absence of accounts.
   const loaded = ref(false)
   const busy = ref(false)
-  const error = ref('')
+  // A list read again soon after must not wipe out why an action was refused.
+  const readError = ref('')
+  const actionError = ref('')
+  const error = computed(() => actionError.value || readError.value)
   let timer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
@@ -194,46 +212,57 @@ export function useAccounts() {
     accounts.value = value.accounts
     signIn.value = value.signIn
     required.value = value.required ?? []
+    loaded.value = true
     if (previous?.state === 'pending' && value.signIn?.state === 'complete') {
       const account = value.accounts.find(a => a.id === value.signIn!.accountId)
       notify(`${account?.name ?? 'Account'} connected`)
     }
   }
 
-  async function load() {
-    try {
-      apply(await listCodingAgentAccounts(api, {}))
-      error.value = ''
-    }
-    catch (e) {
-      error.value = (e as Error).message
-    }
-    finally {
-      loaded.value = true
-    }
-  }
+  let started = 0
 
+  /** Only the latest read counts, and plans the next one: an older answer would bring back what an action changed. */
   async function poll() {
     clearTimeout(timer)
-    await load()
-    if (!disposed)
+    const request = ++started
+    const latest = () => request === started && !disposed
+    try {
+      const value = await listCodingAgentAccounts(api, {})
+      if (!latest())
+        return
+      apply(value)
+      readError.value = ''
+    }
+    catch (e) {
+      if (!latest())
+        return
+      readError.value = (e as Error).message
+    }
+
+    if (latest())
       timer = setTimeout(poll, signIn.value?.state === 'pending' ? 1500 : 5000)
   }
 
-  async function action<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  /** `awaitRead` keeps the controls disabled until the accounts are read again. */
+  async function action<T>(operation: () => Promise<T>, awaitRead = true): Promise<T | undefined> {
+    // Every control is disabled meanwhile, which takes the focus from the one just used.
+    const held = document.activeElement
     busy.value = true
-    error.value = ''
+    actionError.value = ''
     try {
       const result = await operation()
-      await poll()
+      const read = poll()
+      if (awaitRead)
+        await read
       return result
     }
     catch (e) {
-      error.value = (e as Error).message
+      actionError.value = (e as Error).message
       return undefined
     }
     finally {
       busy.value = false
+      void nextTick(() => keepFocusOn(held, null))
     }
   }
 
@@ -254,6 +283,10 @@ export function useAccounts() {
     loaded,
     busy,
     error,
+    readError,
+    clearError: () => {
+      actionError.value = ''
+    },
     refresh: () => action(async () => {
       const result = await refreshCodingAgentAccounts(api, {})
       if (result.kind === 'humanRequired')
@@ -301,7 +334,12 @@ export function useAccounts() {
       requireCompleted(await submitCodingAgentAccountCode(api, { code }))
       return true
     }),
-    cancel: () => action(async () => requireCompleted(await cancelCodingAgentAccountSignIn(api, {}))),
+    cancel: () => action(async () => {
+      requireCompleted(await cancelCodingAgentAccountSignIn(api, {}))
+      // Known at once, even when the accounts cannot be read right after.
+      signIn.value = null
+      return true
+    }, false),
     update: (id: string, patch: Partial<Pick<Account, 'name' | 'enabled' | 'maxConcurrentRuns'>>) => action(async () => {
       const account = accounts.value.find(account => account.id === id)
       if (!account)

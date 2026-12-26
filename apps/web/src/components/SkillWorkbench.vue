@@ -688,7 +688,8 @@ async function reload() {
 function requestClose() {
   if (saving.value || sourceWorking.value || addingFiles.value)
     return
-  if (dirty.value && !readonly.value && !closing.value) {
+  // Only its own button discards the changes: asking again to close does not answer the question.
+  if (dirty.value && !readonly.value) {
     closing.value = true
     return
   }

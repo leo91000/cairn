@@ -15,7 +15,7 @@ export function phoneSettingsReturnSection(path: string, search: string) {
 export const focusSettingsDestinationKey: InjectionKey<() => void> = Symbol('focus Settings destination')
 export const phoneLayoutKey: InjectionKey<Readonly<Ref<boolean>>> = Symbol('phone layout')
 
-/** Connections, plugins and MCP servers share one Integrations entry and its tabs. */
+/** Connections, plugins and MCP servers share one Connections entry and its tabs. */
 export const integrationPaths = ['/connections', '/plugins', '/mcps']
 
 export function settingsKeyboardDestination(path: string, currentPath: string) {

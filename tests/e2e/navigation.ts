@@ -64,7 +64,7 @@ export function sidebar(page: Page) {
   return page.getByRole('complementary', { name: 'Sidebar', exact: true })
 }
 
-const railSections = ['Agents', 'Projects', 'Skills', 'Integrations', 'Nodes']
+const railSections = ['Agents', 'Projects', 'Skills', 'Connections', 'Nodes']
 
 /** The link to a section: beside the rail on wide screens, in the Settings screen on phones. */
 export function sectionLink(page: Page, section: string) {

@@ -46,7 +46,7 @@ onMounted(async () => {
   >
     <template v-if="error" #actions>
       <UiButton variant="primary" class="w-full" @click="router.replace('/mcps')">
-        Back to MCPs
+        Back to MCP servers
       </UiButton>
     </template>
   </OAuthStatusCard>

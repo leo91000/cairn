@@ -630,6 +630,8 @@ isolatedWorkspaceTest('a late answer or a resize leaves a reader where they scro
   await page.setViewportSize({ width: 1100, height: 800 })
   const instructions = page.getByLabel('Instructions', { exact: true })
   await instructions.click()
+  // The page brings the focused field into view on the next frame: a reader scrolls after it.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   await pane.evaluate((element) => {
     const field = element.querySelector('textarea')!
     element.scrollTop += field.getBoundingClientRect().bottom - element.getBoundingClientRect().top - 130
@@ -853,7 +855,7 @@ for (const kind of ['projects'] as const) {
       await page.goto(workspacePath(`/${kind}`))
       await authenticateWorkspace(page)
       const label = 'project'
-      await page.getByRole('button', { name: 'Add project', exact: true }).click()
+      await page.getByRole('button', { name: 'Add a project', exact: true }).click()
       const dialog = page.getByRole('dialog')
       const name = `Retry ${kind} ${failure}`
       await dialog.getByLabel('Name', { exact: true }).fill(name)
@@ -932,7 +934,7 @@ for (const kind of ['projects'] as const) {
 
       if (failure === 'refresh') {
         rejectUpdate = true
-        await page.getByRole('button', { name: `Edit ${name} edited`, exact: true }).click()
+        await page.getByRole('button', { name: `${name} edited`, exact: true }).click()
         await dialog.getByRole('button', { name: `Save ${label}`, exact: true }).click()
         await expect(dialog.getByRole('alert')).toHaveText(`Could not save the ${label}. Update temporarily rejected`)
       }

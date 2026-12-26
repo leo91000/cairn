@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Account } from '../../../../packages/contracts/accounts'
 import { computed } from 'vue'
-import { resetsIn, statusLabels, statusTones } from '../accounts'
+import { resetLabel, statusLabels, statusTones } from '../accounts'
 import { CircleAlert, Pause } from '../icons'
 import Icon from './Icon.vue'
 
@@ -10,7 +10,7 @@ const props = defineProps<{ account: Account }>()
 const label = computed(() => {
   const { status, resetsAt } = props.account
   if (status === 'waiting' && resetsAt)
-    return `Resets ${resetsIn(resetsAt)}`
+    return resetLabel(resetsAt)
   return statusLabels[status]
 })
 const tones = {

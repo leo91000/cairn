@@ -59,8 +59,10 @@ import {
   Server,
   Settings2,
 } from '../icons'
+import { shareSpaceRead } from '../space-status'
 
 const nodes = ref<ExecutionNode[]>([])
+const share = shareSpaceRead('nodes')
 const nativeCallers = ref<NativeCaller[]>([])
 const enrollmentBackend = ref<'firecracker' | 'native'>('firecracker')
 
@@ -170,6 +172,7 @@ async function load() {
       return
     applied = request
     nodes.value = listed
+    share(listed)
     runner.value = observeRunner(nodes.value, runner.value)
     unready.value = observeUnready(nodes.value, unready.value, Date.now(), fleetClock(nodes.value, runner.value), runner.value)
     loaded.value = true
@@ -180,6 +183,7 @@ async function load() {
   catch (e) {
     if (request > applied) {
       refreshError.value = (e as Error).message
+      share(undefined)
       failed = request
     }
 

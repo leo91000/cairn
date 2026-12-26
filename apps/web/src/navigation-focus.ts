@@ -2,6 +2,8 @@ import type { Ref } from 'vue'
 import type { FilSection } from './signal'
 import {
   nextTick,
+  onBeforeUpdate,
+  onUpdated,
   ref,
   watch,
   watchPostEffect,
@@ -102,6 +104,61 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
   return focusIsUnclaimed(document) && focusAndReveal(target)
 }
 
+/**
+ * After an update: the control that had the focus keeps it when it only moved, and leaves it to `fallback` when it is gone.
+ * Neither brings the page back for someone who used the mouse: they may have scrolled elsewhere meanwhile.
+ */
+export function keepFocusOn(held: Element | null, fallback: HTMLElement | null | undefined) {
+  if (!(held instanceof HTMLElement) || !focusIsUnclaimed(held.ownerDocument))
+    return
+
+  if (held.isConnected)
+    held.focus({ preventScroll: true })
+
+  if (!focusIsUnclaimed(held.ownerDocument) || !fallback?.getClientRects().length || fallback.matches(':disabled'))
+    return
+
+  fallback.focus({ preventScroll: true })
+  if (fallback.matches(':focus-visible'))
+    fallback.scrollIntoView({ block: 'nearest' })
+}
+
+/**
+ * Controls disabled while a dialog acts lose the keyboard: the one just used gets it back,
+ * or `fallback` when it stays disabled or left.
+ */
+export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined) {
+  let held: Element | null = null
+  // Read before the page updates and drops the focus.
+  watch(busy, (acting) => {
+    if (acting)
+      held = document.activeElement
+  })
+  watch(busy, (acting) => {
+    if (!acting && held !== document.body)
+      keepFocusOn(held, fallback())
+  }, { flush: 'post' })
+}
+
+/**
+ * What changes elsewhere moves, replaces or removes parts of the page, and the browser drops the focus they held.
+ * A part that only moved keeps it. For one that left, `place` tells before the update where the keyboard goes after it,
+ * or nothing when it does not know the part. Dialogs look after their own focus.
+ */
+export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement | null | undefined) | undefined) {
+  let held: HTMLElement | undefined
+  let next: (() => HTMLElement | null | undefined) | undefined
+  onBeforeUpdate(() => {
+    const active = document.activeElement
+    held = active instanceof HTMLElement && !active.closest('dialog') ? active : undefined
+    next = held && place(held)
+  })
+  onUpdated(() => {
+    if (held && next)
+      keepFocusOn(held, held.isConnected ? null : next())
+  })
+}
+
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
   if (document.activeElement === opener || focusIsUnclaimed(document))
     return focusAndReveal(destination) || restoreUnclaimedFocus(document, opener)
@@ -110,6 +167,21 @@ export function focusAfterAsyncAction(document: Document, opener: HTMLElement | 
 
 export function focusPageHeading(container: HTMLElement | undefined) {
   return focusHeading(container, 'h1')
+}
+
+/** A failure message that goes away with the focused control inside it leaves the keyboard on the heading above it. */
+export function useRecoveredFocus(message: Readonly<Ref<HTMLElement | null | undefined>>, failed: () => boolean) {
+  watch(failed, async (failing) => {
+    const shown = message.value
+    const document = shown?.ownerDocument
+    if (failing || !document || !shown.contains(document.activeElement))
+      return
+
+    const area = shown.closest<HTMLElement>('section, main')
+    await nextTick()
+    if (area && focusIsUnclaimed(document))
+      focusHeading(area, 'h1, h2')
+  })
 }
 
 function focusHeading(container: HTMLElement | undefined, selector: string) {
@@ -334,10 +406,11 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     // the editor, can push the focused control out of view without resizing the list or the
     // window. Input events rather than scroll positions tell a person's scroll apart: the
     // scroll offset clamped by that same layout change arrives before the resize callback.
-    // Fields keep their caret in view themselves.
+    // Fields keep their caret in view themselves, and a section that holds the keyboard as a whole
+    // has no single place to come back to.
     const onContentResize = () => {
       const active = document.activeElement
-      if (!scrolledAway && active && editor.contains(active) && !isEditable(active as HTMLElement))
+      if (!scrolledAway && active && !active.matches('section[tabindex="-1"]') && editor.contains(active) && !isEditable(active as HTMLElement))
         revealClippedFocus(active, { scrollPadding: true })
     }
 

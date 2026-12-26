@@ -90,6 +90,8 @@ async function account(page: Page, authenticated = true) {
       accounts: { accounts: [] },
       skills: [],
       mcps: { mcps: [] },
+      nodes: [],
+      plugins: { packages: [], capabilities: [], connections: [] },
       activity: [],
     }
     const output = pathname === '/api/account/session'
@@ -135,7 +137,7 @@ test('offers recovery when Connections cannot load after a deployment', async ({
     return route.fulfill({ path: file, headers: { 'cache-control': 'no-store' } })
   })
   await account(page)
-  // Phones reach Integrations from Settings, wide windows from the Space.
+  // Phones reach Connections from Settings, wide windows from the Space.
   const [origin, title] = page.viewportSize()!.width <= 640 ? ['settings', 'Settings'] : ['projects', 'Projects']
   await page.goto(`${webUrl}/installations/demo/${origin}`)
   await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible()
@@ -143,7 +145,7 @@ test('offers recovery when Connections cannot load after a deployment', async ({
   deployed = true
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
-  await openSettings(page, 'Integrations')
+  await openSettings(page, 'Connections')
   await expect(page.getByRole('alert').filter({ hasText: 'Reload Cairn' })).toContainText('This page couldn’t load.')
   await expect(page).toHaveURL(`${webUrl}/installations/demo/${origin}`)
   await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible()

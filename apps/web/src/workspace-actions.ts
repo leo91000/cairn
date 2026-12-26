@@ -2,6 +2,7 @@ import type { InjectionKey, Ref } from 'vue'
 import type { LocationQueryRaw } from 'vue-router'
 import type { FilConversationOrigin } from './navigation-focus'
 import type { Fil } from './signal'
+import type { SpaceNote } from './space-status'
 import { plainLinkActivation } from './navigation-focus'
 
 export const newComposerHash = '#new-message'
@@ -40,3 +41,6 @@ export const workspaceActionsKey: InjectionKey<{
 
 /** The Fil the shell already keeps up to date, for the home page beside it. */
 export const workspaceFilKey: InjectionKey<{ fil: Readonly<Ref<Fil>>, now: Readonly<Ref<number>> }> = Symbol('workspace Fil')
+
+/** What each place of the space says of itself, by path, while its list is on screen. */
+export const spaceNotesKey: InjectionKey<Readonly<Ref<Record<string, SpaceNote | undefined>>>> = Symbol('space notes')
