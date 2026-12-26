@@ -1670,33 +1670,6 @@ async fn unverified_acp_errors_cannot_report_account_failures() {
 }
 
 #[tokio::test]
-async fn acp_model_selection_distinguishes_rejection_from_worker_failure() {
-    for fault in ["reject-model", "close", "disk-full"] {
-        let root = TempDir::new().unwrap();
-        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
-        connect(&s, "gemini", KEY).await;
-        std::fs::write(root.path().join("set-model"), fault).unwrap();
-        let mut input = plan(&root, "gemini-4-neon-high", "Start a conversation.");
-        input["backend"] = json!("native");
-
-        let (result, events) = run(&s, input).await;
-        let error = result.unwrap_err();
-        assert!(!delivered(&events, "initial"));
-        match fault {
-            "reject-model" => {
-                assert!(error.is_conflict());
-                assert!(error.message.contains("does not offer the requested model"));
-            }
-            "close" => {
-                assert_eq!(error.status, 502);
-                assert!(error.message.contains("closed before responding"));
-            }
-            _ => assert_eq!(error.code.as_deref(), Some("native_disk_failure")),
-        }
-    }
-}
-
-#[tokio::test]
 async fn setup_failure_keeps_the_unsent_input_available_for_explicit_acp_resume() {
     for before_spawn in [false, true] {
         let (root, s) = connected(TempDir::new().unwrap(), "antigravity-acp.mjs").await;

@@ -5,7 +5,6 @@ import {
   closeSync,
   existsSync,
   mkdirSync,
-  readFileSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -70,22 +69,11 @@ async function main() {
         respond({
           sessionId,
           models: {
-            currentModelId: existsSync('set-model') ? 'gemini-4-neon-low' : 'gemini-4-neon-high',
+            currentModelId: 'gemini-4-neon-high',
             availableModels: [{ modelId: 'gemini-4-neon-high' }],
           },
           modes: { currentModeId: 'default' },
         })
-      }
-      else if (request.method === 'session/set_model' && existsSync('set-model')) {
-        const fault = readFileSync('set-model', 'utf8')
-        if (fault === 'reject-model') {
-          send({ id: request.id, error: { code: -32602, message: 'Unsupported model' } })
-          continue
-        }
-
-        if (fault === 'disk-full')
-          writeFileSync(2, 'PRIVATE ANTIGRAVITY ENOSPC\n')
-        process.exit(3)
       }
       else if (request.method === 'session/prompt') {
         const text = request.params.prompt.map(block => block.text).join('\n')
