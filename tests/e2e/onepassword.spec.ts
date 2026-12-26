@@ -16,8 +16,10 @@ test('1Password service accounts are plugin instances with private tokens, grant
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  // 1Password and GitHub live with the plugins only: Connections keeps coding agent accounts.
-  await expect(page.getByRole('heading', { name: 'Coding agents' })).toBeVisible()
+  // 1Password and GitHub live with the plugins only: Connections offers neither before it is set up.
+  await expect(page.getByRole('heading', { name: 'Accounts', exact: true })).toBeVisible()
+  // The page says there is no tool only once it read them all.
+  await expect(page.getByText('No tool yet.')).toBeVisible()
   await expect(page.getByText('1Password')).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'GitHub' })).toHaveCount(0)
   await page.goto(workspacePath('/plugins'))

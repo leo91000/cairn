@@ -177,7 +177,7 @@ test('compact MCP health, last-checked labels and tool identifiers meet AA contr
         if (hover)
           await row.hover()
         else
-          await page.getByRole('heading', { name: 'MCPs', level: 1 }).hover()
+          await page.getByRole('heading', { name: 'MCP servers', level: 1 }).hover()
 
         for (const label of labels) {
           await expect(label).toBeVisible()
@@ -327,7 +327,7 @@ async function revealNetworkAfterResize(page: Page, workspace: Workspace) {
 
   const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
   const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
-  await expect(agentsWithAccess).toContainText('No agent yet')
+  await expect(agentsWithAccess).toContainText('Not known yet')
   await control.focus()
   await expect(control).toBeInViewport({ ratio: 0.99 })
   await page.setViewportSize({ width: 641, height: 720 })
@@ -343,7 +343,7 @@ test('MCP Overview reveals Network when its focused control moves below the view
 
     // The avatars make the Overview taller above the list without resizing it.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).toBeInViewport({ ratio: 0.99 })
   }
@@ -371,7 +371,7 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
 
     const control = sections.getByRole('button', { name: /^Network/ })
     const agentsWithAccess = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /^Agents with access/ })
-    await expect(agentsWithAccess).toContainText('No agent yet')
+    await expect(agentsWithAccess).toContainText('Not known yet')
     await control.focus()
     await page.setViewportSize({ width: 641, height: 720 })
     await expect(control).toBeFocused()
@@ -383,7 +383,7 @@ test('MCP Overview keeps a focused section control above the unsaved changes bar
 
     // The growth takes about a pixel from the 8px reserved above the bar; the reveal gives it back.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).toBeInViewport()
     await expect.poll(clearance).toBeGreaterThanOrEqual(7.5)
@@ -404,7 +404,7 @@ test('MCP Overview leaves a focused section control where the person scrolled it
 
     // The reveal runs in the ResizeObserver callback, before the viewport check below can observe the frame.
     releaseAgents()
-    await expect(agentsWithAccess).not.toContainText('No agent yet')
+    await expect(agentsWithAccess).not.toContainText('Not known yet')
     await expect(control).toBeFocused()
     await expect(control).not.toBeInViewport()
     expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
@@ -427,7 +427,7 @@ test('canonical installation navigation starts direct authorization only in its 
   const initialAuthorization = loginPage.waitForResponse(response => response.url().endsWith('/direct/authorize'))
   await authenticateWorkspace(loginPage)
   await initialAuthorization
-  await expect(loginPage.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+  await expect(loginPage.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
 
   // Leaving the login tab can cancel a pending ICE candidate in
   // WebKit. Exercise the UUID redirect in a fresh tab with the same session.
@@ -439,7 +439,7 @@ test('canonical installation navigation starts direct authorization only in its 
   })
   await page.goto(`/installations/${workspace.installationId}/mcps`)
   await expect(page).toHaveURL(`${workspace.url}/installations/${workspace.installationSlug}/mcps`)
-  await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
   await expect.poll(() => authorizations.length).toBeGreaterThan(0)
   expect(authorizations).toEqual([`/installations/${workspace.installationSlug}/mcps`])
   expect(errors).toEqual([])
@@ -519,7 +519,7 @@ test('workspace consent shows the signed-in account and defaults to the current 
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/mcps'))
   await authenticateWorkspace(page)
-  await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
   await page.route(/\/mcp\/oauth\/preview$/, route => route.fulfill({
     json: {
       client: { client_id: 'client', client_name: 'Desk assistant', redirect_uri: 'https://desk.example/cb' },
@@ -540,18 +540,18 @@ test('workspace consent shows the signed-in account and defaults to the current 
   await expect(page.getByRole('main')).toHaveCount(1)
 })
 
-test('a failed MCP OAuth callback explains the failure and returns to MCPs', async ({ page }) => {
+test('a failed MCP OAuth callback explains the failure and returns to the MCP servers', async ({ page }) => {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/mcps'))
   await authenticateWorkspace(page)
-  await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
   await page.route(/\/mcps\/oauth\/callback$/, route => route.fulfill({ status: 400, json: { error: 'Authorization expired' } }))
   await page.goto(workspacePath('/mcps/callback?code=stale&state=stale'))
   await expect(page.getByText('Connection failed', { exact: true })).toBeVisible()
   await expect(page.getByText('Authorization expired')).toBeVisible()
   await expect(page.getByRole('main')).toHaveCount(1)
-  await page.getByRole('button', { name: 'Back to MCPs', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Back to MCP servers', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
 })
 
 test('offers manual settings when reconnect stops before the OAuth callback', async ({ page }) => {
@@ -771,7 +771,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
   try {
     await page.goto(workspacePath('/mcps'))
     await authenticateWorkspace(page)
-    await expect(page.getByRole('heading', { name: 'MCPs', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'MCP servers', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
     const dialog = page.getByRole('dialog')
 
@@ -803,8 +803,8 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // The provider requires a document navigation. Use workspace links from here
     // so the journey doesn't interrupt unrelated background requests with reloads.
     const documentTimeOrigin = await page.evaluate(() => performance.timeOrigin)
-    const integrations = page.getByRole('navigation', { name: 'Integrations', exact: true })
-    const backToMcps = page.getByRole('link', { name: 'Back to MCPs', exact: true })
+    const integrations = page.getByRole('navigation', { name: 'Connections', exact: true })
+    const backToMcps = page.getByRole('link', { name: 'Back to MCP servers', exact: true })
     const designWorkspace = page.getByRole('link', { name: 'Design workspace', exact: true })
     const mcpSections = page.getByRole('navigation', { name: 'MCP sections' })
 
@@ -870,8 +870,8 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
 
     // The connection lists the agents that reach it and links to their access.
     await openAllAgents(page)
-    await openSettings(page, 'Integrations')
-    await integrations.getByRole('link', { name: 'MCPs', exact: true }).click()
+    await openSettings(page, 'Connections')
+    await integrations.getByRole('link', { name: 'MCP servers', exact: true }).click()
     await designWorkspace.click()
     await mcpSections.getByRole('button', { name: /^Agents/ }).click()
     await expect(page).toHaveURL(new RegExp(`/mcps/${id}\\?section=agents$`))
@@ -1067,7 +1067,7 @@ test('imports the servers of a pasted client configuration', async ({ page, work
   await expect(dialog.getByLabel('Add Bad Ftp', { exact: true })).toBeDisabled()
   for (const server of ['Array Env', 'Object Env Value', 'Array Headers'])
     await expect(dialog.getByLabel(`Add ${server}`, { exact: true })).toBeDisabled()
-  const add = dialog.getByRole('button', { name: 'Add 3 MCPs', exact: true })
+  const add = dialog.getByRole('button', { name: 'Add 3 MCP servers', exact: true })
   await dialog.getByLabel('NOTES_TOKEN for Secret Notes').fill('synthetic-notes-token')
   // A private address is never granted network access silently.
   const privateSwitch = dialog.getByRole('switch', { name: 'Allow private network for Constructor' })
@@ -1188,7 +1188,7 @@ test('a public bearer connection does not require access to a private OAuth prov
   await expect(dialog.getByRole('switch', { name: 'Allow private network' })).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
   await expect(dialog).toBeHidden()
-  await page.getByRole('link', { name: 'Back to MCPs', exact: true }).click()
+  await page.getByRole('link', { name: 'Back to MCP servers', exact: true }).click()
 
   await open.click()
   await paste.fill(JSON.stringify({ mcpServers: { imported: { url: imported } } }))
@@ -1444,7 +1444,7 @@ test('a late probe can require credentials before an unsent import row is added'
     }))
     await probing
     await page.clock.fastForward(8000)
-    await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+    await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
     await firstTesting.promise
     releaseProbe.resolve()
     const token = dialog.getByLabel('Token for Second', { exact: true })
@@ -1522,7 +1522,7 @@ test('a late probe keeps an uncertain batch creation on the original settings', 
     await page.clock.fastForward(8000)
     const secondCreation = page.waitForRequest(request => request.url().endsWith('/mcps')
       && request.method() === 'POST' && request.postDataJSON().name === 'Import Second')
-    await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+    await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
     await secondCreation
     await expect(dialog.getByLabel('Server URL, command or JSON config')).toBeDisabled()
     const probeReply = page.waitForResponse(response => response.url().endsWith('/mcps/probe'))
@@ -1573,7 +1573,7 @@ test('editing a partial import keeps acknowledged servers out of the retry', asy
       'import-broken': { command: 'printf', args: ['broken'] },
     },
   }))
-  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
   await expect(dialog.getByText('Fixture import failed')).toBeVisible()
 
   await paste.fill(JSON.stringify({
@@ -1878,7 +1878,7 @@ test('distinct entries in a pasted configuration keep separate creation identiti
       'shared-second': { ...endpoint, env: { SECOND: 'second' } },
     },
   }))
-  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
   await expect(dialog.getByText('Second stanza unavailable')).toBeVisible()
   await expect(dialog.getByLabel('Add Shared First')).toBeDisabled()
   await expect(dialog.getByLabel('Add Shared Second')).toBeChecked()
@@ -1923,7 +1923,7 @@ test('an unsent import entry added elsewhere is excluded from the retry', async 
       second: { command: 'node', args: ['second.js'] },
     },
   }))
-  await dialog.getByRole('button', { name: 'Add 2 MCPs', exact: true }).click()
+  await dialog.getByRole('button', { name: 'Add 2 MCP servers', exact: true }).click()
   await expect(dialog.getByText('First stanza unavailable')).toBeVisible()
   await expect(dialog.getByLabel('Add Second', { exact: true })).toBeDisabled()
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
@@ -2216,7 +2216,7 @@ test('successful removals close their confirmations even if the list refresh fai
   await page.getByRole('menuitem', { name: 'Delete MCP', exact: true }).click()
   await dialog.getByRole('button', { name: 'Delete MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
-  await expect(page.getByRole('heading', { name: 'MCPs', level: 1, exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'MCP servers', level: 1, exact: true })).toBeVisible()
   await expect(page.getByRole('link', { name: editedName, exact: true })).toHaveCount(0)
   expect(mutations).toBe(2)
 })
@@ -2597,7 +2597,7 @@ test('discarding a draft continues the original browser Back navigation', async 
   })
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
   await page.getByRole('switch', { name: 'Available to agents' }).click()
   await page.evaluate(() => history.back())
@@ -2614,7 +2614,7 @@ test('a browser history jump between connections asks before discarding edits', 
   await page.goto(workspacePath(`/mcps/${first.id}`))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'Back to MCPs' }).click()
+  await page.getByRole('link', { name: 'Back to MCP servers' }).click()
   await page.getByRole('link', { name: 'Edited connection', exact: true }).click()
   await page.getByRole('switch', { name: 'Available to agents' }).click()
 
@@ -2668,7 +2668,7 @@ test('a late deletion does not change the destination chosen with Back', async (
   const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
 
   const received = Promise.withResolvers<void>()
@@ -2734,7 +2734,7 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
 
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'MCP servers', exact: true }).click()
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Server URL, command or JSON config').fill('https://detached.example.test/mcp')

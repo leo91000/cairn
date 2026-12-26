@@ -58,7 +58,7 @@ function press(button: { action: string, payload?: unknown, confirm?: string }) 
     </span>
     <dl v-else-if="node.type === 'facts'" class="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-2.5">
       <div v-for="item in node.items" :key="item.label" class="rounded-xl border border-line bg-inset px-3.5 py-2.5">
-        <dt class="text-3xs font-semibold uppercase tracking-[.12em] text-subtle">
+        <dt class="text-xs font-semibold text-subtle">
           {{ item.label }}
         </dt>
         <dd class="mt-1 truncate text-xs font-semibold">

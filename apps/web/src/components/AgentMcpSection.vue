@@ -64,7 +64,7 @@ function toolSummary(connection: McpView) {
     </template>
     <template #empty>
       No MCP connections yet. <RouterLink to="/mcps" class="text-accent hover:underline">
-        Add one in MCPs ›
+        Add one in MCP servers ›
       </RouterLink>
     </template>
   </AgentSelection>

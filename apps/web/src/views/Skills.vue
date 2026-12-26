@@ -6,7 +6,7 @@ import { deleteSkill } from '../../../../packages/contracts/generated/deleteSkil
 import { analytics } from '../analytics'
 import {
   api,
-  listStatus,
+  listKnown,
   notify,
   refresh,
   state,
@@ -190,7 +190,7 @@ async function remove() {
     </article>
   </div>
   <Empty
-    v-else-if="listStatus.skills.phase === 'ready'"
+    v-else-if="listKnown('skills')"
     :title="query || scopeFilter !== 'all' ? 'No matching skills' : 'Your playbook starts here'"
     :description="query || scopeFilter !== 'all' ? 'Try another search or scope.' : 'Add repeatable instructions, scripts and references for reviews, releases, research, and the work you do often.'"
   >

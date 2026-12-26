@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import type { Account } from '../../../../packages/contracts/accounts'
-import { computed } from 'vue'
-import { generalWindows, remainingPercent } from '../../../../packages/contracts/accounts'
-import { windowName } from '../accounts'
+import { computed, useId } from 'vue'
+import {
+  generalWindows,
+  lowPercent,
+  providers,
+  remainingPercent,
+} from '../../../../packages/contracts/accounts'
+import { resetLabel, windowName } from '../accounts'
 import { ChevronRight } from '../icons'
 import AccountBadge from './AccountBadge.vue'
-import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
+import ProviderMark from './ProviderMark.vue'
 import UsageBar from './UsageBar.vue'
 
 // One account: who it is, the usage it has left, what runs on it and whether it needs you.
 const props = defineProps<{ account: Account, selected?: boolean }>()
 defineEmits<{ open: [] }>()
+const id = useId()
 const geminiWindows = computed(() => {
   const windows = props.account.antigravityQuota?.windows ?? []
   const periods = { '5-hour window · Gemini Models': '5 h', 'Weekly · Gemini Models': 'Week' }
@@ -23,6 +29,7 @@ const geminiWindows = computed(() => {
           name,
           label: window.label,
           remaining: window.remainingPercent,
+          resetsAt: window.resetsAt ?? null,
         }]
       : []
   })
@@ -35,14 +42,13 @@ const windows = computed(() => {
     label: window.label,
     name: windowName(window),
     remaining: remainingPercent(window),
+    resetsAt: window.resetsAt,
   }))
 })
-const summaryRemaining = computed(() => geminiWindows.value.length
-  ? Math.min(...geminiWindows.value.map(window => window.remaining))
-  : props.account.remainingPercent)
-const geminiLabel = computed(() => {
+// What the bars measure when it is not the account as a whole, and whether the reading is old.
+const reading = computed(() => {
   if (!geminiWindows.value.length)
-    return ''
+    return props.account.stale ? 'Out of date' : ''
   if (props.account.antigravityQuota?.error)
     return 'Gemini · Check failed'
   if (props.account.antigravityQuota?.stale)
@@ -60,6 +66,18 @@ const muted = computed(() => {
   }
 
   return props.account.stale
+})
+// The short name of the row says who the account is. Its description reads the rest of the row, bars left out.
+const description = computed(() => {
+  const usage = windows.value.flatMap((window, index) => [
+    `${id}-left-${index}`,
+    ...(window.resetsAt ? [`${id}-reset-${index}`] : []),
+  ])
+  if (!windows.value.length)
+    usage.push(`${id}-note`)
+  else if (reading.value)
+    usage.unshift(`${id}-reading`)
+  return [`${id}-state`, `${id}-provider`, ...usage].join(' ')
 })
 // The badge already says when the account needs signing in.
 const note = computed(() => {
@@ -84,64 +102,47 @@ const note = computed(() => {
 <template>
   <button
     type="button"
-    class="account-row group grid w-full grid-cols-[minmax(0,1fr)_15rem_5.75rem_8.5rem_1rem] items-center gap-4 border-t border-line px-4.5 py-3.5 text-left transition-colors hover:bg-hover/40 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent @max-[740px]:grid-cols-[minmax(0,1fr)_auto] @max-[740px]:gap-x-3 @max-[740px]:gap-y-2.5 @max-[740px]:px-4"
+    class="account-row group grid w-full grid-cols-[minmax(0,1.1fr)_minmax(0,2fr)_auto_1rem] items-center gap-x-6 gap-y-3 px-5 py-4 text-left transition-colors hover:bg-hover/40 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent @max-[740px]:grid-cols-[minmax(0,1fr)_auto] @max-[740px]:gap-x-3 @max-[740px]:px-4"
     :class="{ 'bg-soft/40': selected }"
     :aria-label="`${account.name}, ${account.email ?? account.modelProviderName ?? 'not signed in'}`"
+    :aria-describedby="description"
     @click="$emit('open')"
   >
-    <span class="flex min-w-0 items-center gap-3">
-      <AgentAvatar
-        :name="account.name"
-        :identity="account.id"
-        :size="36"
-        :working="running > 0"
-      />
-      <span class="min-w-0">
-        <span class="flex min-w-0 items-center gap-2">
-          <span class="truncate text-[14px] font-semibold">{{ account.name }}</span>
-          <span class="hidden @max-[740px]:inline-flex"><AccountBadge :account="account" /></span>
+    <span class="flex min-w-0 items-center gap-3.5">
+      <ProviderMark :provider="account.provider" :class="{ 'opacity-55 grayscale': paused }" />
+      <span class="min-w-0 leading-snug">
+        <span class="block truncate text-[14px] font-semibold">{{ account.name }}</span>
+        <span :id="`${id}-provider`" class="block truncate text-[13px] text-muted">{{ providers[account.provider].label }}<template v-if="account.plan"> · {{ account.plan }}</template></span>
+        <span class="block truncate text-xs text-muted">{{ account.email ?? account.modelProviderName ?? 'Not signed in' }}</span>
+      </span>
+    </span>
+    <span v-if="windows.length" class="grid min-w-0 gap-x-6 gap-y-1.5 @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:gap-x-4" :class="windows.length > 1 ? 'grid-cols-2' : 'grid-cols-1'">
+      <span v-if="reading" :id="`${id}-reading`" class="col-span-full text-xs text-muted">{{ reading }}</span>
+      <span v-for="(window, index) in windows" :key="window.id" class="grid min-w-0 content-start gap-1 text-xs">
+        <span :id="`${id}-left-${index}`" class="flex min-w-0 items-baseline justify-between gap-2">
+          <span class="truncate text-muted">{{ window.name }}</span>
+          <span class="shrink-0 font-semibold tabular-nums" :class="muted ? 'text-muted' : window.remaining <= 0 ? 'text-danger' : window.remaining < lowPercent ? 'text-warning' : 'text-ink'">{{ Math.round(window.remaining) }}% left</span>
         </span>
-        <span class="block truncate text-xs text-muted">{{ account.email ?? account.modelProviderName ?? 'Not signed in' }}<template v-if="account.plan"> · {{ account.plan }}</template></span>
+        <UsageBar :remaining="window.remaining" :muted="muted" :label="`${account.name} ${window.label} remaining`" />
+        <span v-if="window.resetsAt" :id="`${id}-reset-${index}`" class="truncate text-muted">{{ resetLabel(window.resetsAt) }}</span>
       </span>
     </span>
-    <span v-if="windows.length" class="grid gap-[7px] @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:grid-cols-2 @max-[740px]:gap-2">
-      <span v-if="geminiLabel" class="text-[11.5px] text-muted @max-[740px]:col-span-2">{{ geminiLabel }}</span>
-      <span
-        v-for="window in windows"
-        :key="window.id"
-        class="grid grid-cols-[2.6rem_minmax(0,1fr)_2.3rem] items-center gap-2 text-[11.5px]"
-        :class="geminiLabel ? '@max-[740px]:grid-cols-[1fr_auto] @max-[740px]:gap-y-1' : '@max-[740px]:grid-cols-1'"
-      >
-        <span class="text-muted" :class="{ '@max-[740px]:hidden': !geminiLabel }">{{ window.name }}</span>
-        <UsageBar
-          :remaining="window.remaining"
-          :muted="muted"
-          :label="`${account.name} ${window.label} remaining`"
-          :class="{ '@max-[740px]:col-span-2 @max-[740px]:row-start-2': geminiLabel }"
-        />
-        <span class="text-right font-semibold tabular-nums" :class="geminiLabel ? '@max-[740px]:col-start-2 @max-[740px]:row-start-1' : '@max-[740px]:hidden'">{{ Math.round(window.remaining) }}%</span>
-      </span>
-    </span>
-    <span v-else class="truncate text-xs text-muted @max-[740px]:hidden">{{ note }}</span>
-    <span class="flex flex-col gap-1 text-[11.5px] text-muted @max-[740px]:hidden">
-      <span v-if="account.maxConcurrentRuns <= 8" class="inline-flex items-center gap-[3px]" :aria-label="`${running} of ${account.maxConcurrentRuns} parallel runs`">
-        <span
-          v-for="slot in account.maxConcurrentRuns"
-          :key="slot"
-          class="size-[7px] rounded-full"
-          :class="slot <= running ? 'bg-accent ring-3 ring-accent/15' : 'bg-hover ring-1 ring-line'"
-        />
-      </span>
-      <span v-else class="tabular-nums">{{ running }} / {{ account.maxConcurrentRuns }}</span>
-      <span v-if="running">{{ running }} running</span>
-    </span>
-    <span class="justify-self-end @max-[740px]:hidden">
+    <span v-else :id="`${id}-note`" class="truncate text-[13px] text-muted @max-[740px]:order-last @max-[740px]:col-span-2">{{ note }}</span>
+    <span :id="`${id}-state`" class="flex min-w-24 flex-col items-end gap-1.5 text-xs text-muted @max-[740px]:min-w-0">
       <AccountBadge :account="account" />
+      <span class="inline-flex items-center gap-1.5" :class="running ? 'font-semibold text-accent' : '@max-[740px]:hidden'" :title="`${running} of ${account.maxConcurrentRuns} parallel runs`">
+        <span v-if="account.maxConcurrentRuns <= 8" class="inline-flex items-center gap-[3px]" aria-hidden="true">
+          <span
+            v-for="slot in account.maxConcurrentRuns"
+            :key="slot"
+            class="size-[7px] rounded-full"
+            :class="slot <= running ? 'bg-accent' : 'bg-hover ring-1 ring-line'"
+          />
+        </span>
+        <template v-if="account.maxConcurrentRuns > 8">{{ running }} of {{ account.maxConcurrentRuns }} running</template>
+        <template v-else-if="running">{{ running }} running</template>
+      </span>
     </span>
     <Icon :name="ChevronRight" :size="16" class="text-subtle transition-transform group-hover:translate-x-0.5 @max-[740px]:hidden" />
-    <span class="hidden text-right @max-[740px]:block">
-      <span class="block font-heading text-[19px] leading-none font-extrabold tracking-[-0.02em] tabular-nums" :class="paused || (geminiLabel && muted) ? 'text-muted' : 'text-ink'">{{ summaryRemaining === null ? '—' : `${Math.round(summaryRemaining)}%` }}</span>
-      <span class="mt-1 block text-xs" :class="running ? 'font-semibold text-accent' : 'text-muted'">{{ running ? `${running} running` : windows.length ? '' : note }}</span>
-    </span>
   </button>
 </template>

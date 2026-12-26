@@ -133,9 +133,9 @@ export const upcoming: Record<string, { icon: IconName, color: string }> = {
   linear: { icon: BrandLinear, color: '#5E6AD2' },
 }
 
-export function connectionState(connection: PluginConnection) {
+export function connectionState(connection: PluginConnection): { label: string, tone: 'ok' | 'muted' | 'coral' } {
   if (!connection.enabled)
-    return { label: 'Paused', tone: 'muted' } as const
+    return { label: 'Paused', tone: 'muted' }
   return ({
     ready: { label: 'Ready', tone: 'ok' },
     connected: { label: 'Online', tone: 'ok' },

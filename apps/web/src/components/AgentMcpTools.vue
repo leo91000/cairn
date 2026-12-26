@@ -47,7 +47,7 @@ function toggleTool(tool: string, on: boolean) {
         >{{ tool.name }}
       </label>
       <p v-if="!enabled.length" class="ml-6 text-muted">
-        Test this connection in MCPs to discover its tools.
+        Test this connection in MCP servers to discover its tools.
       </p>
     </template>
   </details>

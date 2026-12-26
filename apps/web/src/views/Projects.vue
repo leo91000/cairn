@@ -18,6 +18,8 @@ import { replaceProject } from '../../../../packages/contracts/generated/replace
 import { analytics } from '../analytics'
 import {
   api,
+  forgetDeleted,
+  listKnown,
   listStatus,
   notify,
   refresh,
@@ -26,38 +28,19 @@ import {
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
-import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
+import ProjectCard from '../components/ProjectCard.vue'
 import RemovalDialog from '../components/RemovalDialog.vue'
 import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
-import {
-  FolderGit2,
-  GitBranch,
-  MessageCircle,
-  Pencil,
-  Plus,
-  Trash2,
-} from '../icons'
+import { Plus } from '../icons'
+import { useBusyFocus, useSteadyFocus } from '../navigation-focus'
 import { pluginRequest } from '../plugin-operations'
 import { pluginSources } from '../plugin-sources'
 import { instanceNoun } from '../plugins'
 import { useResourceSave } from '../resourceSave'
-import { iconButton } from '../ui'
-
-function repositoryLabel(origin?: string) {
-  if (!origin)
-    return 'Local project'
-  try {
-    const url = new URL(origin.replace(/^git@([^:]+):/, 'ssh://git@$1/'))
-    return (url.hostname + url.pathname).replace(/\.git$/, '')
-  }
-  catch {
-    return 'Git repository'
-  }
-}
 
 const resourceSave = useResourceSave()
 const editing = resourceSave.savedId
@@ -67,6 +50,7 @@ const saveAlert = ref<InstanceType<typeof UiAlert>>()
 const open = ref(false)
 const revision = ref('')
 const deleting = ref<Project | null>(null)
+const heading = ref<HTMLElement>()
 const busy = ref(false)
 const error = ref('')
 const form = ref<ProjectSettings>({
@@ -113,10 +97,18 @@ function selectProject(project: PluginProject) {
   form.value.baseBranch = project.defaultBranch || form.value.baseBranch
 }
 
+// The first project replaces the invitation the form was opened from.
+let editOpener: Element | null = null
+
+function focusAfterEdit() {
+  return editOpener && !editOpener.isConnected ? heading.value : undefined
+}
+
 function edit(item?: Project) {
   if (state.installationRole === 'member')
     return
 
+  editOpener = state.projects.length ? null : document.activeElement
   projectMode.value = 'local'
   instance.value = ''
   picked.value = ''
@@ -157,6 +149,9 @@ async function updateProject(projectId: string) {
   revision.value = saved.revision
   return saved
 }
+
+useBusyFocus(() => busy.value)
+useSteadyFocus(held => held.closest('.project-card') ? () => heading.value : undefined)
 
 async function save() {
   if (busy.value || (importSource.value && !picked.value))
@@ -220,103 +215,57 @@ async function save() {
   }
 }
 
-async function remove() {
-  if (!deleting.value)
-    return
-
-  try {
-    await deleteProject(api, { projectId: deleting.value.id })
-    analytics.track('project_deleted')
-    await refresh()
-    deleting.value = null
-    notify('Removed')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
+async function remove(projectId: string) {
+  await deleteProject(api, { projectId })
+  analytics.track('project_deleted')
+  forgetDeleted('projects', projectId)
+  notify('Removed')
+  // A list that cannot be read now has its own message.
+  void refresh().catch(() => {})
 }
 </script>
 
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>Projects</h1>
+      <h1 ref="heading" tabindex="-1" class="outline-none">
+        Projects
+      </h1>
+      <p class="mt-2 text-sm! text-muted phone:hidden">
+        What your agents work on.
+      </p>
     </div>
     <UiButton v-if="state.installationRole === 'owner'" variant="primary" @click="edit()">
-      <Icon :name="Plus" :size="17" />Add project
+      <Icon :name="Plus" :size="17" />Add a project
     </UiButton>
   </div>
-  <UiAlert v-if="error && !open">
-    {{ error }}
-  </UiAlert>
   <ResourceListStatus kind="projects" />
+  <ResourceListStatus
+    v-if="listStatus.projects.phase !== 'error'"
+    kind="agents"
+    errors-only
+    class="mb-4"
+  />
   <div v-if="state.projects.length" class="@container">
-    <div class="resource-grid grid grid-cols-1 border-t border-line">
-      <article
-        v-for="item in state.projects"
-        :key="item.id"
-        class="resource-card grid min-w-0 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-x-3 border-b border-line py-4 @max-[540px]:grid-cols-[36px_minmax(0,1fr)] @max-[540px]:items-start @max-[540px]:gap-y-2"
-      >
-        <span class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
-        <div class="flex min-w-0 items-center gap-5 @max-[540px]:block">
-          <div class="min-w-0 flex-1">
-            <h2 class="text-sm font-semibold">
-              <button
-                v-if="state.installationRole === 'owner'"
-                class="max-w-full truncate text-left hover:text-accent focus-visible:rounded"
-                :title="item.name"
-                @click="edit(item)"
-              >
-                {{ item.name }}
-              </button>
-              <span v-else>{{ item.name }}</span>
-            </h2>
-            <p class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
-              {{ repositoryLabel(item.origin) }}
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted @max-[540px]:mt-2 @max-[540px]:gap-4 @max-[540px]:pr-0">
-            <span class="inline-flex max-w-36 items-center gap-1.5" :title="item.baseBranch"><Icon :name="GitBranch" :size="13" /><span class="truncate">{{ item.baseBranch }}</span></span>
-          </div>
-        </div>
-        <div class="col-start-3 row-start-1 flex items-center justify-between gap-4 @max-[540px]:col-start-2 @max-[540px]:row-start-2">
-          <NewConversationLink :query="{ project: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
-            <Icon :name="MessageCircle" :size="15" />Start chat
-          </NewConversationLink>
-          <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
-            <button
-              :class="iconButton"
-              :aria-label="`Edit ${item.name}`"
-              :title="`Edit ${item.name}`"
-              @click="edit(item)"
-            >
-              <Icon :name="Pencil" :size="15" />
-            </button>
-            <button
-              :class="iconButton"
-              :aria-label="`Delete ${item.name}`"
-              :title="`Delete ${item.name}`"
-              @click="deleting = item"
-            >
-              <Icon :name="Trash2" :size="15" />
-            </button>
-          </div>
-        </div>
-      </article>
-    </div>
+    <ul class="grid grid-cols-2 gap-3.5 @max-[720px]:grid-cols-1" aria-label="Projects">
+      <li v-for="project in state.projects" :key="project.id" class="grid min-w-0 grid-cols-1">
+        <ProjectCard :project="project" @edit="edit(project)" @remove="deleting = project" />
+      </li>
+    </ul>
   </div>
   <Empty
-    v-else-if="listStatus.projects.phase === 'ready'"
+    v-else-if="listKnown('projects')"
     title="Where should the work happen?"
     description="Choose an existing directory on your server, or import a project through a plugin such as GitHub. Agents work on private copies in their workspaces."
   >
     <UiButton v-if="state.installationRole === 'owner'" @click="edit()">
-      <Icon :name="Plus" :size="16" />Add a project
+      <Icon :name="Plus" :size="16" />Add your first project
     </UiButton>
   </Empty>
   <Modal
     v-if="open"
     :title="`${editing ? 'Edit' : 'New'} project`"
+    :return-focus="focusAfterEdit"
     @close="!busy && (open = false)"
   >
     <form @submit.prevent="save">
@@ -389,8 +338,8 @@ async function remove() {
   <RemovalDialog
     v-if="deleting"
     :name="deleting.name"
-    :error="error"
+    :remove="() => remove(deleting!.id)"
+    :return-focus="heading"
     @close="deleting = null"
-    @remove="remove"
   />
 </template>
