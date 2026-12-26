@@ -1,8 +1,13 @@
 import type { UsableAgents } from './agent-use'
 import type { DraftTarget } from './workspace-drafts'
 import { computed } from 'vue'
-import { agentForProject, canUseAgent, defaultAgent } from './agent-use'
-import { state } from './api'
+import {
+  agentForProject,
+  canUseAgent,
+  defaultAgent,
+  worksIn,
+} from './agent-use'
+import { canStartChatAs, state } from './api'
 import { filProject } from './fil-view'
 import {
   captureWorkspaceDraftScope,
@@ -17,6 +22,12 @@ export const shownProject = computed(() => state.projects.find(project => projec
 /** Who new work goes to when nothing else says so: an agent that may work in the shown project. */
 export function proposedAgent(usable: UsableAgents) {
   return shownProject.value ? agentForProject(usable, state.agents, shownProject.value.id) : defaultAgent(usable, state.agents)
+}
+
+/** Whether the person can start a conversation in this project, with one of its agents. */
+export function projectOpen(id: string) {
+  return state.projects.some(project => project.id === id)
+    && state.agents.some(agent => worksIn(agent, id) && canStartChatAs(agent.id))
 }
 
 /** Where the message kept under `draft` was going, while that agent can still receive it. */

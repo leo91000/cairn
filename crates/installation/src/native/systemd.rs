@@ -179,46 +179,47 @@ fn slice_cgroup(slice: &str) -> String {
     path
 }
 
-// A surviving slice may still throttle the old block device even when
-// systemd lists only the pool path. Live budget updates must never sweep it.
-pub(super) async fn apply_startup_budget(
-    budget: &crate::microvm::budget::Budget,
-    pool: &std::fs::File,
-) -> Result<()> {
-    use super::io_sharing::stale;
-    let group = Path::new("/sys/fs/cgroup").join(workload_cgroup()?.trim_start_matches('/'));
-    let path = super::workspace::data_root(&super::state_dir());
-    let slice = workload_slice()?;
-    let managed = || async {
-        output(
-            "/usr/bin/systemctl",
-            &[
-                "show",
-                &slice,
-                "--property=IOReadBandwidthMax,IOWriteBandwidthMax",
-            ],
-        )
-        .await
-        .is_ok_and(|out| {
-            out.status.success() && stale::pool_only(&String::from_utf8_lossy(&out.stdout), &path)
-        })
-    };
-    let previous = match stale::snapshot(&group, pool) {
-        Ok(Some(previous)) if managed().await => Some(previous),
-        Ok(_) => None,
-        Err(error) => {
-            tracing::warn!(%error, "Cannot inspect previous native IO limits");
-            None
-        }
-    };
+/// Also lifts bandwidth limits that earlier versions left on the shared slice.
+/// The slice keeps them until a reboot, even on a device the pool has left.
+pub(super) async fn apply_startup_budget(budget: &crate::microvm::budget::Budget) -> Result<()> {
     apply_budget(budget).await?;
-    if let Some(previous) = previous
-        && managed().await
-        && let Err(error) = previous.reconcile(&group, pool)
+    let slice = workload_slice()?;
+    let declared = output(
+        "/usr/bin/systemctl",
+        &[
+            "show",
+            &slice,
+            "--property=IOReadBandwidthMax,IOWriteBandwidthMax",
+        ],
+    )
+    .await?;
+    // A limit that systemd still declares is an operator's decision.
+    let group = Path::new("/sys/fs/cgroup").join(workload_cgroup()?.trim_start_matches('/'));
+    if declared.status.success()
+        && String::from_utf8_lossy(&declared.stdout).trim().is_empty()
+        && let Err(error) = lift_former_limits(&group)
     {
-        tracing::warn!(%error, "Keeping unverified native IO limits");
+        tracing::warn!(%error, "Cannot lift previous native IO limits");
     }
     Ok(())
+}
+
+/// Recognizes only the exact limits that Cairn used to apply.
+fn lift_former_limits(group: &Path) -> std::io::Result<()> {
+    let file = group.join("io.max");
+    let limits = std::fs::read_to_string(&file)?;
+    // One unavailable device must not keep the others limited.
+    let mut result = Ok(());
+    for device in formerly_limited(&limits) {
+        result = result.and(std::fs::write(&file, format!("{device} rbps=max wbps=max")));
+    }
+    result
+}
+
+fn formerly_limited(limits: &str) -> impl Iterator<Item = &str> {
+    limits
+        .lines()
+        .filter_map(|line| line.strip_suffix(" rbps=268435456 wbps=268435456 riops=max wiops=max"))
 }
 
 /// All attempts share one host ceiling. Per-attempt limits alone multiply the
@@ -241,7 +242,10 @@ pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Res
     let pool = super::workspace::data_root(&super::state_dir());
 
     let mut properties = budget_properties(budget);
-    properties.extend(io_properties(&pool, super::io_sharing::SLICE)?);
+    // Earlier versions limited the bandwidth of this surviving slice.
+    let pool = path_property(&pool)?;
+    properties.push(format!("IOReadBandwidthMax={pool} infinity"));
+    properties.push(format!("IOWriteBandwidthMax={pool} infinity"));
     let mut args = vec!["set-property", "--runtime", &slice];
     args.extend(properties.iter().map(String::as_str));
     if !output("/usr/bin/systemctl", &args).await?.status.success() {
@@ -303,14 +307,14 @@ pub(super) async fn wait_started(
     }).await.map_err(|_| Error::timeout("Native workload startup was not confirmed."))?
 }
 
-/// Independent of the rate temporarily granted to an idle pool's only user.
-const POOL_DIRTY_BYTES: u64 = 256 * 1_048_576;
+/// Buffered writes queued beyond what keeps a fast disk busy only delay the
+/// synchronous writes of other attempts.
+const POOL_DIRTY_BYTES: u64 = 64 * 1_048_576;
 
 /// Close, recovery and base seeding call syncfs on the whole shared pool. That
-/// call waits for every attempt's dirty pages, written back at the owning
-/// attempt's capped rate: gigabytes left by one build stalled other
-/// conversations for minutes. A strict per-device bound instead throttles the
-/// writer itself, at the rate it is already capped to.
+/// call waits for every attempt's dirty pages: gigabytes left by one build
+/// stalled other conversations for minutes. A strict per-device bound instead
+/// throttles the writer itself, at the rate of the disk.
 pub(super) fn bound_pool_writeback(pool: &std::fs::File) -> Option<Writeback> {
     use std::os::unix::fs::MetadataExt;
 
@@ -366,12 +370,6 @@ pub(super) struct Writeback {
     bdi: PathBuf,
     original: Settings,
     applied: Settings,
-}
-
-impl Writeback {
-    pub(super) fn ratio(&self) -> u64 {
-        self.applied.ratio
-    }
 }
 
 impl Drop for Writeback {
@@ -440,16 +438,6 @@ fn write_knob(path: &Path, value: u64) -> std::io::Result<()> {
         .truncate(true)
         .open(path)?;
     knob.write_all(value.to_string().as_bytes())
-}
-
-/// Apply rate caps to the actual backing filesystem, including buffered ext4
-/// writeback. IOWeight alone only shares contention and does not bound a rate.
-fn io_properties(path: &Path, bytes_per_second: u64) -> Result<Vec<String>> {
-    let path = path_property(path)?;
-    Ok(vec![
-        format!("IOReadBandwidthMax={path} {bytes_per_second}"),
-        format!("IOWriteBandwidthMax={path} {bytes_per_second}"),
-    ])
 }
 
 /// Swap a workload may use beside `memory` bytes of RAM (ADR-0030).
@@ -917,9 +905,6 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         guardian_unit(launch.id)?
     ));
     for limit in attempt_resources(cpu, memory) {
-        property(limit);
-    }
-    for limit in io_properties(launch.workspace, super::io_sharing::ATTEMPT)? {
         property(limit);
     }
     property(format!("Slice={}", attempt_slice(launch.id)?));
@@ -1585,6 +1570,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_former_limits_are_lifted() {
+        let limits = "7:0 rbps=268435456 wbps=268435456 riops=max wiops=max\n\
+            259:1 rbps=268435456 wbps=268435456 riops=max wiops=max\n\
+            8:0 rbps=268435456 wbps=max riops=max wiops=max\n\
+            8:16 rbps=268435456 wbps=268435456 riops=1000 wiops=max\n\
+            8:32 rbps=134217728 wbps=134217728 riops=max wiops=max\n";
+        let lifted: Vec<_> = formerly_limited(limits).collect();
+        assert_eq!(lifted, ["7:0", "259:1"]);
+    }
+
+    #[test]
     fn pool_writeback_restores_the_original_share_unless_changed() {
         let sys = tempfile::tempdir().unwrap();
         let device = libc::makedev(7, 1);
@@ -1592,17 +1588,17 @@ mod tests {
             let bdi = fake_bdi(sys.path(), limit, strict);
             let original = Settings::read(&bdi).unwrap();
             let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
-            assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 268435456);
+            assert_eq!(attribute(&bdi, "max_bytes").unwrap(), POOL_DIRTY_BYTES);
             assert_eq!(attribute(&bdi, "strict_limit").unwrap(), 1);
             drop(guard);
             assert_eq!(Settings::read(&bdi).unwrap(), original);
         }
 
-        let bdi = fake_bdi(sys.path(), 134217728, 1);
+        let bdi = fake_bdi(sys.path(), 33554432, 1);
         let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();
-        assert_eq!(guard.ratio(), 1_000_000);
+        assert_eq!(guard.applied, guard.original);
         drop(guard);
-        assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 134217728);
+        assert_eq!(attribute(&bdi, "max_bytes").unwrap(), 33554432);
 
         let bdi = fake_bdi(sys.path(), 1073741824, 0);
         let guard = bound_writeback_in(sys.path(), device, POOL_DIRTY_BYTES).unwrap();

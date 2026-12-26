@@ -15,7 +15,6 @@ mod cleanup;
 mod dedupe;
 pub(crate) mod directory;
 pub(crate) mod disk;
-mod disk_measure;
 pub(crate) mod disk_recovery;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub mod docker;
@@ -23,8 +22,6 @@ pub(crate) mod home;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod identity;
 pub(crate) mod ingress;
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-mod io_sharing;
 pub(crate) mod limits;
 mod mode;
 pub mod policy;
@@ -52,7 +49,6 @@ mod systemd;
 mod watchdog;
 mod workspace;
 
-pub use disk_measure::command as measure_disk;
 pub use mode::administrator;
 pub(crate) use mode::matches as mode_matches;
 pub use quota::migration::command as pool_migration;

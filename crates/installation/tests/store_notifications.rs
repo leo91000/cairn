@@ -1,6 +1,6 @@
 use crate::common::run_fixture::DbRunFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{config::MAIN_AGENT_ID, service::Service, store::Store};
 use serde_json::json;

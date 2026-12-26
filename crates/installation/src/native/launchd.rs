@@ -121,10 +121,7 @@ pub async fn identity() -> Result<Identity> {
     })
 }
 
-pub(super) async fn apply_startup_budget(
-    budget: &crate::microvm::budget::Budget,
-    _pool: &std::fs::File,
-) -> Result<()> {
+pub(super) async fn apply_startup_budget(budget: &crate::microvm::budget::Budget) -> Result<()> {
     apply_budget(budget).await
 }
 

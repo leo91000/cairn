@@ -3097,7 +3097,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     let pool = super::quota::require(&state)?;
     // Keep the validated mount pinned through restoration, before releasing the lock.
     #[cfg(target_os = "linux")]
-    let writeback = systemd::bound_pool_writeback(&pool);
+    let _writeback = systemd::bound_pool_writeback(&pool);
     super::quota::migration::require_settled(&state).await?;
     disk::recover_exports(&state).await?;
     atomic_write(
@@ -3187,21 +3187,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     recover_preparations(&data, &state).await?;
     let budget_path = state.join(crate::microvm::budget::FILE);
     let budget = load_budget(&budget_path).await?;
-    systemd::apply_startup_budget(&budget, &pool).await?;
-    #[cfg(target_os = "linux")]
-    let slice =
-        Path::new("/sys/fs/cgroup").join(systemd::workload_cgroup()?.trim_start_matches('/'));
-    // Do this whether or not sharing can start again.
-    #[cfg(target_os = "linux")]
-    if let Err(error) = super::io_sharing::release_stale(&slice) {
-        tracing::warn!(%error, "Cannot turn off earlier proportional disk sharing");
-    }
-    #[cfg(target_os = "linux")]
-    let _sharing = writeback.as_ref().and_then(|bound| {
-        super::io_sharing::start(&pool, slice, bound.ratio())
-            .inspect_err(|error| tracing::info!(%error, "Using conservative native IO caps"))
-            .ok()
-    });
+    systemd::apply_startup_budget(&budget).await?;
     atomic_write(&budget_path, &serde_json::to_vec(&budget_record(&budget))?).await?;
     let mut mode = mode::load(&state).await?;
     if mode.status == mode::Status::Applied

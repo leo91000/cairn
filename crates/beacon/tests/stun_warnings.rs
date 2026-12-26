@@ -17,6 +17,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCounter {
 async fn repeated_receive_errors_are_counted_without_flooding_logs_and_binding_recovers() {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
+    // tracing-core 0.1.36's Rebuilder::JustOne uses the registering thread's dispatcher.
+    // Keep a second dispatcher alive so concurrent STUN listeners running without a
+    // subscriber cannot cache Interest::never on the warning callsite.
+    let _callsite_registration =
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
     drop(client);

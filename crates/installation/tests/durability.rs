@@ -4,7 +4,7 @@ use common::AgentFixture;
 use common::ChatRunFixture;
 use common::ProjectFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::plugins::run_credentials::RunCredentials;
 use cairn_installation::{

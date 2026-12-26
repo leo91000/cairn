@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use cairn_installation::{
     coding_agent::mcp::{Configuration, Server},

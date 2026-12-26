@@ -3,7 +3,7 @@ use common::AgentFixture;
 use common::PluginStoreFixture;
 use common::StoreAgentFixture;
 
-mod common;
+use crate::common;
 
 use common::ProjectFixture;
 

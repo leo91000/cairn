@@ -2,7 +2,7 @@
 //! conversation », « Valeurs mémorisées », « Hooks de Cairn » and « Budget du moteur de
 //! règles »): from a plugin event to a keyed conversation, and from its turns back to
 //! the rules of the key's creator.
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use cairn_contracts::EventKind;
@@ -11,11 +11,9 @@ use cairn_installation::{
 };
 use serde_json::{Value, json};
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::hooks;
 
 use hooks::{MEMBER, OWNER, granted};
 

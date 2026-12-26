@@ -1,6 +1,6 @@
 //! Hook rules through the authenticated API, the public MCP and the installation tools
 //! (ADR-0075, « Règles de hook » and « Autorité des règles »).
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
@@ -12,11 +12,9 @@ use common::AgentFixture;
 use common::account_fixture::AccountFixtures;
 use serde_json::{Value, json};
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::hooks;
 
 use hooks::{MEMBER, OWNER, granted, mcp_result};
 
@@ -434,6 +432,7 @@ async fn the_owner_creates_versions_and_lists_a_rule_without_running_it() {
     let (_, listed) = f.get(OWNER, "/api/hook-rules").await;
     assert_eq!(listed["rules"].as_array().unwrap().len(), 1);
     assert_eq!(listed["rules"][0]["name"], "Support replies");
+    assert_eq!(listed["rules"][0]["startedProjectIds"], json!([]));
     let path = format!("/api/hook-rules?instanceId={}", f.instance);
     let (_, by_instance) = f.get(OWNER, &path).await;
     assert_eq!(by_instance["rules"].as_array().unwrap().len(), 1);

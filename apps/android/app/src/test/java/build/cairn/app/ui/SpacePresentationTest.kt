@@ -4,9 +4,13 @@ import build.cairn.app.data.*
 import build.cairn.contracts.AntigravityQuota
 import build.cairn.contracts.AntigravityQuotaWindow
 import java.time.LocalDate
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpacePresentationTest {
@@ -296,6 +300,29 @@ class SpacePresentationTest {
         assertEquals("1 en cours", activity(running, unread))
         assertEquals("1 question", activity(running, unread, chat("d", questions = 1)))
         assertEquals("1 à traiter", activity(running, unread, chat("e", "failed")))
+    }
+
+    @Test
+    fun `a project lists the rules that start work in it`() {
+        fun rule(id: String, vararg projects: String) =
+            JsonObject(
+                mapOf(
+                    "id" to JsonPrimitive(id),
+                    "startedProjectIds" to JsonArray(projects.map(::JsonPrimitive)),
+                )
+            )
+        val rules = listOf(rule("a", "website"), rule("b"), rule("c", "api", "website"))
+        assertEquals(
+            listOf("a", "c"),
+            projectRules(rules, "website")?.map { it.text("id") },
+        )
+        assertNull(projectRules(null, "website"))
+        assertFalse(rulesHideProjects(rules))
+        assertFalse(rulesHideProjects(null))
+        // An installation not updated yet does not tell where its rules start work.
+        val old = JsonObject(mapOf("id" to JsonPrimitive("d")))
+        assertEquals(emptyList<JsonObject>(), projectRules(listOf(old), "website"))
+        assertTrue(rulesHideProjects(listOf(old)))
     }
 
     @Test

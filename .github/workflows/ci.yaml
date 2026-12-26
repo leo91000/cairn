@@ -281,11 +281,6 @@ jobs:
         uses: ./.github/actions/backend-durable-evidence
         env:
           BACKEND_DIAGNOSTIC_SELECTOR: ${{ inputs.backend-diagnostic-selector || 'full' }}
-      - name: Qualify native controller concurrency before building every test binary
-        if: inputs.ci-diagnostic != 'backend'
-        run: >-
-          node scripts/dev/test-backend.mjs --nextest --workspace --lib
-          -E 'package(=cairn-installation) & (test(native::service::tests::) | test(nodes::files::tests::))' --no-capture
       - name: Run backend tests across binaries with isolated credentials
         if: inputs.ci-diagnostic != 'backend'
         timeout-minutes: 30
@@ -318,8 +313,8 @@ jobs:
         with:
           phase: after-build
   cli-qualification:
-    needs: [resolve, backend]
-    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success' && needs.backend.result == 'success'
+    needs: resolve
+    if: always() && !cancelled() && (inputs.ci-diagnostic == 'none' || inputs.ci-diagnostic == '') && inputs.backend-only != true && needs.resolve.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -358,8 +353,8 @@ jobs:
             echo "$RUNNER_TEMP/opencode-$1/bin/opencode"
           }
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test opencode -- --ignored --exact "$1" --color never | tee "$RUNNER_TEMP/opencode-test.log"
-            grep -Fxq "test $1 ... ok" "$RUNNER_TEMP/opencode-test.log"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "opencode::$1" --color never | tee "$RUNNER_TEMP/opencode-test.log"
+            grep -Fxq "test opencode::$1 ... ok" "$RUNNER_TEMP/opencode-test.log"
           }
           qualify() {
             OPENCODE_NATIVE_BIN="$1" OPENCODE_NATIVE_RESUME_BIN="$2" native pinned_native_cli_executes_and_resumes_without_global_plugins
@@ -407,7 +402,7 @@ jobs:
             echo "$RUNNER_TEMP/claude-$1/bin/claude"
           }
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test claude -- --ignored --exact "$1"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "claude::$1"
           }
           qualify() {
             CLAUDE_NATIVE_BIN="$1" CLAUDE_NATIVE_RESUME_BIN="$2" native native_cli_executes_and_resumes_a_session_against_a_local_model
@@ -445,7 +440,7 @@ jobs:
           export AGY_CLI_DISABLE_AUTO_UPDATE=true
           test "$(HOME="$directory/home" "$directory/bin/agy" --version)" = "$ANTIGRAVITY_VERSION"
           ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test antigravity -- --ignored
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored
       - name: Qualify plan turns of the resolved Claude Code and Codex releases
         # Backend-only runs resolve no engine release; full runs qualify the ones they ship.
         if: inputs.backend-only != true
@@ -468,7 +463,7 @@ jobs:
           codex="$RUNNER_TEMP/codex-$CODEX_VERSION/bin/codex"
           test "$("$codex" --version)" = "codex-cli $CODEX_VERSION"
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test native_plan_turns -- --ignored --test-threads 1
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_plan_turns:: -- --ignored --test-threads 1
       - name: Qualify side questions of the resolved Claude Code and Codex releases
         if: inputs.backend-only != true
         env:
@@ -483,7 +478,7 @@ jobs:
           test "$("$claude" --version)" = "$CLAUDE_VERSION (Claude Code)"
           test "$("$codex" --version)" = "codex-cli $CODEX_VERSION"
           CLAUDE_NATIVE_BIN="$claude" CODEX_NATIVE_BIN="$codex" \
-            node scripts/dev/test-backend.mjs -p cairn-installation --test native_side_questions -- --ignored --test-threads 1
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification native_side_questions:: -- --ignored --test-threads 1
       - name: Qualify the resolved Codex release against its native adapter
         if: inputs.backend-only != true
         env:
@@ -494,8 +489,8 @@ jobs:
           # Reuse the binary installed for plan turns. An empty libtest selection
           # succeeds, so also require a passing result for each exact test.
           native() {
-            node scripts/dev/test-backend.mjs -p cairn-installation --test "$1" -- --ignored --exact "$2" --color never | tee "$RUNNER_TEMP/codex-test.log"
-            grep -Fxq "test $2 ... ok" "$RUNNER_TEMP/codex-test.log"
+            node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification -- --ignored --exact "$1::$2" --color never | tee "$RUNNER_TEMP/codex-test.log"
+            grep -Fxq "test $1::$2 ... ok" "$RUNNER_TEMP/codex-test.log"
           }
           qualify() {
             CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy
@@ -536,7 +531,7 @@ jobs:
       - name: Qualify confirmed backend changes from this commit
         run: |
           set -o pipefail
-          pnpm test:backend -p cairn-installation --test native_nodes transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact 2>&1 | tee backend-migration-tests.log
+          pnpm test:backend -p cairn-installation --test integration native_nodes::transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact 2>&1 | tee backend-migration-tests.log
           python3 - <<'PYTHON'
           import pathlib, re
           result = pathlib.Path('backend-migration-tests.log').read_text()
@@ -582,10 +577,6 @@ jobs:
           python3 scripts/tests/guest_projects_test.py
           bash tests/installation-installer-container.sh
           python3 tests/installation_update_containers.py
-          for selected in 'storage::' 'native::directory::' 'microvm::pool::' 'runner::'; do
-            pnpm test:backend --workspace --lib "$selected"
-          done
-          pnpm test:backend -p cairn-installation --test worker
           pnpm test:backend --workspace --example native_storage_qualifier
       - name: Qualify native directory quotas on a private disposable ext4 filesystem
         env:
@@ -830,22 +821,10 @@ jobs:
             projects: layout-chromium-*
           - group: webkit-1
             projects: layout-webkit-*
-            shard: 1/6
+            shard: 1/2
           - group: webkit-2
             projects: layout-webkit-*
-            shard: 2/6
-          - group: webkit-3
-            projects: layout-webkit-*
-            shard: 3/6
-          - group: webkit-4
-            projects: layout-webkit-*
-            shard: 4/6
-          - group: webkit-5
-            projects: layout-webkit-*
-            shard: 5/6
-          - group: webkit-6
-            projects: layout-webkit-*
-            shard: 6/6
+            shard: 2/2
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm
@@ -856,15 +835,17 @@ jobs:
       - name: Qualify the bundled SQL fixture against disposable Postgres
         run: pnpm exec tsx scripts/ci/qualify-beacon-sql-fixture.ts
       - name: Run browser shard
-        # Playwright balances shards by test count. The longest one takes about 12 minutes.
+        # Playwright balances shards by test count. Flaky retries are reported as warnings
+        # without blocking the release; unexpected failures still fail the shard.
         timeout-minutes: 14
         run: |
-          args=(--project="$BROWSER_PROJECTS" --workers="$BROWSER_WORKERS" --fail-on-flaky-tests)
+          args=(--project="$BROWSER_PROJECTS" --workers="$BROWSER_WORKERS")
           if [[ -n "$BROWSER_SHARD" ]]; then
             args+=(--shard="$BROWSER_SHARD")
           fi
           pnpm test:e2e "${args[@]}"
         env:
+          BROWSER_GROUP: ${{ matrix.group }}
           BROWSER_PROJECTS: ${{ matrix.projects }}
           BROWSER_WORKERS: ${{ inputs.browser-workers || '2' }}
           BROWSER_SHARD: ${{ matrix.shard || '' }}

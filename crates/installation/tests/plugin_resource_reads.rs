@@ -1,6 +1,6 @@
 //! Resource discovery through an execution agent, at the real HTTP, MCP and agent tool
 //! boundaries (ADR-0075, « Accès des comptes aux agents » and « Règles de hook »).
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
@@ -15,8 +15,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
 use fixture::{Fixture, contribution, support};
 

@@ -1,17 +1,15 @@
 //! The rule engine from a queued plugin hook event to tool calls, values, waits and
 //! history (ADR-0075, « Règles de hook » and « Budget du moteur de règles »).
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use cairn_installation::{config::MAIN_AGENT_ID, rules::engine, validation::text};
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, time::Duration};
 
-#[path = "fixtures/plugin_grants.rs"]
-mod fixture;
+use crate::fixture;
 
-#[path = "fixtures/hook_rules.rs"]
-mod hooks;
+use crate::hooks;
 
 use hooks::{MEMBER, OWNER, granted, queue_on};
 
@@ -1906,7 +1904,7 @@ async fn results_resume_from_step_records_without_growing_the_cursor() {
 async fn recorded_data_and_combined_inputs_have_byte_limits() {
     let f = granted().await;
     let content = "x".repeat(200_000);
-    let rule = crate::rule(&f, OWNER, json!([{
+    let rule = self::rule(&f, OWNER, json!([{
         "type": "forEach", "id": "each", "itemName": "item",
         "items": { "type": "literal", "value": [0,1,2,3,4,5,6,7,8,9] },
         "body": [post("echo", &f, &json!({ "result": { "type": "formula", "expression": "payload.large" } }))],
@@ -1942,7 +1940,7 @@ async fn recorded_data_and_combined_inputs_have_byte_limits() {
     assert!(bytes <= 1024 * 1024);
 
     let f = granted().await;
-    let rule = crate::rule(
+    let rule = self::rule(
         &f,
         OWNER,
         steps(&json!([post(
@@ -1988,7 +1986,7 @@ async fn remembered_values_are_bounded_across_rule_versions_and_can_be_reduced()
                 .collect::<Vec<_>>()
         )
     };
-    let rule = crate::rule(&f, OWNER, stores(0), 60).await;
+    let rule = self::rule(&f, OWNER, stores(0), 60).await;
     for batch in 0..3 {
         if batch > 0 {
             let path = format!("/api/hook-rules/{rule}");

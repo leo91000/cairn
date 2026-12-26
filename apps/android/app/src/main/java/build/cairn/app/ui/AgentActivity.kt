@@ -28,7 +28,7 @@ internal class AgentActivity(
     /** Every recent conversation is listed, not only the latest. */
     val everything: Boolean,
     val showEverything: () -> Unit,
-    val rules: AgentRules,
+    val rules: UsedRules,
 )
 
 @Composable
@@ -60,7 +60,14 @@ internal fun rememberAgentActivity(
         error = live.error,
         everything = everything,
         showEverything = showEverything,
-        rules = rememberAgentRules(vm, agentId, navigate),
+        rules =
+            rememberUsedRules(
+                vm,
+                "agent:$agentId",
+                "/hook-rules?agentId=${segment(agentId)}",
+                "rules?agent=${segment(agentId)}",
+                navigate,
+            ),
     )
 }
 
@@ -90,7 +97,11 @@ internal fun LazyListScope.agentActivity(activity: AgentActivity) {
         }
     }
     conversations(activity.browser, current)
-    agentRules(activity.rules)
+    usedRules(
+        activity.rules,
+        "Règles utilisant cet agent",
+        "Aucune règle n’utilise cet agent.",
+    )
     if (feed.recent.isEmpty()) return
     val more = !activity.everything && feed.recent.size > RECENT_CONVERSATIONS
     // Finished, but also paused or not started: nothing runs, as in the Fil's own section.
@@ -125,8 +136,8 @@ internal fun LazyListScope.conversations(browser: FeedBrowser, items: List<FeedI
     }
 }
 
-/** The rules that use the agent. The page holds them, so they survive their rows. */
-internal class AgentRules(
+/** The rules that use an agent or a project. The page holds them, so they survive their rows. */
+internal class UsedRules(
     val listed: List<JsonObject>?,
     val catalog: HookRuleCatalog?,
     val error: String?,
@@ -137,18 +148,24 @@ internal class AgentRules(
     val open: (String) -> Unit,
 )
 
+/**
+ * Reads the rules at [path] while the page shows them, [subject] naming whose they are. [all] is
+ * the route, with its query, of the page that lists them.
+ */
 @Composable
-private fun rememberAgentRules(
+internal fun rememberUsedRules(
     vm: CairnViewModel,
-    agentId: String,
+    subject: String,
+    path: String,
+    all: String,
     navigate: (String) -> Unit,
-): AgentRules {
+): UsedRules {
     val scope = rememberCoroutineScope()
-    var rules by remember(agentId) { mutableStateOf<List<JsonObject>?>(null) }
+    var rules by remember(subject) { mutableStateOf<List<JsonObject>?>(null) }
     var catalog by remember { mutableStateOf<HookRuleCatalog?>(null) }
-    var error by remember(agentId) { mutableStateOf<String?>(null) }
+    var error by remember(subject) { mutableStateOf<String?>(null) }
     // Kept apart: the next read succeeds without the switch having changed.
-    var toggleError by remember(agentId) { mutableStateOf<String?>(null) }
+    var toggleError by remember(subject) { mutableStateOf<String?>(null) }
     var toggling by remember { mutableStateOf(false) }
     // A new round drops the answer of the read under way, older than the change just made.
     var round by remember { mutableIntStateOf(0) }
@@ -160,9 +177,9 @@ private fun rememberAgentRules(
             // Rules then name their event without its title.
         }
     }
-    Poll("agent-rules:$agentId:$round", 10_000) {
+    Poll("used-rules:$subject:$round", 10_000) {
         try {
-            val output: JsonObject = vm.api.get("/hook-rules?agentId=${segment(agentId)}")
+            val output: JsonObject = vm.api.get(path)
             rules = output.list("rules").map { it.jsonObject }
             error = null
         } catch (e: Exception) {
@@ -189,8 +206,7 @@ private fun rememberAgentRules(
             }
         }
     }
-    val all = "rules?agent=${segment(agentId)}"
-    return AgentRules(
+    return UsedRules(
         rules,
         catalog,
         toggleError ?: error,
@@ -201,12 +217,21 @@ private fun rememberAgentRules(
     )
 }
 
-private fun LazyListScope.agentRules(rules: AgentRules) {
-    val listed = rules.listed
+/**
+ * [listed] keeps those of [rules] that belong here, [none] says there is none, and [unknown] why
+ * they cannot be told.
+ */
+internal fun LazyListScope.usedRules(
+    rules: UsedRules,
+    title: String,
+    none: String,
+    listed: List<JsonObject>? = rules.listed,
+    unknown: String? = null,
+) {
     item(key = "activity:rules") {
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
             SignalSection(
-                "Règles utilisant cet agent",
+                title,
                 listed?.size,
                 SectionInset,
                 action = if (listed?.isEmpty() == true) "Ajouter" else "Gérer",
@@ -214,20 +239,20 @@ private fun LazyListScope.agentRules(rules: AgentRules) {
             )
             Column(Modifier.padding(horizontal = 20.dp)) {
                 rules.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (listed?.isEmpty() == true) Note("Aucune règle n’utilise cet agent.")
+                (unknown ?: none.takeIf { listed?.isEmpty() == true })?.let { Note(it) }
             }
         }
     }
     itemsIndexed(listed.orEmpty(), key = { _, rule -> "rule:${rule.text("id")}" }) { index, rule ->
         Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 20.dp)) {
             if (index > 0) RowDivider()
-            AgentRuleRow(rule, rules)
+            UsedRuleRow(rule, rules)
         }
     }
 }
 
 @Composable
-private fun AgentRuleRow(rule: JsonObject, rules: AgentRules) {
+private fun UsedRuleRow(rule: JsonObject, rules: UsedRules) {
     val blocks = rule.list("blocks")
     SignalRow(
         rule.text("name"),
