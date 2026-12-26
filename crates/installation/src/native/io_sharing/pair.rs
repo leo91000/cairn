@@ -78,13 +78,10 @@ impl Capacity {
         {
             return None;
         }
-        let light = |attempt: &ActiveAttempt| {
-            !attempt.batch && attempt.delta.iter().all(|&bytes| bytes < MIB)
-        };
         // Pending memory is not device-specific. Let one writer use the
         // existing slice minus the peer's protection, never raise the parent.
         if a.batch || b.batch {
-            if valid(1) && ((a.batch && light(b)) || (b.batch && light(a))) {
+            if valid(1) && ((a.batch && b.light()) || (b.batch && a.light())) {
                 return Some(
                     busy.iter()
                         .map(|attempt| {
@@ -108,7 +105,7 @@ impl Capacity {
         if heavy == 0
             || busy
                 .iter()
-                .any(|attempt| !attempt.sustained.contains(&true) && !light(attempt))
+                .any(|attempt| !attempt.sustained.contains(&true) && !attempt.light())
         {
             return None;
         }

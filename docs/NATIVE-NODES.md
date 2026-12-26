@@ -516,13 +516,19 @@ disappears after the execution stops. The controller verifies the limits before
 each reapplication and skips smoothing if they change.
 
 A single 4 KiB read within the last 300 ms is enough to count an execution as
-active. Outside the fast two-execution case, a lightly active peer restores the
-protection limits. The same applies above eight active executions, when a
+active. Outside the fast two-execution case, one bulk transfer beside one or two
+lightly active peers can use the 256 MiB/s collective limit minus 64 MiB/s per
+peer. The protection limits return above eight active executions, when a
 group of four to eight fails the sustained demand checks, or with significant
 external traffic, a loaded queue or lost observations.
-Low-throughput saturation suspends attempts for 30 s. After a short-check alert
-with two executions, an estimate younger than 12 s in each raised direction
-allows retrying ordinary sharing after one second if the check arrived in time.
+Low-throughput saturation suspends attempts for one second, then for 30 s if it
+returns within ten seconds or the measurement arrived late. A bulk transfer
+beside light peers pauses for at most one second after a short-check alert, and
+for 30 s once pressure has ended three such loans within ten seconds or a late
+check shows a saturated disk. For other loans, after a short-check
+alert with two executions, an estimate younger than 12 s in each raised
+direction allows retrying ordinary sharing after one second if the check arrived
+in time.
 The alert clears the throughput estimates. If the disk serves many small
 requests with low latency, the controller re-evaluates throughput after 300 ms
 without shortening an active pause. This reactive mechanism can cause transient
@@ -767,14 +773,16 @@ qualifications, nor validation of the final head before merge.
 
 ### I/O sharing qualification
 
-Run the ignored Rust test
+Run the ignored Rust tests
 `native::io_sharing::qualification::active_burst_yields_to_a_small_reader_and_survives_reload`
-only in a disposable VM booted with `cairnlab=1`. Use the backend test launcher
-to build the library test binary. Prepare the VM with Bash, GNU dd, a kernel
-with `cgroup.kill`, the `io` and `memory` controllers enabled at the cgroup v2
+and
+`native::io_sharing::qualification::bulk_writer_borrows_beside_a_light_reader_without_starving_it`
+one at a time, only in a disposable VM booted with `cairnlab=1`. Use the backend
+test launcher to build the library test binary. Prepare the VM with Bash, GNU dd,
+Python 3, a kernel with `cgroup.kill`, the `io` and `memory` controllers enabled at the cgroup v2
 root, and an XFS pool on a whole disk or direct loop mounted at `/pool` with a
 strict 256 MiB dirty-page bound. The non-rotational disk must be able to exceed
-256 MiB/s. The test requires both read ceilings to actually rise, return to
+256 MiB/s. The first test requires both read ceilings to actually rise, return to
 their protection values after budget reapplication and controller shutdown, and
 fall back during a concurrent 4 KiB read. Verify the initial 128 MiB/s
 per-reader split on the 768 MiB/s profile. On the fast profile (3,584 MiB/s),
@@ -783,5 +791,9 @@ increase above 256 MiB/s per reader and verify the corresponding collective
 ceiling. That profile also requires four readers to receive equal loans,
 yield on a budget reset, regain capacity and keep borrowing while a writer
 is active. It disables and restores group loans through a settings file
-while the readers run. The separate systemd qualification verifies recovery after
-supervisor loss and preservation of queue settings.
+while the readers run. The second test runs a direct and then a buffered bulk
+writer beside a peer issuing paced 4 KiB direct reads and synchronous writes. It
+requires the writer to exceed twice its fixed-limit throughput with at most eight
+limit changes, and each peer p99 to stay within 5 ms or twice its fixed-limit
+value, whichever is larger. The separate systemd qualification verifies recovery
+after supervisor loss and preservation of queue settings.

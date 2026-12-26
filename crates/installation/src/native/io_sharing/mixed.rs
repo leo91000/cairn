@@ -284,25 +284,25 @@ impl Watch {
         let now = Instant::now();
         if governor.loans.len() > 1 {
             let stats = governor.pool.stats()?;
-            let timely = self
-                .previous
-                .is_some_and(|(_, time)| now.duration_since(time) < Duration::from_millis(25));
+            let (timely, saturated) = self.previous.map_or((false, false), |(old, time)| {
+                let elapsed = now.duration_since(time);
+                let saturated = stats
+                    .iter()
+                    .zip(old)
+                    .any(|(layer, old)| layer.saturated(old, elapsed));
+                (elapsed < Duration::from_millis(25), saturated)
+            });
             if let Some(delay) = self.sample(stats, now) {
                 // Drop all evidence even on a transient alert. A recently
                 // qualified pair can retry the ordinary split after a second.
-                // A missed deadline or another alert without new evidence keeps the full pause.
-                let delay = if policy
+                // A missed deadline or another alert without new evidence keeps the
+                // full pause. Policy::alert handles a loan beside light peers.
+                let qualified = policy
                     .capacity
                     .pair
                     .recently_qualified(&governor.loans, now)
-                    && timely
-                {
-                    delay.min(Duration::from_secs(1))
-                } else {
-                    delay
-                };
-                policy.retry = policy.retry.max(Some(now + delay));
-                policy.discard_samples();
+                    && timely;
+                policy.alert(delay, qualified, !timely && saturated, now);
                 self.previous = None;
                 return governor.restore();
             }
