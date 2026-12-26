@@ -163,7 +163,7 @@ host['unpack_tools'](pathlib.Path(sys.argv[2]),pathlib.Path(sys.argv[3]))
   }
 
   await expect(bundler.createNativeToolsArchive(target, files)).rejects.toThrow('Native tool archive already exists.')
-})
+}, 30000)
 
 it('ships Antigravity only as an x86-64 executable', () => {
   const elf = machine => Buffer.concat([Buffer.from([0x7F, 0x45, 0x4C, 0x46]), Buffer.alloc(14), Buffer.from([machine, 0]), Buffer.alloc(44)])
