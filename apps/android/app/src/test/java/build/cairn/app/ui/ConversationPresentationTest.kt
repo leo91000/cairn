@@ -697,6 +697,25 @@ class ConversationPresentationTest {
             "ok\n\nTokens look wrong",
             restoredComposer(listOf(followUp.copy(text = "ok")), "Tokens look wrong").text,
         )
+        // A goal comes back as a command, ahead of everything else.
+        val goal =
+            build.cairn.contracts.ChatGoal(
+                createdAt = 1,
+                maxTurns = 50,
+                note = null,
+                objective = "Then this",
+                status = "paused",
+                turns = 0,
+                updatedAt = 1,
+            )
+        assertEquals(
+            "/goal Then this\n\nPlan it\n\nbrouillon",
+            restoredComposer(listOf(plan, followUp), "brouillon", goal).text,
+        )
+        assertEquals(
+            "/goal Then this",
+            restoredComposer(listOf(followUp), "/goal Then this", goal).text,
+        )
     }
 
     @Test

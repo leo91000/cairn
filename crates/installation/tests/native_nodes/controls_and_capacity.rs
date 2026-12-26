@@ -593,6 +593,51 @@ async fn native_stop_controls_remain_available_without_host_admission() {
 }
 
 #[tokio::test]
+async fn a_goal_can_be_paused_and_cleared_without_host_admission() {
+    let f = Fixture::new().await;
+    let (chat, _) = f.conversation().await;
+    let chat_id = chat["id"].as_str().unwrap();
+    rusqlite::Connection::open(f.service.config.data_dir.join("manager.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO conversation_goals VALUES(?,'','Ship it','active',NULL,0,1,1,1,NULL)",
+            [chat_id],
+        )
+        .unwrap();
+    let path = format!("/api/chats/{chat_id}/goal");
+    let input = |action: &str| json!({ "chatId": chat_id, "action": action });
+
+    // Execution-reducing controls must succeed when a refresh would fail.
+    common::relay_fixture::native_authority_unavailable(&f.service).await;
+    for (accounts, action, expected) in [
+        (json!({}), "pause", StatusCode::OK),
+        (json!({ OTHER: {} }), "resume", StatusCode::FORBIDDEN),
+        (json!({}), "clear", StatusCode::OK),
+    ] {
+        f.service
+            .store
+            .set(
+                "native-authority",
+                json!({ "observedAt": now(), "accounts": accounts }),
+                None,
+            )
+            .await
+            .unwrap();
+        let (status, response) = f.call(&f.other, "POST", &path, input(action)).await;
+        assert_eq!(status, expected, "{action}: {response}");
+        let goal = &f.service.chat_detail(chat_id).await.unwrap()["goal"];
+        assert_eq!(
+            goal["status"],
+            if action == "clear" {
+                Value::Null
+            } else {
+                json!("paused")
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn accepted_native_run_controls_retain_the_director_on_the_chat_and_run() {
     for action in ["resume", "placement"] {
         let f = Fixture::new().await;

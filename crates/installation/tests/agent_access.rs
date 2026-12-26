@@ -253,6 +253,11 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
         ("POST", format!("/api/chats/{chat}/compact"), json!({})),
         (
             "POST",
+            format!("/api/chats/{chat}/goal"),
+            json!({ "chatId": chat, "action": "resume" }),
+        ),
+        (
+            "POST",
             format!("/api/chats/{chat}/coding-agent"),
             json!({ "provider": "claude" }),
         ),
@@ -433,9 +438,13 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     );
     let resume = format!("/api/chats/{chat_id}/wait/resume");
     let args = json!({ "wakeupId": "blocked" });
+    let goal = format!("/api/chats/{chat_id}/goal");
+    let pursue = json!({ "chatId": chat_id, "action": "resume" });
 
     relay_fixture::authority_unavailable(&s, true).await;
     let (status, refused) = member(&s, "POST", &resume, args.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    let (status, refused) = member(&s, "POST", &goal, pursue.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
     assert!(s.store.run(chat_id).await.unwrap()["cancelRequestedAt"].is_null());
     relay_fixture::authority_unavailable(&s, false).await;
@@ -443,6 +452,8 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     // Removed and invited again while the installation missed both reconciliations.
     relay_fixture::remove_member(&s, MEMBER).await;
     relay_fixture::add_member(&s, MEMBER, "membership-2").await;
+    let (status, refused) = member(&s, "POST", &goal, pursue).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     let (status, refused) = member(&s, "POST", &resume, args).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert!(s.store.run(chat_id).await.unwrap()["cancelRequestedAt"].is_null());

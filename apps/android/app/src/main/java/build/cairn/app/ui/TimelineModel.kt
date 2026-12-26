@@ -120,6 +120,8 @@ internal data class TimelineEntry(
     /** The coding agent compacted its context; the history above stays as it was. */
     val compaction: ContextCompaction? = null,
     val expiration: EnvironmentExpiration? = null,
+    /** Cairn started another turn because the goal was not complete. */
+    val goal: Boolean = false,
 )
 
 /**
@@ -455,6 +457,11 @@ internal fun timelineEntries(
                 "chat.wakeup",
                 "run.wakeup" -> {
                     val wakeup = event.wakeupPayload()
+                    if (wakeup != null && continuesGoal(wakeup)) {
+                        flushActivity()
+                        result.add(TimelineEntry(wakeup.id, listOf(event), false, goal = true))
+                        continue
+                    }
                     // Its scheduling may be in an older page of the history.
                     val index =
                         wakeup?.id?.let(waits::get)

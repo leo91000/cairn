@@ -1,5 +1,6 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
+pub(crate) mod goals;
 pub(crate) mod wait_activity;
 
 use crate::worker::checkpoint::RunCheckpoint;
@@ -337,6 +338,7 @@ fn conversation_view_with_run(
             wait_for::revalidate_wait_observations(db, run, wakeup);
         }
     }
+    let goal = goals::view(db, &chat.id)?;
     let mut view = Chat {
         next_selection: None,
         answers_held: None,
@@ -375,6 +377,7 @@ fn conversation_view_with_run(
         requested_by: chat.requested_by,
         wakeup,
         wait_resume,
+        goal,
         requester,
         origin_rule,
         person_participated,
@@ -1104,6 +1107,7 @@ pub(crate) fn send_with_delivery(
         .filter(|value| !value.is_null())
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?;
+    let goal = values["goal"] == true;
     let mut values: Message = serde_json::from_value(values)?;
     let messages = db.conversation_messages(chat_id)?;
     // Retried submissions are idempotent; a reused identifier with other content is not.
@@ -1136,7 +1140,10 @@ pub(crate) fn send_with_delivery(
     if values.plan && answer.is_none() {
         crate::chat_plan_settings::require_enabled(db)?;
     }
-    if delivery == Delivery::PreferSteer {
+    if goal {
+        // The running turn answers another request: the goal starts with its own.
+        values.mode = MessageMode::Queue;
+    } else if delivery == Delivery::PreferSteer {
         values.mode = MessageMode::Steer;
         if !can_steer_now(db, &chat, &values)? {
             values.mode = MessageMode::Queue;
@@ -1186,6 +1193,9 @@ pub(crate) fn send_with_delivery(
     values.status = MessageStatus::Queued;
     values.created_at = created_at;
     let saved = db.save_message(&values)?;
+    if goal {
+        goals::set(db, chat_id, &saved.id, &saved.text)?;
+    }
     // Only a marker survives. Never retain or reuse the transient approval.
     // Mark manually written copies of the old button labels as ordinary too.
     if approval.is_some() || implementation_prompt(&saved.text) {
@@ -1283,6 +1293,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     db.delete(&retained_followup_key(&message.id))?;
     db.delete(&format!("message-approval:{}", message.id))?;
     crate::admission_priority::forget_plugin_person(db, &message.id)?;
+    goals::withdraw(db, chat_id, &message.id)?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
@@ -1432,6 +1443,10 @@ pub(crate) fn edit_as(
     }
     if kept_speed && message_provider(db, &chat, &current)? != Provider::Codex.as_str() {
         current.speed.clear();
+    }
+    if goals::edit(db, chat_id, &current)? {
+        // As when it was sent, the goal starts with its own turn.
+        current.mode = MessageMode::Queue;
     }
     // Steering joins the running turn with the message as edited, including a kept speed.
     validate_steer(db, &chat, &current)?;

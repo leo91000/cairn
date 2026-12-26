@@ -280,8 +280,8 @@ its next turn starts ([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md
 `cancelConversation` stops the current turn like Stop in Cairn, which pauses the
 conversation. Only a person can resume it, including after a rule's cancellation.
 With nothing working, `cancelConversation` cancels scheduled wakeups and pending
-continuations from an environment change or engine switch, leaving the conversation
-open to later messages.
+continuations from an environment change or engine switch, and pauses an active
+[goal](GOALS.md), leaving the conversation open to later messages.
 `answerQuestion` answers the oldest pending question of the conversation's current
 run: a text answers every question of it, an object answers each question by its id
 with a text or `{selected, comment}`.

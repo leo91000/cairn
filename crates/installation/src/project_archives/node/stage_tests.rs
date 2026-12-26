@@ -1,5 +1,9 @@
 use super::*;
-use crate::{native::disk, nodes::executor::Session};
+use crate::{
+    native::disk,
+    nodes::executor::Session,
+    test_process::{CHILD_WATCHDOG, step, tmpfs_tempdir},
+};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -14,46 +18,47 @@ use std::{
     time::Duration,
 };
 
-#[tokio::test]
-async fn cold_archive_does_not_block_initial_seed_or_reclaim() {
-    run_child("cold_archive_child").await;
+#[test]
+fn cold_archive_does_not_block_initial_seed_or_reclaim() {
+    run_child("cold_archive_child", &staging_tempdir(), CHILD_WATCHDOG);
 }
 
-#[tokio::test]
-async fn new_revisions_are_prefetched_beside_an_active_conversation() {
-    run_child("prefetch_beside_conversation_child").await;
+#[test]
+fn new_revisions_are_prefetched_beside_an_active_conversation() {
+    run_child(
+        "prefetch_beside_conversation_child",
+        &staging_tempdir(),
+        CHILD_WATCHDOG,
+    );
 }
 
-#[tokio::test]
-async fn preloads_do_not_replace_current_archives() {
-    run_child("current_archives_child").await;
+#[test]
+fn preloads_do_not_replace_current_archives() {
+    run_child("current_archives_child", &staging_tempdir(), CHILD_WATCHDOG);
 }
 
-async fn run_child(name: &str) -> String {
+/// Where a child keeps its node: a tmpfs when there is one, so that its
+/// barriers do not wait for the rest of the host's writeback.
+fn staging_tempdir() -> tempfile::TempDir {
+    tmpfs_tempdir().unwrap_or_else(|| tempfile::tempdir_in("/tmp").unwrap())
+}
+
+fn run_child(name: &str, temp: &tempfile::TempDir, watchdog: Duration) -> String {
     // The connector resolves the controller socket and data root from the
     // environment. Isolate those and the process-global cache lock.
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .env("CAIRN_NODE_BACKEND", "native")
-        .env("RUNNER_STATE_DIR", temp.path().join("state"))
-        .env("DATA_DIR", temp.path().join("data"))
-        .args([
-            "--exact",
-            &format!("project_archives::node::stage_tests::{name}"),
-            "--ignored",
-            "--nocapture",
-        ])
-        .output()
-        .await
-        .unwrap();
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed; 0 failed;"),
-        "{stdout}\n{stderr}"
+    let child = crate::test_process::spawn_exact(
+        &format!("project_archives::node::stage_tests::{name}"),
+        |command| {
+            command
+                .arg("--ignored")
+                .env("CAIRN_NODE_BACKEND", "native")
+                .env("RUNNER_STATE_DIR", temp.path().join("state"))
+                .env("DATA_DIR", temp.path().join("data"));
+        },
+        watchdog,
     );
-    stdout.into_owned()
+    child.assert_passed_once();
+    child.stdout
 }
 
 fn native_node() -> Result<(PathBuf, PathBuf)> {
@@ -142,6 +147,8 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
             }],
             CancellationToken::new(),
         );
+        // A behavior deadline, not a hang watchdog: a takeover must cancel the
+        // download well before its 30 s idle timeout would also end it.
         tokio::time::timeout(Duration::from_secs(10), run)
     };
     let settled = || {
@@ -470,13 +477,16 @@ async fn cold_archive_child() -> Result<()> {
     drop(file);
     available.store(u64::MAX, Ordering::Relaxed);
     let first = run();
-    stage(
-        &session,
-        &first,
-        std::slice::from_ref(&extra),
-        None,
-        false,
-        &CancellationToken::new(),
+    step(
+        "first stage of a peak that tips into the serialized path",
+        stage(
+            &session,
+            &first,
+            std::slice::from_ref(&extra),
+            None,
+            false,
+            &CancellationToken::new(),
+        ),
     )
     .await?;
     assert_eq!(
@@ -531,12 +541,11 @@ async fn cold_archive_child() -> Result<()> {
             reserved - 2 * per_zip
         };
         available.store(minimum - 1, Ordering::Relaxed);
-        let refused = tokio::time::timeout(
-            Duration::from_secs(5),
+        let refused = step(
+            "stage refused for one missing byte",
             stage(&session, &run(), &descriptors, None, archive_only, &stop),
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(refused.unwrap_err().status, 507);
         assert!(requests.try_recv().is_err());
 
@@ -546,11 +555,11 @@ async fn cold_archive_child() -> Result<()> {
         for (missing, kept) in [(6, true), (5, false)] {
             available.store(minimum - missing, Ordering::Relaxed);
             let root = run();
-            let refused = tokio::time::timeout(
-                Duration::from_secs(5),
+            let refused = step(
+                "stage refused beside an unrelated cached archive",
                 stage(&session, &root, &descriptors, None, archive_only, &stop),
             );
-            assert_eq!(refused.await.unwrap().unwrap_err().status, 507);
+            assert_eq!(refused.await.unwrap_err().status, 507);
             assert_eq!(unrelated.exists(), kept);
         }
 
@@ -559,7 +568,7 @@ async fn cold_archive_child() -> Result<()> {
         if !archive_only {
             available.store(minimum, Ordering::Relaxed);
             let tight = run();
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = step("serialized fallback stage", async {
                 tokio::join!(
                     stage(&session, &tight, &descriptors, None, false, &stop),
                     async {
@@ -569,8 +578,7 @@ async fn cold_archive_child() -> Result<()> {
                     }
                 )
             })
-            .await
-            .unwrap();
+            .await;
             result?;
             assert_eq!(
                 fs::read(pin(&tight.join("project-archives"), &extra))?,
@@ -586,7 +594,7 @@ async fn cold_archive_child() -> Result<()> {
             // legacy expansion and the negotiated proof for outstanding grants,
             // even though the ZIPs alone would fit under either limit.
             let interrupted = run();
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = step("stage under a budget lowered after its sync", async {
                 tokio::join!(
                     stage(&session, &interrupted, &descriptors, None, false, &stop),
                     async {
@@ -602,8 +610,7 @@ async fn cold_archive_child() -> Result<()> {
                     }
                 )
             })
-            .await
-            .unwrap();
+            .await;
             assert_eq!(result.unwrap_err().status, 507);
             assert!(!extra.path(&data).exists());
             assert!(!descriptor.path(&data).exists());
@@ -621,7 +628,7 @@ async fn cold_archive_child() -> Result<()> {
                 ..session.clone()
             };
             let interrupted = run();
-            let (result,())=tokio::time::timeout(Duration::from_secs(10),async {
+            let (result,())=step("stalled archive refused under a reduced budget",async {
                 tokio::join!(
                     stage(&stalled,&interrupted,&descriptors,None,true,&stop),
                     async {
@@ -635,7 +642,7 @@ async fn cold_archive_child() -> Result<()> {
                         resume.cancel();
                     }
                 )
-            }).await.unwrap();
+            }).await;
             assert_eq!(result.unwrap_err().status, 507);
             assert!(staging_tree(&data).is_none());
             assert!(!descriptor.path(&data).exists());
@@ -696,11 +703,10 @@ async fn cold_archive_child() -> Result<()> {
             }
             Ok::<_, Error>(())
         };
-        let (first, competition) = tokio::time::timeout(Duration::from_secs(15), async {
+        let (first, competition) = step("cold archive beside an initial seed and reclaim", async {
             tokio::join!(stage_first, compete)
         })
-        .await
-        .unwrap();
+        .await;
         competition?;
         assert!(requests.try_recv().is_err());
         assert_eq!(fs::read_dir(state.join("native-preparations"))?.count(), 0);
@@ -800,10 +806,16 @@ async fn cancel_mixed_waiter(
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "manual measurement"]
-async fn measure_node_archive_retention() {
-    let output = run_child("node_archive_retention_child").await;
+fn measure_node_archive_retention() {
+    // Production-sized archives belong on a disk, not in memory. Their
+    // measurement can take long: bound only a forgotten hang.
+    let output = run_child(
+        "node_archive_retention_child",
+        &tempfile::tempdir_in("/tmp").unwrap(),
+        Duration::from_secs(6 * 60 * 60),
+    );
     println!("{output}");
 }
 

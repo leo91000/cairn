@@ -737,13 +737,16 @@ mod tests {
     async fn retirement_and_restart_keep_the_parked_native_wakeup_cutoff() {
         use crate::run_fixture::DbRunFixture;
 
-        for (restarting, paused, deferred, expired) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (true, true, false, false),
-            (false, true, true, false),
-            (true, false, true, true),
-            (true, true, true, true),
+        for (restarting, paused, deferred, expired, goal) in [
+            (false, false, false, false, false),
+            (true, false, false, false, false),
+            (true, true, false, false, false),
+            (false, true, true, false, false),
+            (true, false, true, true, false),
+            (true, true, true, true, false),
+            // A goal's next turn has its own time.
+            (false, false, false, false, true),
+            (true, false, false, false, true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let store = Store::open(root.path()).unwrap();
@@ -758,8 +761,9 @@ mod tests {
                 }))?, None);
                 db.save_agent(&agent)?;
                 let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
+                let wake = if goal { "goal:next" } else { "wake" };
                 let mut wakeup = json!({
-                    "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
+                    "id": wake, "messageId": "previous-turn", "reason": "Wait for the build",
                     "createdAt": at, "wakeAt": if deferred { deadline + 60_000 } else { at + 100 }, "seconds": 1,
                 });
                 let target = if expired {
@@ -812,7 +816,7 @@ mod tests {
                 assert!(saved.held_environment.is_none());
                 assert_eq!(
                     saved.retired_native_wake,
-                    Some(checkpoint::RetiredNativeWake { id: "wake".into(), deadline: (!deferred).then_some(deadline) }),
+                    Some(checkpoint::RetiredNativeWake { id: wake.into(), deadline: (!deferred && !goal).then_some(deadline) }),
                 );
                 assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
                 Ok(())
@@ -880,6 +884,7 @@ mod tests {
                 let finished_at = now() - 2_000;
                 for (id, receipt, expires_at) in [
                     ("matched-expired", "current", finished_at + 1_000),
+                    ("matched-goal", "current", finished_at + 1_000),
                     ("matched-live", "current", finished_at + 60_000),
                     ("stale-expired", "previous", finished_at + 1_000),
                     ("stale-live", "previous", finished_at + 60_000),
@@ -890,6 +895,9 @@ mod tests {
                     "chatExecution": {"messageId": "current", "text": "Work", "attachments": []},
                 }))?;
                     db.save_conversation_boundary(&json!({"id": chat_id, "runId": id}))?;
+                    if id == "matched-goal" {
+                        crate::chats::goals::set(db, id, "current", "Ship it")?;
+                    }
                     let mut saved = checkpoint::RunCheckpoint::fresh(None);
                     saved.runner_id = Some(Some("attempt".into()));
                     saved.completed = Some(true);
@@ -907,7 +915,7 @@ mod tests {
                     saved.store_in(db, id)?;
                 }
                 restore_after_restart(db)?;
-                for id in ["matched-expired", "matched-live"] {
+                for id in ["matched-expired", "matched-goal", "matched-live"] {
                     let saved = checkpoint::RunCheckpoint::load_in(db, id)?.unwrap();
                     let settled = saved.settled().unwrap();
                     assert_eq!(settled.status, RunStatus::Succeeded);
@@ -918,6 +926,8 @@ mod tests {
                     assert_eq!(run.status, RunStatus::Succeeded);
                     assert_eq!(run.finished_at, Some(finished_at));
                 }
+                let pursued = db.conversation("matched-goal")?.unwrap();
+                assert!(crate::chats::goals::owns(&pursued.wakeup.unwrap().id));
                 for id in ["stale-expired", "stale-live"] {
                     let saved = checkpoint::RunCheckpoint::load_in(db, id)?.unwrap();
                     assert!(saved.settled().is_none());

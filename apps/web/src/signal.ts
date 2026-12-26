@@ -7,6 +7,7 @@ import { providers } from '../../../packages/contracts/accounts'
 import { canDirectChat } from './agent-use'
 import { isQuotaWait } from './chat-quota'
 import { waitTarget } from './chat-wait'
+import { continuesGoal } from './goal'
 import { exclusiveSuspensionLabel, isExclusivelySuspended } from './run-status'
 import { chatPath } from './workspace-links'
 
@@ -217,6 +218,9 @@ export function filOf(
     }
     else if (chat.status === 'queued') {
       live.push({ ...base, kind: 'queued', subtitle: 'Needs a free runner' })
+    }
+    else if (continuesGoal(chat.wakeup) && chat.status === 'succeeded') {
+      live.push({ ...base, kind: 'queued', subtitle: 'Continuing toward the goal' })
     }
     else if (chat.wakeup && chat.status === 'succeeded') {
       waiting.push({

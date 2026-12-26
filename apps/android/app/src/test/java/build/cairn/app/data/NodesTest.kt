@@ -105,6 +105,15 @@ class NodesTest {
                 )
             ),
         )
+        assertEquals(
+            "Poursuite de l’objectif",
+            slotState(
+                chats[2].copy(
+                    status = "succeeded",
+                    wakeup = wakeupFixture("goal:next", "message", "", 0, 1, 1),
+                )
+            ),
+        )
         // Neither an older installation nor a list not read yet names any.
         assertTrue(machineConversations(busy.copy(occupiedBy = null), chats).isEmpty())
         assertTrue(machineConversations(busy, null).isEmpty())

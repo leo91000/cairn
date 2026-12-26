@@ -315,6 +315,12 @@ internal fun buildFeed(
                                 else context(agent, chat.projectName),
                             )
                             .copy(working = chat.status == "running" && !chat.exclusiveSuspended)
+                !chat.paused && continuesGoal(chat.wakeup) && chat.status == "succeeded" ->
+                    running +=
+                        item(
+                            FeedKind.RUNNING_CHAT,
+                            "$GOAL_CONTINUES · ${context(agent, chat.projectName)}",
+                        )
                 !chat.paused && chat.wakeup != null && chat.status == "succeeded" ->
                     waiting +=
                         item(

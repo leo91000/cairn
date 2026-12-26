@@ -1281,6 +1281,17 @@
             "null"
           ]
         },
+        "goal": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatGoal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The objective the conversation pursues, until it is cleared or replaced."
+        },
         "id": {
           "type": "string"
         },
@@ -1846,6 +1857,58 @@
       ],
       "type": "object"
     },
+    "ChatGoal": {
+      "description": "An objective the conversation pursues over several turns.",
+      "properties": {
+        "createdAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxTurns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "default": null,
+          "description": "Why the agent completed the goal or cannot progress.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "objective": {
+          "type": "string"
+        },
+        "status": {
+          "pattern": "^(active|paused|blocked|limited|completed)$",
+          "type": "string"
+        },
+        "turns": {
+          "description": "Automatic turns started since the goal was set or last resumed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "objective",
+        "status",
+        "turns",
+        "maxTurns",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
     "ChatInput": {
       "additionalProperties": false,
       "properties": {
@@ -1954,6 +2017,10 @@
           },
           "maxItems": 8,
           "type": "array"
+        },
+        "goal": {
+          "description": "Makes the text the conversation's goal, replacing any previous one: Cairn starts\nfurther turns until the agent reports it complete or blocked. At most 4000 characters.\nThe message waits for its own turn. Incompatible with plan. Ignored when editing.",
+          "type": "boolean"
         },
         "id": {
           "format": "uuid",
@@ -11578,6 +11645,24 @@
       ],
       "type": "object"
     },
+    "UpdateChatGoalInput": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "pattern": "^(pause|resume|clear)$",
+          "type": "string"
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chatId",
+        "action"
+      ],
+      "type": "object"
+    },
     "UpdateMcpInput": {
       "additionalProperties": false,
       "properties": {
@@ -12422,6 +12507,7 @@
     "ChatDeliveryResolution": "deserialize",
     "ChatEvent": "deserialize",
     "ChatExecution": "deserialize",
+    "ChatGoal": "deserialize",
     "ChatHistoryWindowOutput": "serialize",
     "ChatInput": "deserialize",
     "ChatMessage": "deserialize",
@@ -12709,6 +12795,7 @@
     "TimelineChange": "serialize",
     "TimelineEntry": "serialize",
     "TurnTiming": "serialize",
+    "UpdateChatGoalInput": "deserialize",
     "UpdateMcpInput": "deserialize",
     "UpdateNodeInput": "deserialize",
     "UpdateNodeStorageInput": "deserialize",

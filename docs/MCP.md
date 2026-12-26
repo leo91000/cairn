@@ -305,7 +305,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -377,6 +377,9 @@ conversation as its own execution. Visible history stays intact. See
 [context compaction](CONTEXT-COMPACTION.md). `rename_chat` sets a title,
 which is then the person's: neither the first message nor automatic title evaluation
 replaces it again.
+`send_chat_message` with `goal: true` makes the text the conversation's goal; summaries
+report it as `goal`. `update_chat_goal` pauses, resumes or clears it. See
+[conversation goals](GOALS.md).
 `list_chat_questions` exposes fields and status; `answer_chat_question` accepts
 an idempotent UUID in `answer.id` and one answer per field in `answer.answers`.
 Each field answer is `{ "selected": ["option-id"], "comment": "Optional precision" }`;

@@ -326,6 +326,8 @@ fn main() {
         ChatMessage,
         Chat,
         ChatCompaction,
+        ChatGoal,
+        UpdateChatGoalInput,
         ChatRequester,
         ConversationRequester,
         CodingAgentSwitch,
@@ -385,6 +387,7 @@ fn main() {
         POST "/chats/{chatId}/pause" => setChatPaused(SetChatPausedInput) -> Chat;
         POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/compact" => compactChat(ChatInput) -> Chat;
+        POST "/chats/{chatId}/goal" => updateChatGoal(UpdateChatGoalInput) -> Chat;
         POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> ConversationExecution;
         GET "/chats/{chatId}/coding-agent" => getChatCodingAgentOptions(ChatInput) -> CodingAgentOptions;
         POST "/chats/{chatId}/coding-agent" => switchChatCodingAgent(SwitchChatCodingAgentInput) -> Chat;

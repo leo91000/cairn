@@ -94,6 +94,7 @@ describe('what takes the slots of a machine', () => {
 
     expect(slotState(chat('waits', { status: 'succeeded', wakeup: job }))).toBe('Waiting · Background job')
     expect(slotState(chat('sleeps', { status: 'succeeded', wakeup: wait() }))).toMatch(/^Resumes at /)
+    expect(slotState(chat('pursues', { status: 'succeeded', wakeup: wait({ id: 'goal:next' }) }))).toBe('Continuing toward the goal')
     expect(slotState(chat('blocked', { status: 'succeeded', outcome }))).toBe('Blocked · Waiting for CI')
     expect(slotState(chat('blocked, then paused', { status: 'succeeded', outcome, paused: true }))).toBe('Blocked · Waiting for CI')
     expect(slotState(chat('unread', {

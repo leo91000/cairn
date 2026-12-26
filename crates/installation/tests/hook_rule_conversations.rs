@@ -6,7 +6,9 @@ mod common;
 
 use axum::http::StatusCode;
 use cairn_contracts::EventKind;
-use cairn_installation::{config::MAIN_AGENT_ID, rules::engine, validation::text};
+use cairn_installation::{
+    config::MAIN_AGENT_ID, rules::engine, run_status::RunStatus, runs::RunChanges, validation::text,
+};
 use serde_json::{Value, json};
 
 #[path = "fixtures/plugin_grants.rs"]
@@ -3612,4 +3614,63 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
     engine::tick(&f.s).await.unwrap();
     assert_eq!(values(&f, &reply).await["reply"], "Continued reply");
     assert_eq!(triggerings(&f, &reply).await.len(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_conversation_between_two_goal_turns_pauses_its_goal() {
+    let f = granted().await;
+    rule_on(
+        &f,
+        OWNER,
+        plugin(&f),
+        json!([action(
+            "start",
+            &json!({
+                "type": "startAgent", "agentId": MAIN_AGENT_ID, "key": key(),
+                "prompt": { "type": "formula", "expression": "large" },
+            }),
+        )]),
+        limits(),
+    )
+    .await;
+    let chat = start_alice_chat(&f, "start").await;
+    let run = launched(&f, &chat).await;
+    let cancel = rule_on(
+        &f,
+        OWNER,
+        plugin(&f),
+        json!([action(
+            "cancel",
+            &json!({ "type": "cancelConversation", "key": key() }),
+        )]),
+        limits(),
+    )
+    .await;
+    let (goal, ended) = (chat.clone(), run.clone());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute("UPDATE chat_messages SET status='delivered'", [])?;
+            db.0.execute(
+                "INSERT INTO conversation_goals VALUES(?,'','Ship it','active',NULL,0,1,1,1,NULL)",
+                [&goal],
+            )?;
+            db.change_run(&ended, RunChanges::status(RunStatus::Running))?;
+            db.change_run(&ended, RunChanges::status(RunStatus::Succeeded))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let wakeup = async || f.s.conversation_boundary(&chat).await.unwrap()["wakeup"].clone();
+    assert!(wakeup().await.is_object(), "The next turn is scheduled");
+
+    emit(&f, "cancel", message("alice", "stop")).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(triggerings(&f, &cancel).await[0]["status"], "completed");
+    for _ in 0..2 {
+        f.s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+    }
+    assert!(wakeup().await.is_null());
+    assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "succeeded");
 }

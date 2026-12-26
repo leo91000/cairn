@@ -1197,6 +1197,50 @@ async fn exhausted_account_does_not_resubmit_an_already_started_wait() {
 }
 
 #[tokio::test]
+async fn a_goal_turn_continues_after_a_usage_limit() {
+    let mut fixture = Fixture::new().await;
+    let service = fixture.service.clone();
+    for _ in 0..2 {
+        claude_account(&service, 1).await;
+    }
+
+    let mut sent = message("fixture:goal-account-limit");
+    sent["provider"] = "claude".into();
+    sent["goal"] = true.into();
+    let chat = fixture.start_chat(sent).await;
+    let run = fixture.chat_run(&chat).await;
+    let started = fixture
+        .until(&run, |run| run["workspace"].is_string())
+        .await;
+    let turns = Path::new(text(&started, "workspace")).join("fixture-goal-turns");
+    let submitted = eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            std::fs::read_to_string(&turns)
+                .ok()
+                .filter(|turns| turns.lines().count() > 1)
+        },
+    )
+    .await;
+    // Another attempt finishes the same turn instead of failing it.
+    assert!(submitted.starts_with("1\n1\n"), "{submitted}");
+
+    // A later usage reading may lift the account's limit, but this event stays.
+    let events = service
+        .store
+        .read(move |db| db.event_page(&run, 0, 500))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.text.starts_with("Usage exhausted."))
+    );
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
 async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellable() {
     let mut fixture = Fixture::new().await;
     let s = fixture.service.clone();

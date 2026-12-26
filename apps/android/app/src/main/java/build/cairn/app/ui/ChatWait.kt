@@ -422,6 +422,8 @@ internal fun waitCountdown(wakeup: ChatWakeup, now: Long = System.currentTimeMil
  */
 internal fun liveWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
+    // A goal's next turn starts at once: it is not a wait.
+    if (continuesGoal(wakeup)) return null
     val status = chat.execution?.status ?: chat.status
     if (chat.lifecycle != "active") return null
     // A turn stopped to resume its wait keeps that wait.
@@ -437,6 +439,7 @@ internal fun waitDue(wakeup: ChatWakeup, now: Long = System.currentTimeMillis())
 /** The conversation header while it waits. */
 internal fun waitStatus(wakeup: ChatWakeup, now: Long = System.currentTimeMillis()): String =
     when {
+        continuesGoal(wakeup) -> GOAL_CONTINUES
         waitDue(wakeup, now) -> "Reprise imminente"
         wakeup.condition != null -> "Résultat attendu · ${timeLeft(wakeup.wakeAt - now)} max"
         else -> "Reprise dans ${timeLeft(wakeup.wakeAt - now)}"
@@ -445,6 +448,7 @@ internal fun waitStatus(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
 /** [waitStatus] for a text that stays as it is until something changes, such as a notification. */
 internal fun waitDeadline(wakeup: ChatWakeup, now: Long = System.currentTimeMillis()): String =
     when {
+        continuesGoal(wakeup) -> GOAL_CONTINUES
         waitDue(wakeup, now) -> "Reprise imminente"
         wakeup.condition != null -> "Résultat attendu avant ${wakeTime(wakeup.wakeAt, now)}"
         else -> "Reprise prévue à ${wakeTime(wakeup.wakeAt, now)}"

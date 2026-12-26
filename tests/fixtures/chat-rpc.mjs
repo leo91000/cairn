@@ -9,7 +9,12 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 import activityEvents from './activity-events.json' with { type: 'json' }
-import { askCairn, choiceQuestions, navigationQuestions } from './cairn-questions.mjs'
+import {
+  askCairn,
+  callCairn,
+  choiceQuestions,
+  navigationQuestions,
+} from './cairn-questions.mjs'
 
 export function chatFixture() {
   const file = path.join(process.env.CODEX_HOME, 'fixture-conversation.json')
@@ -601,6 +606,23 @@ export function chatFixture() {
         const previous = JSON.parse(readFileSync(path.join(process.env.CODEX_HOME, 'fixture-exhausted.json'), 'utf8'))
         if (previous.account === globalThis.fixtureAccountId || previous.cwd !== process.cwd() || readFileSync(path.join(process.cwd(), 'preserved-work.txt'), 'utf8') !== 'work before exhaustion')
           throw new Error('Resume did not preserve context or switch accounts')
+      }
+
+      // The goal takes two automatic turns after the one that set it.
+      if (text.includes('fixture:goal') && text.includes('automatic turn 2 of')) {
+        hold = true
+        callCairn(thread.fixtureConfig.mcp_servers.cairn_workspace, 'update_goal', {
+          status: 'complete',
+          reason: 'Every fixture step is done.',
+          evidence: ['Two automatic turns ran.'],
+        }).then(() => {
+          hold = false
+          finish()
+        }).catch((error) => {
+          process.stderr.write(`${error.message}\n`)
+          process.exit(1)
+        })
+        return true
       }
 
       if (/fixture:cairn-(?:question|choice|both)/.test(text)) {

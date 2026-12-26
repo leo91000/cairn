@@ -843,6 +843,80 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
 }
 
 #[tokio::test]
+async fn goals_match_public_mcp_and_installation_tools() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, client) = active_run(&s, &main).await;
+        let (target, _) = active_run(&s, &main).await;
+        let chat_id = text(&target, "chatId").to_owned();
+        let invoke = client.caller(internal, &["read", "run"]);
+        let update = |action: &'static str| {
+            invoke(
+                "update_chat_goal",
+                json!({ "chatId": chat_id, "action": action }),
+            )
+        };
+
+        let missing = update("resume").await;
+        assert_eq!(missing["result"]["isError"], true, "{missing}");
+        let planned = invoke(
+            "send_chat_message",
+            json!({ "chatId": chat_id, "message": {
+                "id": uuid::Uuid::new_v4(), "text": "Ship it", "goal": true, "plan": true,
+            } }),
+        )
+        .await;
+        assert_eq!(planned["result"]["isError"], true, "{planned}");
+
+        // The goal waits for the running turn even when the message asks to join it.
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let sent = invoke(
+            "send_chat_message",
+            json!({ "chatId": chat_id, "message": {
+                "id": message_id, "text": "Ship it", "goal": true, "mode": "steer",
+            } }),
+        )
+        .await;
+        assert_ne!(sent["result"]["isError"], true, "{sent}");
+        let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
+        let goal = &result(&read)["chat"]["goal"];
+        assert_eq!(goal["objective"], "Ship it");
+        assert_eq!(goal["status"], "active");
+        assert_eq!(goal["turns"], 0);
+
+        // Starting model work needs more than reading.
+        let denied = public_call(
+            &s,
+            &["read"],
+            "update_chat_goal",
+            json!({ "chatId": chat_id, "action": "clear" }),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true);
+
+        let paused = update("pause").await;
+        assert_eq!(result(&paused)["goal"]["status"], "paused", "{paused}");
+        let resumed = update("resume").await;
+        assert_eq!(result(&resumed)["goal"]["status"], "active", "{resumed}");
+
+        // Resuming the goal of a paused conversation resumes the conversation too.
+        let held = invoke(
+            "set_chat_paused",
+            json!({ "chatId": chat_id, "paused": true }),
+        )
+        .await;
+        assert_eq!(result(&held)["paused"], true, "{held}");
+        let resumed = update("resume").await;
+        assert_eq!(result(&resumed)["paused"], false, "{resumed}");
+        let cleared = update("clear").await;
+        assert_ne!(cleared["result"]["isError"], true, "{cleared}");
+        assert!(result(&cleared)["goal"].is_null(), "{cleared}");
+    }
+}
+
+#[tokio::test]
 async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();

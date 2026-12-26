@@ -38,9 +38,12 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-/// The only schema this release opens. To change it, bump this version, accept
-/// the previous one in `Store::open`, and upgrade it in the transaction there.
-pub(crate) const DATABASE_VERSION: i64 = 50;
+/// The schema this release writes. To change it, bump this version and
+/// `PREVIOUS_VERSION`, and replace the upgrade in the transaction of `Store::open`.
+pub(crate) const DATABASE_VERSION: i64 = 51;
+
+/// The only older schema this release opens, upgrading it in place.
+const PREVIOUS_VERSION: i64 = 50;
 
 fn unsupported_version(version: i64) -> Error {
     if version > DATABASE_VERSION {
@@ -49,7 +52,7 @@ fn unsupported_version(version: i64) -> Error {
         ));
     }
     Error::bad(format!(
-        "Installation database schema {version} is not supported. This release requires schema {DATABASE_VERSION}. Start Cairn v0.99.1 once to upgrade a database on schema 39 to 49, then retry."
+        "Installation database schema {version} is not supported. This release requires schema {PREVIOUS_VERSION} or {DATABASE_VERSION}. Start Cairn v0.99.1 once to upgrade a database on schema 39 to 49, then retry."
     ))
 }
 
@@ -121,7 +124,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != DATABASE_VERSION && !(fresh && version == 0) {
+        if ![PREVIOUS_VERSION, DATABASE_VERSION].contains(&version) && !(fresh && version == 0) {
             return Err(unsupported_version(version));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -133,8 +136,13 @@ impl Store {
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
-            // Another process can finish creating the database first.
-            if version != DATABASE_VERSION {
+            // Another process can finish creating or upgrading the database first.
+            if version == PREVIOUS_VERSION {
+                // Refuse a file without its tables before changing it.
+                crate::worker::jobs::ensure_unsettled_index(&tx)?;
+                tx.execute_batch(crate::chats::goals::SCHEMA)?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+            } else if version != DATABASE_VERSION {
                 let empty = version == 0
                     && !tx
                         .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
@@ -195,6 +203,7 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                 tx.execute_batch(crate::chats::wait_activity::SCHEMA)?;
                 tx.execute_batch(crate::agent_administration::SCHEMA)?;
                 tx.execute_batch(include_str!("wait_history_authority.sql"))?;
+                tx.execute_batch(crate::chats::goals::SCHEMA)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             tx.commit()?;
@@ -1717,7 +1726,7 @@ mod schema_tests {
 
     #[test]
     fn other_versions_are_refused_without_changing_the_database() {
-        for version in [0, 39, DATABASE_VERSION - 1, DATABASE_VERSION + 1, 99] {
+        for version in [0, 39, PREVIOUS_VERSION - 1, DATABASE_VERSION + 1, 99] {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join("manager.db");
             let db = Connection::open(&file).unwrap();

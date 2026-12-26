@@ -11,11 +11,13 @@ import { canUseAgent } from '../agent-use'
 import { state } from '../api'
 import { waitTarget } from '../chat-wait'
 import { drawerSwipe, useDrawerViewport } from '../conversation-drawers'
+import { continuesGoal } from '../goal'
 import {
   Clock,
   Hourglass,
   Plus,
   Search,
+  Target,
   Trash2,
   X,
 } from '../icons'
@@ -124,7 +126,7 @@ function time(timestamp: number) {
                   <span class="mt-1 block text-xs leading-relaxed text-muted wrap-anywhere">{{ chat.agentName }}<template v-if="chat.projectName"> · {{ chat.projectName }}</template></span>
                   <span v-if="chat.pendingQuestions" class="mt-2 inline-block rounded-md bg-warning-surface px-2 py-1 text-[10px] text-warning">{{ chat.pendingQuestions }} awaiting answer</span>
                   <span v-else-if="chat.status === 'running' || chat.status === 'queued'" class="mt-2 flex items-center gap-1.5 text-[10px]" :class="chat.paused || isExclusivelySuspended(chat) ? 'text-muted' : 'text-accent'"><Icon :name="Clock" :size="12" />{{ chat.paused ? 'Paused' : isExclusivelySuspended(chat) ? exclusiveSuspensionLabel : chat.status === 'queued' ? 'Queued' : 'Working' }}</span>
-                  <span v-else-if="chat.wakeup && chat.status === 'succeeded' && !chat.paused" class="mt-2 flex items-center gap-1.5 text-[10px] text-accent"><Icon :name="Hourglass" :size="12" />{{ waitTarget(chat.wakeup).short }}</span>
+                  <span v-else-if="chat.wakeup && chat.status === 'succeeded' && !chat.paused" class="mt-2 flex items-center gap-1.5 text-[10px] text-accent"><Icon :name="continuesGoal(chat.wakeup) ? Target : Hourglass" :size="12" />{{ continuesGoal(chat.wakeup) ? 'Continuing toward the goal' : waitTarget(chat.wakeup).short }}</span>
                   <span v-else-if="chat.status === 'failed' || chat.status === 'interrupted'" class="mt-2 block text-[10px] text-danger">{{ chat.status === 'failed' ? 'Response failed' : 'Interrupted' }}</span>
                 </div>
                 <time :datetime="new Date(chat.updatedAt).toISOString()" class="shrink-0 pt-1 text-[10px] text-muted phone:hidden">{{ time(chat.updatedAt) }}</time>

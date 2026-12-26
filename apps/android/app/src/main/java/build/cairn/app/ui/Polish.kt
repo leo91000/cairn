@@ -174,6 +174,12 @@ internal object CairnIcons {
 
     // The Fil's status marks: one glyph per row in place of a repeated status word.
     val Circle = line("Circle") { ring() }
+    val Target =
+        line("Target") {
+            ring()
+            moveTo(12f, 8f)
+            arcTo(4f, 4f, 0f, true, true, 11.99f, 8f)
+        }
     val CircleCheck =
         line("CircleCheck") {
             ring()

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 // Use the real authenticated workspace MCP, never fixture-only server routes.
-export async function askCairn(server, questions) {
+export async function callCairn(server, name, input) {
   const response = await fetch(server.url, {
     method: 'POST',
     headers: {
@@ -14,15 +14,19 @@ export async function askCairn(server, questions) {
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'ask_questions', arguments: { requestId: randomUUID(), questions } },
+      params: { name, arguments: input },
     }),
   })
   if (!response.ok)
-    throw new Error(`Question creation failed (${response.status})`)
+    throw new Error(`${name} failed (${response.status})`)
   const result = await response.json()
   if (result.error || result.result?.isError)
-    throw new Error(result.error?.message || result.result.content?.find(item => item.type === 'text')?.text || 'Question creation was refused')
-  return result.result.structuredContent.questionId
+    throw new Error(result.error?.message || result.result.content?.find(item => item.type === 'text')?.text || `${name} was refused`)
+  return result.result.structuredContent
+}
+
+export async function askCairn(server, questions) {
+  return (await callCairn(server, 'ask_questions', { requestId: randomUUID(), questions })).questionId
 }
 
 export const navigationQuestions = [{
