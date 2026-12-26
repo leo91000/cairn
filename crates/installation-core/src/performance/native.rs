@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tracing::Instrument;
 
-pub(crate) struct Collector {
+pub struct Collector {
     endpoint: String,
     task: JoinHandle<()>,
 }
 
 impl Collector {
-    pub(crate) async fn start() -> Result<Self> {
+    pub async fn start() -> Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let endpoint = format!("http://{}/v1/logs", listener.local_addr()?);
         let application = Router::new()
@@ -28,14 +28,14 @@ impl Collector {
         Ok(Self { endpoint, task })
     }
 
-    pub(crate) fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 }
 
 /// Guest collectors outlive attempt output leases. Host sessions own a collector
 /// themselves; only an explicit local guest destination can replace that owner.
-pub(crate) fn guest_endpoint() -> Option<String> {
+pub fn guest_endpoint() -> Option<String> {
     let endpoint = std::env::var("CAIRN_CODEX_TIMING_ENDPOINT").ok()?;
     local_endpoint(&endpoint).then_some(endpoint)
 }
@@ -54,7 +54,7 @@ fn local_endpoint(endpoint: &str) -> bool {
         && url.fragment().is_none()
 }
 
-pub(crate) fn arguments(endpoint: &str) -> [String; 6] {
+pub fn arguments(endpoint: &str) -> [String; 6] {
     [
         "-c".into(),
         "otel.log_user_prompt=false".into(),

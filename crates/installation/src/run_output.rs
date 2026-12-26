@@ -38,7 +38,8 @@ pub fn native_disk_failure_hint(event: &Value) -> bool {
     crate::native::disk_recovery::reported_failure(event)
 }
 
-pub const NATIVE_ATTEMPT_ENV: &str = "CAIRN_NATIVE_ATTEMPT_ID";
+pub use crate::error::NATIVE_ATTEMPT_ENV;
+
 pub(crate) const NATIVE_DISK_FAILURE_CODE: &str = "native_disk_failure";
 
 pub(crate) fn reports_disk_error(output: &str, start: bool, end: bool) -> bool {

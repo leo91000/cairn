@@ -3,22 +3,22 @@ use std::time::{Duration, Instant};
 
 mod activity;
 mod isolated;
-pub(crate) mod native;
-pub(crate) mod startup;
+pub mod native;
+pub mod startup;
 
 pub use activity::{Activity, heartbeat};
-pub(crate) use isolated::{Delivery, try_record, try_record_detached};
+pub use isolated::{Delivery, try_record, try_record_detached};
 pub use startup::{Startup, unix_ms};
 
-#[cfg(test)]
-pub(crate) use isolated::flush;
+#[cfg(any(test, feature = "test-support"))]
+pub use isolated::flush;
 
 /// A broken logging filter must not interrupt the work being observed.
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     let result = std::panic::catch_unwind(
         || tracing::event_enabled!(target: "cairn_performance", tracing::Level::INFO),
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let _ = ENABLED_OBSERVATION.try_with(|observed| {
         if observed.get().is_some() {
             observed.set(Some(Some(match &result {
@@ -31,15 +31,15 @@ pub(crate) fn enabled() -> bool {
     result.unwrap_or(false)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy)]
-pub(crate) enum EnabledOutcome {
+pub enum EnabledOutcome {
     True,
     False,
     Panicked,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static ENABLED_OBSERVATION: std::cell::Cell<Option<Option<EnabledOutcome>>> = const {
         std::cell::Cell::new(None)
@@ -48,8 +48,8 @@ thread_local! {
 
 /// Inspect the existing gate once, without priming its shared callsite or
 /// retaining subscriber metadata. Restore an enclosing observer on unwind.
-#[cfg(test)]
-pub(crate) fn observed_enabled() -> (bool, bool, bool, Option<EnabledOutcome>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn observed_enabled() -> (bool, bool, bool, Option<EnabledOutcome>) {
     struct Restore(Option<Option<EnabledOutcome>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -71,8 +71,8 @@ pub(crate) fn observed_enabled() -> (bool, bool, bool, Option<EnabledOutcome>) {
 
 /// The sole fieldless enabled-event callsite in this source file. Do not count
 /// ordinary performance records or expose metadata in diagnostics.
-#[cfg(test)]
-pub(crate) fn is_enabled_callsite(metadata: &tracing::Metadata<'_>) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_enabled_callsite(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == "cairn_performance"
         && *metadata.level() == tracing::Level::INFO
         && metadata.file() == Some(file!())
@@ -85,7 +85,7 @@ pub(crate) fn is_enabled_callsite(metadata: &tracing::Metadata<'_>) -> bool {
 
 /// Aggregate stream waits without emitting a log for every archive chunk.
 #[derive(Default)]
-pub(crate) struct StreamMetrics {
+pub struct StreamMetrics {
     pub bytes: u64,
     pub chunks: u64,
     pub read: Duration,
@@ -93,7 +93,7 @@ pub(crate) struct StreamMetrics {
 }
 
 impl StreamMetrics {
-    pub(crate) fn record(&self, id: &str, side: &'static str) {
+    pub fn record(&self, id: &str, side: &'static str) {
         tracing::info!(
             target: "cairn_performance",
             operation = "vm_archive_stream",
@@ -139,7 +139,7 @@ pub async fn wait<T>(phase: &'static str, future: impl std::future::Future<Outpu
 
 /// Consecutive phases of one operation, for an observer that reports them once.
 /// A repeated phase accumulates, so the report stays bounded by the source code.
-pub(crate) struct Phases {
+pub struct Phases {
     started: Instant,
     phase: &'static str,
     phase_started: Instant,
@@ -147,7 +147,7 @@ pub(crate) struct Phases {
 }
 
 impl Phases {
-    pub(crate) fn new(phase: &'static str) -> Self {
+    pub fn new(phase: &'static str) -> Self {
         let now = Instant::now();
         Self {
             started: now,
@@ -157,7 +157,7 @@ impl Phases {
         }
     }
 
-    pub(crate) fn next(&mut self, phase: &'static str) {
+    pub fn next(&mut self, phase: &'static str) {
         let now = Instant::now();
         let elapsed = now - self.phase_started;
         match self
@@ -172,16 +172,16 @@ impl Phases {
         self.phase_started = now;
     }
 
-    pub(crate) fn elapsed(&self) -> Duration {
+    pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
 
     /// The phase in progress; after an interruption, where the time went last.
-    pub(crate) fn current(&self) -> (&'static str, Duration) {
+    pub fn current(&self) -> (&'static str, Duration) {
         (self.phase, self.phase_started.elapsed())
     }
 
-    pub(crate) fn completed_ms(&self) -> Vec<(&'static str, u64)> {
+    pub fn completed_ms(&self) -> Vec<(&'static str, u64)> {
         self.completed
             .iter()
             .map(|(name, elapsed)| (*name, elapsed.as_millis() as u64))
@@ -190,7 +190,7 @@ impl Phases {
 }
 
 /// Times one operation and its phases; dropping it unfinished records `incomplete`.
-pub(crate) struct Operation {
+pub struct Operation {
     operation: &'static str,
     id: String,
     phase: &'static str,
@@ -200,11 +200,11 @@ pub(crate) struct Operation {
 }
 
 impl Operation {
-    pub(crate) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         &self.id
     }
 
-    pub(crate) fn new(operation: &'static str, id: &str, phase: &'static str) -> Self {
+    pub fn new(operation: &'static str, id: &str, phase: &'static str) -> Self {
         let now = Instant::now();
         tracing::info!(target: "cairn_performance", operation, id, phase, event = "started");
         Self {
@@ -218,7 +218,7 @@ impl Operation {
     }
 
     /// Closes the current phase and starts `phase`.
-    pub(crate) fn next(&mut self, phase: &'static str) {
+    pub fn next(&mut self, phase: &'static str) {
         self.record("phase_completed");
         self.phase = phase;
         self.phase_started = Instant::now();
@@ -231,7 +231,7 @@ impl Operation {
         );
     }
 
-    pub(crate) fn finish(mut self) {
+    pub fn finish(mut self) {
         self.record("completed");
         self.finished = true;
     }
