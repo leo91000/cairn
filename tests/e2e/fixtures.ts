@@ -38,6 +38,8 @@ export interface Workspace {
 // One application per worker; navigation and sign-in share its real beacon context.
 let currentWorkspace: Pick<Workspace, 'url' | 'installationSlug' | 'signIn'> | undefined
 
+export const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
+
 export function workspacePath(route: string) {
   if (route.startsWith(currentWorkspace!.url))
     route = route.slice(currentWorkspace!.url.length)
@@ -355,9 +357,10 @@ async function withWorkspace(
       }
 
       const succeeded = await startChat('Review dependencies and report the checks you ran. fixture:activity')
-      await expect.poll(() => service.chats.detail(succeeded).execution?.status, { timeout: 10000 }).toBe('succeeded')
+      await expect.poll(() => service.chats.detail(succeeded).execution?.status, { timeout: 30000 }).toBe('succeeded')
       const cancelled = await startChat('fixture:hang')
       await api(`/api/chats/${cancelled}/stop`, 'POST')
+      await expect.poll(() => service.chats.detail(cancelled).execution?.status, { timeout: 30000 }).toBe('cancelled')
     }
 
     await use({

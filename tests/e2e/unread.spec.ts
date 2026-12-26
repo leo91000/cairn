@@ -8,6 +8,7 @@ import {
   expectSingleScroll,
   isolatedWorkspaceTest,
   test,
+  unreadOf,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -51,8 +52,6 @@ async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.waitForTimeout(600)
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
 }
-
-const unreadOf = async (workspace: Workspace, id: string) => (await workspace.api('/api/chats')).find((chat: { id: string }) => chat.id === id)?.unread
 
 isolatedWorkspaceTest('Mark as read has a visible keyboard outline on an unread highlighted row', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 844 })

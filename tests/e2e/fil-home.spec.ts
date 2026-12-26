@@ -7,6 +7,7 @@ import {
   expectSingleScroll,
   signIn,
   isolatedWorkspaceTest as test,
+  unreadOf,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
@@ -535,6 +536,7 @@ test('the Fil shows one project alone and new work starts there', async ({ page,
   // Another conversation and back: the message is still there, for the project it was written for.
   await rows.getByRole('button', { name: /^Open/ }).click()
   await expect(page).toHaveURL(/\/chats\//)
+  await expect.poll(() => unreadOf(workspace, done.id)).toBe(false)
   await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('link', { name: 'Fil', exact: true }).click()
   await expect(message).toHaveValue('Before the release:')
   await expectTarget(page, 'Project', 'Website')

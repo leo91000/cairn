@@ -733,10 +733,11 @@ fun ShareButton(text: String) {
 }
 
 internal fun shareLink(context: Context, url: String) {
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, url)
-    }
+    val send =
+        Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, url)
+        }
     context.startActivity(Intent.createChooser(send, "Partager le lien"))
 }
 
