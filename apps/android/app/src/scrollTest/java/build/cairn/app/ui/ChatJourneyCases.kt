@@ -79,6 +79,7 @@ abstract class ChatJourneyCases {
                 )
                 screenshot("conversation-sharing", dialog = true)
                 compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
+                waitText("Le lien ne fonctionne plus.")
                 waitText("Créer le lien")
                 compose
                     .onNodeWithText("https://example.test/conversations/fixture-link")

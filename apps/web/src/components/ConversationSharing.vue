@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ChatShare } from '../../../../packages/contracts/generated/typescript/ChatShare'
+import { twJoin } from 'tailwind-merge'
 import {
   computed,
   nextTick,
@@ -33,7 +34,9 @@ const other = ref<number | string>(48)
 const hours = computed(() => Number(duration.value === 'other' ? other.value || Number.NaN : duration.value))
 const valid = computed(() => Number.isInteger(hours.value) && hours.value >= 1 && hours.value <= 720)
 const create = ref<InstanceType<typeof UiButton>>()
-const busy = ref(true)
+const revoke = ref<InstanceType<typeof UiButton>>()
+const hoursInput = ref<HTMLInputElement>()
+const doing = ref<'get' | 'set' | 'revoke'>()
 const told = ref('')
 const error = ref('')
 const controller = new AbortController()
@@ -44,19 +47,23 @@ function request<T>(path: string, options: RequestInit) {
 }
 
 async function update(action: 'get' | 'set' | 'revoke') {
-  if (action !== 'get' && (busy.value || (action === 'set' && !valid.value)))
+  if (doing.value || (action === 'set' && !valid.value))
     return
-  busy.value = true
+  doing.value = action
   error.value = ''
   told.value = ''
   try {
     const input = { chatId: props.chatId }
     const chosen = hours.value
-    share.value = action === 'get'
+    const next = action === 'get'
       ? await getChatShare(request, input)
       : action === 'revoke'
         ? await revokeChatShare(request, input)
         : await setChatShare(request, { ...input, expiresInHours: chosen })
+    // The button that revokes the link goes with it: only the focus it held moves on.
+    const held = action === 'revoke' && document.activeElement === revoke.value?.$el
+    share.value = next
+    doing.value = undefined
     if (action === 'set') {
       told.value = 'The link is ready.'
       analytics.track('conversation_share_link_created', { expires_hours: chosen })
@@ -64,19 +71,23 @@ async function update(action: 'get' | 'set' | 'revoke') {
     else if (action === 'revoke') {
       told.value = 'The link no longer works.'
       analytics.track('conversation_share_link_revoked')
-      // The button that revoked it is gone.
-      await nextTick()
-      create.value?.$el.focus()
+      if (held) {
+        await nextTick()
+        ;(valid.value ? create.value?.$el : hoursInput.value)?.focus()
+      }
     }
   }
   catch (cause) {
     if (!controller.signal.aborted)
       error.value = (cause as Error).message
   }
-  finally { busy.value = false }
+  finally { doing.value = undefined }
 }
 
 async function copy() {
+  // A link being replaced or revoked is about to stop working.
+  if (doing.value)
+    return
   try {
     await navigator.clipboard.writeText(share.value!.publicUrl!)
     error.value = ''
@@ -85,6 +96,15 @@ async function copy() {
   catch { error.value = 'Could not copy the link. Select it and copy it yourself.' }
 }
 
+// A button that waits for an answer keeps its focus, so it only looks and acts disabled.
+const waiting = 'aria-disabled:cursor-not-allowed aria-disabled:opacity-60'
+const createLabel = computed(() => {
+  if (!share.value)
+    return error.value ? 'Retry' : 'Loading…'
+  if (share.value.publicUrl)
+    return doing.value === 'set' ? 'Replacing…' : 'Replace link'
+  return doing.value === 'set' ? 'Creating…' : 'Create link'
+})
 const expires = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
 void update('get')
@@ -106,7 +126,12 @@ void update('get')
             class="min-w-0 flex-1 text-sm phone:basis-full"
             @focus="($event.target as HTMLInputElement).select()"
           >
-          <UiButton variant="primary" class="phone:w-full" @click="copy">
+          <UiButton
+            variant="primary"
+            :class="twJoin(waiting, 'phone:w-full')"
+            :aria-disabled="!!doing || undefined"
+            @click="copy"
+          >
             <Icon :name="Copy" :size="16" />Copy link
           </UiButton>
         </div>
@@ -115,12 +140,14 @@ void update('get')
             Works until {{ expires(share.expiresAt!) }}
           </p>
           <UiButton
+            ref="revoke"
             variant="danger-outline"
             size="small"
-            :aria-disabled="busy || undefined"
+            :class="waiting"
+            :aria-disabled="!!doing || undefined"
             @click="update('revoke')"
           >
-            Revoke link
+            {{ doing === 'revoke' ? 'Revoking…' : 'Revoke link' }}
           </UiButton>
         </div>
       </div>
@@ -134,16 +161,17 @@ void update('get')
           label="Expires after"
           :options="durations"
           stretch
-          class="rounded-lg border border-line bg-inset p-0.5 phone:[&>button]:px-1 [&>.selected]:bg-surface [&>.selected]:shadow-sm"
+          class="rounded-lg border border-line bg-inset p-0.5 phone:gap-0 phone:[&>button]:px-0.5 [&>.selected]:bg-surface [&>.selected]:shadow-sm"
         />
         <label v-if="duration === 'other'" class="mt-1 flex-row! items-center gap-3 text-sm">
           <input
+            ref="hoursInput"
             v-model.number="other"
             type="number"
             min="1"
             max="720"
             step="1"
-            class="w-28!"
+            class="w-28! aria-invalid:border-danger!"
             :aria-invalid="!valid || undefined"
           >
           hours, from 1 to 720
@@ -157,18 +185,15 @@ void update('get')
         <p v-if="share?.publicUrl" class="m-0! min-w-0 flex-1 basis-48 text-xs text-muted">
           The current link stops working. Copies already downloaded remain.
         </p>
-        <UiButton v-if="error && !share" @click="update('get')">
-          Retry
-        </UiButton>
         <UiButton
-          v-else
           ref="create"
-          :variant="share?.publicUrl ? 'default' : 'primary'"
-          :disabled="!share"
-          :aria-disabled="busy || !valid || undefined"
-          @click="update('set')"
+          :variant="share && !share.publicUrl ? 'primary' : 'default'"
+          :class="waiting"
+          :disabled="!!share && !valid"
+          :aria-disabled="!!doing || undefined"
+          @click="update(share ? 'set' : 'get')"
         >
-          {{ share?.publicUrl ? 'Replace link' : 'Create link' }}
+          {{ createLabel }}
         </UiButton>
       </div>
       <div role="status" class="sr-only">

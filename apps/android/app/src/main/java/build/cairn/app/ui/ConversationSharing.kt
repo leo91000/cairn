@@ -56,11 +56,13 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
     val hours = (duration ?: other.trim().toIntOrNull())?.takeIf { it in 1..720 }
     var busy by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
+    var revoked by remember(chatId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     suspend fun update(change: suspend () -> ChatShare) {
         busy = true
         error = null
+        revoked = false
         try {
             current = change()
         } catch (cause: CancellationException) {
@@ -80,6 +82,7 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
     suspend fun revoke() = update {
         vm.api.revokeChatShare(ChatInput(chatId)).also {
             Analytics.track("conversation_share_link_revoked")
+            revoked = true
         }
     }
     LaunchedEffect(chatId) { read() }
@@ -171,6 +174,12 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
                         Text("Révoquer le lien")
                     }
                 }
+            if (revoked)
+                Text(
+                    "Le lien ne fonctionne plus.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     if (link == null) "Expire après" else "Nouveau lien, qui expire après",
