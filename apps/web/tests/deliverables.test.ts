@@ -78,6 +78,7 @@ describe('published deliverables', () => {
     const before = rails(recent)
     const after = rails([message(90, 'user'), message(99), ...recent])
 
+    expect(before[1]).toBe('deliverables:after:110')
     expect(after[1]).toBe(before[1])
     expect(after[0]).not.toBe(before[1])
   })

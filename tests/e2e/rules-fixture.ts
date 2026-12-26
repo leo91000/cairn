@@ -2,34 +2,12 @@ import type { Workspace } from './fixtures'
 import { expect } from '@playwright/test'
 
 /** Local plugin and real installation API, never a fabricated UI or fake history response. */
-const setups = new WeakMap<Workspace, ReturnType<typeof installRulesFixture>>()
-export function rulesFixture(workspace: Workspace) {
-  let setup = setups.get(workspace)
-  if (!setup) {
-    setup = installRulesFixture(workspace)
-    setups.set(workspace, setup)
-  }
-
-  return setup
-}
-
-export function scalarRulesFixture(workspace: Workspace, type: 'integer' | 'boolean') {
-  return installRulesFixture(workspace, type)
-}
-
-export function referencedToolRulesFixture(workspace: Workspace, composed = false) {
-  return installRulesFixture(workspace, undefined, true, false, false, composed)
-}
-
-export function untypedTextRulesFixture(workspace: Workspace) {
-  return installRulesFixture(workspace, undefined, false, true)
-}
-
-export function nullableOptionsRulesFixture(workspace: Workspace) {
-  return installRulesFixture(workspace, undefined, false, false, true)
-}
-
-async function installRulesFixture(workspace: Workspace, scalarType?: 'integer' | 'boolean', referencedTool = false, freeMessage = false, nullableOptions = false, composedTool = false) {
+export async function installPluginFixture(
+  workspace: Workspace,
+  manifest: { id: string, version: string, [key: string]: unknown },
+  source: string,
+  instanceName: string,
+) {
   const prepare = async (path: string, body: unknown): Promise<any> => {
     const started = await workspace.api(path, 'POST', body)
     if (!started.operation)
@@ -42,6 +20,34 @@ async function installRulesFixture(workspace: Workspace, scalarType?: 'integer' 
     return operation.result.kind === 'package' ? operation.result.version : operation.result.output.instance
   }
 
+  const installed = await prepare('/api/plugins/packages', {
+    manifest,
+    manifestFormat: 'json',
+    source,
+    modules: {},
+  })
+  await prepare(`/api/plugins/packages/${manifest.id}/approve`, { pluginId: manifest.id, version: manifest.version, digest: installed.digest })
+  const saved = await prepare('/api/plugins/manage', {
+    kind: 'save',
+    pluginId: manifest.id,
+    instanceId: null,
+    data: {
+      name: instanceName,
+      enabled: true,
+      settings: {},
+      agentId: '',
+      projectId: null,
+      accessMode: 'allowlist',
+      userIds: [],
+      people: [],
+      maxMessagesPerHour: 100,
+      maxPerPersonPerHour: 50,
+    },
+  })
+  return saved.instance.id as string
+}
+
+export async function rulesFixture(workspace: Workspace) {
   const manifest = {
     id: 'rules-studio',
     name: 'Team messages',
@@ -104,85 +110,9 @@ async function installRulesFixture(workspace: Workspace, scalarType?: 'integer' 
       for _, item in choices do if item.id == input.id then return item end end
       return {}
     end,
-    tool = function(input) return {ok=true,messageId="local-message",text=input.input.text,channel=input.input.channel${nullableOptions ? ',notificationPolicy=if input.input.options and input.input.options.notify == false then "disabled" else "inherit"' : ''}} end
+    tool = function(input) return {ok=true,messageId="local-message",text=input.input.text,channel=input.input.channel} end
   }`
-  const activeManifest = scalarType
-    ? {
-        ...manifest,
-        id: `rules-first-${scalarType}`,
-        tools: [],
-        hooks: [{
-          ...manifest.hooks[0],
-          payloadSchema: { type: 'object', properties: { first: { type: scalarType, title: 'First field' } } },
-          resourceFields: [],
-        }],
-      }
-    : referencedTool
-      ? {
-          ...manifest,
-          id: composedTool ? 'rules-composed' : 'rules-referenced',
-          tools: [{
-            ...manifest.tools[0],
-            name: composedTool ? 'rules_composed_post_message' : 'rules_referenced_post_message',
-            resourceFields: [],
-            inputSchema: { type: 'object', ...(composedTool ? { allOf: [{ $ref: '#/$defs/Input' }] } : { $ref: '#/$defs/Input' }), $defs: { Input: manifest.tools[0].inputSchema } },
-          }],
-        }
-      : freeMessage
-        ? {
-            ...manifest,
-            id: 'rules-any-text',
-            tools: [{
-              ...manifest.tools[0],
-              name: 'rules_any_text_post_message',
-              inputSchema: { ...manifest.tools[0].inputSchema, properties: { ...manifest.tools[0].inputSchema.properties, text: { title: 'Message' } } },
-            }],
-          }
-        : nullableOptions
-          ? {
-              ...manifest,
-              id: 'rules-nullable',
-              tools: [{
-                ...manifest.tools[0],
-                name: 'rules_nullable_post_message',
-                inputSchema: {
-                  ...manifest.tools[0].inputSchema,
-                  properties: {
-                    ...manifest.tools[0].inputSchema.properties,
-                    options: {
-                      ...manifest.tools[0].inputSchema.properties.options,
-                      properties: { ...manifest.tools[0].inputSchema.properties.options.properties, notify: { type: ['boolean', 'null'], default: null, title: 'Notify the channel' } },
-                    },
-                  },
-                },
-              }],
-            }
-          : manifest
-  const installed = await prepare('/api/plugins/packages', {
-    manifest: activeManifest,
-    manifestFormat: 'json',
-    source,
-    modules: {},
-  })
-  await prepare(`/api/plugins/packages/${activeManifest.id}/approve`, { pluginId: activeManifest.id, version: '1', digest: installed.digest })
-  const saved = await prepare('/api/plugins/manage', {
-    kind: 'save',
-    pluginId: activeManifest.id,
-    instanceId: null,
-    data: {
-      name: 'Support team',
-      enabled: true,
-      settings: {},
-      agentId: '',
-      projectId: null,
-      accessMode: 'allowlist',
-      userIds: [],
-      people: [],
-      maxMessagesPerHour: 100,
-      maxPerPersonPerHour: 50,
-    },
-  })
-  const instanceId = saved.instance.id as string
+  const instanceId = await installPluginFixture(workspace, manifest, source, 'Support team')
   const agent = workspace.service.agent({ name: 'Support assistant' })
   const grants = await workspace.api(`/api/agents/${agent.id}/plugin-grants`)
   await workspace.api(`/api/agents/${agent.id}/plugin-grants`, 'PUT', {
@@ -208,7 +138,7 @@ async function installRulesFixture(workspace: Workspace, scalarType?: 'integer' 
         action: {
           type: 'callTool',
           instanceId,
-          tool: activeManifest.tools[0]?.name ?? 'rules_studio_post_message',
+          tool: manifest.tools[0].name,
           input: { channel: { type: 'literal', value: 'support' }, text: { type: 'template', text: 'Received: {{content}}' } },
         },
       }],

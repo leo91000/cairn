@@ -11,6 +11,7 @@ import {
   subagentTeams,
   waitingForSubagents,
 } from '../src/subagents'
+import { chat as fixtureChat } from './chat-fixture'
 import { fixtureEntries } from './timeline-fixture'
 
 let serial = 0
@@ -367,30 +368,8 @@ describe('delegated tasks', () => {
     tool: 'delegate_task',
     status: 'completed',
   })
-  const view = (id: string, values: Partial<ChatView> = {}): ChatView => ({
-    questions: [],
-    execution: null,
-    messages: [],
-    slug: '',
-    revision: '',
-    lifecycle: 'active',
-    personParticipated: false,
-    unread: false,
-    environmentExpired: false,
-
-    id,
-    title: id,
-    agentId: 'main',
-    projectId: null,
-    paused: false,
-    createdAt: 1,
-    updatedAt: 1,
-    pendingQuestions: 0,
-    pendingSideQuestions: 0,
-    canAskSideQuestion: false,
-    sideQuestions: [],
+  const view = (id: string, values: Partial<ChatView> = {}) => fixtureChat(id, {
     agentName: 'Reviewer',
-    projectName: null,
     status: 'running',
     ...values,
   })

@@ -9,26 +9,17 @@ import Icon from './Icon.vue'
 const props = defineProps<{ items: Deliverable[], selecting: boolean }>()
 defineEmits<{ open: [item: Deliverable] }>()
 const checked = defineModel<string[]>('checked', { required: true })
-const groups = computed(() => {
-  const groups = new Map<string, Deliverable[]>()
-  for (const item of props.items) {
-    const files = groups.get(item.group) ?? []
-    files.push(item)
-    groups.set(item.group, files)
-  }
-
-  return [...groups].map(([title, items]) => ({ title, items }))
-})
+const groups = computed(() => Map.groupBy(props.items, item => item.group))
 </script>
 
 <template>
   <div class="mx-auto grid max-w-6xl gap-8">
-    <section v-for="group in groups" :key="group.title">
-      <p v-if="groups.length > 1 && group.title" class="mb-2 text-xs text-muted">
-        {{ group.title }}
+    <section v-for="[title, files] in groups" :key="title">
+      <p v-if="groups.size > 1 && title" class="mb-2 text-xs text-muted">
+        {{ title }}
       </p>
       <ul class="m-0! grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,260px),1fr))] gap-5 phone:grid-cols-2 phone:gap-3 p-0!" aria-label="Deliverables">
-        <li v-for="item in group.items" :key="item.id" class="relative min-w-0">
+        <li v-for="item in files" :key="item.id" class="relative min-w-0">
           <label v-if="selecting" class="absolute inset-0 z-10 cursor-pointer rounded-xl ring-accent has-checked:ring-2">
             <input
               v-model="checked"

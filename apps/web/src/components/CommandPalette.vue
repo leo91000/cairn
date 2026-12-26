@@ -49,7 +49,6 @@ import { chatPath } from '../workspace-links'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
-// Universal search with direct actions: conversations, agents, projects and skills.
 const props = defineProps<{
   unread: FilItem[]
   /** The agent of the message already being prepared, which receives the words given as a task. */
@@ -187,14 +186,9 @@ const actions = computed<Command[]>(() => {
       run: () => emit('shortcuts'),
     },
   ]
-  if (state.installationRole === 'member') {
-    for (let index = items.length - 1; index >= 0; index--) {
-      if (['connections', 'plugins'].includes(items[index]!.id))
-        items.splice(index, 1)
-    }
-  }
-
-  return items
+  return state.installationRole === 'member'
+    ? items.filter(item => !['connections', 'plugins'].includes(item.id))
+    : items
 })
 
 const recentChats = computed(() => chatList.value.toSorted((a, b) => b.updatedAt - a.updatedAt))
@@ -374,6 +368,10 @@ const grouped = computed(() => {
   return groups
 })
 watch(query, () => active.value = 0)
+watch(displayedResults, (items) => {
+  if (active.value >= items.length)
+    active.value = 0
+})
 watch(active, async () => {
   await nextTick()
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
@@ -452,13 +450,12 @@ function run(command: Command, keyboard = false) {
 
 function keydown(event: KeyboardEvent) {
   const total = displayedResults.value.length
-  if (event.key === 'ArrowDown' || (event.ctrlKey && event.key === 'n')) {
+  const down = event.key === 'ArrowDown' || (event.ctrlKey && event.key === 'n')
+  const up = event.key === 'ArrowUp' || (event.ctrlKey && event.key === 'p')
+  if (down || up) {
     event.preventDefault()
-    active.value = (active.value + 1) % total
-  }
-  else if (event.key === 'ArrowUp' || (event.ctrlKey && event.key === 'p')) {
-    event.preventDefault()
-    active.value = (active.value - 1 + total) % total
+    if (total)
+      active.value = (active.value + (down ? 1 : -1) + total) % total
   }
   else if (paletteStartsTask(event)) {
     event.preventDefault()
@@ -503,7 +500,7 @@ function cancel() {
           role="combobox"
           aria-expanded="true"
           aria-controls="command-results"
-          :aria-activedescendant="`command-${active}`"
+          :aria-activedescendant="displayedResults.length ? `command-${active}` : undefined"
         >
         <kbd class="keycap phone:hidden">Esc</kbd>
         <button

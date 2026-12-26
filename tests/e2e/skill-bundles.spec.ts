@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
+import { crc32 } from 'node:zlib'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -33,17 +34,6 @@ function pluginSource(values: Record<string, unknown> = {}) {
 }
 
 // A stored (uncompressed) zip: enough for import fixtures without a dependency.
-function crc32(bytes: Uint8Array) {
-  let crc = 0xFFFFFFFF
-  for (const byte of bytes) {
-    crc ^= byte
-    for (let bit = 0; bit < 8; bit += 1)
-      crc = (crc >>> 1) ^ (0xEDB88320 & -(crc & 1))
-  }
-
-  return (crc ^ 0xFFFFFFFF) >>> 0
-}
-
 function storedZip(files: Record<string, string>) {
   const local: Buffer[] = []
   const central: Buffer[] = []
@@ -110,26 +100,19 @@ async function drawLogo(page: Page) {
 // Light and dark screenshots; `CAIRN_SKILL_SCREENSHOTS` collects them for review.
 async function capture(page: Page, testInfo: TestInfo, name: string) {
   const directory = process.env.CAIRN_SKILL_SCREENSHOTS
-  const device = testInfo.project.name.includes('webkit') ? 'phone' : 'desktop'
-  if (device === 'desktop')
-    await page.setViewportSize({ width: 1440, height: 900 })
+  await page.setViewportSize({ width: 1440, height: 900 })
   await page.evaluate(() => document.fonts.ready)
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
     // Let colour transitions settle after switching the scheme.
     await page.waitForTimeout(250)
-    const file = `${device}-${name}-${colorScheme}.png`
+    const file = `desktop-${name}-${colorScheme}.png`
     await page.screenshot({ path: directory ? path.join(directory, file) : testInfo.outputPath(file), animations: 'disabled' })
   }
 
   await page.emulateMedia({ colorScheme: 'light' })
 }
 
-function phone(page: Page) {
-  return page.viewportSize()!.width <= 640
-}
-
-// Skills open beside their list, or in its place on a phone.
 async function editSkill(page: Page, name: string) {
   const edit = page.getByRole('button', { name: `Edit ${name}`, exact: true })
   const link = page.getByRole('link', { name, exact: true })
@@ -139,40 +122,19 @@ async function editSkill(page: Page, name: string) {
   await edit.click()
 }
 
-async function allSkills(page: Page) {
-  if (phone(page))
-    await page.getByRole('link', { name: 'All skills', exact: true }).click()
-}
-
-// On phones the tree and the editor share the screen; open the tree when it is hidden.
-async function showTree(page: Page) {
-  const back = page.getByRole('button', { name: 'Back to files', exact: true })
-  if (phone(page) && await back.isVisible())
-    await back.click()
-}
-
 function row(page: Page, filePath: string): Locator {
   return page.locator('[data-tree-row]').and(page.getByRole('button', { name: filePath, exact: true }))
 }
 
 async function openFile(page: Page, filePath: string) {
-  await showTree(page)
   await row(page, filePath).click()
 }
 
-test('builds a multi-file skill, saves one batch and round-trips it through a zip', async ({ page, workspace, browserName }, testInfo) => {
+test('builds a multi-file skill, saves one batch and round-trips it through a zip', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
   await useRelayForHttpMocks(page)
   const errors: string[] = []
-  let reloading = false
-  // WebKit refuses a background poll started while the page reloads with an access-control page error,
-  // before any request reaches the network. Only that diagnostic, for the two polls, is expected then.
-  const cancelledPoll = /^\/[^/]+\/api\/installations(?:\/[^/]+\/api\/tasks\/activity)? due to access control checks\.$/
-  page.on('pageerror', (error) => {
-    if (reloading && browserName === 'webkit' && cancelledPoll.test(error.message) && error.name.startsWith('Fetch API cannot load'))
-      return
-    errors.push(error.message)
-  })
+  page.on('pageerror', error => errors.push(error.message))
   const batches: {
     base: string | null
     changes: {
@@ -191,8 +153,7 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
       uploads.push(request.headers()['content-type'] ?? '')
   })
 
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await expect(page.getByRole('heading', { name: 'Skills', exact: true, level: 1 })).toBeVisible()
   const logo = await drawLogo(page)
 
@@ -202,7 +163,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await page.getByLabel('Skill name').fill('bundle-demo')
   await page.getByLabel('Skill content').fill(manifest('bundle-demo', 'Check a release with a script and references'))
 
-  await showTree(page)
   await page.getByRole('button', { name: 'New file', exact: true }).click()
   await page.getByLabel('New file path').fill('scripts/check.sh')
   await expect(page.getByLabel('Executable script')).toBeChecked()
@@ -215,7 +175,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
     { name: 'notes.md', mimeType: 'text/markdown', buffer: Buffer.from('# Notes\n\nKeep the changelog short.\n') },
     { name: 'scratch.txt', mimeType: 'text/plain', buffer: Buffer.from('temporary') },
   ])
-  await showTree(page)
   await expect(row(page, 'logo.png')).toBeVisible()
 
   await page.getByRole('button', { name: 'New folder', exact: true }).click()
@@ -225,7 +184,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await page.getByLabel('Supporting file content').fill('# Guide\n\nNested references stay in their folder.\n')
 
   // Rename with F2, delete with the Delete key: the tree is keyboard driven.
-  await showTree(page)
   await row(page, 'notes.md').focus()
   await page.keyboard.press('F2')
   await page.getByLabel('New path').fill('references/notes.md')
@@ -246,7 +204,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await expect(page.getByRole('status').filter({ hasText: 'Drop into scripts/' })).toBeVisible()
   await scripts.dispatchEvent('drop', { dataTransfer: dropped })
   await expect(page.getByLabel('Supporting file content')).toHaveValue('#!/bin/sh\necho deploy\n')
-  await showTree(page)
   await expect(row(page, 'scripts/deploy.sh')).toBeVisible()
 
   await page.getByRole('button', { name: 'Save skill', exact: true }).click()
@@ -260,14 +217,7 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await expect(dialog).toHaveCount(0)
 
   // Reloading shows exactly what was saved, with modes.
-  reloading = true
-  try {
-    await page.reload()
-  }
-  finally {
-    reloading = false
-  }
-
+  await page.reload()
   await editSkill(page, 'bundle-demo')
   const editor = page.getByRole('dialog', { name: 'Edit skill' })
   await expect(editor.getByText('6 files')).toBeVisible()
@@ -283,12 +233,10 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await capture(page, testInfo, 'skill-workbench-image')
 
   // A second batch: move the image, drop the nested guide, clear the script's mode.
-  await showTree(page)
   await row(page, 'logo.png').focus()
   await page.keyboard.press('F2')
   await page.getByLabel('New path').fill('assets/logo.png')
   await page.getByRole('button', { name: 'Rename', exact: true }).click()
-  await showTree(page)
   await row(page, 'references/deep/guide.md').focus()
   await page.keyboard.press('Delete')
   await expect(editor.getByRole('button', { name: 'Restore references/deep/guide.md' })).toBeVisible()
@@ -331,7 +279,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await page.getByRole('button', { name: 'Import skill', exact: true }).click()
   const imported = page.getByRole('dialog', { name: 'Edit skill' })
   await expect(imported.getByRole('heading', { name: 'bundle-demo' })).toBeVisible()
-  await showTree(page)
   for (const filePath of ['SKILL.md', 'assets/logo.png', 'references/notes.md', 'scripts/check.sh', 'scripts/deploy.sh'])
     await expect(row(page, filePath)).toBeAttached()
   await imported.getByRole('button', { name: 'Close', exact: true }).click()
@@ -339,7 +286,6 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
   await expect(page).toHaveURL(/\/skills\/global\/bundle-demo$/)
   await expect(page.getByRole('article', { name: 'bundle-demo' })).toContainText('Run scripts/check.sh and read references/notes.md.')
   await expect(page.getByRole('heading', { name: 'bundle-demo', exact: true })).toHaveCount(1)
-  await allSkills(page)
 
   // An archive with several skills asks which one to import, reusing the same upload.
   await page.getByRole('button', { name: 'Import', exact: true }).click()
@@ -368,8 +314,7 @@ test('builds a multi-file skill, saves one batch and round-trips it through a zi
 test('connection feedback preserves the skill footer and a manual save retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await workspace.api('/api/skills/global/reconnect-layout/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('reconnect-layout', 'Initial') }] })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'reconnect-layout')
   const editor = page.getByLabel('Skill content')
   const submitted = manifest('reconnect-layout', 'Preserve this edit')
@@ -401,8 +346,7 @@ test('connection feedback preserves the skill footer and a manual save retry', a
 test('a stale editor reports the conflict and reloads the latest revision', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await workspace.api('/api/skills/global/conflict-demo/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('conflict-demo', 'Two editors') }] })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'conflict-demo')
   await expect(page.getByLabel('Skill content')).toHaveValue(/Two editors/)
 
@@ -411,8 +355,21 @@ test('a stale editor reports the conflict and reloads the latest revision', asyn
   await page.getByLabel('Skill content').fill(manifest('conflict-demo', 'Mine'))
   await page.getByRole('button', { name: 'Save skill', exact: true }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'This skill changed since you opened it.' })).toBeVisible()
-  await page.getByRole('button', { name: 'Reload', exact: true }).click()
-  await showTree(page)
+
+  const reload = Promise.withResolvers<void>()
+  await page.route(/\/skills\/global\/conflict-demo\/bundle$/, async (route) => {
+    await reload.promise
+    await route.continue()
+  })
+  try {
+    await page.getByRole('button', { name: 'Reload', exact: true }).click()
+    await expect(page.getByLabel('Skill content')).not.toBeEditable()
+    await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled()
+  }
+  finally {
+    reload.resolve()
+  }
+
   await expect(row(page, 'NOTES.md')).toBeVisible()
   await openFile(page, 'SKILL.md')
   await expect(page.getByLabel('Skill content')).toHaveValue(/Two editors/)
@@ -444,8 +401,7 @@ isolatedWorkspaceTest('a change the installation refuses is not taken for an edi
   await page.route(/\/skills\/global\/refused-demo\/bundle$/, route => route.request().method() === 'POST'
     ? route.fulfill({ status: 409, json: { error: 'Repository skills are read-only.' } })
     : route.continue())
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'refused-demo')
   await page.getByLabel('Skill content').fill(manifest('refused-demo', 'Mine'))
   await page.getByRole('button', { name: 'Save skill', exact: true }).click()
@@ -458,8 +414,7 @@ isolatedWorkspaceTest('a new skill that is refused says why', async ({ page, wor
   await useRelayForHttpMocks(page)
   await workspace.api('/api/skills/global/taken-demo/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('taken-demo', 'First') }] })
   await page.route(/\/skills\/global\/closed-demo\/bundle$/, route => route.fulfill({ status: 409, json: { error: 'Repository skills are read-only.' } }))
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('button', { name: 'New skill', exact: true }).click()
   for (const [name, reason] of [['taken-demo', 'A skill named taken-demo already exists here.'], ['closed-demo', 'Repository skills are read-only.']] as const) {
     await page.getByLabel('Skill name').fill(name)
@@ -475,8 +430,7 @@ isolatedWorkspaceTest('a refused save whose skill cannot be read again still off
   await useRelayForHttpMocks(page)
   const path = '/api/skills/global/offline-demo/bundle'
   await workspace.api(path, 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('offline-demo', 'Two editors') }] })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'offline-demo')
   const editor = page.getByLabel('Skill content')
   await expect(editor).toHaveValue(/Two editors/)
@@ -502,20 +456,93 @@ isolatedWorkspaceTest('a refused save whose skill cannot be read again still off
   await expect(page.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused()
 })
 
-test('saving locks draft mutations until the batch completes', async ({ page, workspace }) => {
+test('a failed or pending skill file read cannot be edited as empty text', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  await workspace.api('/api/skills/global/save-lock/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('save-lock', 'Initial') }] })
-  let release!: () => void
-  const pending = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  await page.route(/\/skills\/global\/save-lock\/bundle$/, async (route) => {
-    if (route.request().method() === 'POST')
-      await pending
-    await route.continue()
+  await workspace.api('/api/skills/global/read-lock/bundle', 'POST', {
+    base: null,
+    changes: [
+      { op: 'write', path: 'SKILL.md', content: manifest('read-lock', 'Read first') },
+      { op: 'write', path: 'notes.txt', content: 'Keep these notes' },
+      { op: 'write', path: 'other.txt', content: 'Other file' },
+    ],
   })
   await page.goto(workspacePath('/skills'))
   await authenticateWorkspace(page)
+  await editSkill(page, 'read-lock')
+  const dialog = page.getByRole('dialog', { name: 'Edit skill' })
+  const editor = dialog.getByLabel('Supporting file content')
+  const read = Promise.withResolvers<void>()
+  let failing = true
+  await page.route(/\/skills\/global\/read-lock\/file\?path=notes\.txt$/, async (route) => {
+    if (failing)
+      return route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } })
+    await read.promise
+    await route.continue()
+  })
+  await openFile(page, 'notes.txt')
+  await expect(dialog.getByRole('alert')).toContainText('The disk is asleep.')
+  await expect(editor).toHaveCount(0)
+  failing = false
+  try {
+    await dialog.getByRole('button', { name: 'Try again', exact: true }).click()
+    await expect(dialog.getByText('Loading notes.txt…')).toBeVisible()
+    await row(page, 'other.txt').press('Shift+F10')
+    const download = page.waitForEvent('download')
+    await dialog.getByRole('menuitem', { name: 'Download file' }).click()
+    expect((await download).suggestedFilename()).toBe('other.txt')
+    await expect(dialog).toContainText('Loading notes.txt…')
+    await expect(editor).toHaveCount(0)
+  }
+  finally {
+    read.resolve()
+  }
+
+  await expect(editor).toHaveValue('Keep these notes')
+  await expect(dialog.getByRole('button', { name: 'Save skill' })).toBeDisabled()
+})
+
+test('an unreadable upload is skipped and undoing the others clears the change notice', async ({ page, workspace }) => {
+  await workspace.api('/api/skills/global/upload-errors/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('upload-errors', 'Local files') }] })
+  await page.goto(workspacePath('/skills'))
+  await authenticateWorkspace(page)
+  await editSkill(page, 'upload-errors')
+  const dialog = page.getByRole('dialog', { name: 'Edit skill' })
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer
+    File.prototype.arrayBuffer = async function () {
+      if (this.name === 'broken.txt')
+        throw new DOMException('Unreadable', 'NotReadableError')
+      return read.call(this)
+    }
+  })
+  await dialog.getByLabel('Upload skill files').setInputFiles(['first.txt', 'broken.txt', 'last.txt'].map(name => ({
+    name,
+    mimeType: 'text/plain',
+    buffer: Buffer.from(name),
+  })))
+  await expect(dialog.getByRole('alert')).toContainText('Could not read broken.txt.')
+  await expect(dialog).toContainText('2 unsaved changes')
+  await row(page, 'first.txt').press('Delete')
+  await row(page, 'last.txt').press('Delete')
+  await expect(dialog).toContainText('All changes saved')
+
+  await dialog.getByRole('button', { name: 'New file', exact: true }).click()
+  await page.getByLabel('New file path').fill('deploy.zsh')
+  await expect(page.getByLabel('Executable script')).toBeChecked()
+  await page.getByRole('button', { name: 'Create file', exact: true }).click()
+  await expect(dialog.getByLabel('Supporting file content')).toHaveValue('#!/usr/bin/env zsh\n\n')
+})
+
+test('saving locks draft mutations until the batch completes', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await workspace.api('/api/skills/global/save-lock/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('save-lock', 'Initial') }] })
+  const pending = Promise.withResolvers<void>()
+  await page.route(/\/skills\/global\/save-lock\/bundle$/, async (route) => {
+    if (route.request().method() === 'POST')
+      await pending.promise
+    await route.continue()
+  })
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'save-lock')
   const editor = page.getByLabel('Skill content')
   const submitted = manifest('save-lock', 'Submitted')
@@ -523,12 +550,11 @@ test('saving locks draft mutations until the batch completes', async ({ page, wo
   await page.getByRole('button', { name: 'Save skill', exact: true }).click()
   try {
     await expect(editor).toHaveAttribute('readonly', '')
-    await showTree(page)
     await expect(page.getByRole('button', { name: 'New file', exact: true })).toBeDisabled()
     await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
   }
   finally {
-    release()
+    pending.resolve()
   }
 
   await expect(page.getByRole('dialog', { name: 'Edit skill' }).getByText('All changes saved')).toBeVisible()
@@ -547,17 +573,21 @@ test('file context menus rename, change modes, download and delete the selected 
       { op: 'write', path: 'notes.txt', content: 'Keep these bytes\n' },
     ],
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'menu-demo')
   const menu = async (filePath: string) => {
-    await showTree(page)
     await row(page, filePath).hover()
     await page.getByRole('button', { name: `Actions for ${filePath}`, exact: true }).click()
     return page.getByRole('menu', { name: `Actions for ${filePath}`, exact: true })
   }
 
-  await (await menu('notes.txt')).getByRole('menuitem', { name: /Rename or move/ }).click()
+  await expect((await menu('SKILL.md')).getByRole('menuitem', { name: 'Download file' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  const notesMenu = await menu('notes.txt')
+  await expect(notesMenu.getByRole('menuitem', { name: /Rename or move/ })).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(notesMenu.getByRole('menuitemcheckbox', { name: 'Make executable' })).toBeFocused()
+  await notesMenu.getByRole('menuitem', { name: /Rename or move/ }).click()
   await page.getByLabel('New path').fill('renamed.txt')
   await page.getByRole('button', { name: 'Rename', exact: true }).click()
   await (await menu('renamed.txt')).getByRole('menuitemcheckbox', { name: 'Make executable' }).click()
@@ -567,21 +597,23 @@ test('file context menus rename, change modes, download and delete the selected 
   expect((await download).suggestedFilename()).toBe('renamed.txt')
   await (await menu('renamed.txt')).getByRole('menuitem', { name: /Delete file/ }).click()
   await expect(row(page, 'renamed.txt')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Restore notes.txt', exact: true })).toBeVisible()
+  const restore = page.getByRole('button', { name: 'Restore notes.txt', exact: true })
+  await expect(restore).toBeVisible()
+  await expect(restore).toBeEnabled()
+  await page.getByRole('button', { name: 'New file', exact: true }).click()
+  await page.getByLabel('New file path').fill('notes.txt/child')
+  await page.getByRole('button', { name: 'Create file', exact: true }).click()
+  await expect(restore).toBeDisabled()
 })
 
 test('new-skill scope stays fixed while supporting files are staged', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  let release!: () => void
-  const pending = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const pending = Promise.withResolvers<void>()
   await page.route(/\/skills\/uploads$/, async (route) => {
-    await pending
+    await pending.promise
     await route.continue()
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('button', { name: 'New skill', exact: true }).click()
   await page.getByLabel('Skill name').fill('scope-lock')
   await page.getByLabel('Skill content').fill(manifest('scope-lock', 'Fixed destination'))
@@ -592,7 +624,7 @@ test('new-skill scope stays fixed while supporting files are staged', async ({ p
     await expect(page.getByLabel('Skill name')).toBeDisabled()
   }
   finally {
-    release()
+    pending.resolve()
   }
 
   await expect(page.getByRole('dialog', { name: 'Edit skill' }).getByText('All changes saved')).toBeVisible()
@@ -601,16 +633,12 @@ test('new-skill scope stays fixed while supporting files are staged', async ({ p
 
 test('an archive cannot be replaced while its upload is pending', async ({ page }) => {
   await useRelayForHttpMocks(page)
-  let release!: () => void
-  const pending = new Promise<void>((resolve) => {
-    release = resolve
-  })
+  const pending = Promise.withResolvers<void>()
   await page.route(/\/skills\/uploads$/, async (route) => {
-    await pending
+    await pending.promise
     await route.continue()
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('button', { name: 'Import', exact: true }).click()
   await page.getByLabel('Skill archive').setInputFiles({ name: 'archive-a.zip', mimeType: 'application/zip', buffer: storedZip({ 'archive-a/SKILL.md': manifest('archive-a', 'A') }) })
   await page.getByRole('button', { name: 'Import skill', exact: true }).click()
@@ -621,7 +649,7 @@ test('an archive cannot be replaced while its upload is pending', async ({ page 
     await expect(page.getByRole('dialog', { name: 'Import a skill' }).getByText('archive-a.zip', { exact: true })).toBeVisible()
   }
   finally {
-    release()
+    pending.resolve()
   }
 
   await expect(page.getByRole('dialog', { name: 'Edit skill' }).getByRole('heading', { name: 'archive-a', exact: true })).toBeVisible()
@@ -678,8 +706,7 @@ test('plugin skill source candidates reset when its fields or the folder change'
     requests.push(route.request().postDataJSON())
     await route.fulfill({ json: { imported: null, candidates: ['skills/first', 'skills/old-repo'] } })
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const base = {
     source: 'plugin',
     scope: 'global',
@@ -731,23 +758,19 @@ test('pending replacement reads lock draft resets and source mutations', async (
       },
     })
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'upload-race')
   await page.getByLabel('Skill content').fill(manifest('upload-race', 'Unsaved'))
   await page.evaluate(() => {
     const state = window as unknown as { skillReadStarted: boolean, releaseSkillRead: () => void }
-    let release!: () => void
-    const pending = new Promise<void>((resolve) => {
-      release = resolve
-    })
+    const pending = Promise.withResolvers<void>()
     state.skillReadStarted = false
-    state.releaseSkillRead = release
+    state.releaseSkillRead = pending.resolve
     const read = File.prototype.arrayBuffer
     File.prototype.arrayBuffer = async function () {
       if (this.name === 'SKILL.md') {
         state.skillReadStarted = true
-        await pending
+        await pending.promise
       }
 
       return read.call(this)
@@ -758,7 +781,6 @@ test('pending replacement reads lock draft resets and source mutations', async (
   try {
     await expect.poll(() => page.evaluate(() => (window as unknown as { skillReadStarted: boolean }).skillReadStarted)).toBe(true)
     await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeDisabled()
-    await showTree(page)
     await page.getByRole('button', { name: 'Open imported source', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Check for updates', exact: true })).toHaveCount(0)
   }
@@ -772,10 +794,7 @@ test('pending replacement reads lock draft resets and source mutations', async (
 })
 
 test('detaching a plugin source preserves unsaved files', async ({ page, workspace }) => {
-  let releaseDetach!: () => void
-  const detachGate = new Promise<void>((resolve) => {
-    releaseDetach = resolve
-  })
+  const detachGate = Promise.withResolvers<void>()
   let detachStarted = false
   await useRelayForHttpMocks(page)
   await workspace.api('/api/skills/global/detach-draft/bundle', 'POST', { base: null, changes: [{ op: 'write', path: 'SKILL.md', content: manifest('detach-draft', 'Initial') }] })
@@ -788,32 +807,26 @@ test('detaching a plugin source preserves unsaved files', async ({ page, workspa
   await page.route(/\/skills\/global\/detach-draft\/source$/, async (route) => {
     expect(route.request().method()).toBe('DELETE')
     detachStarted = true
-    await detachGate
+    await detachGate.promise
     detached = true
     await route.fulfill({ json: { detached: true } })
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await editSkill(page, 'detach-draft')
   const edited = manifest('detach-draft', 'Unsaved local changes')
   await page.getByLabel('Skill content').fill(edited)
-  await showTree(page)
   await page.getByRole('button', { name: 'Open imported source', exact: true }).click()
   await page.getByRole('button', { name: 'Detach source', exact: true }).click()
   await page.getByRole('button', { name: 'Confirm detach', exact: true }).click()
   try {
     await expect.poll(() => detachStarted).toBe(true)
     await expect(page.getByRole('button', { name: 'Close source', exact: true })).toBeDisabled()
-    if (!phone(page))
-      await expect(page.getByRole('button', { name: 'Imported source', exact: true })).toBeDisabled()
-    await showTree(page)
+    await expect(page.getByRole('button', { name: 'Imported source', exact: true })).toBeDisabled()
     await row(page, 'SKILL.md').click()
-    if (phone(page))
-      await page.getByRole('button', { name: 'Open imported source', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Confirm detach', exact: true })).toBeVisible()
   }
   finally {
-    releaseDetach()
+    detachGate.resolve()
   }
 
   await expect(page.getByRole('button', { name: 'Save skill', exact: true })).toBeEnabled()
@@ -834,14 +847,8 @@ test('a source update ignores file responses from the preceding revision', async
   })
   const source = pluginSource()
   const latest = 'b'.repeat(40)
-  let releaseOld!: () => void
-  let releaseNew!: () => void
-  const oldGate = new Promise<void>((resolve) => {
-    releaseOld = resolve
-  })
-  const newGate = new Promise<void>((resolve) => {
-    releaseNew = resolve
-  })
+  const oldGate = Promise.withResolvers<void>()
+  const newGate = Promise.withResolvers<void>()
   let reads = 0
   await page.route(/\/skills\/global\/read-race\/bundle$/, async (route) => {
     await route.fulfill({ json: { ...await workspace.api('/api/skills/global/read-race/bundle'), source } })
@@ -854,7 +861,7 @@ test('a source update ignores file responses from the preceding revision', async
 
     const response = await workspace.api('/api/skills/global/read-race/file?path=notes.txt')
     reads += 1
-    await (reads === 1 ? oldGate : newGate)
+    await (reads === 1 ? oldGate : newGate).promise
     await route.fulfill({ json: response })
   })
   await page.route(/\/skills\/global\/read-race\/source$/, route => route.fulfill({
@@ -871,26 +878,24 @@ test('a source update ignores file responses from the preceding revision', async
     await route.fulfill({ json: { ...saved, source: { ...source, version: latest } } })
   })
   try {
-    await page.goto(workspacePath('/skills'))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, '/skills')
     await editSkill(page, 'read-race')
     await openFile(page, 'notes.txt')
     await expect.poll(() => reads).toBe(1)
-    await showTree(page)
     await page.getByRole('button', { name: 'Open imported source', exact: true }).click()
     await page.getByRole('button', { name: 'Check for updates', exact: true }).click()
     await page.getByRole('button', { name: /^Update to/ }).click()
     await expect.poll(() => reads).toBe(2)
     const oldResponse = page.waitForResponse(response => response.url().includes('/read-race/file?path=notes.txt'))
-    releaseOld()
+    oldGate.resolve()
     await (await oldResponse).finished()
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())))
-    releaseNew()
+    newGate.resolve()
     await expect(page.getByLabel('Supporting file content')).toHaveValue('New notes')
   }
   finally {
-    releaseOld()
-    releaseNew()
+    oldGate.resolve()
+    newGate.resolve()
   }
 })
 
@@ -913,8 +918,7 @@ test('members browse a skill bundle read-only', async ({ page, workspace }, test
     session.installations = session.installations.map((installation: object) => ({ ...installation, role: 'member' }))
     await route.fulfill({ json: session })
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await expect(page.getByRole('button', { name: 'New skill', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Import', exact: true })).toHaveCount(0)
   await page.getByRole('link', { name: 'reader', exact: true }).click()
@@ -1003,14 +1007,12 @@ isolatedWorkspaceTest('reviews a source update as a diff before replacing local 
     await route.fulfill({ json: { ...bundle, source: { ...source, version: latest, modified: false } } })
   })
 
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('link', { name: 'upstream', exact: true }).click()
   await expect(page.getByTestId('skill-source')).toContainText('acme/agent-skills')
   await expect(page.getByTestId('skill-source')).toContainText('1a2b3c4')
   await capture(page, testInfo, 'skills-list')
   await editSkill(page, 'upstream')
-  await showTree(page)
   await page.getByRole('button', { name: 'Open imported source', exact: true }).click()
   // The plugin's label, folder and link; no address is built on the client.
   await expect(page.getByRole('dialog', { name: 'Edit skill' }).getByRole('link', { name: 'acme/agent-skills' })).toHaveAttribute('href', source.url)
@@ -1068,8 +1070,7 @@ isolatedWorkspaceTest('a skill is read beside its list, file by file', async ({ 
       return route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } })
     return route.continue()
   })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('link', { name: 'reading', exact: true }).click()
   await expect(page).toHaveURL(/\/skills\/global\/reading$/)
   const reader = page.getByRole('article', { name: 'reading', exact: true })
@@ -1102,8 +1103,7 @@ isolatedWorkspaceTest('a skill is read beside its list, file by file', async ({ 
 isolatedWorkspaceTest('a skill edited elsewhere is read as it is now', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const row = page.getByRole('link', { name: 'writing', exact: true })
   await expect(row).toContainText('Turn commits into news')
   const { revision } = await workspace.api('/api/skills/global/writing/bundle')
@@ -1132,8 +1132,7 @@ isolatedWorkspaceTest('a skill edited elsewhere is read as it is now', async ({ 
 isolatedWorkspaceTest('a file removed elsewhere leaves the keyboard on the skill', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
-  await page.goto(workspacePath('/skills/global/reading'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/reading')
   const reader = page.getByRole('article', { name: 'reading', exact: true })
 
   async function change(...changes: object[]) {
@@ -1172,8 +1171,7 @@ isolatedWorkspaceTest('a skill shows its own images and leads to its sections', 
       },
     ],
   })
-  await page.goto(workspacePath('/skills/global/drawn'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/drawn')
   const reader = page.getByRole('article', { name: 'drawn', exact: true })
   const flow = reader.getByRole('img', { name: 'Flow', exact: true })
   await expect(flow).toBeVisible()
@@ -1206,8 +1204,7 @@ isolatedWorkspaceTest('a text named like an image is read as text', async ({ pag
       { op: 'write', path: 'logo.png', content: pointer },
     ],
   })
-  await page.goto(workspacePath('/skills/global/pointed'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/pointed')
   const reader = page.getByRole('article', { name: 'pointed', exact: true })
   const file = reader.getByRole('button', { name: 'logo.png', exact: true })
   await expect(file).toBeVisible()
@@ -1235,11 +1232,15 @@ isolatedWorkspaceTest('an image that did not come can be asked for again', async
     await first.promise
     return route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } })
   })
-  await page.goto(workspacePath('/skills/global/drawn'))
-  await authenticateWorkspace(page)
   const reader = page.getByRole('article', { name: 'drawn', exact: true })
-  await expect(reader).toContainText('Flow · Loading…')
-  first.resolve()
+  try {
+    await authenticateWorkspace(page, '/skills/global/drawn')
+    await expect(reader).toContainText('Flow · Loading…')
+  }
+  finally {
+    first.resolve()
+  }
+
   await expect(reader).toContainText('Flow · File unavailable')
   await expect(reader.getByRole('alert')).toContainText('An image could not be read.')
   await reader.getByRole('button', { name: 'Load it again', exact: true }).press('Enter')
@@ -1264,8 +1265,7 @@ isolatedWorkspaceTest('an image that arrives leaves the keyboard on the section 
     await images.promise
     await route.continue()
   })
-  await page.goto(workspacePath('/skills/global/drawn'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/drawn')
   const reader = page.getByRole('article', { name: 'drawn', exact: true })
   const section = reader.getByRole('heading', { name: 'Last steps', exact: true })
   try {
@@ -1300,8 +1300,7 @@ isolatedWorkspaceTest('an image two files show says when it did not come, whiche
     await answer.promise
     await route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } })
   })
-  await page.goto(workspacePath('/skills/global/drawn'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/drawn')
   const reader = page.getByRole('article', { name: 'drawn', exact: true })
   try {
     await expect(reader).toContainText('Flow · Loading…')
@@ -1330,14 +1329,12 @@ isolatedWorkspaceTest('a project out of reach does not say its skills were remov
       content: '',
     }],
   }))
-  await page.goto(workspacePath(`/skills/${scope}/ship`))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, `/skills/${scope}/ship`)
   await expect(page.getByRole('heading', { name: 'The skills of this project cannot be read', exact: true })).toBeVisible()
   await expect(page.getByText('This skill is not here', { exact: true })).toHaveCount(0)
 
   // Beside its list there is nowhere to go back to.
-  if (!phone(page))
-    await expect(page.getByRole('button', { name: 'All skills', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'All skills', exact: true })).toHaveCount(0)
   await page.goto(workspacePath('/skills'))
   await page.getByRole('link', { name: 'Skills that cannot be read', exact: true }).click()
   await expect(page.getByText('Check the project\'s approved base branch, credentials and skill files.', { exact: true })).toBeVisible()
@@ -1357,8 +1354,7 @@ isolatedWorkspaceTest('a skill saved in an editor left with Back is read again',
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const reader = page.getByRole('article', { name: 'reading', exact: true })
   await reader.getByRole('button', { name: 'probe.mjs', exact: true }).click()
   await expect(reader).toContainText('probe = 1')
@@ -1378,8 +1374,7 @@ isolatedWorkspaceTest('a skill saved in an editor left with Back is read again',
 isolatedWorkspaceTest('a skill found from the keyboard takes the keyboard', async ({ page, workspace }) => {
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/projects'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/projects')
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
   await page.keyboard.press('ControlOrMeta+k')
   await page.getByRole('combobox').fill('writing')
@@ -1393,8 +1388,7 @@ isolatedWorkspaceTest('an editor still reading its skill is left without a quest
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills/global/writing'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/writing')
   await page.getByRole('link', { name: 'reading', exact: true }).click()
   await expect(page.getByRole('article', { name: 'reading', exact: true })).toContainText('Follow')
   let asleep = true
@@ -1455,8 +1449,7 @@ isolatedWorkspaceTest('a skill that needs attention says so in the list and keep
   }
   await page.route(/\/api\/skills$/, route => route.fulfill({ json: [...listed, unnamed, copied] }))
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const row = page.getByRole('link', { name: 'My Copy', exact: true })
   await expect(row).toHaveAccessibleDescription('Needs attention')
   await row.click()
@@ -1474,8 +1467,7 @@ isolatedWorkspaceTest('going back from the editor asks before losing changes, th
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('link', { name: 'reading', exact: true }).click()
   await page.getByRole('link', { name: 'writing', exact: true }).click()
   await page.getByRole('button', { name: 'Edit writing', exact: true }).click()
@@ -1530,8 +1522,7 @@ isolatedWorkspaceTest('going back from the editor asks before losing changes, th
 isolatedWorkspaceTest('the skill being read stays when another one comes before it', async ({ page, workspace }) => {
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const reader = page.getByRole('article', { name: 'reading', exact: true })
   const file = reader.getByRole('button', { name: 'probe.mjs', exact: true })
   await file.click()
@@ -1546,8 +1537,7 @@ isolatedWorkspaceTest('the skill being read stays when another one comes before 
 isolatedWorkspaceTest('the next skill takes the keyboard when the one shown first is gone', async ({ page, workspace }) => {
   await readingSkills(workspace)
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('article', { name: 'reading', exact: true }).getByRole('button', { name: 'probe.mjs', exact: true }).click()
   await workspace.api('/api/skills/global/reading', 'DELETE')
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
@@ -1562,8 +1552,7 @@ isolatedWorkspaceTest('a phone leaves a skill whose list cannot be read', async 
   await page.setViewportSize({ width: 390, height: 844 })
   let failing = true
   await page.route(/\/api\/skills$/, route => failing ? route.fulfill({ status: 503, json: { error: 'The disk is asleep.' } }) : route.continue())
-  await page.goto(workspacePath('/skills/global/reading'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/reading')
   await expect(page.getByRole('alert')).toContainText('The disk is asleep.')
   await page.getByRole('link', { name: 'All skills', exact: true }).click()
   await expect(page).toHaveURL(/\/skills$/)
@@ -1600,24 +1589,29 @@ isolatedWorkspaceTest('a late failure leaves a file that was read, and a folder 
     await late.promise
     return route.fulfill({ status: 503, json: { error: 'Too late.' } })
   })
-  await page.goto(workspacePath('/skills/global/slow'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/slow')
   const reader = page.getByRole('article', { name: 'slow', exact: true })
   const note = reader.getByRole('button', { name: 'notes/a.md', exact: true })
   await expect(note).toBeVisible()
-  await reader.getByRole('link', { name: 'the notes', exact: true }).press('Enter')
-  await expect(note).toBeFocused()
-  await expect(page.locator('.toast')).toHaveCount(0)
+  try {
+    await reader.getByRole('link', { name: 'the notes', exact: true }).press('Enter')
+    await expect(note).toBeFocused()
+    await expect(page.locator('.toast')).toHaveCount(0)
 
-  await note.click()
-  await expect.poll(() => reads).toBe(1)
-  await reader.getByRole('button', { name: 'z.md', exact: true }).click()
-  await expect(reader).toContainText('The last file.')
-  await note.click()
-  await expect(reader).toContainText('The first note.')
-  const failed = page.waitForResponse(response => response.status() === 503)
-  late.resolve()
-  await failed
+    await note.click()
+    await expect.poll(() => reads).toBe(1)
+    await reader.getByRole('button', { name: 'z.md', exact: true }).click()
+    await expect(reader).toContainText('The last file.')
+    await note.click()
+    await expect(reader).toContainText('The first note.')
+    const failed = page.waitForResponse(response => response.status() === 503)
+    late.resolve()
+    await failed
+  }
+  finally {
+    late.resolve()
+  }
+
   // Leave the page the time to show what the answer should not bring.
   await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)))
   await expect(reader).toContainText('The first note.')
@@ -1640,8 +1634,7 @@ isolatedWorkspaceTest('a link to a section of another file waits for it, and clo
     await route.continue()
   })
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills/global/guided'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/guided')
   const reader = page.getByRole('article', { name: 'guided', exact: true })
   const link = reader.getByRole('link', { name: 'its usage', exact: true })
   const settle = () => page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)))
@@ -1713,8 +1706,7 @@ isolatedWorkspaceTest('a link to a section of another file waits for it, and clo
 
 isolatedWorkspaceTest('a short window reaches the whole message of a skill that is not here', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 256 })
-  await page.goto(workspacePath('/skills/global/gone'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/gone')
   const title = page.getByRole('heading', { name: 'This skill is not here', exact: true })
   await expect(title).toBeAttached()
   // Scrolled to its start, the pane shows what comes before the title too.
@@ -1747,8 +1739,7 @@ isolatedWorkspaceTest('a folder without SKILL.md names the only file it has', as
     json: { ...bundle, files: [{ ...bundle.files[0], path: 'skill.md' }] },
   }))
   await page.route(url => url.pathname.endsWith('/skills/global/writing/file'), route => route.fulfill({ json: { path: 'skill.md', content: 'Nearly there.', encoding: 'utf-8' } }))
-  await page.goto(workspacePath('/skills/global/writing'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/writing')
   const reader = page.getByRole('article', { name: 'writing', exact: true })
   await expect(reader.getByRole('alert')).toContainText('SKILL.md is missing.')
   await reader.getByRole('button', { name: 'skill.md', exact: true }).click()
@@ -1761,8 +1752,7 @@ isolatedWorkspaceTest('an imported skill opens before the list that names it', a
   const { revision } = await workspace.api('/api/skills/global/writing/bundle')
   const archive = await workspace.api(`/api/skills/global/writing/archive?offset=0&revision=${revision}`)
   await workspace.api('/api/skills/global/writing', 'DELETE')
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await expect(page.getByRole('link', { name: 'reading', exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Import', exact: true }).click()
   await page.getByLabel('Skill archive').setInputFiles({ name: 'writing.zip', mimeType: 'application/zip', buffer: Buffer.from(archive.content, 'base64') })
@@ -1792,8 +1782,7 @@ isolatedWorkspaceTest('going back during an import still shows how it ends', asy
   const archive = await workspace.api(`/api/skills/global/writing/archive?offset=0&revision=${revision}`)
   await workspace.api('/api/skills/global/writing', 'DELETE')
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   await page.getByRole('link', { name: 'reading', exact: true }).click()
   await expect(page).toHaveURL(/\/skills\/global\/reading$/)
   await page.getByRole('button', { name: 'Import', exact: true }).click()
@@ -1827,8 +1816,7 @@ isolatedWorkspaceTest('a skill with many files shows the others on request', asy
       ...Array.from({ length: 29 }, (_, index) => ({ op: 'write', path: `notes/${index + 10}.md`, content: `Note ${index + 10}` })),
     ],
   })
-  await page.goto(workspacePath('/skills/global/many'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/many')
   const files = page.getByRole('article', { name: 'many', exact: true }).getByRole('group', { name: 'Files' }).getByRole('button')
   await expect(files).toHaveCount(25)
   await files.filter({ hasText: 'Show all 30 files' }).press('Enter')
@@ -1840,8 +1828,7 @@ isolatedWorkspaceTest('narrow windows show the skills or the one being read, and
   await useRelayForHttpMocks(page)
   await readingSkills(workspace)
   await page.setViewportSize({ width: 900, height: 760 })
-  await page.goto(workspacePath('/skills'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills')
   const list = page.getByRole('region', { name: 'Skill list' })
   const row = list.getByRole('link', { name: 'reading', exact: true })
   await expect(row).toBeVisible()
@@ -1883,8 +1870,7 @@ isolatedWorkspaceTest('a removal that ends after leaving the skill leaves the di
     return route.fulfill({ status: 500, json: { error: 'The folder is read-only.' } })
   })
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(workspacePath('/skills/global/writing'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/writing')
   await page.getByRole('link', { name: 'reading', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Remove this skill?' })
   const ask = async (name: string) => {
@@ -1920,8 +1906,7 @@ isolatedWorkspaceTest('a skill that cannot be removed says so, and one that is g
       return route.fulfill({ status: 500, json: { error: 'The folder is read-only.' } })
     return route.continue()
   })
-  await page.goto(workspacePath('/skills/global/reading'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/skills/global/reading')
   const more = page.getByRole('button', { name: 'More for reading', exact: true })
   await more.click()
   const ink = await page.getByRole('menuitem', { name: 'Download .zip', exact: true }).evaluate(item => getComputedStyle(item).color)

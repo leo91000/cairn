@@ -19,6 +19,15 @@ function claudeModel(fields: Partial<CodingAgentModel>): CodingAgentModel {
   }
 }
 
+function claudeDefaultRow() {
+  return claudeModel({
+    model: 'default',
+    displayName: 'Opus 5.5 (1M context)',
+    resolvedModel: 'claude-opus-5-5[1m]',
+    isDefault: true,
+  })
+}
+
 describe('claude model selection helpers', () => {
   it('matches direct family and concrete aliases without conflating hybrid aliases like opusplan', () => {
     const opus = claudeModel({ model: 'opus', resolvedModel: 'claude-opus-5-5' })
@@ -38,12 +47,7 @@ describe('claude model selection helpers', () => {
   })
 
   it('resolves a pinned unaliased Claude 1M resolvedModel back to the default row', () => {
-    const claudeDefault = claudeModel({
-      model: 'default',
-      displayName: 'Opus 5.5 (1M context)',
-      resolvedModel: 'claude-opus-5-5[1m]',
-      isDefault: true,
-    })
+    const claudeDefault = claudeDefaultRow()
     const opus = claudeModel({
       model: 'opus',
       displayName: 'Opus 5.5',
@@ -70,12 +74,7 @@ describe('claude model selection helpers', () => {
   })
 
   it('prefers a visible direct alias when one exists for the Claude default resolvedModel', () => {
-    const claudeDefault = claudeModel({
-      model: 'default',
-      displayName: 'Opus 5.5 (1M context)',
-      resolvedModel: 'claude-opus-5-5[1m]',
-      isDefault: true,
-    })
+    const claudeDefault = claudeDefaultRow()
     const opus1m = claudeModel({
       model: 'opus[1m]',
       displayName: 'Opus 5.5 (1M context)',

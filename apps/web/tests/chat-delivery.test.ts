@@ -1,4 +1,4 @@
-import type { ChatDetail, ChatMessage } from '../../../packages/contracts/chats'
+import type { ChatDetail, ChatMessage, ChatWakeup } from '../../../packages/contracts/chats'
 import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
@@ -12,6 +12,7 @@ import {
   returnedMessages,
   scheduledWakeup,
 } from '../src/chat-delivery'
+import { chat as chatFixture } from './chat-fixture'
 
 function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage {
   return {
@@ -32,31 +33,25 @@ function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage 
 }
 
 function chat(messages: ChatMessage[], execution: Partial<ConversationExecution> | null = null, paused = false): ChatDetail {
-  return {
-    slug: '',
-    revision: '',
-    lifecycle: 'active',
-    personParticipated: false,
-    unread: false,
-    environmentExpired: false,
-
-    id: 'chat',
+  return chatFixture('chat', {
     title: 'Chat',
     agentId: 'agent',
     agentName: 'Agent',
-    projectId: null,
-    projectName: null,
     paused,
-    createdAt: 1,
-    updatedAt: 1,
     status: execution?.status ?? 'idle',
-    pendingQuestions: 0,
-    pendingSideQuestions: 0,
-    canAskSideQuestion: false,
-    sideQuestions: [],
-    questions: [],
     messages,
     execution: execution as ConversationExecution | null,
+  })
+}
+
+function wakeup(): ChatWakeup {
+  return {
+    id: 'wake',
+    messageId: 'first',
+    seconds: 420,
+    reason: 'Wait for CI',
+    createdAt: 1,
+    wakeAt: 420001,
   }
 }
 
@@ -74,14 +69,7 @@ const running = {
 describe('chat delivery presentation', () => {
   it('shows the durable wakeup only while the completed conversation waits', () => {
     const detail = chat([], { status: 'succeeded' })
-    detail.wakeup = {
-      id: 'wake',
-      messageId: 'first',
-      seconds: 420,
-      reason: 'Wait for CI',
-      createdAt: 1,
-      wakeAt: 420001,
-    }
+    detail.wakeup = wakeup()
     expect(scheduledWakeup(detail)).toBe(detail.wakeup)
     expect(chatDelivery(detail, []).sending).toEqual([])
     for (const status of ['running', 'queued', 'failed'] as const)
@@ -92,27 +80,13 @@ describe('chat delivery presentation', () => {
   })
   it('keeps follow-ups queued behind a scheduled wait', () => {
     const detail = chat([message('next')], { ...running, status: 'succeeded' })
-    detail.wakeup = {
-      id: 'wake',
-      messageId: 'first',
-      seconds: 420,
-      reason: 'Wait for CI',
-      createdAt: 1,
-      wakeAt: 420001,
-    }
+    detail.wakeup = wakeup()
     expect(chatDelivery(detail, [])).toEqual({ sending: [], queued: [detail.messages[0]] })
     expect(chatDelivery({ ...detail, wakeup: null }, []).sending[0].message.id).toBe('next')
   })
   it('keeps follow-ups editable while a stopped wait still owns the queue', () => {
     const detail = chat([message('next')], { ...running, status: 'cancelled' })
-    detail.wakeup = {
-      id: 'wake',
-      messageId: 'first',
-      seconds: 420,
-      reason: 'Wait for CI',
-      createdAt: 1,
-      wakeAt: 420001,
-    }
+    detail.wakeup = wakeup()
     for (const state of ['stopping', 'environment_lost'] as const) {
       const waitResume = {
         wakeupId: detail.wakeup.id,
@@ -298,6 +272,32 @@ describe('returned messages', () => {
     expect(restoredComposer(returned, 'plan\n\nfollow-up').text).toBe('plan\n\nfollow-up')
     // Only whole blocks count: a short message inside another word still comes back.
     expect(restoredComposer([message('ok', { text: 'ok' })], 'Tokens look wrong').text).toBe('ok\n\nTokens look wrong')
+  })
+
+  it('restores a reused upload only once when both messages return together', () => {
+    const shared = {
+      id: 'shared',
+      kind: 'file' as const,
+      name: 'file.txt',
+      mediaType: 'text/plain',
+      chatId: 'chat',
+      size: 2,
+      digest: '',
+      createdAt: 1,
+    }
+    const other = { ...shared, id: 'other' }
+    const messages = [message('first', { attachments: [shared, other] }), message('second', { attachments: [{ ...shared }] })]
+    expect(restoredComposer(messages, '').attachments).toEqual([shared, other])
+  })
+
+  it('recognize a whole multi-paragraph return on reload without matching partial paragraphs', () => {
+    const text = 'First paragraph.\n\nSecond paragraph.'
+    const messages = [returned[0]!, message('long', { text })]
+    const saved = restoredComposer(messages, 'draft').text
+    expect(saved).toBe(`plan\n\n${text}\n\ndraft`)
+    expect(restoredComposer(messages, saved).text).toBe(saved)
+    const partial = `${text} More detail.`
+    expect(restoredComposer(messages.slice(1), partial).text).toBe(`${text}\n\n${partial}`)
   })
 
   it('bring a goal back as a command, ahead of everything else', () => {

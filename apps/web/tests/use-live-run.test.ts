@@ -1,6 +1,8 @@
 import type { EffectScope } from 'vue'
 import type { ChatEvent } from '../../../packages/contracts/contracts'
+import type { FoldedActivity } from '../src/activity'
 import type { CachedHistory } from '../src/history-cache'
+import type { LiveRunOptions } from '../src/use-live-run'
 import {
   afterEach,
   beforeEach,
@@ -52,6 +54,15 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+async function openStream(stream: string, options?: LiveRunOptions) {
+  const scope = effectScope()
+  scopes.push(scope)
+  const live = scope.run(() => useLiveRun(() => stream, options))!
+  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
+  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  return { scope, live, accept }
+}
+
 it('releases list delivery when a conversation is terminally unavailable', async () => {
   const scope = effectScope()
   scopes.push(scope)
@@ -67,10 +78,7 @@ it('releases list delivery when a conversation is terminally unavailable', async
 })
 
 it('loads a referenced card before exposing a completed stream batch', async () => {
-  const scope = effectScope()
-  scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/chats/r/stream'))!
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
+  const { live, accept } = await openStream('/chats/r/stream')
   const card = {
     id: 'message:1:a',
     chatId: 'r',
@@ -93,7 +101,6 @@ it('loads a referenced card before exposing a completed stream batch', async () 
   vi.mocked(api).mockImplementationOnce(() => new Promise((done) => {
     resolve = done
   }))
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
   const pending = accept({
     events: [],
     entries: [],
@@ -211,11 +218,7 @@ it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history whe
 })
 
 it('keeps the list of a compact stream and applies its changes', async () => {
-  const scope = effectScope()
-  scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/chats/a/stream', { list: true }))!
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const { live, accept } = await openStream('/chats/a/stream', { list: true })
   const execution = { chatId: 'a', status: 'succeeded' }
   await accept({
     events: [],
@@ -395,11 +398,7 @@ it('treats a saved copy completed over several batches as the server list', asyn
 
 it('saves nothing for a stream whose state is saved elsewhere', async () => {
   const scope = await cacheScope('test-session')
-  const effect = effectScope()
-  scopes.push(effect)
-  effect.run(() => useLiveRun(() => '/chats/stream', { save: false }))
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const { scope: effect, accept } = await openStream('/chats/stream', { save: false })
   await accept({
     events: [],
     reset: false,
@@ -433,11 +432,7 @@ it('adopts a first history revision without clearing, and clears on a later chan
     events: [],
     savedAt: Date.now(),
   })
-  const effect = effectScope()
-  scopes.push(effect)
-  effect.run(() => useLiveRun(() => '/chats/a/stream'))
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const { accept } = await openStream('/chats/a/stream')
   const batch = (historyRevision: string) => ({
     events: [],
     reset: false,
@@ -494,13 +489,21 @@ function foldedRun(to: number, from: number): ChatEvent {
   }
 }
 
+function foldedActivity(): FoldedActivity {
+  return {
+    chatId: 'a',
+    eventId: 4,
+    from: 2,
+    first: 2,
+    to: 4,
+    count: 3,
+    kinds: { command_execution: 3 },
+  }
+}
+
 it('replaces an opened folded run by its calls and saves them with the history', async () => {
   const cache = await cacheScope('test-session')
-  const scope = effectScope()
-  scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const { scope, live, accept } = await openStream('/chats/a/stream')
   const step: ChatEvent = {
     ...call(5, 'step'),
     payload: {
@@ -524,15 +527,7 @@ it('replaces an opened folded run by its calls and saves them with the history',
   vi.mocked(api)
     .mockResolvedValueOnce({ events: [call(2), call(3)], nextAfter: 3, hasMore: true })
     .mockResolvedValueOnce({ events: [call(4)], nextAfter: 4, hasMore: false })
-  await live.expandFolded({
-    chatId: 'a',
-    eventId: 4,
-    from: 2,
-    first: 2,
-    to: 4,
-    count: 3,
-    kinds: { command_execution: 3 },
-  })
+  await live.expandFolded(foldedActivity())
   expect(vi.mocked(api).mock.calls.map(([path, init]) => [path, JSON.parse(String(init?.body))])).toEqual([
     ['/chats/a/activity', {
       chatId: 'a',
@@ -561,11 +556,7 @@ it('replaces an opened folded run by its calls and saves them with the history',
 })
 
 it('says so when the history is replaced while a folded run is read and no longer holds it', async () => {
-  const scope = effectScope()
-  scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
-  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
-  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const { live, accept } = await openStream('/chats/a/stream')
   await accept({
     events: [call(1), foldedRun(4, 2)],
     reset: true,
@@ -577,15 +568,7 @@ it('says so when the history is replaced while a folded run is read and no longe
   vi.mocked(api).mockReturnValueOnce(new Promise((resolve) => {
     answer = resolve
   }))
-  const expanding = live.expandFolded({
-    chatId: 'a',
-    eventId: 4,
-    from: 2,
-    first: 2,
-    to: 4,
-    count: 3,
-    kinds: { command_execution: 3 },
-  })
+  const expanding = live.expandFolded(foldedActivity())
   // The stream replaces the history with one that no longer holds the folded run.
   await accept({
     events: [call(7)],

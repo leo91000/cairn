@@ -412,7 +412,6 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
 </script>
 
 <template>
-  <!-- The banner opens when a question arrives and closes once none is left; its count crossfades. -->
   <MotionCollapse>
     <div v-if="question && !taken" class="mb-3 flex items-center gap-3 rounded-card border border-accent/30 bg-soft px-3 py-3" role="status">
       <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-on-brand"><Icon :name="MessageCircleQuestion" :size="16" /></span>
@@ -439,7 +438,6 @@ async function settle(current: ChatQuestion, request: () => Promise<unknown>) {
   <p class="sr-only" aria-live="polite">
     {{ announcement }}
   </p>
-  <!-- In place of the composer: the question, its numbered choices, and room for other words. -->
   <form
     v-if="taken && question"
     ref="card"

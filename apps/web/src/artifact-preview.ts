@@ -68,7 +68,6 @@ export function parseDelimited(source: string, delimiter: string, limit = 200): 
       rows.push(row)
       rowStarted = false
       row = []
-      cell = ''
       if (rows.length >= rowLimit) {
         rowsTruncated = index + 1 < text.length
         break

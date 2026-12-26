@@ -6,7 +6,6 @@ import Modal from './Modal.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
-// What saving grants, takes away or suspends, confirmed before the agent is saved.
 const props = defineProps<{
   lines: ReviewLine[]
   delegations: DelegationEffect[]
@@ -24,7 +23,6 @@ const kinds: Record<ReviewLine['kind'], [ChipTone, string]> = {
   reduction: ['unavailable', 'Reduction'],
   audience: ['none', 'Recipients'],
 }
-// Who receives the new rights stays in view above the changes.
 const audience = computed(() => props.lines.filter(line => line.kind === 'audience'))
 const changes = computed(() => props.lines.filter(line => line.kind !== 'audience'))
 </script>

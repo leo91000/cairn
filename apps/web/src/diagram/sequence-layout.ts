@@ -21,6 +21,7 @@ import {
   SEQ_FONT,
   textBlock,
   TITLE_FONT,
+  titleItem,
 } from './scene'
 import { DiagramError } from './types'
 
@@ -69,8 +70,6 @@ export function layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): 
   let leftRoom = 0
   let rightRoom = Math.max(0, activationReach.at(-1)! - heads.at(-1)!.w / 2)
   const need = (from: number, to: number, distance: number) => {
-    if (from === to)
-      return
     const [a, b] = from < to ? [from, to] : [to, from]
     let have = 0
     for (let column = a; column < b; column++)
@@ -302,8 +301,8 @@ export function layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): 
           rows.push(...messageHead(item.head, [x0, y], [-direction, 0], paint))
         const middle = (x0 + x1) / 2
         const labelX = middle + (item.number === undefined ? 0 : 11)
-        const badgeX = x0 + direction * 14
         const badgeHalfWidth = item.number === undefined ? 0 : sequenceBadgeWidth(item.number, measure) / 2
+        const badgeX = x0 + direction * (startInset + 5 + badgeHalfWidth)
         rows.push(...messageText(block, labelX, labelY, 'middle'))
         extend(Math.min(x0, x1, labelX - block.width / 2, badgeX - badgeHalfWidth), Math.max(x0, x1, labelX + block.width / 2, badgeX + badgeHalfWidth))
         if (item.number !== undefined)
@@ -421,8 +420,6 @@ export function layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): 
         frame.high = Math.max(frame.high, bounds.right - framePadding)
         finished.push({ ...frame, end: y })
         for (const parent of stack) {
-          for (const column of frame.columns)
-            parent.columns.add(column)
           parent.low = Math.min(parent.low, frame.low - 8)
           parent.high = Math.max(parent.high, frame.high + 8)
         }
@@ -600,18 +597,8 @@ export function layoutSequence(diagram: SequenceDiagram, measure: TextMeasure): 
   }
 
   const width = Math.ceil(Math.max(widest, titleBlock ? titleBlock.width + MARGIN * 2 : 0))
-  if (titleBlock) {
-    items.push({
-      kind: 'text',
-      x: width / 2,
-      y: MARGIN + titleBlock.height / 2,
-      lines: titleBlock.lines,
-      size: TITLE_FONT,
-      weight: 600,
-      anchor: 'middle',
-      fill: { tone: 'ink' },
-    })
-  }
+  if (titleBlock)
+    items.push(titleItem(titleBlock, width))
 
   items.push(...frames.filter(item => item.kind === 'path' && item.opacity !== undefined), ...lifelines, ...bars, ...frames.filter(item => !(item.kind === 'path' && item.opacity !== undefined)), ...rows, ...participants)
   const count = diagram.participants.length

@@ -4,6 +4,7 @@ import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { AgentPlan, PlanChange, PlanProgress } from './agent-plan'
 import type { CompactionEntry } from './context-usage'
 import { describeCommand, expectedCommandOutcome } from './activity-command'
+import { record, text } from './activity-values'
 import {
   continuesPlan,
   planChange,
@@ -227,14 +228,6 @@ function isDelegateTool(item: Record<string, unknown>) {
 function isWaitTool(item: Record<string, unknown>) {
   const tool = text(item.tool)
   return workspaceWaitTool.test(tool) || (text(item.server) === 'cairn_workspace' && ['sleep', 'wait_for'].includes(tool))
-}
-
-function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
-}
-
-function text(value: unknown) {
-  return typeof value === 'string' ? value : ''
 }
 
 function pretty(value: unknown) {
@@ -579,6 +572,14 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     scheduled = undefined
   }
 
+  function appendArtifact(artifact: ActivityArtifact) {
+    const last = entries.at(-1)
+    if (last?.kind === 'group')
+      last.artifacts.push(artifact)
+    else
+      entries.push({ kind: 'group', id: `group:${artifact.id}`, artifacts: [artifact] })
+  }
+
   const sources = new Map(events.map(event => [event.id, event]))
   let nextCard = 0
   const placeCards = (before: number) => {
@@ -618,12 +619,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         continue
       }
 
-      const artifact = noticeArtifact(card, content.notice, sources.get(card.source))
-      const last = entries.at(-1)
-      if (last?.kind === 'group')
-        last.artifacts.push(artifact)
-      else
-        entries.push({ kind: 'group', id: `group:${artifact.id}`, artifacts: [artifact] })
+      appendArtifact(noticeArtifact(card, content.notice, sources.get(card.source)))
     }
   }
 
@@ -664,12 +660,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
       continue
     // A finished run of calls the server folded: one row until the reader opens it.
     if (event.type === FOLDED_ACTIVITY) {
-      const artifact = groups.folded(event)
-      const last = entries.at(-1)
-      if (last?.kind === 'group')
-        last.artifacts.push(artifact)
-      else
-        entries.push({ kind: 'group', id: `group:${artifact.id}`, artifacts: [artifact] })
+      appendArtifact(groups.folded(event))
       continue
     }
 
@@ -706,11 +697,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         },
       }
       artifacts.set(id, artifact)
-      const last = entries.at(-1)
-      if (last?.kind === 'group')
-        last.artifacts.push(artifact)
-      else
-        entries.push({ kind: 'group', id: `group:${id}`, artifacts: [artifact] })
+      appendArtifact(artifact)
       continue
     }
 
@@ -1121,11 +1108,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
       continue
     }
 
-    const last = entries.at(-1)
-    if (last?.kind === 'group')
-      last.artifacts.push(artifact)
-    else
-      entries.push({ kind: 'group', id: `group:${id}`, artifacts: [artifact] })
+    appendArtifact(artifact)
   }
 
   placeCards(Infinity)

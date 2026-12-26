@@ -122,7 +122,12 @@ async function confirmDelete() {
 }
 
 const versions = computed(() => props.items.filter(item => item.key === current.value?.key && item.chatId === current.value?.chatId).sort((a, b) => b.version - a.version))
-const previousVersion = computed(() => versions.value.find(item => item.version === (current.value?.version ?? 0) - 1 && item.kind === 'image'))
+const previousVersion = computed(() => {
+  const item = current.value
+  if (item?.kind !== 'image')
+    return undefined
+  return versions.value.find(previous => previous.version === item.version - 1 && previous.kind === 'image')
+})
 const compare = ref(false)
 const split = ref(50)
 const image = ref<InstanceType<typeof ArtifactImage>>()
@@ -586,7 +591,6 @@ onBeforeUnmount(() => {
             />
             <video
               v-else-if="current.kind === 'video'"
-              :key="current.id"
               :src="artifactUrl(current)"
               :poster="current.previewStatus === 'ready' ? artifactUrl(current, 'preview') : undefined"
               controls
@@ -604,7 +608,6 @@ onBeforeUnmount(() => {
                 </h3>
                 <span class="text-xs text-muted">{{ current.name.split('.').at(-1)?.toUpperCase() }} · {{ fileSize(current.size) }}</span>
                 <audio
-                  :key="`audio:${current.id}`"
                   :src="artifactUrl(current)"
                   controls
                   preload="metadata"
@@ -616,7 +619,6 @@ onBeforeUnmount(() => {
             </div>
             <ArtifactPdf
               v-else-if="current.kind === 'pdf'"
-              :key="current.id"
               :url="artifactUrl(current)"
               :title="current.title"
             />
@@ -657,7 +659,6 @@ onBeforeUnmount(() => {
             </div>
             <iframe
               v-else-if="rendering === 'page' && !source && usercontentOrigin && unavailableFrame !== current.id"
-              :key="`usercontent:${current.id}`"
               ref="pageFrame"
               :src="pageFrameUrl"
               sandbox="allow-scripts allow-forms"
@@ -667,7 +668,6 @@ onBeforeUnmount(() => {
             />
             <iframe
               v-else-if="rendering === 'page' && !source"
-              :key="current.id"
               :srcdoc="pageDocument"
               sandbox=""
               referrerpolicy="no-referrer"

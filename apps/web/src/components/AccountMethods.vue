@@ -51,50 +51,55 @@ const methodNames: Record<string, string> = {
   github: 'GitHub',
   passkey: 'Passkey',
 }
-const oauth = (provider: 'google' | 'github') => emit('oauth', provider)
 
 watch(localBusy, value => emit('busy', value), { flush: 'sync' })
 onScopeDispose(() => emit('busy', false))
 
-onMounted(async () => {
+const failureMessages = {
+  load: 'Unable to load sign-in methods.',
+  remove: 'Unable to remove sign-in method.',
+  passkey: 'Unable to use this passkey.',
+  email: 'Unable to enable email sign-in.',
+}
+
+async function runOperation(kind: keyof typeof failureMessages, operation: () => Promise<void>) {
   localBusy.value = true
+  if (kind !== 'load') {
+    error.value = ''
+    emit('clearError')
+  }
+
   try {
-    methods.value = await loadMethods()
+    await operation()
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to load sign-in methods.'
+    error.value = kind === 'passkey' && cause instanceof DOMException
+      ? 'Passkey operation cancelled or unavailable. You can use another sign-in method.'
+      : cause instanceof Error ? cause.message : failureMessages[kind]
   }
   finally {
     localBusy.value = false
   }
-})
+}
+
+onMounted(() => runOperation('load', async () => {
+  methods.value = await loadMethods()
+}))
 
 async function loadMethods(): Promise<AccountSignInMethod[]> {
   const result = await listAccountMethods(accountRequest)
   return result.methods
 }
 
-async function removeMethod(id: string) {
-  localBusy.value = true
-  error.value = ''
-  emit('clearError')
-  try {
+function removeMethod(id: string) {
+  return runOperation('remove', async () => {
     await accountRequest('methods/remove', { id })
     methods.value = await loadMethods()
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to remove sign-in method.'
-  }
-  finally {
-    localBusy.value = false
-  }
+  })
 }
 
-async function registerPasskey() {
-  localBusy.value = true
-  error.value = ''
-  emit('clearError')
-  try {
+function registerPasskey() {
+  return runOperation('passkey', async () => {
     if (!window.PublicKeyCredential?.parseCreationOptionsFromJSON || !PublicKeyCredential.parseRequestOptionsFromJSON)
       throw new Error('Passkeys are unavailable in this browser. Use another sign-in method.')
     const start = await accountRequest('passkeys/register/start', {})
@@ -108,22 +113,11 @@ async function registerPasskey() {
     })
     methods.value = await loadMethods()
     passkeyName.value = 'My passkey'
-  }
-  catch (cause) {
-    error.value = cause instanceof DOMException
-      ? 'Passkey operation cancelled or unavailable. You can use another sign-in method.'
-      : cause instanceof Error ? cause.message : 'Unable to use this passkey.'
-  }
-  finally {
-    localBusy.value = false
-  }
+  })
 }
 
-async function enableEmail() {
-  localBusy.value = true
-  error.value = ''
-  emit('clearError')
-  try {
+function enableEmail() {
+  return runOperation('email', async () => {
     if (challenge.value) {
       emit('sessionUpdated', await accountRequest('verify', { challenge: challenge.value, code: code.value }))
       challenge.value = ''
@@ -134,13 +128,7 @@ async function enableEmail() {
       const start = await accountRequest('email-code', { email: props.email })
       challenge.value = start.challenge
     }
-  }
-  catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to enable email sign-in.'
-  }
-  finally {
-    localBusy.value = false
-  }
+  })
 }
 </script>
 
@@ -212,7 +200,7 @@ async function enableEmail() {
               size="small"
               class="rounded-full"
               :disabled="busy"
-              @click="oauth('google')"
+              @click="emit('oauth', 'google')"
             >
               <SocialBrandIcon provider="google" />Add Google
             </UiButton>
@@ -221,7 +209,7 @@ async function enableEmail() {
               size="small"
               class="rounded-full"
               :disabled="busy"
-              @click="oauth('github')"
+              @click="emit('oauth', 'github')"
             >
               <SocialBrandIcon provider="github" />Add GitHub
             </UiButton>

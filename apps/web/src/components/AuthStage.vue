@@ -13,7 +13,7 @@ withDefaults(defineProps<{
   headline?: string
   tagline?: string
   /** The stones laid so far: an account, then a machine. */
-  lit?: 1 | 2 | 3
+  lit?: 1 | 3
 }>(), {
   headline: 'Give the task. Keep the day.',
   tagline: 'Agents that work on your own machines, and tell you when they need you.',

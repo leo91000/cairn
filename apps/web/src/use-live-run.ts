@@ -512,8 +512,6 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       if (options.list && opening)
         carriesList.value = true
       setStatus(connectionStatus)
-      if (connectionStatus === 'live')
-        return
       if (connectionStatus !== 'reconnecting')
         return
       if (checking)

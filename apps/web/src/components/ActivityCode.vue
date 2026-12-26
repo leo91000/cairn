@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
-import { notify } from '../api'
+import { computed, ref } from 'vue'
 import { highlight } from '../highlight'
 import { Check, Copy } from '../icons'
+import { useCopyText } from '../use-copy-text'
 import Icon from './Icon.vue'
 
 const props = defineProps<{
@@ -12,24 +12,9 @@ const props = defineProps<{
   copyCode?: string
 }>()
 const expanded = ref(false)
-const copied = ref(false)
-let timer: ReturnType<typeof setTimeout>
+const { copy, copied } = useCopyText(() => props.copyCode ?? props.code)
 const shown = computed(() => expanded.value ? props.code : props.code.slice(0, 12000))
 const html = computed(() => highlight(shown.value, props.language))
-
-async function copy() {
-  try {
-    await navigator.clipboard.writeText(props.copyCode ?? props.code)
-    copied.value = true
-    clearTimeout(timer)
-    timer = setTimeout(() => copied.value = false, 2000)
-  }
-  catch {
-    notify('Clipboard unavailable. Select the text to copy it.')
-  }
-}
-
-onBeforeUnmount(() => clearTimeout(timer))
 </script>
 
 <template>

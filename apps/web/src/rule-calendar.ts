@@ -91,8 +91,7 @@ export function calendarWeek(monday: Date, runs: HookRuleRun[], upcoming: HookRu
     const entries: CalendarEntry[] = []
     const often: CalendarEntry[] = []
 
-    for (const ruleId of new Set(today.map(moment => moment.ruleId))) {
-      const own = today.filter(moment => moment.ruleId === ruleId)
+    for (const [ruleId, own] of Map.groupBy(today, moment => moment.ruleId)) {
       // What already ran stays apart from what is still to come in the same hour.
       const hours = Map.groupBy(own, moment => `${ruleId}:${date.getTime()}:${new Date(moment.at).getHours()}:${moment.state === 'next'}`)
       if (new Set(own.map(moment => new Date(moment.at).getHours())).size > OFTEN)

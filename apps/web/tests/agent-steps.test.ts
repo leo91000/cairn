@@ -84,17 +84,7 @@ describe('agent steps', () => {
 
   it('folds consecutive reads and keeps failures and running steps apart', () => {
     const steps = agentSteps(artifacts([command('sed -n 1,80p src/cart.ts', 0), command('cat src/cart.test.ts', 0), edit('src/cart.ts'), command('pnpm test', 1), command('cat README.md', null, 'item.started')]))
-    expect(steps.map(({
-      title,
-      detail,
-      failed,
-      running,
-    }) => ({
-      title,
-      detail,
-      failed,
-      running,
-    }))).toEqual([
+    expect(steps).toMatchObject([
       {
         title: 'Read 2 files',
         detail: 'cart.ts · cart.test.ts',
@@ -120,6 +110,12 @@ describe('agent steps', () => {
         running: true,
       },
     ])
+  })
+
+  it('counts unique read paths even when their names match', () => {
+    const reads = artifacts([command('cat a/index.ts', 0), command('cat a/index.ts', 0), command('cat b/index.ts', 0)])
+    expect(agentSteps(reads)[0]).toMatchObject({ title: 'Read 2 files', detail: 'a/index.ts · b/index.ts' })
+    expect(agentSteps(reads.slice(0, 2))[0]).toMatchObject({ title: 'Read 1 file', detail: 'index.ts' })
   })
 
   it('names a failed session notice of a run by its message', () => {

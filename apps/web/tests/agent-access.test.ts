@@ -628,21 +628,29 @@ it('saves tool choices only for granted MCP connections', () => {
   expect(draft.access.mcpTools).toEqual({ m1: ['echo'], m2: [] })
 })
 
-it('matches agents to nodes allowed by their configured backend', () => {
-  expect(backendOf(undefined)).toBe('firecracker')
-  expect(backendOf(newAgentDraft().access)).toBe('auto')
-  const local = {
+function localNode(): ExecutionNode {
+  return {
     ...gpu,
     id: LOCAL_NODE_ID,
     name: 'local',
     local: true,
-  } as ExecutionNode
-  const desktop = {
+  }
+}
+
+function nativeDesktop(): ExecutionNode {
+  return {
     ...gpu,
     id: 'desktop',
     name: 'Native desktop',
     capabilities: { ...gpu.capabilities, backend: 'native' },
-  } as ExecutionNode
+  }
+}
+
+it('matches agents to nodes allowed by their configured backend', () => {
+  expect(backendOf(undefined)).toBe('firecracker')
+  expect(backendOf(newAgentDraft().access)).toBe('auto')
+  const local = localNode()
+  const desktop = nativeDesktop()
   const revoked = { ...desktop, id: 'old', revoked: true } as ExecutionNode
   const nodes = [local, gpu, desktop, revoked]
   expect(nodesFor(nodes, 'firecracker').map(node => node.id)).toEqual([LOCAL_NODE_ID, 'gpu'])
@@ -669,24 +677,14 @@ it('matches agents to nodes allowed by their configured backend', () => {
 })
 
 it('always offers the current runner to Firecracker agents, with an unknown state when unreported', () => {
-  const desktop = {
-    ...gpu,
-    id: 'desktop',
-    name: 'Native desktop',
-    capabilities: { ...gpu.capabilities, backend: 'native' },
-  } as ExecutionNode
+  const desktop = nativeDesktop()
   const offered = nodesFor([gpu, desktop], 'firecracker')
   expect(offered.map(node => node.id)).toEqual([LOCAL_NODE_ID, 'gpu'])
   expect(offered[0]).toMatchObject({ name: 'Current runner', local: true })
   expect(unknownNode(offered[0]!)).toBe(true)
   expect(unknownNode(gpu)).toBe(false)
   // A reported runner is used as is; native agents never get it.
-  const reported = {
-    ...gpu,
-    id: LOCAL_NODE_ID,
-    name: 'local',
-    local: true,
-  } as ExecutionNode
+  const reported = localNode()
   expect(nodesFor([reported, gpu], 'firecracker')).toEqual([reported, gpu])
   expect(nodesFor([gpu, desktop], 'native').map(node => node.id)).toEqual(['desktop'])
 })
@@ -786,12 +784,7 @@ it('knows of no problem on a current runner the list leaves out, and misses any 
 })
 
 it('flags run permissions on removed nodes or nodes of the other backend', () => {
-  const desktop = {
-    ...gpu,
-    id: 'desktop',
-    name: 'Native desktop',
-    capabilities: { ...gpu.capabilities, backend: 'native' },
-  } as ExecutionNode
+  const desktop = nativeDesktop()
   const draft = newAgentDraft()
   draft.access.nodes = [LOCAL_NODE_ID, 'gpu', 'gone', 'desktop']
   draft.access.backend = 'firecracker'

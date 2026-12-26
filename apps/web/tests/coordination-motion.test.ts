@@ -2,11 +2,10 @@ import type { Component } from 'vue'
 import type { ActivityArtifact } from '../src/activity'
 import type { AgentPlan, PlanStep } from '../src/agent-plan'
 import type { SubagentState } from '../src/subagents'
+import type { HostNode } from './renderer-fixture'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import vue from '@vitejs/plugin-vue'
 import ts from 'typescript'
-import { createServer } from 'vite'
 import {
   afterAll,
   beforeAll,
@@ -21,15 +20,11 @@ import { keyedPlanSteps } from '../src/agent-plan'
 import { useLiveChanges } from '../src/live-changes'
 import { provideLiveMoments } from '../src/live-moments'
 import { useSubagentSettling } from '../src/subagents'
+import { node, renderer } from './renderer-fixture'
+import { createSsrServer } from './ssr-fixture'
 
 // Server rendering shows what a conversation opened at rest looks like.
-const server = await createServer({
-  configFile: false,
-  plugins: [vue()],
-  optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, watch: null },
-  appType: 'custom',
-})
+const server = await createSsrServer()
 const components: Record<string, Component> = {}
 beforeAll(async () => {
   for (const name of ['PlanBar', 'PlanCard', 'PlanProgress', 'PlanSteps'])
@@ -43,44 +38,6 @@ function serverRender(name: string, props: Record<string, unknown>) {
 
 const step = (text: string, state: PlanStep['state']): PlanStep => ({ text, activeText: '', state })
 
-// A live transition needs a component that keeps running: a client build of PlanSteps on a
-// renderer that records each element's props.
-interface HostNode {
-  tag: string
-  props: Record<string, any>
-  children: HostNode[]
-  parent?: HostNode
-}
-
-function node(tag = ''): HostNode {
-  return Vue.markRaw({ tag, props: {}, children: [] })
-}
-
-const renderer = Vue.createRenderer<HostNode, HostNode>({
-  createElement: tag => node(tag),
-  createText: () => node(),
-  createComment: () => node(),
-  setText: () => {},
-  setElementText: () => {},
-  patchProp: (element, key, _, next) => {
-    element.props[key] = next
-  },
-  parentNode: child => child.parent ?? null,
-  nextSibling: child => child.parent?.children[child.parent.children.indexOf(child) + 1] ?? null,
-  insert: (child, parent, anchor) => {
-    child.parent = parent
-    const index = anchor ? parent.children.indexOf(anchor) : parent.children.length
-    parent.children.splice(index, 0, child)
-  },
-  remove: (child) => {
-    const parent = child.parent
-    if (parent) {
-      parent.children.splice(parent.children.indexOf(child), 1)
-      delete child.parent
-    }
-  },
-})
-
 function transpile(source: string) {
   return ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -93,6 +50,7 @@ function run(code: string, require: (dependency: string) => unknown) {
   return module.exports
 }
 
+// Live transitions need the client build of PlanSteps on a renderer that records element props.
 const liveChanges = { useLiveChanges }
 const planStepsSource = readFileSync(new URL('../src/components/PlanSteps.vue', import.meta.url), 'utf8')
 const clientPlanSteps = run(transpile(compileScript(parse(planStepsSource).descriptor, { id: 'plan-steps', inlineTemplate: true }).content), (dependency) => {

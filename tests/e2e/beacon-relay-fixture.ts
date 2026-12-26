@@ -69,58 +69,13 @@ export async function beaconRelayFixture(port = 4395, listen = '127.0.0.1', dire
       CAIRN_BEACON_EMAIL_FROM: 'cairn@example.test',
       ...overrides,
     }
-    const childEnv = { ...process.env, ...env }
-    const child = spawn('target/debug/cairn-beacon', [], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawnBeacon(env)
     children.push(child)
-    let output = ''
-    let listening = false
-    const retain = (chunk: Buffer) => {
-      output = (output + chunk.toString()).slice(-16384)
-      listening ||= output.includes('Beacon listening')
-    }
-
-    child.stdout.on('data', retain)
-    child.stderr.on('data', retain)
-    let spawnError: Error | undefined
-    child.on('error', error => spawnError = error)
-    const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
-    const diagnostics = () => {
-      let safeOutput = output.replaceAll(/(https?:\/\/|postgres(?:ql)?:\/\/)[^\s/@][^\s/:@]*:[^\s/@]+@/gi, '$1<REDACTED>@')
-      for (const [key, value] of Object.entries(childEnv)) {
-        if (value && value.length >= 4 && /password|secret|token|credential|api.?key/i.test(key))
-          safeOutput = safeOutput.replaceAll(value, '<REDACTED>')
-      }
-
-      return { output: safeOutput, spawnError, listening }
-    }
-
-    return Object.assign(child, { diagnostics, closed })
+    return child
   }
 
-  async function waitForBeacon(child: ReturnType<typeof beacon>, timeoutMs = 60000) {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null || child.signalCode !== null || child.diagnostics().spawnError) {
-        await child.closed
-        const { output, spawnError } = child.diagnostics()
-        throw new Error(`Beacon exited (code ${child.exitCode}, signal ${child.signalCode}): ${spawnError?.message ?? ''}\n${output}`)
-      }
-
-      // A healthy response from a different process must not establish readiness.
-      const { listening } = child.diagnostics()
-      const remainingMs = deadline - Date.now()
-      if (remainingMs <= 0)
-        break
-      const ready = listening && await fetch(`${url}/health`, { signal: AbortSignal.timeout(Math.min(1000, remainingMs)) }).then(response => response.ok).catch(() => false)
-      if (ready && Date.now() < deadline && child.exitCode === null && child.signalCode === null && !child.diagnostics().spawnError)
-        return
-
-      const waitMs = Math.min(100, deadline - Date.now())
-      if (waitMs > 0)
-        await delay(waitMs)
-    }
-
-    throw new Error(`Beacon did not become ready within ${timeoutMs}ms.\n${child.diagnostics().output}`)
+  function waitForBeacon(child: ReturnType<typeof beacon>, timeoutMs?: number) {
+    return waitForBeaconHealth(url, child, timeoutMs)
   }
 
   async function close() {
@@ -140,6 +95,60 @@ export async function beaconRelayFixture(port = 4395, listen = '127.0.0.1', dire
     waitForBeacon,
     close,
   }
+}
+
+export function spawnBeacon(env: NodeJS.ProcessEnv) {
+  const childEnv = { ...process.env, ...env }
+  const child = spawn('target/debug/cairn-beacon', [], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+  let output = ''
+  let listening = false
+  const retain = (chunk: Buffer) => {
+    output = (output + chunk.toString()).slice(-16384)
+    listening ||= output.includes('Beacon listening')
+  }
+
+  child.stdout.on('data', retain)
+  child.stderr.on('data', retain)
+  let spawnError: Error | undefined
+  child.on('error', error => spawnError = error)
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+  const diagnostics = () => {
+    let safeOutput = output.replaceAll(/(https?:\/\/|postgres(?:ql)?:\/\/)[^\s/@][^\s/:@]*:[^\s/@]+@/gi, '$1<REDACTED>@')
+    for (const [key, value] of Object.entries(childEnv)) {
+      if (value && value.length >= 4 && /password|secret|token|credential|api.?key/i.test(key))
+        safeOutput = safeOutput.replaceAll(value, '<REDACTED>')
+    }
+
+    return { output: safeOutput, spawnError, listening }
+  }
+
+  return Object.assign(child, { diagnostics, closed })
+}
+
+export async function waitForBeaconHealth(url: string, child: ReturnType<typeof spawnBeacon>, timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null || child.diagnostics().spawnError) {
+      await child.closed
+      const { output, spawnError } = child.diagnostics()
+      throw new Error(`Beacon exited (code ${child.exitCode}, signal ${child.signalCode}): ${spawnError?.message ?? ''}\n${output}`)
+    }
+
+    // A healthy response from a different process must not establish readiness.
+    const { listening } = child.diagnostics()
+    const remainingMs = deadline - Date.now()
+    if (remainingMs <= 0)
+      break
+    const ready = listening && await fetch(`${url}/health`, { signal: AbortSignal.timeout(Math.min(1000, remainingMs)) }).then(response => response.ok).catch(() => false)
+    if (ready && Date.now() < deadline && child.exitCode === null && child.signalCode === null && !child.diagnostics().spawnError)
+      return
+
+    const waitMs = Math.min(100, deadline - Date.now())
+    if (waitMs > 0)
+      await delay(waitMs)
+  }
+
+  throw new Error(`Beacon did not become ready within ${timeoutMs}ms.\n${child.diagnostics().output}`)
 }
 
 export function executeBeaconSql(database: URL, sql: string) {

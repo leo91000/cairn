@@ -11,6 +11,7 @@ import {
 } from './fixtures'
 import { mockPluginCommand } from './mock-plugin-command'
 import { sectionLink } from './navigation'
+import { installPluginFixture } from './rules-fixture'
 
 const token = `synthetic_browser_discord_token_${'x'.repeat(48)}`
 
@@ -95,8 +96,7 @@ test('Discord bots are set up through the package’s own form and keep the toke
       return route.continue()
     await route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), enabled: false }) })
   })
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
 
   const pluginsSection = page.getByRole('navigation', { name: 'Connections' }).getByRole('link', { name: 'Plugins', exact: true })
   await expect(sectionLink(page, 'Connections')).toHaveAttribute('aria-current', 'page')
@@ -206,10 +206,11 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(editor.getByRole('region', { name: 'Agents', exact: true })).toContainText('No agent can use it yet.')
   await editor.getByRole('button', { name: 'Save bot' }).click()
   await expect(bot.getByText('1 person · only listed people')).toBeVisible()
-  expect((await workspace.api('/api/plugins')).connections[0].settings.channelName).toBe('support')
+  const savedBot = (await workspace.api('/api/plugins')).connections[0]
+  expect(savedBot.settings.channelName).toBe('support')
 
   // The agent's page lists the delegation read-only; changing its access offers to reapprove it.
-  const botId = (await workspace.api('/api/plugins')).connections[0].id
+  const botId = savedBot.id
   await page.goto(workspacePath(`/agents/${helper.id}?section=plugins`))
   const delegation = page.getByRole('region', { name: 'Answers as this agent' })
   await expect(delegation).toContainText('Answers as this agent on #support on Acme')
@@ -264,50 +265,15 @@ test('Discord bots are set up through the package’s own form and keep the toke
 
   // A grant-only edit still honors a deliberate reapproval of an earlier suspension.
   await page.unroute(`**/api/agents/${helper.id}/preview`)
-  const prepare = async (path: string, body: unknown) => {
-    const started = await workspace.api(path, 'POST', body)
-    if (!started.operation)
-      return started
-    let operation: any
-    await expect.poll(async () => {
-      operation = await workspace.api(`/api/plugins/packages/operations/${started.operation}`)
-      return operation.state
-    }, { timeout: 30000 }).toBe('completed')
-    return operation.result.kind === 'package' ? operation.result.version : operation.result.output.instance
-  }
-
-  const notes = await prepare('/api/plugins/packages', {
-    manifest: {
-      id: 'review-notes',
-      name: 'Review notes',
-      version: '1',
-      apiVersion: 2,
-      capabilities: [],
-      agentAccess: { description: 'Read notes.' },
-      instructions: 'Read notes carefully.',
-    },
-    manifestFormat: 'json',
-    source: 'return {}',
-    modules: {},
-  })
-  await prepare('/api/plugins/packages/review-notes/approve', { pluginId: 'review-notes', version: '1', digest: notes.digest })
-  const notesInstance = (await prepare('/api/plugins/manage', {
-    kind: 'save',
-    pluginId: 'review-notes',
-    instanceId: null,
-    data: {
-      name: 'Reference',
-      enabled: true,
-      settings: {},
-      agentId: '',
-      projectId: null,
-      accessMode: 'allowlist',
-      userIds: [],
-      people: [],
-      maxMessagesPerHour: 100,
-      maxPerPersonPerHour: 50,
-    },
-  })).instance.id
+  const notesInstance = await installPluginFixture(workspace, {
+    id: 'review-notes',
+    name: 'Review notes',
+    version: '1',
+    apiVersion: 2,
+    capabilities: [],
+    agentAccess: { description: 'Read notes.' },
+    instructions: 'Read notes carefully.',
+  }, 'return {}', 'Reference')
   const beforeGrant = await workspace.api(`/api/agents/${helper.id}`)
   await workspace.api(`/api/agents/${helper.id}`, 'PUT', { ...beforeGrant, access: { ...beforeGrant.access, skills: null } })
   const botEffect = async () => {
@@ -383,8 +349,7 @@ return {
 }`
   const module = 'return { started = true }'
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   await page.getByRole('button', { name: 'Install package' }).click()
   const install = page.getByRole('dialog', { name: 'Install a plugin package' })
   const files = (maxLength: number) => [
@@ -514,8 +479,7 @@ test('stored versions that fail admission explain why and remain removable', asy
       connections: [],
     },
   }))
-  await page.goto(workspacePath('/plugins'))
-  await signIn(page)
+  await signIn(page, '/plugins')
   const card = page.getByRole('button', { name: 'legacy · Review' })
   await expect(card).toContainText('Invalid')
   await expect(card).toContainText('Check the package files')
@@ -598,8 +562,7 @@ test('program releases can be checked, installed and restored independently of p
       await route.fulfill({ json: { programs: [program] } })
     }
   })
-  await page.goto(workspacePath('/plugins/onepassword'))
-  await signIn(page)
+  await signIn(page, '/plugins/onepassword')
   const programs = page.getByRole('region', { name: 'Installed programs' })
   await expect(programs.getByText('op · Version 2.39.0')).toBeVisible()
   await programs.getByRole('button', { name: 'Check op for updates' }).click()
@@ -675,8 +638,7 @@ test('required choices and Unicode text keep the shared form whitespace contract
     saves.push(route.request().postDataJSON())
     await route.fulfill({ json: {} })
   })
-  await page.goto(workspacePath('/plugins/forms'))
-  await signIn(page)
+  await signIn(page, '/plugins/forms')
   await page.getByRole('button', { name: 'Add instance', exact: true }).click()
   const form = page.getByRole('dialog', { name: 'New Form examples instance' })
   await expect(form.getByRole('combobox', { name: 'Region' })).toHaveValue(' ')
@@ -820,8 +782,7 @@ test('instance and panel forms share defaults, clearing, hidden values and secre
     saves.push(route.request().postDataJSON())
     await route.fulfill({ json: {} })
   })
-  await page.goto(workspacePath('/plugins/forms'))
-  await signIn(page)
+  await signIn(page, '/plugins/forms')
   const panel = page.getByRole('region', { name: 'Example panel' })
   await expect(panel.getByLabel('Title', { exact: true })).toHaveValue('Default title')
   await expect(panel.getByLabel('Count', { exact: true })).toHaveValue('0')
@@ -955,8 +916,7 @@ test('bot warnings include the current instance and new draft plugin grants', as
       connections: [connection],
     },
   }))
-  await page.goto(workspacePath('/plugins/hybrid'))
-  await signIn(page)
+  await signIn(page, '/plugins/hybrid')
   await page.getByRole('button', { name: 'Edit Hybrid bot', exact: true }).click()
   const edited = page.getByRole('dialog', { name: 'Edit Hybrid bot' })
   await expect(edited.getByRole('status').filter({ hasText: 'they can use its plugins' })).toBeVisible()
@@ -1063,8 +1023,7 @@ test('a package with device sign-in saves an account without the token reaching 
     saves.push(route.request().postDataJSON())
     await route.fulfill({ json: {} })
   })
-  await page.goto(workspacePath('/plugins/codehost'))
-  await signIn(page)
+  await signIn(page, '/plugins/codehost')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'New account' })
   await expect(editor.getByLabel('Code host token')).toHaveAttribute('required', '')

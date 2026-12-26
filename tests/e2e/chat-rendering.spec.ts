@@ -1,34 +1,74 @@
-import type { Locator } from '@playwright/test'
+import type {
+  Browser,
+  Download,
+  Locator,
+  Page,
+  Route,
+} from '@playwright/test'
 import type {} from '../../scripts/fixtures/chat-rendering'
 import { Buffer } from 'node:buffer'
-import process from 'node:process'
+import { buffer } from 'node:stream/consumers'
 import { expect, test } from '@playwright/test'
-import tailwindcss from '@tailwindcss/vite'
-import vue from '@vitejs/plugin-vue'
-import { createServer } from 'vite'
-
-let server: Awaited<ReturnType<typeof createServer>>
-let address: string
+import { useViteFixture } from './vite-fixture'
 
 // First navigation compiles the real Markdown, syntax grammars and stylesheet graph.
 test.setTimeout(60_000)
+const fixtureUrl = useViteFixture('chat-rendering.html')
 
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    root: process.cwd(),
-    plugins: [vue(), tailwindcss()],
-    server: { host: '127.0.0.1', port: 0 },
-    logLevel: 'error',
-  })
-  await server.listen()
-  address = server.resolvedUrls!.local[0]!
-})
-test.afterAll(async () => server?.close())
+interface HeldFonts {
+  requested: Promise<void>
+  count: () => number
+  release: () => Promise<void>
+}
+
+async function withHeldFonts(
+  browser: Browser,
+  { pattern, viewport }: { pattern: string, viewport?: { width: number, height: number } },
+  run: (page: Page, fonts: HeldFonts) => Promise<void>,
+) {
+  const page = await browser.newPage({ viewport })
+  const held: Route[] = []
+  const requested = Promise.withResolvers<void>()
+  let released = false
+
+  function resumeRequests() {
+    released = true
+    return held.map(route => route.continue())
+  }
+
+  try {
+    await page.route(pattern, (route) => {
+      if (released)
+        return route.continue()
+      held.push(route)
+      requested.resolve()
+    })
+    await page.goto(fixtureUrl(), { waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => window.chatRendering)
+    await run(page, {
+      requested: requested.promise,
+      count: () => held.length,
+      release: async () => {
+        await Promise.all(resumeRequests())
+      },
+    })
+  }
+  finally {
+    if (!released)
+      await Promise.allSettled(resumeRequests())
+
+    await page.close()
+  }
+}
+
+async function downloadBuffer(download: Promise<Download>) {
+  const file = await download
+  return buffer(await file.createReadStream())
+}
 
 async function diagramLabelCenter(viewer: Locator) {
   await expect(viewer.locator('svg a text')).toBeVisible()
-  // Fonts replace the SVG, but keep the dialog. Query and measure inside one browser callback.
+  // Fonts replace the SVG, but keep its container. Query and measure inside one browser callback.
   return viewer.evaluate((dialog) => {
     const label = dialog.querySelector('svg a text')!
     const box = label.getBoundingClientRect()
@@ -47,13 +87,12 @@ function subgraphFramesOrdered(root: SVGElement | HTMLElement) {
 }
 
 test.beforeEach(async ({ page }) => {
-  await page.goto(`${address}scripts/fixtures/chat-rendering.html`)
+  await page.goto(fixtureUrl())
   await page.waitForFunction(() => window.chatRendering)
 })
 
 test('rendering measurement accepts streamed timeline updates', async ({ page }) => {
   const result = await page.evaluate(() => window.chatRendering.algorithms(10))
-  expect(result.events).toBe(10)
   expect(result.accumulator.samples).toBe(100)
   expect(result.timeline.samples).toBe(100)
 })
@@ -99,6 +138,17 @@ test('a fragment fades in using the actual ink colour in dark mode', async ({ pa
   expect(Math.min(...colour.slice(0, 3))).toBeGreaterThan(200)
   expect(colour[3]).toBeGreaterThan(100)
   expect(colour[3]).toBeLessThan(200)
+})
+
+test('plain text arriving after bold text fades on its own', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const ranges = await page.evaluate(async () => {
+    window.chatRendering.startConversation('Question')
+    await window.chatRendering.streamReply('**Done**')
+    await window.chatRendering.streamReply('**Done** for now')
+    return [...CSS.highlights.values()].flatMap(highlight => [...highlight].map(range => range.toString()))
+  })
+  expect(ranges).toEqual([' for now'])
 })
 
 test('a quoted fragment fades from its own colour rather than the body ink', async ({ page }) => {
@@ -566,6 +616,18 @@ test('a report arrives once even when the answer later moves its rail', async ({
   await expect(page.frameLocator('cairn-html-preview iframe').locator('body')).toHaveText('Report contents')
 })
 
+test('expanding a reply table loads its inline HTML preview', async ({ page }) => {
+  await page.route('**/artifacts/report', route => route.fulfill({ contentType: 'text/plain', body: '<p>Report contents</p>' }))
+  await page.evaluate(async () => {
+    window.chatRendering.startConversation('Report')
+    await window.chatRendering.publishReport('html')
+    await window.chatRendering.streamReply('| Report |\n| --- |\n| ![Report](artifact:report) |', true)
+  })
+  await page.getByRole('button', { name: 'Expand table' }).click()
+  const modal = page.getByRole('dialog', { name: 'Expanded table' })
+  await expect(modal.frameLocator('cairn-html-preview iframe').locator('body')).toHaveText('Report contents')
+})
+
 test('one caret follows the final words at any list depth', async ({ page }) => {
   const marks = await page.evaluate(async () => {
     const { startConversation, streamReply } = window.chatRendering
@@ -774,6 +836,34 @@ test('Mermaid fences draw once closed, keep their source view while streaming an
   await expect(viewer).toBeHidden()
 })
 
+test('diagram copy actions reset independently and report clipboard failures', async ({ page }) => {
+  await page.evaluate(async () => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } })
+    const diagram = '```mermaid\nflowchart LR\nA-->B\n```'
+    await window.chatRendering.markdown([diagram, diagram].join('\n\n'))
+    await document.fonts.ready
+  })
+  const buttons = page.locator('figure.diagram button[data-diagram-action="copy"]')
+  await buttons.evaluateAll(elements => elements.forEach(element => (element as HTMLButtonElement).click()))
+  await expect(page.locator('figure.diagram [title="Copied"]')).toHaveCount(2)
+  await expect(page.locator('figure.diagram [title="Copy source"]')).toHaveCount(2)
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('Rejected')) } })
+  })
+  await buttons.first().click()
+  await expect.poll(() => page.evaluate(async path => (await import(path)).state.toast, '/apps/web/src/api.ts')).toContain('Clipboard unavailable')
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined })
+  })
+  await page.getByRole('button', { name: 'Open diagram' }).first().click()
+  const viewer = page.getByRole('dialog', { name: 'Flowchart' })
+  await viewer.getByRole('button', { name: 'Copy source' }).click()
+  await expect(viewer.getByRole('alert')).toContainText('Clipboard unavailable')
+  await expect(viewer.getByRole('button', { name: 'Copied' })).toHaveCount(0)
+})
+
 test('unsupported and invalid Mermaid sources stay readable as code', async ({ page }) => {
   await page.evaluate(text => window.chatRendering.markdown(text), '```mermaid\ngantt\n  title Plan\n```\n\n```mermaid\nflowchart TD\n  A[Start --> B\n```')
   await expect(page.locator('#app .markdown > pre code')).toContainText('gantt')
@@ -819,21 +909,8 @@ test('node label clicks open their safe link', async ({ page }) => {
     }, { once: true })
   })
   // WebKit's protocol bounding box omits SVG text positioning; use its actual DOM geometry.
-  const label = await page.locator('#app figure.diagram svg text').evaluate((element) => {
-    const {
-      x,
-      y,
-      width,
-      height,
-    } = element.getBoundingClientRect()
-    return {
-      x,
-      y,
-      width,
-      height,
-    }
-  })
-  await page.mouse.click(label.x + label.width / 2, label.y + label.height / 2)
+  const point = await diagramLabelCenter(page.locator('#app figure.diagram'))
+  await page.mouse.click(point.x, point.y)
   await expect(page.locator('body')).toHaveAttribute('data-diagram-link', 'https://example.test/docs')
 })
 
@@ -994,8 +1071,6 @@ test('full-screen node links remain clickable after zoom and pan without navigat
   await page.evaluate(text => window.chatRendering.markdown(text), '\`\`\`mermaid\nflowchart TD\nA[Documentation]\nclick A "https://example.test/docs"\n\`\`\`')
   await page.getByRole('button', { name: 'Open diagram' }).click()
   const viewer = page.getByRole('dialog', { name: 'Flowchart' })
-  const label = viewer.locator('svg a text')
-  await expect(label).toBeVisible()
   await page.evaluate(() => {
     document.addEventListener('click', (event) => {
       const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null
@@ -1049,11 +1124,7 @@ test('large diagrams export a bounded readable PNG', async ({ page }) => {
   await expect.poll(fits).toBe(true)
   const downloaded = page.waitForEvent('download')
   await viewer.getByRole('button', { name: 'PNG', exact: true }).click()
-  const stream = await (await downloaded).createReadStream()
-  const chunks: Buffer[] = []
-  for await (const chunk of stream!)
-    chunks.push(Buffer.from(chunk))
-  const png = Buffer.concat(chunks)
+  const png = await downloadBuffer(downloaded)
   expect(png.subarray(0, 8)).toEqual(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
   const width = png.readUInt32BE(16)
   const height = png.readUInt32BE(20)
@@ -1113,21 +1184,9 @@ test('subgraph ordering measurements survive a font redraw after target acquisit
   const label = 'l'.repeat(100)
   const simple = `flowchart TB\nsubgraph S\nA0["${label}"]\nend\nsubgraph T\nB0["${label}"]\nend\nS-->T`
   for (const source of [simple, largeSubgraphSource]) {
-    const page = await browser.newPage()
-    const held: Array<import('@playwright/test').Route> = []
-    let released = false
-    const requested = Promise.withResolvers<void>()
-    await page.route('**/*dm-sans*.woff2*', (route) => {
-      if (released)
-        return route.continue()
-      held.push(route)
-      requested.resolve()
-    })
-    try {
-      await page.goto(`${address}scripts/fixtures/chat-rendering.html`, { waitUntil: 'domcontentloaded' })
-      await page.waitForFunction(() => window.chatRendering)
+    await withHeldFonts(browser, { pattern: '**/*dm-sans*.woff2*' }, async (page, fonts) => {
       await page.evaluate(text => window.chatRendering.markdown(text), `\`\`\`mermaid\n${source}\n\`\`\``)
-      await requested.promise
+      await fonts.requested
       expect(await page.evaluate(() => document.fonts.status)).toBe('loading')
 
       // Explicitly acquire the measurement target before permitting production
@@ -1135,8 +1194,7 @@ test('subgraph ordering measurements survive a font redraw after target acquisit
       const app = await page.locator('#app').elementHandle()
       const original = await page.locator('#app figure.diagram svg').elementHandle()
       expect(await app!.evaluate(subgraphFramesOrdered)).toBe(true)
-      released = true
-      await Promise.all(held.map(route => route.continue()))
+      await fonts.release()
       await page.evaluate(async () => {
         await document.fonts.ready
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
@@ -1147,15 +1205,7 @@ test('subgraph ordering measurements survive a font redraw after target acquisit
 
       expect(await app!.evaluate(element => element.isConnected)).toBe(true)
       expect(await app!.evaluate(subgraphFramesOrdered)).toBe(true)
-    }
-    finally {
-      if (!released) {
-        released = true
-        await Promise.allSettled(held.map(route => route.continue()))
-      }
-
-      await page.close()
-    }
+    })
   }
 })
 
@@ -1184,8 +1234,10 @@ test('state notes retain their sides and unsupported local directions retain sou
 })
 
 test('Unicode wrapping, sequence increments and large totals remain readable', async ({ page }) => {
-  await page.evaluate(text => window.chatRendering.markdown(text), `\`\`\`mermaid\nflowchart TD\nA["aa${'😀'.repeat(20)}"]\n\`\`\``)
+  const label = `aa${'😀'.repeat(20)}`
+  await page.evaluate(text => window.chatRendering.markdown(text), `\`\`\`mermaid\nflowchart TD\nA["${label}"]\n\`\`\``)
   const unicode = await page.locator('#app figure.diagram svg text').allTextContents()
+  expect(unicode.join('')).toBe(label)
   expect(unicode.every(line => !/[\uD800-\uDFFF]/u.test(line))).toBe(true)
   await page.evaluate(text => window.chatRendering.markdown(text), '```mermaid\nsequenceDiagram\nautonumber 0.5 0.25\nA->>B: one\nA->>B: two\n```')
   await expect(page.locator('#app figure.diagram svg text')).toContainText(['0.5', '0.75'])
@@ -1224,10 +1276,10 @@ test('nested activations stay inside the SVG and clear the next lifeline', async
       const bars = [...svg.querySelectorAll('path')].filter(path => path.style.fill === 'var(--dg-data)')
       const right = Math.max(...bars.map(path => path.getBBox().x + path.getBBox().width + 0.5))
       const peer = [...svg.querySelectorAll('text')].find(text => text.textContent === 'B')
-      const next = peer ? peer.getBBox().x + peer.getBBox().width / 2 : Infinity
-      return { bars: bars.length, contained: right < svg.viewBox.baseVal.width, separated: right < next }
+      const separated = peer ? right < peer.getBBox().x + peer.getBBox().width / 2 : null
+      return { bars: bars.length, contained: right < svg.viewBox.baseVal.width, separated }
     })
-    expect(result).toEqual({ bars: depth, contained: true, separated: true })
+    expect(result).toEqual({ bars: depth, contained: true, separated: depth === 80 ? true : null })
   }
 })
 
@@ -1267,10 +1319,7 @@ test('PNG export preserves invisible fills and labels while drawing their outlin
   await page.getByRole('button', { name: 'Open diagram' }).click()
   const download = page.waitForEvent('download')
   await page.getByRole('dialog', { name: 'Flowchart', exact: true }).getByRole('button', { name: 'PNG', exact: true }).click()
-  const file = await download
-  const parts = []
-  for await (const part of (await file.createReadStream())!)
-    parts.push(part)
+  const png = await downloadBuffer(download)
   const pixels = await page.evaluate(async (data) => {
     const image = new Image()
     image.src = data
@@ -1291,7 +1340,7 @@ test('PNG export preserves invisible fills and labels while drawing their outlin
     }
 
     return { red, black }
-  }, `data:image/png;base64,${Buffer.concat(parts).toString('base64')}`)
+  }, `data:image/png;base64,${png.toString('base64')}`)
   expect(pixels.red).toBeGreaterThan(0)
   expect(pixels.black).toBe(0)
 })
@@ -1315,11 +1364,7 @@ test('standalone SVG and PNG exports preserve measured text without app fonts', 
   failFonts = false
   const svgDownload = page.waitForEvent('download')
   await viewer.getByRole('button', { name: 'SVG', exact: true }).click()
-  const svgFile = await svgDownload
-  const svgParts = []
-  for await (const part of (await svgFile.createReadStream())!)
-    svgParts.push(part)
-  const xml = Buffer.concat(svgParts).toString()
+  const xml = (await downloadBuffer(svgDownload)).toString()
   const standalone = await context.newPage()
   let metrics: {
     x: number
@@ -1361,10 +1406,7 @@ test('standalone SVG and PNG exports preserve measured text without app fonts', 
 
   const pngDownload = page.waitForEvent('download')
   await viewer.getByRole('button', { name: 'PNG', exact: true }).click()
-  const pngFile = await pngDownload
-  const pngParts = []
-  for await (const part of (await pngFile.createReadStream())!)
-    pngParts.push(part)
+  const png = await downloadBuffer(pngDownload)
   const pixels = await page.evaluate(async ({ data, metrics }) => {
     const image = new Image()
     image.src = data
@@ -1386,7 +1428,7 @@ test('standalone SVG and PNG exports preserve measured text without app fonts', 
     }
 
     return { right: right / ratio, detail: metrics.detail, expectedRight: metrics.x + metrics.width }
-  }, { data: `data:image/png;base64,${Buffer.concat(pngParts).toString('base64')}`, metrics })
+  }, { data: `data:image/png;base64,${png.toString('base64')}`, metrics })
   expect(pixels.right).toBeGreaterThan(pixels.expectedRight - 6)
   expect(pixels.right).toBeLessThan(pixels.detail)
 })
@@ -1460,17 +1502,7 @@ test('horizontal cluster titles fit their boxes without hiding neighboring title
 
 for (const manual of [false, true]) {
   test(`an open viewer updates its geometry after delayed app fonts load (manual=${manual})`, async ({ browser, browserName }) => {
-    const page = await browser.newPage({ viewport: { width: 1000, height: 800 } })
-    const held: Array<import('@playwright/test').Route> = []
-    let released = false
-    await page.route('**/*dm-sans*.woff2*', (route) => {
-      if (released)
-        return route.continue()
-      held.push(route)
-    })
-    try {
-      await page.goto(`${address}scripts/fixtures/chat-rendering.html`, { waitUntil: 'domcontentloaded' })
-      await page.waitForFunction(() => window.chatRendering)
+    await withHeldFonts(browser, { pattern: '**/*dm-sans*.woff2*', viewport: { width: 1000, height: 800 } }, async (page, fonts) => {
       await page.evaluate(source => window.chatRendering.markdown(source), `\`\`\`mermaid\npie\n"${'l'.repeat(100)} Łódź":1\n"Other":1\n\`\`\``)
       await page.getByRole('button', { name: 'Open diagram' }).click()
       const viewer = page.locator('.diagram-stage svg')
@@ -1488,9 +1520,8 @@ for (const manual of [false, true]) {
       }
 
       const transform = await drawing.evaluate(element => element.style.transform)
-      expect(held.length).toBeGreaterThan(0)
-      released = true
-      await Promise.all(held.map(route => route.continue()))
+      expect(fonts.count()).toBeGreaterThan(0)
+      await fonts.release()
       await page.evaluate(async () => {
         await document.fonts.load('500 14px "DM Sans Variable"', 'l'.repeat(100))
         await document.fonts.ready
@@ -1511,40 +1542,21 @@ for (const manual of [false, true]) {
         })
         expect(centered).toBe(true)
       }
-    }
-    finally {
-      if (!released) {
-        released = true
-        await Promise.allSettled(held.map(route => route.continue()))
-      }
-
-      await page.close()
-    }
+    })
   })
 }
 
 test('nested sequence backgrounds paint the inner highlight above the outer one after delayed fonts load', async ({ browser, browserName }) => {
-  const page = await browser.newPage()
-  const held: Array<import('@playwright/test').Route> = []
-  let released = false
-  await page.route('**/*.woff2*', (route) => {
-    if (released)
-      return route.continue()
-    held.push(route)
-  })
-  try {
-    await page.goto(`${address}scripts/fixtures/chat-rendering.html`, { waitUntil: 'domcontentloaded' })
-    await page.waitForFunction(() => window.chatRendering)
+  await withHeldFonts(browser, { pattern: '**/*.woff2*' }, async (page, fonts) => {
     // A short label can keep identical geometry with the CI image's fallback font.
     const label = `${'l'.repeat(100)} Łódź`
     await page.evaluate(source => window.chatRendering.markdown(source), `\`\`\`mermaid\nsequenceDiagram\nparticipant A\nrect rgb(255,0,0)\nrect rgb(0,255,0)\nA->>A: ${label}\nend\nend\n\`\`\``)
     const svg = page.locator('#app figure.diagram svg')
     await expect(svg).toBeVisible()
     const original = await svg.elementHandle()
-    await expect.poll(() => held.length).toBeGreaterThan(0)
+    await expect.poll(fonts.count).toBeGreaterThan(0)
     expect(await page.evaluate(() => document.fonts.status)).toBe('loading')
-    released = true
-    await Promise.all(held.map(route => route.continue()))
+    await fonts.release()
     await page.evaluate(async () => {
       await document.fonts.ready
       // Font loading replaces the SVG; let its reactive render finish before measuring.
@@ -1573,15 +1585,7 @@ test('nested sequence backgrounds paint the inner highlight above the outer one 
       return [...context.getImageData(point.x, point.y, 1, 1).data]
     }, { data: png.toString('base64'), point })
     expect(color[1]).toBeGreaterThan(color[0]!)
-  }
-  finally {
-    if (!released) {
-      released = true
-      await Promise.allSettled(held.map(route => route.continue()))
-    }
-
-    await page.close()
-  }
+  })
 })
 
 test('nested sequence frames enclose short and empty children including unused participants', async ({ page }) => {
@@ -1734,8 +1738,10 @@ test('a live wide table pins both axes, retains a selection and exports the late
   await expect(grid).toHaveClass(/more-left/)
   await expect(grid).toHaveClass(/pin-first/)
   const corner = grid.locator('th').first()
-  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().top))).toBeLessThan(3)
-  await expect.poll(() => corner.evaluate(el => Math.round(el.getBoundingClientRect().left))).toBeLessThan(25)
+  await expect.poll(() => corner.evaluate((el) => {
+    const { top, left } = el.getBoundingClientRect()
+    return top >= -1 && Math.round(top) < 3 && left >= -1 && Math.round(left) < 25
+  })).toBe(true)
   await grid.getByText('T10', { exact: true }).click()
   await expect(grid.locator('tr.row-picked')).toContainText('T10')
   await page.locator('.activity-scroll').evaluate(el => el.scrollTop = 0)

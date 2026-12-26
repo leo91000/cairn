@@ -5,23 +5,13 @@ import {
   it,
   vi,
 } from 'vitest'
+import { storage } from './storage-fixture'
 
 const origin = 'https://cairn.test'
 const child = 'https://quiet-cedar-1234abcd.cairn.test'
 const transferId = '12345678-1234-1234-1234-123456789abc'
 const anotherTransfer = '87654321-4321-4321-4321-cba987654321'
 const draftKey = 'cairn-chat-draft:account:account-id:-:installation-id:chat-id'
-
-function storage() {
-  const values = new Map<string, string>()
-  return {
-    get length() { return values.size },
-    key: (index: number) => [...values.keys()][index] ?? null,
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-    removeItem: (key: string) => values.delete(key),
-  }
-}
 
 function mailbox(id = transferId, accountId = 'account-id', expiresAt = Date.now() + 60000) {
   const key = `cairn-draft-transfer:account:account-id:-:installation-id:${id}`
@@ -112,7 +102,6 @@ it('removes both aliases of a deleted chat from a pending mailbox and restores a
   batch.timestamps = { [draftKey]: 100, [slugKey]: 200, [otherKey]: 300 }
   batch.drafts = {
     ...batch.drafts,
-    [`${draftKey}:plan`]: 'false',
     [slugKey]: 'The same deleted chat under its slug',
     [`${slugKey}:plan`]: 'true',
     [otherKey]: 'Unrelated draft',

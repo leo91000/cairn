@@ -1,6 +1,7 @@
+import type { ComputedRef } from 'vue'
 import type { Provider } from '../../../packages/contracts/accounts'
 import type { ModelCatalog } from '../../../packages/contracts/models'
-import { reactive } from 'vue'
+import { computed, reactive } from 'vue'
 import { providers } from '../../../packages/contracts/accounts'
 import { listModelAvailability } from '../../../packages/contracts/generated/listModelAvailability'
 import { listModels } from '../../../packages/contracts/generated/listModels'
@@ -8,11 +9,9 @@ import { api, state } from './api'
 
 // The last catalog is kept locally so pickers can label saved models without
 // fetching on every page load; opening a picker refreshes it.
-const installationScope = state.installationId ? `${state.installationId}:` : ''
-
 function stored(key: string): { models: ModelCatalog['models'], connected?: boolean } {
   try {
-    const value = JSON.parse(localStorage.getItem(`${installationScope}${key}`) || 'null')
+    const value = JSON.parse(localStorage.getItem(key) || 'null')
     if (Array.isArray(value?.models) && typeof value.connected === 'boolean')
       return { models: value.models, connected: value.connected }
   }
@@ -23,13 +22,14 @@ function stored(key: string): { models: ModelCatalog['models'], connected?: bool
 
 function store(key: string, catalog: ReturnType<typeof stored>) {
   try {
-    localStorage.setItem(`${installationScope}${key}`, JSON.stringify({ models: catalog.models, connected: catalog.connected }))
+    localStorage.setItem(key, JSON.stringify({ models: catalog.models, connected: catalog.connected }))
   }
   catch {}
 }
 
-function createCatalog(provider: Provider) {
-  const key = `cairn-models:${provider}`
+function createCatalog(provider: Provider, installationId: string) {
+  const scope = installationId ? `${installationId}:` : ''
+  const key = `${scope}cairn-models:${provider}`
   const saved = stored(key)
   const catalog = reactive({
     models: saved.models,
@@ -117,7 +117,6 @@ function createCatalog(provider: Provider) {
 
         pending = undefined
       })
-      .then(() => {})
     return pending
   }
 
@@ -138,6 +137,8 @@ function createCatalog(provider: Provider) {
   }
 }
 
-export const modelCatalogs = Object.fromEntries(
-  (Object.keys(providers) as Provider[]).map(provider => [provider, createCatalog(provider)]),
-) as Record<Provider, ReturnType<typeof createCatalog>>
+// A direct chat route can import this module before Beacon selects the installation.
+// Each catalog keeps its original storage key even if a request resolves after a switch.
+export const modelCatalogs = reactive(Object.fromEntries(
+  (Object.keys(providers) as Provider[]).map(provider => [provider, computed(() => createCatalog(provider, state.installationId))]),
+) as Record<Provider, ComputedRef<ReturnType<typeof createCatalog>>>)

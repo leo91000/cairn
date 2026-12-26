@@ -99,6 +99,21 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+function grant(role: 'owner' | 'member' = 'owner', expiresAt = Date.now() / 1000 + 180) {
+  return Response.json({
+    available: true,
+    grant: {
+      claims: {
+        connection_id: 'connection',
+        account_id: 'account',
+        role,
+        expires_at: expiresAt,
+      },
+    },
+    iceServers: [],
+  })
+}
+
 it('renders through the relay while direct authorization is pending, then uses the authorized channel', async () => {
   let authorize: (value: Response) => void = () => {}
   const fetch = vi.fn((url: string) => url.endsWith('/direct/authorize')
@@ -112,18 +127,7 @@ it('renders through the relay while direct authorization is pending, then uses t
   await nextTick()
   expect(await api('/chats')).toEqual({ marker: 'relay' })
   await vi.waitFor(() => expect(fetch.mock.calls.some(([url]) => url.endsWith('/direct/authorize'))).toBe(true))
-  authorize(Response.json({
-    available: true,
-    grant: {
-      claims: {
-        connection_id: 'connection',
-        account_id: 'account',
-        role: 'owner',
-        expires_at: Date.now() / 1000 + 180,
-      },
-    },
-    iceServers: [],
-  }))
+  authorize(grant())
   await vi.waitFor(() => expect(Source.all.some(source => source.url.endsWith('/direct/connection/events'))).toBe(true))
   const source = Source.all.find(source => source.url.endsWith('/direct/connection/events'))!
   source.dispatchEvent(new MessageEvent('signal', { data: JSON.stringify({ kind: 'answer', sdp: 'answer' }) }))
@@ -149,7 +153,7 @@ it('does not authorize an offer completed after redirecting', async () => {
   expect(peer.channel.readyState).toBe('closed')
 })
 
-it('does not authorize an old offer using a replacement connection controller', async () => {
+it.each(['controller replacement', 'page restoration'])('does not authorize an old offer after %s', async (trigger) => {
   const offered = Promise.withResolvers<Awaited<ReturnType<Peer['createOffer']>>>()
   vi.spyOn(Peer.prototype, 'createOffer').mockImplementationOnce(() => offered.promise)
   const fetch = vi.fn(() => Promise.resolve(Response.json({ available: false })))
@@ -160,8 +164,15 @@ it('does not authorize an old offer using a replacement connection controller', 
   await vi.waitFor(() => expect(Peer.all).toHaveLength(1))
   const previous = Peer.all[0]
 
-  state.ready = false
-  state.ready = true
+  if (trigger === 'controller replacement') {
+    state.ready = false
+    state.ready = true
+  }
+  else {
+    window.dispatchEvent(new Event('pagehide'))
+    window.dispatchEvent(new Event('pageshow'))
+  }
+
   await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
   offered.resolve(previous.localDescription)
   await vi.advanceTimersByTimeAsync(0)
@@ -171,18 +182,6 @@ it('does not authorize an old offer using a replacement connection controller', 
 
 it('cancels pending direct authorization before redirecting and ignores its late response', async () => {
   let authorize: (value: Response) => void = () => {}
-  const grant = () => Response.json({
-    available: true,
-    grant: {
-      claims: {
-        connection_id: 'connection',
-        account_id: 'account',
-        role: 'owner',
-        expires_at: Date.now() / 1000 + 180,
-      },
-    },
-    iceServers: [],
-  })
   let authorizations = 0
   const fetch = vi.fn((url: string, _options?: RequestInit) => url.endsWith('/direct/authorize') && authorizations++ === 0
     ? new Promise<Response>(resolve => authorize = resolve)
@@ -215,33 +214,31 @@ it('cancels pending direct authorization before redirecting and ignores its late
   expect(fetch.mock.calls.filter(([url]) => url.endsWith('/direct/authorize'))).toHaveLength(2)
 })
 
+async function singleRequest(channel: Channel) {
+  await vi.waitFor(() => expect(channel.packets).toHaveLength(1))
+  return JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+}
+
+function sendPacket(channel: Channel, id: number, total: number, offset: number, payload: Uint8Array) {
+  const output = new Uint8Array(13 + payload.length)
+  const header = new DataView(output.buffer)
+  header.setUint8(0, 1)
+  header.setUint32(1, id)
+  header.setUint32(5, total)
+  header.setUint32(9, offset)
+  output.set(payload, 13)
+  channel.dispatchEvent(new MessageEvent('message', { data: output.buffer }))
+}
+
 function reply(channel: Channel, frame: object) {
   const body = new TextEncoder().encode(JSON.stringify(frame))
-  const packet = new Uint8Array(13 + body.length)
-  const header = new DataView(packet.buffer)
-  header.setUint8(0, 1)
-  header.setUint32(1, 1)
-  header.setUint32(5, body.length)
-  header.setUint32(9, 0)
-  packet.set(body, 13)
-  channel.dispatchEvent(new MessageEvent('message', { data: packet.buffer }))
+  sendPacket(channel, 1, body.length, 0, body)
 }
 
 async function direct(role: 'owner' | 'member' = 'owner') {
   const expiresAt = Date.now() / 1000 + 180
   vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url.endsWith('/authorize')
-    ? Response.json({
-        available: true,
-        grant: {
-          claims: {
-            connection_id: 'connection',
-            account_id: 'account',
-            role,
-            expires_at: expiresAt,
-          },
-        },
-        iceServers: [],
-      })
+    ? grant(role, expiresAt)
     : Response.json({ marker: 'relay' }, { headers: { 'x-cairn-transport': 'relay' } }))))
   const module = await import('../src/api')
   Object.assign(module.state, {
@@ -280,8 +277,7 @@ it('closes established direct streams without opening relay streams during navig
 it('reads JSON from the actual direct response instead of relaying its payload', async () => {
   const { api, channel } = await direct()
   const response = api('/chats')
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   expect(request.path).toBe('/api/chats')
   reply(channel, {
     type: 'response',
@@ -297,8 +293,7 @@ it('negotiates and decodes gzip history on the direct channel', async () => {
   const { api, channel } = await direct()
   const response = api('/runs/r/history?before=42&history=v1:r:1')
   const decoded = { events: [{ id: 41, text: 'History 🦊 '.repeat(1000) }], hasOlder: true }
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   reply(channel, {
     type: 'response',
     id: request.id,
@@ -314,8 +309,7 @@ it('requests identity when browser gzip decompression is unavailable', async () 
   vi.stubGlobal('DecompressionStream', undefined)
   const { api, channel } = await direct()
   const response = api('/runs/r/history?before=42&history=v1:r:1')
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   expect(request.headers).toContainEqual(['accept-encoding', 'identity'])
   reply(channel, {
     type: 'response',
@@ -351,15 +345,19 @@ it('streams private artifact files like the Rust stream_path contract', async ()
     expect(streamedRoute(path), path).toBe(false)
 })
 
-it.each(['/api/runs/r/stream?history=invalid', '/api/shared-artifacts/a/file', '/api/runs/r/artifacts/a?download=1'])('requests identity on streamed route %s so JSON errors remain readable', async (path) => {
+async function openDirectChannel() {
   const { DirectChannel } = await import('../src/direct-channel')
   const channel = new Channel()
   channel.readyState = 'open'
   const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
+  return { channel, transport }
+}
+
+it.each(['/api/runs/r/stream?history=invalid', '/api/shared-artifacts/a/file', '/api/runs/r/artifacts/a?download=1'])('requests identity on streamed route %s so JSON errors remain readable', async (path) => {
+  const { channel, transport } = await openDirectChannel()
   try {
     const pending = transport.request(path)
-    await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-    const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+    const request = await singleRequest(channel)
     expect(request.headers).toContainEqual(['accept-encoding', 'identity'])
     reply(channel, {
       type: 'stream_start',
@@ -381,7 +379,6 @@ it.each(['/api/runs/r/stream?history=invalid', '/api/shared-artifacts/a/file', '
 })
 
 it('requests gzip event streams and decodes each flushed chunk as it arrives', async () => {
-  const { DirectChannel } = await import('../src/direct-channel')
   const { createGzip, constants } = await import('node:zlib')
   const gzip = createGzip()
   const output: Buffer[] = []
@@ -395,13 +392,10 @@ it('requests gzip event streams and decodes each flushed chunk as it arrives', a
     gzip.end()
   })
 
-  const channel = new Channel()
-  channel.readyState = 'open'
-  const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
+  const { channel, transport } = await openDirectChannel()
   try {
     const pending = transport.request('/api/chats/stream?after=0', { headers: { accept: 'text/event-stream' } })
-    await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-    const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+    const request = await singleRequest(channel)
     expect(request.headers).toContainEqual(['accept-encoding', 'identity'])
     expect(request.headers).toContainEqual(['x-cairn-stream-encoding', 'gzip'])
     reply(channel, {
@@ -440,29 +434,21 @@ it('requests gzip event streams and decodes each flushed chunk as it arrives', a
 
 it('keeps event streams identity where gzip decompression is unavailable', async () => {
   vi.stubGlobal('DecompressionStream', undefined)
-  const { DirectChannel } = await import('../src/direct-channel')
-  const channel = new Channel()
-  channel.readyState = 'open'
-  const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
+  const { channel, transport } = await openDirectChannel()
   try {
     void transport.request('/api/chats/stream?after=0', { headers: { accept: 'text/event-stream' } }).catch(() => {})
-    await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-    const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+    const request = await singleRequest(channel)
     expect(request.headers.map(([name]: [string]) => name)).not.toContain('x-cairn-stream-encoding')
   }
   finally { transport.close() }
 })
 
 it('keeps compressed HEAD heartbeat responses bodyless', async () => {
-  const { DirectChannel } = await import('../src/direct-channel')
-  const channel = new Channel()
-  channel.readyState = 'open'
+  const { channel, transport } = await openDirectChannel()
   channel.respondToHeartbeats = false
-  const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
   try {
     const pending = transport.request('/api/chats', { method: 'HEAD' })
-    await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-    const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+    const request = await singleRequest(channel)
     reply(channel, {
       type: 'response',
       id: request.id,
@@ -479,14 +465,10 @@ it('keeps compressed HEAD heartbeat responses bodyless', async () => {
 })
 
 it.each(['corrupt', 'too large'])('rejects a %s gzip response on the direct channel', async (kind) => {
-  const { DirectChannel } = await import('../src/direct-channel')
-  const channel = new Channel()
-  channel.readyState = 'open'
-  const transport = new DirectChannel(channel as unknown as RTCDataChannel, { account_id: 'a', role: 'owner' }, () => {})
+  const { channel, transport } = await openDirectChannel()
   try {
     const pending = transport.request('/api/runs/r/history')
-    await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-    const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+    const request = await singleRequest(channel)
     const body = kind === 'corrupt' ? Buffer.from('invalid gzip') : gzipSync('x'.repeat(8_000_001))
     reply(channel, {
       type: 'response',
@@ -516,29 +498,25 @@ it('retries interrupted reads on relay but leaves other mutations visibly failed
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/api/chats/c'))).toHaveLength(0)
 })
 
-it('replays an interrupted immutable timeline snapshot read on relay', async () => {
+it.each([
+  { path: '/runs/r/timeline-content', payload: { snapshot: { id: 'message:1:a' }, offset: 0, sha256: null } },
+  {
+    path: '/runs/r/event-content',
+    payload: {
+      runId: 'r',
+      eventId: 'event-1',
+      offset: 0,
+      sha256: null,
+    },
+  },
+])('replays an interrupted immutable read of $path on relay', async ({ path, payload }) => {
   const { api, channel } = await direct()
-  const body = JSON.stringify({ snapshot: { id: 'message:1:a' }, offset: 0, sha256: null })
-  const read = api('/runs/r/timeline-content', { method: 'POST', body })
+  const body = JSON.stringify(payload)
+  const read = api(path, { method: 'POST', body })
   await vi.waitFor(() => expect(channel.packets.length).toBe(1))
   channel.dispatchEvent(new Event('close'))
   expect(await read).toEqual({ marker: 'relay' })
-  expect(fetch).toHaveBeenLastCalledWith('/api/installations/install/api/runs/r/timeline-content', expect.objectContaining({ method: 'POST', body }))
-})
-
-it('replays an interrupted immutable event-content read on relay', async () => {
-  const { api, channel } = await direct()
-  const body = JSON.stringify({
-    runId: 'r',
-    eventId: 'event-1',
-    offset: 0,
-    sha256: null,
-  })
-  const read = api('/runs/r/event-content', { method: 'POST', body })
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  channel.dispatchEvent(new Event('close'))
-  expect(await read).toEqual({ marker: 'relay' })
-  expect(fetch).toHaveBeenLastCalledWith('/api/installations/install/api/runs/r/event-content', expect.objectContaining({ method: 'POST', body }))
+  expect(fetch).toHaveBeenLastCalledWith(`/api/installations/install/api${path}`, expect.objectContaining({ method: 'POST', body }))
 })
 
 it('sends an unsent mutation through relay when the channel is closing', async () => {
@@ -577,8 +555,7 @@ it.each([
   const { api, channel } = await direct()
   const response = api('/tasks', { method: 'POST', body: '{}' })
   const rejected = expect(response).rejects.toThrow('Direct reassembly busy.')
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   reply(channel, {
     type: 'response',
     id: request.id,
@@ -649,8 +626,7 @@ it('moves live streams between routes using only the accepted cursor and history
   const { liveConnection } = await import('../src/live-connection')
   const accept = vi.fn()
   const connection = liveConnection('/chats/c/stream', accept, vi.fn(), { cursor: 7, history: 'v1' })
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   expect(request.path).toBe('/api/chats/c/stream?after=7&history=v1&window=1')
   reply(channel, {
     type: 'stream_start',
@@ -812,18 +788,7 @@ it('resets connection backoff after successful reconnection before another trans
 
 it('renews before expiry and keeps the current channel only after beacon acceptance', async () => {
   const { state, channel } = await direct()
-  vi.mocked(fetch).mockImplementation(() => Promise.resolve(Response.json({
-    available: true,
-    grant: {
-      claims: {
-        connection_id: 'connection',
-        account_id: 'account',
-        role: 'owner',
-        expires_at: Date.now() / 1000 + 180,
-      },
-    },
-    iceServers: [],
-  })))
+  vi.mocked(fetch).mockImplementation(() => Promise.resolve(grant()))
   await vi.advanceTimersByTimeAsync(150000)
   expect(fetch).toHaveBeenCalledWith('/api/installations/install/direct/connection/renew', expect.anything())
   expect(state.transportRoute).toBe('direct')
@@ -865,10 +830,14 @@ it('starts a fresh authorized ICE negotiation on a network change while continui
   await vi.waitFor(() => expect(offer).toHaveBeenLastCalledWith({ iceRestart: true }))
 })
 
+function setHidden(hidden: boolean) {
+  Object.defineProperty(document, 'hidden', { value: hidden, configurable: true })
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+
 it('releases direct capacity after a hidden-tab grace period and reconnects when visible', async () => {
   const { api, channel, state } = await direct()
-  Object.defineProperty(document, 'hidden', { value: true, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(true)
   await vi.advanceTimersByTimeAsync(29999)
   expect(state.transportRoute).toBe('direct')
   await vi.advanceTimersByTimeAsync(1)
@@ -878,8 +847,7 @@ it('releases direct capacity after a hidden-tab grace period and reconnects when
   await vi.advanceTimersByTimeAsync(300000)
   expect(Peer.all).toHaveLength(attempts)
   expect(await api('/chats')).toEqual({ marker: 'relay' })
-  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(false)
   await vi.waitFor(() => expect(Peer.all).toHaveLength(attempts + 1))
 })
 
@@ -943,11 +911,9 @@ it('keeps the capacity backoff deadline when a hidden tab becomes visible', asyn
   Object.assign(state, { authenticated: true, ready: true })
   await vi.advanceTimersByTimeAsync(30000)
   expect(fetch).toHaveBeenCalledTimes(2)
-  Object.defineProperty(document, 'hidden', { value: true, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(true)
   await vi.advanceTimersByTimeAsync(40000)
-  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(false)
   await vi.advanceTimersByTimeAsync(19999)
   expect(fetch).toHaveBeenCalledTimes(2)
   await vi.advanceTimersByTimeAsync(1)
@@ -963,12 +929,10 @@ it('resumes an elapsed backoff once visible without negotiating in the hidden ta
   const { state } = await import('../src/api')
   Object.assign(state, { authenticated: true, ready: true })
   await vi.advanceTimersByTimeAsync(0)
-  Object.defineProperty(document, 'hidden', { value: true, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(true)
   await vi.advanceTimersByTimeAsync(60000)
   expect(fetch).toHaveBeenCalledTimes(1)
-  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(false)
   await vi.advanceTimersByTimeAsync(0)
   expect(fetch).toHaveBeenCalledTimes(2)
   await vi.advanceTimersByTimeAsync(59999)
@@ -979,12 +943,10 @@ it('resumes an elapsed backoff once visible without negotiating in the hidden ta
 
 it('waits for the retry deadline after a direct failure in a hidden tab', async () => {
   const { channel } = await direct()
-  Object.defineProperty(document, 'hidden', { value: true, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(true)
   channel.dispatchEvent(new Event('close'))
   await vi.advanceTimersByTimeAsync(10000)
-  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
-  document.dispatchEvent(new Event('visibilitychange'))
+  setHidden(false)
   await vi.advanceTimersByTimeAsync(19999)
   expect(Peer.all).toHaveLength(1)
   await vi.advanceTimersByTimeAsync(1)
@@ -1133,8 +1095,7 @@ it('ignores estimate notifications when network identity fields are unavailable'
 it('reassembles fragmented UTF-8 responses and discards an abandoned partial response', async () => {
   const { api, channel } = await direct()
   const response = api('/chats')
-  await vi.waitFor(() => expect(channel.packets.length).toBe(1))
-  const request = JSON.parse(new TextDecoder().decode(channel.packets[0].subarray(13)))
+  const request = await singleRequest(channel)
   const text = 'é'.repeat(20000)
   const body = new TextEncoder().encode(JSON.stringify({ marker: text }))
   let encoded = ''
@@ -1148,21 +1109,10 @@ it('reassembles fragmented UTF-8 responses and discards an abandoned partial res
     body: btoa(encoded),
   }))
 
-  function packet(id: number, total: number, offset: number, payload: Uint8Array) {
-    const output = new Uint8Array(13 + payload.length)
-    const header = new DataView(output.buffer)
-    header.setUint8(0, 1)
-    header.setUint32(1, id)
-    header.setUint32(5, total)
-    header.setUint32(9, offset)
-    output.set(payload, 13)
-    channel.dispatchEvent(new MessageEvent('message', { data: output.buffer }))
-  }
-
-  packet(9, wire.length, 0, wire.subarray(0, 100))
-  packet(9, 0, 0, new Uint8Array())
+  sendPacket(channel, 9, wire.length, 0, wire.subarray(0, 100))
+  sendPacket(channel, 9, 0, 0, new Uint8Array())
   for (let offset = 0; offset < wire.length; offset += 16371)
-    packet(9, wire.length, offset, wire.subarray(offset, offset + 16371))
+    sendPacket(channel, 9, wire.length, offset, wire.subarray(offset, offset + 16371))
   expect(await response).toEqual({ marker: text })
 })
 
@@ -1180,18 +1130,7 @@ it('closes immediately when renewal is refused and ignores late signals from the
 
 it('keeps a session-capped renewal until expiry without issuing one-second renewals', async () => {
   const { state, expiresAt: expiry } = await direct()
-  vi.mocked(fetch).mockImplementation(() => Promise.resolve(Response.json({
-    available: true,
-    grant: {
-      claims: {
-        connection_id: 'connection',
-        account_id: 'account',
-        role: 'owner',
-        expires_at: expiry,
-      },
-    },
-    iceServers: [],
-  })))
+  vi.mocked(fetch).mockImplementation(() => Promise.resolve(grant('owner', expiry)))
   await vi.advanceTimersByTimeAsync(expiry * 1000 - Date.now() - 1)
   expect(state.transportRoute).toBe('direct')
   expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/renew'))).toHaveLength(1)
@@ -1318,25 +1257,6 @@ it('restores fresh document work without reviving an old pending read or stream 
   finally {
     live.close()
   }
-})
-
-it('does not signal a late offer from a departed generation after pageshow', async () => {
-  const offered = Promise.withResolvers<Awaited<ReturnType<Peer['createOffer']>>>()
-  vi.spyOn(Peer.prototype, 'createOffer').mockImplementationOnce(() => offered.promise)
-  const fetch = vi.fn(() => Promise.resolve(Response.json({ available: false })))
-  vi.stubGlobal('fetch', fetch)
-  const { state } = await import('../src/api')
-  state.authenticated = true
-  state.ready = true
-  await vi.waitFor(() => expect(Peer.all).toHaveLength(1))
-  const old = Peer.all[0]
-  window.dispatchEvent(new Event('pagehide'))
-  window.dispatchEvent(new Event('pageshow'))
-  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
-  offered.resolve(old.localDescription)
-  await vi.advanceTimersByTimeAsync(0)
-  expect(fetch).toHaveBeenCalledOnce()
-  expect(old.channel.readyState).toBe('closed')
 })
 
 it('rejects a late relay result from an old document generation after restoration', async () => {

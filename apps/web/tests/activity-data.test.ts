@@ -25,6 +25,7 @@ describe('structured activity content', () => {
     const source = 'First {"message":"escaped \\\" } [","count":2}\nThen [{"ok":true}]'
     expect(contentParts(source).map(part => part.kind)).toEqual(['text', 'data', 'text', 'data'])
     expect(contentParts('```json\n{"files":[]}\n```')[0]).toMatchObject({ kind: 'data', value: { files: [] } })
+    expect(contentParts('```json\r\n{"files":[]}\r\n```')).toEqual([{ kind: 'data', value: { files: [] }, source: '{"files":[]}\r\n' }])
     for (const text of ['Use `{ "x": 1 }` here.', '```js\nconst data = {"x":1}\n```', '[1](https://example.com)', 'Ordinary {prose} and [labels].'])
       expect(contentParts(text)).toEqual([{ kind: 'text', text }])
   })
@@ -41,6 +42,7 @@ describe('structured activity content', () => {
     ])
     expect(contentParts('```json\n{"x":')).toEqual([{ kind: 'incomplete', source: '{"x":' }])
     expect(contentParts('```json\n{"x":\n```')).toEqual([{ kind: 'incomplete', source: '{"x":\n' }])
+    expect(contentParts('~~~json\r\n{"x":\r\n~~~')).toEqual([{ kind: 'incomplete', source: '{"x":\r\n' }])
   })
   it('only adds semantic colors to explicit status fields', () => {
     expect(statusTone('conclusion', 'failure')).toBe('error')

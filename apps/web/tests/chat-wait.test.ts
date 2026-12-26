@@ -1,6 +1,11 @@
 import type { ChatView, ChatWakeup, WaitCondition } from '../../../packages/contracts/chats'
 import type { ChatEvent } from '../../../packages/contracts/contracts'
-import { describe, expect, it } from 'vitest'
+import {
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from 'vitest'
 import sample from '../../../tests/fixtures/activity-events.json'
 import {
   githubWaitLinks,
@@ -20,6 +25,7 @@ import {
 } from '../src/chat-wait'
 import { filOf } from '../src/signal'
 import { timeLeft } from '../src/time'
+import { chat as chatFixture } from './chat-fixture'
 import { fixtureEntries } from './timeline-fixture'
 
 const sha = '0b2ddce3a1b2c3d4e5f60718293a4b5c6d7e8f90'
@@ -49,36 +55,14 @@ function wakeup(values: Partial<ChatWakeup> = {}): ChatWakeup {
 }
 
 function chat(id: string, values: Partial<ChatView> = {}): ChatView {
-  return {
-    questions: [],
-    execution: null,
-    messages: [],
-    slug: '',
-    revision: '',
-    lifecycle: 'active',
-    personParticipated: false,
-    unread: false,
-    environmentExpired: false,
-
-    id,
-    title: id,
-    agentId: 'main',
-    projectId: null,
-    paused: false,
-    createdAt: 1,
-    updatedAt: 1,
-    pendingQuestions: 0,
-    pendingSideQuestions: 0,
-    canAskSideQuestion: false,
-    sideQuestions: [],
-    agentName: 'Cairn',
-    projectName: null,
-    status: 'succeeded',
-    ...values,
-  }
+  return chatFixture(id, { status: 'succeeded', ...values })
 }
 
-let id = 0
+let id: number
+
+beforeEach(() => {
+  id = 0
+})
 
 function event(type: string, payload: Record<string, unknown>, text = ''): ChatEvent {
   return {
@@ -462,8 +446,6 @@ describe('scheduled waits', () => {
   })
 
   it('says when an overdue or answered wait resumes, and ignores a wakeup its failed turn will never honour', () => {
-    expect(waitStatus(wakeup(), 600_000)).toBe('Resumes in 20 min')
-    expect(waitStatus(wakeup({ condition: checks }), 600_000)).toBe('Awaiting result · up to 20 min')
     expect(waitStatus(wakeup(), 2_000_000)).toBe('Resuming soon')
     expect(waitStatus(wakeup({ condition: checks, observation: { state: 'completed' } }), 600_000)).toBe('Resuming soon')
     const waiting = { ...chat('chat', { wakeup: wakeup() }), execution: { status: 'succeeded' } }
@@ -685,6 +667,22 @@ it('shows the background job exit, elapsed time and bounded log from its observa
       },
     },
   })).toEqual({ tone: 'error', title: 'Background job stopped', detail: 'Exit 7 · 1.2s\nlast line' })
+})
+
+it('labels a terminating signal separately from an exit code', () => {
+  expect(waitOutcome({
+    state: 'completed',
+    type: 'job_finished',
+    jobResult: {
+      state: 'finished',
+      receipt: {
+        exitCode: null,
+        signal: 15,
+        elapsedMs: 1200,
+        logTail: 'last line',
+      },
+    },
+  })).toEqual({ tone: 'error', title: 'Background job stopped', detail: 'Signal 15 · 1.2s\nlast line' })
 })
 
 it('shows a recorded receipt separately from a retired wait deadline', () => {

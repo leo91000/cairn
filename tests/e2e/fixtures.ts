@@ -36,7 +36,7 @@ export interface Workspace {
 }
 
 // One application per worker; navigation and sign-in share its real beacon context.
-let currentWorkspace: Pick<Workspace, 'url' | 'installationId' | 'installationSlug' | 'signIn'> | undefined
+let currentWorkspace: Pick<Workspace, 'url' | 'installationSlug' | 'signIn'> | undefined
 
 export function workspacePath(route: string) {
   if (route.startsWith(currentWorkspace!.url))
@@ -46,7 +46,10 @@ export function workspacePath(route: string) {
   return `/installations/${currentWorkspace!.installationSlug}${route}`
 }
 
-export async function signIn(page: Page) {
+export async function signIn(page: Page, route?: string) {
+  if (route !== undefined)
+    await page.goto(workspacePath(route))
+
   await currentWorkspace!.signIn(page)
 }
 
@@ -80,6 +83,8 @@ async function withWorkspace(
   const portBase = Number(process.env.CAIRN_BROWSER_PORT_BASE ?? 4322)
   if (!Number.isInteger(portBase) || portBase < 1024 || portBase + 100 + workerInfo.parallelIndex > 65535)
     throw new Error('CAIRN_BROWSER_PORT_BASE must select valid unprivileged installation and beacon ports.')
+
+  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const directory = await mkdtemp(path.join(os.tmpdir(), 'cairn-browser-'))
   const home = path.join(directory, 'home')
   const projectPath = path.join(directory, 'project')
@@ -87,13 +92,11 @@ async function withWorkspace(
   const managerUrl = `http://127.0.0.1:${port}`
   const beacon = await beaconRelayFixture(port + 100)
   const url = beacon.url
-  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const schema = `browser_${crypto.randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+  let schemaCreated = false
   const isolatedDatabase = new URL(database)
   isolatedDatabase.searchParams.set('options', `-c search_path=${schema}`)
   const accountEmail = `${schema}@example.test`
-  await Promise.all([mkdir(home), mkdir(projectPath)])
   const codexHome = path.join(home, '.codex')
   const codexAuth = path.join(codexHome, 'auth.json')
   let legacyCodexLogin = true
@@ -135,21 +138,7 @@ async function withWorkspace(
       },
     }))
   })
-  go.listen(0, '127.0.0.1')
-  await once(go, 'listening')
-  const goPort = (go.address() as { port: number }).port
-  await writeFile(configuration, JSON.stringify({
-    ...config,
-    claudeBin: path.resolve('tests/fixtures/claude.mjs'),
-    opencodeBin: path.resolve('tests/fixtures/opencode.mjs'),
-    opencodeGoUsageUrl: `http://127.0.0.1:${goPort}/usage`,
-    antigravityBin: path.resolve('tests/fixtures/antigravity.mjs'),
-  }))
-  await writeFile(usageFile, '{}')
-  // A developer may rebuild Cargo while this fixture is active. Keep the
-  // supervisor's current executable stable for the entire browser journey.
   const binary = path.join(directory, 'cairn')
-  await copyFile(process.env.CAIRN_TEST_BINARY || path.resolve('target/debug/cairn'), binary)
   let log = ''
   let claimCode = ''
   const start = () => {
@@ -308,6 +297,26 @@ async function withWorkspace(
   }
 
   try {
+    executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+    schemaCreated = true
+    await Promise.all([mkdir(home), mkdir(projectPath)])
+
+    go.listen(0, '127.0.0.1')
+    await once(go, 'listening')
+    const goPort = (go.address() as { port: number }).port
+    await writeFile(configuration, JSON.stringify({
+      ...config,
+      claudeBin: path.resolve('tests/fixtures/claude.mjs'),
+      opencodeBin: path.resolve('tests/fixtures/opencode.mjs'),
+      opencodeGoUsageUrl: `http://127.0.0.1:${goPort}/usage`,
+      antigravityBin: path.resolve('tests/fixtures/antigravity.mjs'),
+    }))
+    await writeFile(usageFile, '{}')
+
+    // A developer may rebuild Cargo while this fixture is active. Keep the
+    // supervisor's current executable stable for the entire browser journey.
+    await copyFile(process.env.CAIRN_TEST_BINARY || path.resolve('target/debug/cairn'), binary)
+
     const beaconChild = beacon.beacon(isolatedDatabase.toString())
     await beacon.waitForBeacon(beaconChild)
     await login()
@@ -326,7 +335,6 @@ async function withWorkspace(
     }, { timeout: 15000 }).toBe(true)
     currentWorkspace = {
       url,
-      installationId,
       installationSlug,
       signIn,
     }
@@ -401,9 +409,12 @@ async function withWorkspace(
   }
   finally {
     await stop()
-    await new Promise<void>(resolve => go.close(() => resolve()))
+    if (go.listening)
+      await new Promise<void>(resolve => go.close(() => resolve()))
     await beacon.close()
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+    if (schemaCreated)
+      executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+
     currentWorkspace = undefined
     await rm(directory, { recursive: true, force: true })
   }
@@ -489,9 +500,7 @@ export async function openPhoneConversations(page: Page) {
 }
 
 export async function expectChatReady(page: Page) {
-  const { details } = await openChatDetails(page)
-  await expect(details.getByText('Ready', { exact: true })).toBeVisible()
-  await closeChatDetails(page)
+  await expectPanelStatus(page, 'Ready')
 }
 
 // Settings and rights are written on their tab; what an agent can reach opens from its card.

@@ -6,7 +6,7 @@ import {
   nextTick,
   ref,
 } from 'vue'
-import { useRouter } from 'vue-router'
+import { isNavigationFailure, NavigationFailureType, useRouter } from 'vue-router'
 import { state } from '../api'
 import { ChevronRight } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
@@ -67,7 +67,8 @@ async function openSettings(event: MouseEvent) {
     const destination = '/settings/installation'
     // Keep the keyboard action focused while route guards decide whether to leave.
     const failure = await router.push(destination)
-    if (!failure && keyboard && router.currentRoute.value.path === destination) {
+    const arrived = !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)
+    if (arrived && keyboard && router.currentRoute.value.path === destination) {
       emit('close')
       await nextTick()
       if (router.currentRoute.value.path === destination)

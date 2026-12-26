@@ -20,17 +20,7 @@ import {
   saveWorkspaceDraft,
   workspaceDraftKey,
 } from '../src/workspace-drafts'
-
-function storage() {
-  const entries = new Map<string, string>()
-  return {
-    get length() { return entries.size },
-    getItem: (key: string) => entries.get(key) ?? null,
-    key: (index: number) => [...entries.keys()][index] ?? null,
-    removeItem: (key: string) => entries.delete(key),
-    setItem: (key: string, value: string) => entries.set(key, value),
-  }
-}
+import { storage } from './storage-fixture'
 
 const agent = (id: string, projects: string[] | null) => ({ id, name: id, access: { projects } })
 

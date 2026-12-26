@@ -31,34 +31,33 @@ const preview = { snapshot: { ...card, content: { ...card.content, itemId: '', t
 
 beforeEach(() => vi.mocked(api).mockReset())
 
-it('reassembles UTF-8 chunks before returning a full card', async () => {
-  const json = JSON.stringify(card)
+function mockChunks(value: { chatId: string }, identity: { entryId: string } | { eventId: number }) {
+  const json = JSON.stringify(value)
   const split = json.indexOf('🦊')
-  const first = json.slice(0, split)
-  const second = json.slice(split)
+  const parts = [json.slice(0, split), json.slice(split)]
   const encoder = new TextEncoder()
-  const next = encoder.encode(first).length
+  const next = encoder.encode(parts[0]).length
   const total = encoder.encode(json).length
-  vi.mocked(api)
-    .mockResolvedValueOnce({
-      entryId: card.id,
-      chatId: card.chatId,
-      offset: 0,
+
+  for (const [index, data] of parts.entries()) {
+    vi.mocked(api).mockResolvedValueOnce({
+      ...identity,
+      chatId: value.chatId,
+      offset: index ? next : 0,
       totalBytes: total,
       sha256: 'a'.repeat(64),
-      data: first,
-      nextOffset: next,
+      data,
+      nextOffset: index ? null : next,
     })
-    .mockResolvedValueOnce({
-      entryId: card.id,
-      chatId: card.chatId,
-      offset: next,
-      totalBytes: total,
-      sha256: 'a'.repeat(64),
-      data: second,
-      nextOffset: null,
-    })
+  }
+
+  return next
+}
+
+it('reassembles UTF-8 chunks before returning a full card', async () => {
+  const next = mockChunks(card, { entryId: card.id })
   expect(await readLargeTimeline('/chats/chat/stream', [preview])).toEqual([card])
+  expect(vi.mocked(api).mock.calls[1][0]).toBe('/chats/chat/timeline-content')
   const body = JSON.parse(vi.mocked(api).mock.calls[1][1]!.body as string)
   expect(body.offset).toBe(next)
   expect(body.sha256).toBe('a'.repeat(64))
@@ -87,22 +86,7 @@ it('hydrates a large proposal with its completed identity and parent before appl
     text: '🦊 detailed plan',
     payload: { item: { id: 'p', type: 'proposed_plan', text: '🦊 detailed plan' }, parent_tool_use_id: 'child', request_id: 'request' },
   }
-  const json = JSON.stringify(proposal)
-  const split = json.indexOf('🦊')
-  const parts = [json.slice(0, split), json.slice(split)]
-  const next = new TextEncoder().encode(parts[0]).length
-  const total = new TextEncoder().encode(json).length
-  for (const [index, data] of parts.entries()) {
-    vi.mocked(api).mockResolvedValueOnce({
-      eventId: 8,
-      chatId: 'chat',
-      offset: index ? next : 0,
-      totalBytes: total,
-      sha256: 'a'.repeat(64),
-      data,
-      nextOffset: index ? null : next,
-    })
-  }
+  const next = mockChunks(proposal, { eventId: proposal.id })
 
   const preview = { ...proposal, text: '', payload: { _cairnEventContent: true } }
   expect(await readLargeEvents('/chats/chat/stream', [preview])).toEqual([proposal])

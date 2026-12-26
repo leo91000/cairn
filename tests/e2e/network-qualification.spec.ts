@@ -1,5 +1,6 @@
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import type { ChildProcess } from 'node:child_process'
+import type { Harness } from './network-qualification-harness'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -10,6 +11,7 @@ import process from 'node:process'
 import { chromium, expect, test } from '@playwright/test'
 import { closeNetworkFixture, networkPhaseDiagnostics } from '../../scripts/ci/network-phase-diagnostics.mjs'
 import { beaconRelayFixture } from './beacon-relay-fixture'
+import { bootstrapNetworkInstallation } from './network-bootstrap'
 import { captureNetworkTransport, networkTransportDiagnostics } from './network-transport-diagnostics'
 
 interface Proof {
@@ -37,28 +39,6 @@ interface Observation {
   method: string
   cursor?: number
   at: number
-}
-
-interface Harness {
-  configure: (installation: string, csrf: string) => void
-  route: () => string
-  live: (chat: string) => void
-  stop: () => void
-  stopNegotiation: () => void
-  request: (key: string, path: string, method?: string, body?: unknown) => void
-  accepted: {
-    cursor: number
-    reset: boolean
-    history?: string
-    ids: number[]
-    messages: string[]
-  }[]
-  requests: Record<string, {
-    done: boolean
-    status?: number
-    route?: string
-    failed?: boolean
-  }>
 }
 
 declare global {
@@ -261,46 +241,15 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     phases.enter('page-navigate')
     await page.goto(fixture.url)
 
-    phases.enter('login-email')
-    await page.getByLabel('Email address').fill(`ci4-${Date.now()}@example.test`)
-    await page.getByRole('button', { name: 'Send code', exact: true }).click()
-
-    phases.enter('login-code')
-    await expect.poll(() => fixture.messages.length).toBe(1)
-    await page.getByLabel('Email code').fill(fixture.messages[0]!.match(/\b\d{8}\b/)![0])
-
-    phases.enter('login-submit')
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
-
-    phases.enter('claim-open')
-    await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
-    const code = await page.getByLabel('Installation claim code').inputValue()
-
-    phases.enter('installation-start')
-    const installation = fixture.start('target/debug/cairn', {
-      DATA_DIR: join(fixture.root, 'data'),
-      AGENT_HOME: join(fixture.root, 'home'),
-      WORKSPACE_ROOTS: fixture.root,
-      NODE_ENV: 'test',
-      WORKER_ENABLED: 'false',
-      HOST: '127.0.0.1',
-      PORT: '4399',
-      CAIRN_BEACON_ORIGIN: fixture.url,
-      CAIRN_INSTALLATION_CLAIM_CODE: code,
+    await bootstrapNetworkInstallation(page, fixture, phases, {
+      ownerEmail: `ci4-${Date.now()}@example.test`,
+      loginCodePhase: 'before-poll',
     })
-
-    phases.enter('installation-bootstrap')
-    await expect(async () => {
-      expect(installation.exitCode).toBeNull()
-      await page.getByRole('button', { name: 'Refresh installations', exact: true }).click()
-      await expect(page).toHaveURL(/\/installations\/[^/]+\/$/)
-    }).toPass({ timeout: 30000 })
 
     phases.enter('account-session')
     const account = await (await page.request.get(`${fixture.url}/api/account/session`)).json()
     csrf = account.csrf
     installationId = account.installations[0].id
-    cookie = (await context.cookies()).map(item => `${item.name}=${item.value}`).join('; ')
 
     phases.enter('conversation-open')
     const created = await relay('POST', '', {})

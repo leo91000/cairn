@@ -167,8 +167,15 @@ function readNode(scanner: Scanner): NodeRef | undefined {
       throw new DiagramError('Missing “}” after node properties.')
     const body = scanner.text.slice(scanner.index + 2, end)
     scanner.index = end + 1
-    const shape = /\bshape\s*:\s*([\w-]+)/.exec(body)?.[1]?.toLowerCase()
-    const label = /\blabel\s*:\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^,}]+)/.exec(body)?.[1]
+    // Consume quoted values whole so property names inside labels stay text.
+    const properties = /"(?:[^"\\]|\\.)*"|'[^']*'|\b(?:shape\s*:\s*([\w-]+)|label\s*:\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^,}]+))/g
+    let shape: string | undefined
+    let label: string | undefined
+    for (const match of body.matchAll(properties)) {
+      shape ??= match[1]?.toLowerCase()
+      label ??= match[2]
+    }
+
     node.shape = (shape && Object.hasOwn(NAMED_SHAPES, shape) && NAMED_SHAPES[shape]) || 'rect'
     node.label = label === undefined ? id : cleanLabel(label)
   }
@@ -336,8 +343,8 @@ function shapeLink(startHead: string | undefined, body: string, label: string): 
   const last = body.at(-1)!
   const end = HEADS[last] ?? 'none'
   const core = end === 'none' ? body : body.slice(0, -1)
-  let line: EdgeLine = 'solid'
-  let length = 1
+  let line: EdgeLine
+  let length: number
   if (core.startsWith('~')) {
     line = 'invisible'
     length = Math.max(1, core.length - 2)
@@ -346,11 +353,8 @@ function shapeLink(startHead: string | undefined, body: string, label: string): 
     line = 'dotted'
     length = Math.max(1, core.split('.').length - 1)
   }
-  else if (core.startsWith('=')) {
-    line = 'thick'
-    length = Math.max(1, core.length - (end === 'none' ? 2 : 1))
-  }
   else {
+    line = core.startsWith('=') ? 'thick' : 'solid'
     length = Math.max(1, core.length - (end === 'none' ? 2 : 1))
   }
 
@@ -394,7 +398,7 @@ function splitStatements(lines: string[]) {
     for (const part of parts) {
       if (!part)
         continue
-      if (styling && /^[a-z][a-z-]*\s*:/i.test(part)) {
+      if (styling && /^[a-z][a-z-]*\s*:(?!::)/i.test(part)) {
         result[result.length - 1] += `;${part}`
       }
       else {
@@ -520,16 +524,13 @@ function readGroup(scanner: Scanner, builder: GraphBuilder, parent: string | und
     const ref = readNode(scanner)
     if (!ref)
       return ids
-    if (builder.clusters.has(ref.id)) {
-      ids.push(ref.id)
-    }
-    else {
+    if (!builder.clusters.has(ref.id)) {
       builder.node(ref.id, parent, ref.shape, ref.label)
       for (const name of ref.classes)
         builder.addClass(ref.id, name)
-      ids.push(ref.id)
     }
 
+    ids.push(ref.id)
     scanner.skipSpace()
     if (!scanner.startsWith('&'))
       return ids

@@ -15,7 +15,6 @@ import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
 import UiSwitch from './UiSwitch.vue'
 
-// What the agent may do beyond its own work. The first line says it plainly; the rest unfolds.
 const props = defineProps<{
   owner: boolean
   disabled: boolean

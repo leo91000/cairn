@@ -5,17 +5,7 @@ import {
   vi,
 } from 'vitest'
 import { saveBeaconOAuthReturn, takeBeaconOAuthReturn } from '../src/beacon-oauth-return'
-
-function storage() {
-  const entries = new Map<string, string>()
-  return {
-    get length() { return entries.size },
-    key: (index: number) => [...entries.keys()][index] ?? null,
-    getItem: (key: string) => entries.get(key) ?? null,
-    setItem: (key: string, value: string) => entries.set(key, value),
-    removeItem: (key: string) => entries.delete(key),
-  }
-}
+import { storage } from './storage-fixture'
 
 function tab(full: boolean) {
   const session = storage()

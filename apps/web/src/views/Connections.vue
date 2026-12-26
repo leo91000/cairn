@@ -48,7 +48,6 @@ import {
   connectionFix,
   connectionHealth,
   fixLabel,
-  needsAttention,
 } from '../mcp-tools'
 import { focusAfterAsyncAction, useRecoveredFocus, useSteadyFocus } from '../navigation-focus'
 import { connectionState } from '../plugins'
@@ -182,7 +181,9 @@ function pluginTool(entry: PluginEntry): Tool {
   const connections = plugins.catalog.value.connections.filter(connection => connection.pluginId === entry.id)
   const requests = connections.reduce((count, connection) => count + connection.requests.length, 0)
   const failed = connections.map(connectionState).find(status => status.tone === 'coral')
+  // The catalog omits grants for selected tools.
   const agents = new Set(connections.flatMap(connection => connection.agentIds ?? [])).size
+  const fullAccess = agents ? `Full access for ${agentCount(agents)}` : 'No full access grants'
   const review = entry.status === 'needs_approval' || entry.status === 'invalid'
   let issue: Pick<Tool, 'problem' | 'action' | 'tone'> = {}
   // Files that changed stop the connections too: approving them comes first.
@@ -203,7 +204,7 @@ function pluginTool(entry: PluginEntry): Tool {
     // A package not approved yet has no page of its own: its review opens from the plugins.
     to: review ? '/plugins' : `/plugins/${entry.id}`,
     name: entry.manifest?.name ?? entry.id,
-    detail: paused ? 'Plugin · Paused' : entry.manifest?.agentAccess ? `Plugin · ${agentCount(agents)}` : 'Plugin',
+    detail: paused ? 'Plugin · Paused' : entry.manifest?.agentAccess ? `Plugin · ${fullAccess}` : 'Plugin',
     ...issue,
     muted: paused,
     plugin: entry,
@@ -237,7 +238,7 @@ const tools = computed<Tool[]>(() => {
   const { packages, connections } = plugins.catalog.value
   return [
     ...packages.filter(entry => pluginNeedsOwner(entry, connections) || connections.some(connection => connection.pluginId === entry.id)).map(pluginTool),
-    ...[...state.mcps].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a))).map(mcpTool),
+    ...state.mcps.map(mcpTool),
   ].sort((a, b) => Number(!!b.problem) - Number(!!a.problem) || Number(!!a.muted) - Number(!!b.muted))
 })
 const toolsRead = computed(() => plugins.loaded.value && listKnown('mcps'))
@@ -311,7 +312,6 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         Accounts
       </h2>
       <span class="flex items-center gap-2 text-[13px] text-muted">
-        <span class="tablet:hidden">New runs use the account with the most left</span>
         <button
           type="button"
           class="grid size-8 place-items-center rounded-full text-subtle hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50 phone:size-11"
@@ -362,6 +362,9 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           </p>
           <p v-if="providers[group.provider].ordered && group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             {{ providers[group.provider].label }} models offered by several connections run on the first available one, top to bottom.
+          </p>
+          <p v-else-if="group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
+            New {{ providers[group.provider].label }} runs prefer the available account with the most capacity left.
           </p>
           <div
             v-for="(account, index) in group.items"

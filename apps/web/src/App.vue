@@ -689,7 +689,7 @@ watch(() => route.path, async () => {
 const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path.startsWith('/projects/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/') || /^\/skills\/./.test(route.path))
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path.startsWith('/projects/') || route.path === '/authorize' || route.path.startsWith('/settings/') || listHidden.value || /^\/skills\/./.test(route.path))
 const chats = useChatList()
 const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
 
@@ -763,6 +763,7 @@ const badge = computed(() => filBadge(fil.value))
 // within a short delay, and at once when it comes back into view.
 const USABLE_REFRESH_MS = 30_000
 let usableTimer = 0
+let chordTimer: number | undefined
 
 function visible() {
   if (!document.hidden && state.authenticated)
@@ -788,6 +789,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', trackConversationPointer, true)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
+  window.clearTimeout(chordTimer)
 })
 
 watch(() => route.fullPath, () => {
@@ -799,8 +801,8 @@ watch(() => route.path, () => {
 })
 
 // Global shortcuts: ⌘K anywhere; single keys only outside fields and dialogs. G starts a chord.
-let chord = 0
-const chordHint = ref(false)
+const chordDuration = 1200
+const chordUntil = ref(0)
 
 function key(event: KeyboardEvent) {
   if (!state.authenticated || navigationDisabled.value)
@@ -827,9 +829,9 @@ function key(event: KeyboardEvent) {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || dialogOpen)
     return
   const letter = event.key.toLowerCase()
-  if (chord && Date.now() - chord < 1200) {
-    chord = 0
-    chordHint.value = false
+  if (Date.now() < chordUntil.value) {
+    window.clearTimeout(chordTimer)
+    chordUntil.value = 0
     const destination = workspaceShortcutDestination(letter)
     if (destination) {
       event.preventDefault()
@@ -840,9 +842,9 @@ function key(event: KeyboardEvent) {
   }
 
   if (letter === 'g') {
-    chord = Date.now()
-    chordHint.value = true
-    setTimeout(() => chordHint.value = false, 1200)
+    window.clearTimeout(chordTimer)
+    chordUntil.value = Date.now() + chordDuration
+    chordTimer = window.setTimeout(() => chordUntil.value = 0, chordDuration)
   }
   else if (event.key === '?') {
     event.preventDefault()
@@ -1228,7 +1230,7 @@ function submitSnooze() {
       </RouterLink>
     </nav>
     <Transition name="signal-pop">
-      <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
+      <p v-if="chordUntil" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
         <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">A</kbd> Agents · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">P</kbd> Space · <kbd class="keycap">S</kbd> Settings
       </p>
     </Transition>
@@ -1292,8 +1294,4 @@ function submitSnooze() {
 /* Each place rises in as it opens. */
 .page:not(.page-fil):not(.page-chat) > :deep(*) { animation: page-in 0.32s var(--ease-signal) both; }
 @keyframes page-in { from { transform: translateY(6px); } }
-@media (prefers-reduced-motion: reduce) {
-  .dock-pill { transition: none; }
-  .page > :deep(*) { animation: none; }
-}
 </style>

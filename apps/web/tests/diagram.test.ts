@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import corpus from '../../../tests/fixtures/diagrams.json'
 import {
   cleanLabel,
+  DIAGRAM_LIMITS,
   DiagramError,
   diagramKind,
   isDiagramLanguage,
@@ -24,19 +25,22 @@ function points(item: PathItem) {
   })
 }
 
+function pathBounds(item: PathItem) {
+  const vertices = points(item)
+  const xs = vertices.map(([x]) => x)
+  const ys = vertices.map(([, y]) => y)
+  return {
+    left: Math.min(...xs),
+    right: Math.max(...xs),
+    top: Math.min(...ys),
+    bottom: Math.max(...ys),
+  }
+}
+
 function nodeBoxes(scene: Scene) {
   return scene.items
     .filter((item): item is PathItem => item.kind === 'path' && !!item.shadow)
-    .map((item) => {
-      const xs = points(item).map(([x]) => x)
-      const ys = points(item).map(([, y]) => y)
-      return {
-        left: Math.min(...xs),
-        right: Math.max(...xs),
-        top: Math.min(...ys),
-        bottom: Math.max(...ys),
-      }
-    })
+    .map(pathBounds)
 }
 
 describe('diagrams (shared Android corpus)', () => {
@@ -60,6 +64,30 @@ describe('diagrams (shared Android corpus)', () => {
 })
 
 describe('diagram layout', () => {
+  it('keeps property names inside quoted flowchart labels as text', () => {
+    const diagram = parseDiagram(`flowchart TD
+      A@{ label: "shape: diamond" }
+      B@{ label: 'start, shape: diamond', shape: circle }`)
+    expect(diagram).toMatchObject({
+      nodes: [{ shape: 'rect', label: 'shape: diamond' }, { shape: 'circle', label: 'start, shape: diamond' }],
+    })
+  })
+
+  it('ignores numeric pie metadata but keeps quoted slices', () => {
+    const diagram = parseDiagram('pie\naccTitle: 2026\naccDescr: Finished: 2026\n"accTitle": 3\n"accDescr": 2')
+    expect(diagram).toMatchObject({ slices: [{ label: 'accTitle', value: 3 }, { label: 'accDescr', value: 2 }] })
+  })
+
+  it.each(['A<<->>B', 'B<<-->>A'])('fits wide sequence badges between the arrowheads of %s', (message) => {
+    const scene = layoutDiagram(parseDiagram(`sequenceDiagram\nparticipant A\nparticipant B\nautonumber 1234567890123\n${message}`), measure)
+    const filled = scene.items.filter((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'edge')
+    const badge = pathBounds(filled.find(path => !path.stroke)!)
+    const heads = filled.filter(path => path.stroke).map(pathBounds).sort((a, b) => a.left - b.left)
+    expect(heads).toHaveLength(2)
+    expect(heads[0]!.right).toBeLessThan(badge.left)
+    expect(heads[1]!.left).toBeGreaterThan(badge.right)
+  })
+
   it('paints nested sequence backgrounds from parent to child', () => {
     const scene = layoutDiagram(parseDiagram('sequenceDiagram\nparticipant A\nrect rgb(255,0,0)\nrect rgb(0,255,0)\nA->>A: Hi\nend\nend'), measure)
     const colors = scene.items.filter((item): item is PathItem => item.kind === 'path' && item.opacity !== undefined && !!item.fill && 'color' in item.fill).map(item => item.fill && 'color' in item.fill ? item.fill.color : undefined)
@@ -72,15 +100,13 @@ describe('diagram layout', () => {
     'sequenceDiagram\nparticipant A\nparticipant B\nparticipant C\nloop Outer\nA->>A: Before\nrect rgb(255,0,0)\nend\nend',
   ])('keeps complete nested sequence frames within their parents %#', (source) => {
     const scene = layoutDiagram(parseDiagram(source), measure)
-    const frames = scene.items.filter((item): item is PathItem => item.kind === 'path' && item.d.at(-1)?.[0] === 'Z' && ((item.stroke && 'tone' in item.stroke && item.stroke.tone === 'cluster-line' && item.width === 1.25) || (item.opacity !== undefined && !!item.fill))).map((item) => {
-      const vertices = points(item)
-      return {
-        left: Math.min(...vertices.map(([x]) => x)),
-        right: Math.max(...vertices.map(([x]) => x)),
-        top: Math.min(...vertices.map(([, y]) => y)),
-        bottom: Math.max(...vertices.map(([, y]) => y)),
-      }
-    }).sort((a, b) => a.top - b.top)
+    const frames = scene.items
+      .filter((item): item is PathItem => item.kind === 'path' && item.d.at(-1)?.[0] === 'Z' && (
+        (item.stroke && 'tone' in item.stroke && item.stroke.tone === 'cluster-line' && item.width === 1.25)
+        || (item.opacity !== undefined && !!item.fill)
+      ))
+      .map(pathBounds)
+      .sort((a, b) => a.top - b.top)
     expect(frames).toHaveLength(2)
     const [outer, inner] = frames as [typeof frames[number], typeof frames[number]]
     expect(inner.left).toBeGreaterThanOrEqual(outer.left + 4)
@@ -109,15 +135,9 @@ describe('diagram layout', () => {
     if (graph.kind !== 'graph')
       throw new Error('Expected a graph')
     const scene = layoutDiagram(graph, measure)
-    const groups = scene.items.filter((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'cluster' && !!item.stroke).map((item) => {
-      const vertices = points(item)
-      return {
-        left: Math.min(...vertices.map(([x]) => x)),
-        right: Math.max(...vertices.map(([x]) => x)),
-        top: Math.min(...vertices.map(([, y]) => y)),
-        bottom: Math.max(...vertices.map(([, y]) => y)),
-      }
-    })
+    const groups = scene.items
+      .filter((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'cluster' && !!item.stroke)
+      .map(pathBounds)
     const disjoint = (a: typeof groups[number], b: typeof groups[number]) => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
     expect(groups).toHaveLength(graph.clusters.length)
     for (const [index, group] of groups.entries()) {
@@ -147,6 +167,15 @@ describe('diagram layout', () => {
     ['sequenceDiagram;participant A as Alice;participant B as Bob;autonumber;A->>B: First #59; &#59; &amp;;B-->>A: Response', 'sequenceDiagram\nparticipant A as Alice\nparticipant B as Bob\nautonumber\nA->>B: First #59; &#59; &amp;\nB-->>A: Response'],
   ])('preserves semicolon-separated sequence steps %#', (compact, expanded) => {
     expect(parseDiagram(compact)).toEqual(parseDiagram(expanded))
+  })
+
+  it('counts implicit block endings toward the sequence step limit', () => {
+    const source = `sequenceDiagram\nparticipant A\nend\n${'loop\n'.repeat(DIAGRAM_LIMITS.items / 2)}`
+    const diagram = parseDiagram(source)
+    if (diagram.kind !== 'sequence')
+      throw new Error('Expected a sequence')
+    expect(diagram.items).toHaveLength(DIAGRAM_LIMITS.items)
+    expect(() => parseDiagram(`${source}A->>A: extra`)).toThrow('too many steps')
   })
 
   it.each([
@@ -308,23 +337,28 @@ describe('diagram layout', () => {
     expect(right).toBeLessThan(peer.x)
   })
 
-  it('fits deep activations and leaves neighboring lifelines and frames clear', () => {
-    const sources = [
-      `sequenceDiagram\nparticipant A\n${'activate A\n'.repeat(20)}`,
-      `sequenceDiagram\nparticipant A\nparticipant B\n${'activate A\n'.repeat(80)}`,
-      `sequenceDiagram\nparticipant A\nloop Nested\n${'activate A\n'.repeat(80)}end`,
-    ]
-    for (const source of sources) {
-      const scene = layoutDiagram(parseDiagram(source), measure)
-      const bars = scene.items.filter((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'data')
-      const right = Math.max(...bars.flatMap(item => points(item).map(([x]) => x + (item.width ?? 0) / 2)))
-      expect(right).toBeLessThan(scene.width)
+  it.each([
+    { depth: 20, obstacle: 'none', source: `sequenceDiagram\nparticipant A\n${'activate A\n'.repeat(20)}` },
+    { depth: 80, obstacle: 'peer', source: `sequenceDiagram\nparticipant A\nparticipant B\n${'activate A\n'.repeat(80)}` },
+    { depth: 80, obstacle: 'frame', source: `sequenceDiagram\nparticipant A\nloop Nested\n${'activate A\n'.repeat(80)}end` },
+  ])('fits $depth activations clear of obstacles ($obstacle)', ({ depth, obstacle, source }) => {
+    const scene = layoutDiagram(parseDiagram(source), measure)
+    const bars = scene.items.filter((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'data')
+    expect(bars).toHaveLength(depth)
+    const right = Math.max(...bars.map(item => pathBounds(item).right + (item.width ?? 0) / 2))
+    expect(right).toBeLessThan(scene.width)
+
+    if (obstacle === 'peer') {
       const peer = scene.items.find(item => item.kind === 'text' && item.lines[0] === 'B')
-      if (peer?.kind === 'text')
-        expect(right).toBeLessThan(peer.x)
+      if (peer?.kind !== 'text')
+        throw new Error('Expected a neighboring lifeline')
+      expect(right).toBeLessThan(peer.x)
+    }
+
+    if (obstacle === 'frame') {
       const frame = scene.items.find((item): item is PathItem => item.kind === 'path' && !!item.stroke && 'tone' in item.stroke && item.stroke.tone === 'cluster-line' && !item.dash)
-      if (frame)
-        expect(right).toBeLessThan(Math.max(...points(frame).map(([x]) => x)))
+      expect(frame).toBeDefined()
+      expect(right).toBeLessThan(pathBounds(frame!).right)
     }
   })
 
@@ -333,11 +367,12 @@ describe('diagram layout', () => {
     const source = shape === 'choice' ? `stateDiagram-v2\ndirection ${direction}\nstate A <<choice>>\nA --> A : retry` : `flowchart ${direction}\n${node} -->|retry| A`
     const scene = layoutDiagram(parseDiagram(source), measure)
     const outline = scene.items.find((item): item is PathItem => item.kind === 'path' && !!item.shadow)!
-    const vertices = points(outline)
-    const left = Math.min(...vertices.map(([x]) => x))
-    const right = Math.max(...vertices.map(([x]) => x))
-    const top = Math.min(...vertices.map(([, y]) => y))
-    const bottom = Math.max(...vertices.map(([, y]) => y))
+    const {
+      left,
+      right,
+      top,
+      bottom,
+    } = pathBounds(outline)
     const curve = scene.items.find((item): item is PathItem => item.kind === 'path' && !item.fill && !!item.stroke && 'tone' in item.stroke && item.stroke.tone === 'edge')!
     const head = scene.items.find((item): item is PathItem => item.kind === 'path' && !!item.fill && 'tone' in item.fill && item.fill.tone === 'edge')!
     for (const [x, y] of [points(curve)[0]!, points(head)[0]!]) {
@@ -435,6 +470,12 @@ describe('diagram layout', () => {
     expect(graph.kind === 'graph' && graph.nodes.map(node => node.id)).toEqual(['A', 'B', 'C'])
     expect(graph.kind === 'graph' && graph.nodes[0]!.style).toEqual({ fill: 'blue', stroke: 'navy' })
     expect(graph.kind === 'graph' && graph.edges.map(edge => [edge.from, edge.to])).toEqual([['A', 'B'], ['B', 'C']])
+  })
+
+  it('distinguishes a node class suffix from a CSS property after a style statement', () => {
+    const graph = parseDiagram('flowchart TD\nA; classDef red fill:red; style A fill:blue; B:::red --> C')
+    expect(graph.kind === 'graph' && graph.nodes.map(node => [node.id, node.style?.fill])).toEqual([['A', 'blue'], ['B', 'red'], ['C', undefined]])
+    expect(graph.kind === 'graph' && graph.edges.map(edge => [edge.from, edge.to])).toEqual([['B', 'C']])
   })
 
   it.each(['LR', 'RL'].flatMap(direction => [false, true].map(empty => ({ direction, empty }))))('keeps horizontal cluster titles inside their boxes in $direction (empty=$empty)', ({ direction, empty }) => {

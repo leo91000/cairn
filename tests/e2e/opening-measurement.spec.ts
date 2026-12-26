@@ -6,7 +6,6 @@ import {
   expect,
   test,
   useRelayForHttpMocks,
-  workspacePath,
 } from './fixtures'
 import { showWholeFil } from './navigation'
 
@@ -39,12 +38,16 @@ async function open(page: Page, key: string, previous: string, target: string) {
     const w = window as any
     w.__frames = []
     w.__shift = 0
-    new PerformanceObserver((list) => {
-      for (const entry of list.getEntries() as any[]) {
+
+    function recordShifts(entries: PerformanceEntry[]) {
+      for (const entry of entries as any[]) {
         if (!entry.hadRecentInput)
           w.__shift += entry.value
       }
-    }).observe({ type: 'layout-shift', buffered: false })
+    }
+
+    const observer = new PerformanceObserver(list => recordShifts(list.getEntries()))
+    observer.observe({ type: 'layout-shift', buffered: false })
     const start = performance.now()
 
     // A task queued during a frame runs once that frame is painted, after its resize
@@ -61,8 +64,9 @@ async function open(page: Page, key: string, previous: string, target: string) {
       // The last message the reader sees: where a jump shows first.
       const anchor = messages.findLast(message => message.getBoundingClientRect().top < edge)
       const statuses = [...document.querySelectorAll('[role="status"]')].map(status => status.textContent ?? '')
+      const at = performance.now() - start
       w.__frames.push({
-        at: performance.now() - start,
+        at,
         path: location.pathname,
         messages: texts.length,
         previous: texts.some(text => text.includes(previous)),
@@ -72,14 +76,19 @@ async function open(page: Page, key: string, previous: string, target: string) {
         anchor: anchor?.textContent?.slice(0, 80) ?? '',
         anchorTop: Math.round(anchor?.getBoundingClientRect().top ?? 0),
       })
-      if (performance.now() - start < 2500)
+      if (at < 2500) {
         requestAnimationFrame(afterPaint)
+      }
+      else {
+        recordShifts(observer.takeRecords())
+        observer.disconnect()
+      }
     }
 
     requestAnimationFrame(afterPaint)
   }, { previous, target })
   await page.locator(`[data-fil-key="${key}"]`).first().click()
-  await page.waitForFunction(() => (window as any).__frames.at(-1).at >= 2500)
+  await page.waitForFunction(() => (window as any).__frames.at(-1)?.at >= 2500)
   page.off('request', collect)
   const frames: Frame[] = await page.evaluate(() => (window as any).__frames)
   const shift: number = await page.evaluate(() => (window as any).__shift)
@@ -87,11 +96,13 @@ async function open(page: Page, key: string, previous: string, target: string) {
   const selected = frames.filter(frame => frame.path === destination)
   const shown = selected.findIndex(frame => frame.target)
   let moves = 0
-  for (let index = Math.max(shown, 0) + 1; index < selected.length; index++) {
-    const before = selected[index - 1]!
-    const after = selected[index]!
-    if (before.anchor !== after.anchor || Math.abs(before.anchorTop - after.anchorTop) > 1)
-      moves++
+  if (shown >= 0) {
+    for (let index = shown + 1; index < selected.length; index++) {
+      const before = selected[index - 1]!
+      const after = selected[index]!
+      if (before.anchor !== after.anchor || Math.abs(before.anchorTop - after.anchorTop) > 1)
+        moves++
+    }
   }
 
   return {
@@ -105,6 +116,16 @@ async function open(page: Page, key: string, previous: string, target: string) {
     layoutShift: Math.round(shift * 1000) / 1000,
     historyRequests: requests.length,
   }
+}
+
+function median(samples: unknown[]) {
+  const values = samples.filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  if (!values.length)
+    return null
+
+  values.sort((a, b) => a - b)
+  const middle = Math.floor(values.length / 2)
+  return values.length % 2 ? values[middle]! : (values[middle - 1]! + values[middle]!) / 2
 }
 
 // A relayed installation answers after a network round trip; locally everything would
@@ -172,8 +193,7 @@ test('measure conversation opening', async ({ page, workspace }) => {
     const toolsLatest = `Round ${round} after the tools`
     workspace.service.store.event(tools.id, 'item.completed', toolsLatest, { item: { id: 'tools-latest', type: 'agent_message', text: toolsLatest } })
 
-    await page.goto(workspacePath(`/chats/${first.id}`))
-    await authenticateWorkspace(page)
+    await authenticateWorkspace(page, `/chats/${first.id}`)
     await expect(page.locator('.activity-message').getByText(firstText, { exact: true }).first()).toBeVisible()
     await showWholeFil(page)
     await page.waitForTimeout(500)
@@ -200,11 +220,10 @@ test('measure conversation opening', async ({ page, workspace }) => {
   }
 
   const scenarios = [...new Set(results.map(result => result.scenario as string))]
-  const median = (values: number[]) => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)]!
   const summary = Object.fromEntries(scenarios.map((scenario) => {
     const rows = results.filter(result => result.scenario === scenario)
     const keys = Object.keys(rows[0]!).filter(key => key !== 'round' && key !== 'scenario')
-    return [scenario, Object.fromEntries(keys.map(key => [key, median(rows.map(row => Number(row[key] ?? Number.NaN)))]))]
+    return [scenario, Object.fromEntries(keys.map(key => [key, median(rows.map(row => row[key]))]))]
   }))
   await test.info().attach('opening.json', { body: JSON.stringify({ results, summary }, null, 2), contentType: 'application/json' })
   process.stdout.write(`OPENING_PROFILE ${JSON.stringify({ results, summary })}\n`)

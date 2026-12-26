@@ -2,7 +2,6 @@
 import { ref, useId } from 'vue'
 import { useSectionFocus } from '../navigation-focus'
 
-// One subject of the settings: its title and its action over a card that holds it.
 withDefaults(defineProps<{
   title: string
   description?: string

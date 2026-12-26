@@ -56,6 +56,7 @@ import {
 } from '../live-moments'
 import { messageTimeContext } from '../message-times'
 import { ARRIVAL, revealMessages } from '../motion'
+import { useNoticeTimeline } from '../notices'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import {
@@ -97,7 +98,6 @@ const props = defineProps<{
   task: string
   more: boolean
   loading: boolean
-  trimmed: number
   compactToolbar?: boolean
   panelOpen?: boolean
   /** The window has room for a file beside the conversation. */
@@ -175,9 +175,10 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
   const next = props.wakeup?.wakeup ?? null
   return previous && next?.id === previous.id && JSON.stringify(next.observation) === JSON.stringify(previous.observation) ? previous : next
 })
+const noticeTimeline = useNoticeTimeline(() => props.timeline, () => !!props.chat)
 // Pending sends and file updates leave the interpreted timeline intact.
 const historyEntries = computed(() => {
-  const history = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
+  const history = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, noticeTimeline.value)
   return withChatExpiration(history, !!props.environmentExpired, props.environmentExpiredAt ?? null, props.more)
 })
 const entries = computed(() => {
@@ -1437,9 +1438,6 @@ defineExpose({
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->
             <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-[calc(var(--dock-overlap,0px)+1.75rem)] px-9 mx-auto my-0 phone:px-4 phone:pt-6 phone:pb-[calc(var(--dock-overlap,0px)+1.5rem)]">
-              <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
-                Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
-              </p>
               <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
                 <template v-for="entry in entries" :key="entryKey(entry)">
                   <div v-if="entry.kind === 'deliverables'" class="my-3" :data-settled-row="newRail(entry.files) ? undefined : ''">

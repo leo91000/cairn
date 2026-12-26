@@ -304,13 +304,11 @@ export class GraphBuilder {
       throw new DiagramError('Links between a group and its own descendants are not supported.')
     }
 
-    const known = new Set([...nodes.map(node => node.id), ...this.clusters.keys()])
-    const edges = this.edges.filter(edge => known.has(edge.from) && known.has(edge.to))
     const graph: GraphDiagram = {
       kind: 'graph',
       direction: dir,
       nodes,
-      edges,
+      edges: this.edges,
       clusters: [...this.clusters.values()],
     }
     if (title)

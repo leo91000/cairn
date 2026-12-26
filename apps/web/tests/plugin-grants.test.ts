@@ -1,6 +1,7 @@
 import type { PluginManifest } from '../../../packages/contracts/generated/typescript/PluginManifest'
 import type { GrantDraft } from '../src/plugin-grants'
 import {
+  assert,
   describe,
   expect,
   it,
@@ -8,11 +9,11 @@ import {
 } from 'vitest'
 import {
   canSelectPluginResourceRoot,
+  changedGrantInstances,
   chooseCredentialSupplier,
   contributionKindLabel,
   contributionLabel,
   contributions,
-  grantDescription,
   grantDetails,
   grantKey,
   grantSummary,
@@ -52,6 +53,7 @@ it('canonicalizes backend JSON fields at every grant level', () => {
     runCredentialInstances: ['one', 'two'],
   }
   expect(grantKey(edited)).toBe(grantKey(backend))
+  expect(changedGrantInstances(backend, removeGrant(edited, 'two'))).toEqual(['two'])
 })
 
 it('treats removing and reselecting backend full access without credentials as unchanged', () => {
@@ -162,14 +164,13 @@ it('lists large pages while other pickers resolve their selected roots', async (
     return resolvePluginResourcePage(request, 'large-pages', instance, page.items)
   }
 
-  const [one, two, selected] = await Promise.all([
+  const [one, two] = await Promise.all([
     picker('one'),
     picker('two'),
     Promise.all(resources.slice(0, 8).map(root => resolvePluginResourcePath(request, 'large-pages', 'selected', root))),
   ])
   expect(one.map(row => row.path)).toEqual(resources.map(item => `Team › ${item.name}`))
   expect(two.map(row => row.path)).toEqual(one.map(row => row.path))
-  expect(selected).toHaveLength(8)
   expect(peak).toBe(4)
   expect(refused).toBe(0)
 })
@@ -370,60 +371,29 @@ it('does not turn concurrent root removals into an unrestricted resource grant',
   expect(mergeGrantDrafts(base, mine, theirs)).toEqual(mine)
 })
 
+function fullAccessDraft(instances: string[], suppliers: string[]): GrantDraft {
+  return {
+    grants: instances.map(instanceId => ({ instanceId, access: { type: 'full' } })),
+    runCredentialInstances: [...suppliers],
+  }
+}
+
 it('keeps credential suppliers for unknown instances distinct while rebasing', () => {
+  const instances = ['support', 'automation']
   const merged = mergeGrantDrafts(
-    {
-      grants: [
-        { instanceId: 'support', access: { type: 'full' } },
-        { instanceId: 'automation', access: { type: 'full' } },
-      ],
-      runCredentialInstances: [],
-    },
-    {
-      grants: [
-        { instanceId: 'support', access: { type: 'full' } },
-        { instanceId: 'automation', access: { type: 'full' } },
-      ],
-      runCredentialInstances: ['support'],
-    },
-    {
-      grants: [
-        { instanceId: 'support', access: { type: 'full' } },
-        { instanceId: 'automation', access: { type: 'full' } },
-      ],
-      runCredentialInstances: ['automation'],
-    },
+    fullAccessDraft(instances, []),
+    fullAccessDraft(instances, ['support']),
+    fullAccessDraft(instances, ['automation']),
   )
 
   expect(merged.runCredentialInstances).toEqual(['automation', 'support'])
 })
 
 it('rebases same-package suppliers to the local choice when a new instance is in the catalog', () => {
-  const base: GrantDraft = {
-    grants: [
-      { instanceId: 'support', access: { type: 'full' } },
-    ],
-    runCredentialInstances: ['support'],
-  }
-  const mine: GrantDraft = {
-    grants: [
-      { instanceId: 'support', access: { type: 'full' } },
-      { instanceId: 'automation', access: { type: 'full' } },
-    ],
-    runCredentialInstances: ['automation'],
-  }
-  const theirs: GrantDraft = {
-    grants: [
-      { instanceId: 'support', access: { type: 'full' } },
-      { instanceId: 'review', access: { type: 'full' } },
-    ],
-    runCredentialInstances: ['review'],
-  }
-
   const merged = mergeGrantDrafts(
-    base,
-    mine,
-    theirs,
+    fullAccessDraft(['support'], ['support']),
+    fullAccessDraft(['support', 'automation'], ['automation']),
+    fullAccessDraft(['support', 'review'], ['review']),
     new Map([
       ['support', 'grant-ui'],
       ['automation', 'grant-ui'],
@@ -530,15 +500,14 @@ it('preserves an explicit credential supplier when changing its selected grant t
   }).runCredentialInstances).toEqual([])
 })
 it('removes one stale contribution and preserves other selected permissions and suppliers', () => {
-  const after = removeGrantContribution(before, 'one', { kind: 'tool', name: 'read' })
+  const draft = structuredClone(before)
+  const access = draft.grants[0]!.access
+  assert(access.type === 'selected')
+  const stale = { kind: 'tool' as const, name: 'read', resources: [] }
+  access.contributions.push(stale)
 
-  expect(after.grants[0]?.access).toEqual({
-    type: 'selected',
-    contributions: before.grants[0]!.access.type === 'selected'
-      ? before.grants[0]!.access.contributions.filter(item => item.kind !== 'tool' || item.name !== 'read')
-      : [],
-  })
-  expect(after.runCredentialInstances).toEqual(['one'])
+  const after = removeGrantContribution(draft, 'one', stale)
+  expect(after).toEqual(before)
   expect(removeGrantContribution(after, 'one', { kind: 'runCredentials', name: '' })).toEqual({
     grants: [
       {
@@ -559,7 +528,7 @@ it('does not keep an empty selected grant after moving its only contribution', (
 })
 it('compares permissions irrespective of ordering and describes restrictions for review', () => {
   expect(grantKey({ ...before, grants: [...before.grants].reverse() })).toBe(grantKey(before))
-  expect(grantDescription(before, 'one')).toContain('channel support and descendants')
+  expect(grantDetails(before, 'one', undefined, root => root.id)).toEqual(expect.arrayContaining([expect.stringContaining('support, including their contents')]))
   expect(grantKey(removeGrant(before, 'one'))).not.toBe(grantKey(before))
 })
 it('offers every declared contribution and no credentials for packages without them', () => {

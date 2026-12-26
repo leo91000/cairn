@@ -139,12 +139,19 @@ export function restoredComposer(returned: ChatMessage[], draft: string, goal?: 
   const first = returned[0]
   // A restore repeated after a reload does not add a block the draft already holds whole.
   const blocks = new Set(draft.split('\n\n').map(block => block.trim()))
+  const boundedDraft = `\n\n${draft.trim()}\n\n`
+  const alreadyRestored = (text: string) => text.includes('\n\n')
+    ? boundedDraft.includes(`\n\n${text}\n\n`)
+    : blocks.has(text)
   const texts = returned.map(message => commandText(message.text, goal))
-    .filter(text => text && !blocks.has(text))
+    .filter(text => text && !alreadyRestored(text))
     .sort((a, b) => Number(goalCommand(b) !== null) - Number(goalCommand(a) !== null))
+
+  // Several queued messages can reuse the same upload.
+  const attachments = returned.flatMap(message => message.attachments ?? [])
   return {
     text: [...texts, draft.trim()].filter(Boolean).join('\n\n'),
-    attachments: returned.flatMap(message => message.attachments ?? []),
+    attachments: [...new Map(attachments.map(file => [file.id, file])).values()],
     provider: first?.provider ?? '',
     model: first?.model ?? '',
     reasoning: first?.reasoning ?? '',

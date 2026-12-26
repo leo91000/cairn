@@ -25,75 +25,56 @@ import { enableChatPlan } from './chat-plan-setup'
 import { useRelayForHttpMocks } from './fixtures'
 import { openSettings, sectionLink, signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
-test('the owner changes the installation address and old links keep their query and fragment', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'custom-subdomain')
-})
+const scenarios = [
+  ['custom-subdomain', 'the owner changes the installation address and old links keep their query and fragment'],
+  ['account-access', 'installation subdomains preserve browser drafts and canonical account access'],
+  ['account-reauth', 'installation subdomains preserve passkey reauthentication, deep links and access changes'],
+  ['plan-draft', 'Back to Cairn recovers Plan under quota and clearing only the text keeps Plan across reload'],
+  ['second-tab-session', 'middle-clicking Back to Cairn restores a subdomain session draft and Plan in a new tab'],
+  ['second-tab-quota', 'editing a quota-limited subdomain draft in a second tab preserves the original Account snapshot'],
+  ['cleared-draft', 'a subdomain Account history entry cannot restore an explicitly cleared quota-limited Plan draft'],
+  ['transfer-deletion', 'deleting a conversation in another tab preserves the rest of a pending draft transfer'],
+  ['plan-setup-error', 'Plan fixture setup waits for a successful settings read after a 503'],
+  ['edited-send', 'sending an edited subdomain Account draft keeps the original return snapshot'],
+  ['newer-slug-transfer', 'subdomain transfer follows the newer slug revision and keeps its Plan choice'],
+  ['isolated-send', 'sending in one tab leaves the other tab’s Account draft intact'],
+  ['session-quota', 'a central draft transfers when the destination subdomain session storage is full'],
+  ['concurrent-drafts', 'Back to Cairn recovers the first quota-limited draft after ten more Account visits'],
+  ['account-shortcuts', 'keyboard shortcuts from central Account focus the destination and preserve a quota-limited draft'],
+  ['account-palette', 'keyboard palette conversations from central Account focus the composer and keep the typed text private'],
+  ['provisional-session', 'subdomain Account returns a member\'s provisional Plan draft (session)'],
+  ['provisional-quota', 'subdomain Account returns a member\'s provisional Plan draft (quota)'],
+] as const satisfies readonly [string, string][]
 
-test('installation subdomains preserve browser drafts and canonical account access', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-access')
-})
-
-test('installation subdomains preserve passkey reauthentication, deep links and access changes', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-reauth')
-})
-
-test('Back to Cairn recovers Plan under quota and clearing only the text keeps Plan across reload', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-draft')
-})
-
-test('middle-clicking Back to Cairn restores a subdomain session draft and Plan in a new tab', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab-session')
-})
-
-test('editing a quota-limited subdomain draft in a second tab preserves the original Account snapshot', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab-quota')
-})
-
-test('a subdomain Account history entry cannot restore an explicitly cleared quota-limited Plan draft', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'cleared-draft')
-})
-
-test('deleting a conversation in another tab preserves the rest of a pending draft transfer', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'transfer-deletion')
-})
-
-test('Plan fixture setup waits for a successful settings read after a 503', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-setup-error')
-})
-
-test('sending an edited subdomain Account draft keeps the original return snapshot', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'edited-send')
-})
-
-test('subdomain transfer follows the newer slug revision and keeps its Plan choice', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'newer-slug-transfer')
-})
-
-test('sending in one tab leaves the other tab’s Account draft intact', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'isolated-send')
-})
-
-test('a central draft transfers when the destination subdomain session storage is full', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'session-quota')
-})
-
-test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
-})
-
-test('keyboard shortcuts from central Account focus the destination and preserve a quota-limited draft', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-shortcuts')
-})
-
-test('keyboard palette conversations from central Account focus the composer and keep the typed text private', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-palette')
-})
-
-for (const storage of ['session', 'quota'] as const) {
-  test(`subdomain Account returns a member's provisional Plan draft (${storage})`, async ({ page, browser }, testInfo) => {
-    await runInstallationSubdomainJourney(page, browser, testInfo, `provisional-${storage}`)
+for (const [scenario, title] of scenarios) {
+  test(title, async ({ page, browser }, testInfo) => {
+    await runInstallationSubdomainJourney(page, browser, testInfo, scenario)
   })
+}
+
+function simulateFullSessionStorage(options: {
+  origin?: string
+  flag?: string
+  path?: string
+  maxWidth?: number
+}) {
+  if (options.origin && location.origin !== options.origin)
+    return
+  if (options.flag && localStorage.getItem(options.flag) !== '1')
+    return
+  if (options.path && location.pathname !== options.path)
+    return
+  if (options.maxWidth !== undefined && innerWidth > options.maxWidth)
+    return
+
+  const set = Storage.prototype.setItem
+  Storage.prototype.setItem = function (key, value) {
+    if (this === sessionStorage)
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    return set.call(this, key, value)
+  }
 }
 
 async function returnFromAccountWithKeyboard(back: Locator) {
@@ -106,7 +87,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'custom-subdomain' | 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'session-quota' | 'transfer-deletion' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: typeof scenarios[number][0],
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -118,10 +99,9 @@ async function runInstallationSubdomainJourney(
   const beaconPort = portBase + 200 + testInfo.parallelIndex
   if (!Number.isInteger(portBase) || portBase < 1024 || beaconPort > 65535)
     throw new Error('CAIRN_BROWSER_PORT_BASE must select valid unprivileged fixture ports.')
-  const fixture = await beaconRelayFixture(beaconPort)
+
   const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
   const schema = `subdomains_${crypto.randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
   const isolated = new URL(database)
   isolated.searchParams.set('options', `-c search_path=${schema}`)
   let frontPort = 0
@@ -183,11 +163,16 @@ async function runInstallationSubdomainJourney(
     upstream.on('error', () => socket.destroy())
     socket.on('error', () => upstream.destroy())
   })
-  proxy.listen(0, '127.0.0.1')
-  await once(proxy, 'listening')
-  frontPort = (proxy.address() as AddressInfo).port
-  const origin = `http://cairn.localhost:${frontPort}`
+
+  const fixture = await beaconRelayFixture(beaconPort)
+  let schemaCreated = false
   try {
+    executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
+    schemaCreated = true
+    proxy.listen(0, '127.0.0.1')
+    await once(proxy, 'listening')
+    frontPort = (proxy.address() as AddressInfo).port
+    const origin = `http://cairn.localhost:${frontPort}`
     if (browserName === 'webkit') {
       proxyContext = await browser.newContext({ proxy: { server: `http://127.0.0.1:${frontPort}` } })
       page = await proxyContext.newPage()
@@ -630,11 +615,7 @@ async function runInstallationSubdomainJourney(
     }
 
     if (scenario === 'isolated-send' || scenario === 'edited-send') {
-      const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: '{}',
-      })).json(), { id: installation.id, headers: csrf })
+      const chat = await installationRequest('/api/chats', 'POST', {})
       const path = `/chats/${chat.slug}`
       const chatUrl = `${hostedOrigin}${path}`
       if (scenario === 'edited-send') {
@@ -787,14 +768,7 @@ async function runInstallationSubdomainJourney(
             // are installed. Force quota on a fresh navigation in the same tab.
             const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
             const returnUrl = new URL((await back.getAttribute('href'))!, page.url())
-            await tab.addInitScript(() => {
-              const set = Storage.prototype.setItem
-              Storage.prototype.setItem = function (key, value) {
-                if (this === sessionStorage)
-                  throw new DOMException('Storage full', 'QuotaExceededError')
-                return set.call(this, key, value)
-              }
-            })
+            await tab.addInitScript(simulateFullSessionStorage, {})
             await tab.evaluate(() => sessionStorage.clear())
             await tab.goto(returnUrl.href)
             await expect(secondComposer).toHaveValue(text)
@@ -847,7 +821,7 @@ async function runInstallationSubdomainJourney(
     }
 
     const desktopViewport = page.viewportSize()!
-    const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}' })).json(), { id: installation.id, headers: csrf })
+    const chat = await installationRequest('/api/chats', 'POST', {})
     if (scenario === 'account-reauth') {
       const conversationReturnUrl = `${hostedOrigin}/chats/${chat.slug}?source=account#reply`
       await page.goto(conversationReturnUrl)
@@ -861,18 +835,7 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
       await expect(page).toHaveURL(new RegExp(`^${origin}/installations/${installation.slug}/settings/account\\?return_to=`))
       if (browserName !== 'webkit') {
-        const cdp = await page.context().newCDPSession(page)
-        await cdp.send('WebAuthn.enable')
-        await cdp.send('WebAuthn.addVirtualAuthenticator', {
-          options: {
-            protocol: 'ctap2',
-            transport: 'internal',
-            hasResidentKey: true,
-            hasUserVerification: true,
-            isUserVerified: true,
-            automaticPresenceSimulation: true,
-          },
-        })
+        await addVirtualAuthenticator(page)
         await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
         await expect(page.getByText('My passkey', { exact: true })).toBeVisible()
         await page.getByRole('button', { name: 'Add Google', exact: true }).click()
@@ -932,7 +895,8 @@ async function runInstallationSubdomainJourney(
       await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
 
       const accountBookmark = `${origin}/installations/${installation.slug}/settings/account`
-      if (browserName === 'webkit') {
+
+      async function checkBookmarkReturn() {
         for (const layout of ['desktop', 'phone'] as const) {
           await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
             await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
@@ -949,7 +913,10 @@ async function runInstallationSubdomainJourney(
             expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
           })
         }
+      }
 
+      if (browserName === 'webkit') {
+        await checkBookmarkReturn()
         return
       }
 
@@ -1035,22 +1002,7 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
       await expect(page).toHaveURL(`${hostedOrigin}/`)
 
-      for (const layout of ['desktop', 'phone'] as const) {
-        await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
-          await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
-          await page.goto(accountBookmark)
-          await expect(page).toHaveURL(accountBookmark)
-          const back = layout === 'phone'
-            ? page.getByRole('button', { name: 'Back to installation', exact: true })
-            : page.getByRole('link', { name: 'Back to Cairn', exact: true })
-          await returnFromAccountWithKeyboard(back)
-          await expect(page).toHaveURL(`${hostedOrigin}/`)
-          const heading = layout === 'phone' ? /^Fil$/ : /^(What are we building\?|All balanced)$/
-          await expect(page.getByRole('heading', { name: heading, level: 1 })).toBeFocused()
-          const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
-          expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
-        })
-      }
+      await checkBookmarkReturn()
 
       await page.setViewportSize(desktopViewport)
 
@@ -1224,16 +1176,7 @@ async function runInstallationSubdomainJourney(
 
     await test.step('Back to Cairn after six minutes preserves a quota-limited search draft through reload and edits', async () => {
       await page.evaluate(() => localStorage.setItem('test-full-session-storage', '1'))
-      await page.addInitScript((workspaceOrigin) => {
-        if (location.origin !== workspaceOrigin || localStorage.getItem('test-full-session-storage') !== '1')
-          return
-        const set = Storage.prototype.setItem
-        Storage.prototype.setItem = function (key, value) {
-          if (this === sessionStorage)
-            throw new DOMException('Storage full', 'QuotaExceededError')
-          return set.call(this, key, value)
-        }
-      }, hostedOrigin)
+      await page.addInitScript(simulateFullSessionStorage, { origin: hostedOrigin, flag: 'test-full-session-storage' })
       await page.goto(`${hostedOrigin}/`)
       const privateDraft = 'The owls moved the private rehearsal to Thursday'
       await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
@@ -1289,16 +1232,7 @@ async function runInstallationSubdomainJourney(
       await page.evaluate(() => localStorage.removeItem('test-full-session-storage'))
     })
 
-    await page.addInitScript((workspaceOrigin) => {
-      if (location.origin !== workspaceOrigin || location.pathname !== '/rules')
-        return
-      const set = Storage.prototype.setItem
-      Storage.prototype.setItem = function (key, value) {
-        if (this === sessionStorage)
-          throw new DOMException('Storage full', 'QuotaExceededError')
-        return set.call(this, key, value)
-      }
-    }, hostedOrigin)
+    await page.addInitScript(simulateFullSessionStorage, { origin: hostedOrigin, path: '/rules' })
     const rulesUrl = `${hostedOrigin}/rules?source=account#rules`
     await page.goto(rulesUrl)
     const rulesHeading = page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })
@@ -1359,16 +1293,7 @@ async function runInstallationSubdomainJourney(
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     await expect(backToFil).toBeFocused()
 
-    await page.addInitScript(() => {
-      if (location.pathname !== '/settings' || innerWidth > 420)
-        return
-      const set = Storage.prototype.setItem
-      Storage.prototype.setItem = function (key, value) {
-        if (this === sessionStorage)
-          throw new DOMException('Storage full', 'QuotaExceededError')
-        return set.call(this, key, value)
-      }
-    })
+    await page.addInitScript(simulateFullSessionStorage, { path: '/settings', maxWidth: 420 })
     await page.goto(`${hostedOrigin}/settings`)
     const account = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Account', exact: true })
     await account.press('Enter')
@@ -1391,8 +1316,12 @@ async function runInstallationSubdomainJourney(
     await fixture.close()
     for (const socket of upgraded)
       socket.destroy()
-    proxy.closeAllConnections()
-    await new Promise<void>(resolve => proxy.close(() => resolve()))
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
+    if (proxy.listening) {
+      proxy.closeAllConnections()
+      await new Promise<void>(resolve => proxy.close(() => resolve()))
+    }
+
+    if (schemaCreated)
+      executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
   }
 }

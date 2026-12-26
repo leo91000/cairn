@@ -12,6 +12,7 @@ import {
   apiBlob,
   ApiError,
   apiUrl,
+  notify,
   state,
 } from './api'
 import { isSvg, needsSummary } from './attachments'
@@ -286,7 +287,7 @@ export async function downloadAttachment(attachment: ChatAttachment, prepared?: 
 }
 
 /** Prepare the original before the final Share click, which must retain user activation. */
-export function useAttachmentShare(source: () => ChatAttachment | undefined) {
+export function useAttachmentShare(source: () => ChatAttachment | undefined, prepareError = 'Unable to prepare this file for sharing.') {
   const file = shallowRef<File>()
   const loading = ref(false)
   let generation = 0
@@ -313,15 +314,30 @@ export function useAttachmentShare(source: () => ChatAttachment | undefined) {
       if (current === generation)
         file.value = downloaded
     }
+    catch (error) { notify((error as Error).message || prepareError) }
     finally {
       if (current === generation)
         loading.value = false
     }
   }
 
-  function share() {
-    if (file.value)
-      return shareAttachment(file.value)
+  async function share() {
+    if (!file.value)
+      return
+    try {
+      await shareAttachment(file.value)
+    }
+    catch (error) { notify((error as Error).message || 'Unable to share this file.') }
+  }
+
+  async function download() {
+    const attachment = source()
+    if (!attachment)
+      return
+    try {
+      await downloadAttachment(attachment, file.value)
+    }
+    catch (error) { notify((error as Error).message || 'Unable to download this file.') }
   }
 
   return {
@@ -329,6 +345,7 @@ export function useAttachmentShare(source: () => ChatAttachment | undefined) {
     loading,
     prepare,
     share,
+    download,
   }
 }
 

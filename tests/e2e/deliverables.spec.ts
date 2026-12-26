@@ -1,20 +1,21 @@
+import type { Page } from '@playwright/test'
 import type { Deliverable } from '../../packages/contracts/artifacts'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
-import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
   initializeRepository,
   openChatDetails,
+  signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { withUserContentBeacon } from './isolated-beacon-fixture'
 
 test.use({
   launchOptions: async ({ browserName, connectOptions, launchOptions }, use) => {
@@ -35,9 +36,8 @@ async function deliverableChat(workspace: Workspace) {
   initializeRepository(workspace.projectPath)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Prepare a mobile review with screenshots and a short walkthrough.' })
-  let detail: any
   const readExecution = async () => {
-    detail = await workspace.api(`/api/chats/${chat.id}`)
+    const detail = await workspace.api(`/api/chats/${chat.id}`)
     const execution = detail.execution
     if (['failed', 'cancelled', 'interrupted'].includes(execution?.status))
       throw new Error(`Deliverable fixture conversation ${chat.id} ${execution.status}: ${execution.error ?? 'No further details.'}`)
@@ -59,7 +59,6 @@ async function deliverableChat(workspace: Workspace) {
   const chatId: string = chat.id
   const directory = path.join(workspace.service.config.dataDir, 'artifacts')
   await mkdir(directory, { recursive: true })
-  const files: Deliverable[] = []
   const publish = async (title: string, name: string, kind: Deliverable['kind'], bytes: Uint8Array, key = title, version = 1) => {
     const item: Deliverable = {
       id: randomUUID(),
@@ -88,18 +87,24 @@ async function deliverableChat(workspace: Workspace) {
     }
     if (kind === 'markdown' || kind === 'code')
       item.excerpt = new TextDecoder().decode(bytes).slice(0, 400)
-    files.push(item)
     await writeFile(path.join(directory, item.id), bytes)
     workspace.service.store.insertArtifact(item)
     workspace.service.store.event(chatId, 'artifact', title, { ...item })
     return item
   }
 
+  function reply(id: string, answer: string) {
+    workspace.service.store.event(chatId, 'item.completed', answer, {
+      type: 'item.completed',
+      item: { id, type: 'agent_message', text: answer },
+    })
+  }
+
   return {
     chat,
     chatId,
-    files,
     publish,
+    reply,
   }
 }
 
@@ -108,29 +113,29 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   const {
     chat,
     chatId,
-    files,
     publish,
+    reply,
   } = await deliverableChat(workspace)
   const image = await readFile('docs/screenshots/model-selectors/chat-mobile-dark.png')
   await publish('Mobile · before', 'mobile-before.png', 'image', image, 'mobile', 1)
   const second = await publish('Mobile · refined', 'mobile.png', 'image', await readFile('docs/screenshots/chat-questions/questions-mobile-dark.png'), 'mobile', 2)
-  await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode(`# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**\n\n![Report screenshot](/api/chats/${chatId}/artifacts/${second.id})\n\n![Chat only](artifact:${second.id})`))
+  const notes = await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode(`# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**\n\n![Report screenshot](/api/chats/${chatId}/artifacts/${second.id})\n\n![Chat only](artifact:${second.id})`))
   await publish('Component changes', 'chat.ts', 'code', new TextEncoder().encode('export const preview = {\n  fullscreen: true,\n  persistent: true,\n}\n'))
   const video = await publish('A quick walkthrough', 'walkthrough.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
   const audioTitle = 'W'.repeat(160)
   await publish(audioTitle, 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
-  await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'))
-  const notes = files.find(item => item.kind === 'markdown')!
+  await publish('Printable draft', 'review.png', 'image', image, 'printable', 1)
+  await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'), 'printable', 2)
   const answer = `The review is ready. [Read the report](/api/chats/${chatId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/chats/${chatId}/artifacts/missing)`
-  workspace.service.store.event(chatId, 'item.completed', answer, { type: 'item.completed', item: { id: 'deliverable-answer', type: 'agent_message', text: answer } })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  reply('deliverable-answer', answer)
+  await signIn(page, '/')
   await expect(page.getByRole('heading', { name: 'Fil', exact: true })).toBeVisible()
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.getByRole('button', { name: 'Conversation panel', exact: true })).toHaveAccessibleDescription(/Files: 6$/)
-  await expect(page.getByRole('button', { name: 'Open Mobile · refined', exact: true })).toBeVisible()
+  const refined = page.getByRole('button', { name: 'Open Mobile · refined', exact: true })
+  await expect(refined).toBeVisible()
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await page.getByRole('button', { name: 'Files: 6', exact: true }).click()
   const artifacts = page.getByRole('region', { name: 'Artifacts', exact: true })
@@ -139,6 +144,8 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('conversation-artifacts.png') })
   await artifacts.getByRole('button', { name: /review.pdf/ }).click()
   await expect(page.getByRole('heading', { name: 'Printable review' })).toBeVisible()
+  await expect(page.getByRole('combobox', { name: 'Version' })).toHaveValue('Version 2')
+  await expect(page.getByRole('button', { name: 'Compare', exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
   // Message links open the authenticated viewer; external links keep browser behavior.
@@ -193,9 +200,10 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.getByRole('link', { name: 'Read the report', exact: true }).click()
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await expectSingleScroll(page)
+  await expect(refined.locator('img')).toBeVisible()
   await expect.poll(() => page.locator('img').evaluateAll(images => images.every(image => (image as HTMLImageElement).complete && (image as HTMLImageElement).naturalWidth > 0))).toBe(true)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-desktop-dark.png') })
-  await page.getByRole('button', { name: 'Open Mobile · refined', exact: true }).click()
+  await refined.click()
   await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeVisible()
   await page.getByRole('button', { name: 'Compare', exact: true }).click()
   await page.getByRole('slider', { name: 'Comparison position' }).fill('35')
@@ -250,32 +258,12 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
 
 test('HTML pages run with scripts and forms on the user content origin when Beacon names one', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableChat(workspace)
+  const { chat, publish, reply } = await deliverableChat(workspace)
   // A second Beacon whose origin is this workspace serves the real loader.
   const port = test.info().project.name.includes('webkit') ? 4472 : 4471
-  const usercontent = `http://127.0.0.1:${port}`
-  const fixture = await beaconRelayFixture(port)
-  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
-  const schema = `usercontent_${randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
-  const isolated = new URL(database)
-  isolated.searchParams.set('options', `-c search_path=${schema}`)
-  const beacon = fixture.beacon(isolated.toString(), {
-    CAIRN_BEACON_ORIGIN: new URL(workspace.url).origin,
-    CAIRN_BEACON_USERCONTENT_ORIGIN: usercontent,
-  })
-  try {
-    await fixture.waitForBeacon(beacon)
-    await htmlPageJourney()
-  }
-  finally {
-    await fixture.close()
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
-  }
-
-  async function htmlPageJourney() {
-  // Chromium's local network checks block a loopback frame from this page; fetch the
-  // real loader, with its headers, outside the browser instead.
+  await withUserContentBeacon({ port, origin: new URL(workspace.url).origin }, async ({ usercontent }) => {
+    // Chromium's local network checks block a loopback frame from this page; fetch the
+    // real loader, with its headers, outside the browser instead.
     const loader = (url: URL) => url.origin === usercontent && url.pathname === '/'
     await page.context().route(loader, async route => route.fulfill({ response: await route.fetch() }))
     const pageHtml = (padding: number) => new TextEncoder().encode([
@@ -294,10 +282,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     const demo = await publish('Small demo', 'demo.html', 'code', pageHtml(0))
     const large = await publish('Interactive page', 'interactive.html', 'code', pageHtml(2_800_000))
     const answer = `![Demo](artifact:${demo.id})\n\n![Large demo](artifact:${large.id})`
-    workspace.service.store.event(chat.id, 'item.completed', answer, {
-      type: 'item.completed',
-      item: { id: 'embedded-page', type: 'agent_message', text: answer },
-    })
+    reply('embedded-page', answer)
     await page.route(url => url.pathname.endsWith(`/chats/${chat.id}`), async (route) => {
       if (route.request().resourceType() !== 'document')
         return route.fallback()
@@ -306,8 +291,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
       await route.fulfill({ response, body })
     })
 
-    await page.goto(workspacePath('/'))
-    await authenticateWorkspace(page)
+    await signIn(page, '/')
     await page.goto(workspacePath(`/chats/${chat.id}`))
     const inline = page.locator('cairn-html-preview')
     const play = inline.getByRole('button', { name: 'Play HTML preview' })
@@ -390,7 +374,7 @@ test('HTML pages run with scripts and forms on the user content origin when Beac
     await expect(iframe).toHaveAttribute('sandbox', '', { timeout: 15000 })
     await expect(frame.getByRole('heading', { name: 'Interactive' })).toHaveCSS('color', 'rgb(0, 128, 0)')
     await expect(frame.locator('body')).not.toHaveAttribute('data-runs')
-  }
+  })
 })
 
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace, browserName }) => {
@@ -415,8 +399,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
     tracked = true
     return route.fulfill({ status: 204 })
   })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.getByRole('button', { name: 'Open Quarterly figures', exact: true }).click()
@@ -585,12 +568,24 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect(viewer.getByRole('button', { name: 'Close viewer' })).toBeVisible()
 })
 
+test('an unreadable PDF keeps the load error and disables zoom', async ({ page, workspace }) => {
+  const { chat, publish } = await deliverableChat(workspace)
+  await publish('Unreadable PDF', 'broken.pdf', 'pdf', new TextEncoder().encode('Invalid PDF'))
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Unreadable PDF' }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('alert')).toContainText('This PDF cannot be previewed')
+  await expect(viewer.getByRole('button', { name: 'Change PDF zoom' })).toBeDisabled()
+  await expect(viewer.getByText('Loading PDF…')).toHaveCount(0)
+})
+
 test('actual size preserves the dimensions of a tall screenshot on a phone', async ({ page, workspace }) => {
   const { chat, publish } = await deliverableChat(workspace)
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="16000"><rect width="360" height="16000" fill="#2f855a"/></svg>'
   await publish('Tall screenshot', 'tall.svg', 'image', new TextEncoder().encode(svg))
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Open Tall screenshot' }).click()
@@ -630,8 +625,7 @@ test('the active thumbnail stays visible after rotation and an immersive swipe',
   const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"/>')
   for (let n = 1; n <= 15; n++)
     await publish(`Sheet ${n}`, `sheet-${n}.svg`, 'image', svg)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.getByRole('button', { name: 'Open Sheet 8', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
@@ -662,8 +656,7 @@ test('conversation sharing defaults to one day, includes every private revision 
   const { chat, publish } = await deliverableChat(workspace)
   await publish('Report draft', 'draft.txt', 'file', new TextEncoder().encode('First draft'), 'report', 1)
   await publish('Report final', 'final.txt', 'file', new TextEncoder().encode('Final report'), 'report', 2)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const details = await openChatDetails(page)
   await page.route('**/share', route => route.fulfill({ status: 500, json: { error: 'The link could not be read.' } }), { times: 1 })
@@ -753,19 +746,15 @@ test('conversation sharing defaults to one day, includes every private revision 
 
 test('owners can cancel, delete one file with its versions, select files and clear the rest', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chatId, publish } = await deliverableChat(workspace)
+  const { chatId, publish, reply } = await deliverableChat(workspace)
   const bytes = new TextEncoder().encode('Notes')
   const old = await publish('Notes', 'old.md', 'markdown', bytes)
   await publish('Revised', 'new.md', 'markdown', bytes, 'Notes', 2)
   for (const title of ['One', 'Two', 'Keep'])
     await publish(title, 'notes.md', 'markdown', bytes)
   const answer = `[Original notes](/api/chats/${chatId}/artifacts/${old.id})`
-  workspace.service.store.event(chatId, 'item.completed', answer, {
-    type: 'item.completed',
-    item: { id: 'notes-link', type: 'agent_message', text: answer },
-  })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  reply('notes-link', answer)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chatId}`))
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const link = page.getByRole('link', { name: 'Original notes' })
@@ -807,7 +796,7 @@ test('owners can cancel, delete one file with its versions, select files and cle
 
 test('inline artifact loads and failures leave the following text in place', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chatId, publish } = await deliverableChat(workspace)
+  const { chatId, publish, reply } = await deliverableChat(workspace)
   const photo = await publish('Image', 'image.png', 'image', await readFile('tests/fixtures/artifacts/thumbnail.png'))
   const video = await publish('Clip', 'video.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
   const broken = {
@@ -819,10 +808,7 @@ test('inline artifact loads and failures leave the following text in place', asy
   }
   workspace.service.store.insertArtifact(broken)
   const answer = `![Photo](artifact:${photo.id})\n\n![Movie](artifact:${video.id})\n\n![Portrait](artifact:${broken.id})\n\nNext paragraph`
-  workspace.service.store.event(chatId, 'item.completed', answer, {
-    type: 'item.completed',
-    item: { id: 'preview-layout', type: 'agent_message', text: answer },
-  })
+  reply('preview-layout', answer)
 
   await useRelayForHttpMocks(page)
   const gate = Promise.withResolvers<void>()
@@ -831,8 +817,7 @@ test('inline artifact loads and failures leave the following text in place', asy
     await route.continue()
   })
 
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   // The held images are part of the page's load, which would never end.
   await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
   const message = page.locator('.chat-message .markdown').filter({ hasText: 'Next paragraph' })
@@ -881,14 +866,11 @@ test('inline artifact loads and failures leave the following text in place', asy
 
 test('expanding a reply table during loading keeps artifact previews interactive', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chatId, publish } = await deliverableChat(workspace)
+  const { chatId, publish, reply } = await deliverableChat(workspace)
   const photo = await publish('Image', 'image.png', 'image', await readFile('tests/fixtures/artifacts/thumbnail.png'))
   const video = await publish('Clip', 'video.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
   const answer = `| Photo | Clip | A | B |\n| --- | --- | --- | --- |\n| ![Photo](artifact:${photo.id}) | ![Movie](artifact:${video.id}) | 1 | 2 |`
-  workspace.service.store.event(chatId, 'item.completed', answer, {
-    type: 'item.completed',
-    item: { id: 'preview-table', type: 'agent_message', text: answer },
-  })
+  reply('preview-table', answer)
 
   await useRelayForHttpMocks(page)
   let gate = Promise.withResolvers<void>()
@@ -899,8 +881,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
 
   const dialog = page.getByRole('dialog', { name: 'Expanded table' })
   try {
-    await page.goto(workspacePath('/'))
-    await authenticateWorkspace(page)
+    await signIn(page, '/')
     // The held images are part of the page's load, which would never end.
     await page.goto(workspacePath(`/chats/${chatId}`), { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: 'Expand table' }).click()
@@ -947,7 +928,7 @@ test('expanding a reply table during loading keeps artifact previews interactive
 
 test('agent Markdown embeds scoped versions and replaces inaccessible images', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chatId, publish } = await deliverableChat(workspace)
+  const { chatId, publish, reply } = await deliverableChat(workspace)
   const bytes = await readFile('tests/fixtures/artifacts/thumbnail.png')
   const first = await publish('Original', 'original.png', 'image', bytes)
   await publish('Updated', 'new.png', 'image', bytes, first.key, 2)
@@ -979,12 +960,8 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
     `![Private screenshot](${external})`,
     `\`![Example](artifact:${first.id})\``,
   ].join('\n\n')
-  workspace.service.store.event(chatId, 'item.completed', answer, {
-    type: 'item.completed',
-    item: { id: 'embedded-files', type: 'agent_message', text: answer },
-  })
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  reply('embedded-files', answer)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chatId}`))
   const message = page.locator('.chat-message .markdown').filter({ hasText: 'Foreign' })
   const image = message.getByRole('img', { name: 'Before & after' })
@@ -1033,8 +1010,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
 
 test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {
   const { chat } = await deliverableChat(workspace)
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const details = await openChatDetails(page)
   await details.action('Live sessions').click()
@@ -1084,8 +1060,7 @@ test('Live owner opens, explicitly shares, revokes and stops a preview', async (
     return route.fulfill({ json: { ok: true } })
   })
 
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const details = await openChatDetails(page)
   await details.action('Live sessions').click()
@@ -1123,8 +1098,7 @@ test('thumbnails leave large originals unfetched until selected', async ({ page,
       originals.push(url.pathname)
   })
 
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await page.getByRole('button', { name: 'Open Notes', exact: true }).click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
@@ -1140,20 +1114,30 @@ test('thumbnails leave large originals unfetched until selected', async ({ page,
   await expect(viewer.getByRole('img', { name: 'Map' })).toBeVisible()
 })
 
-test('a file beside the conversation leaves its shortcuts, its files and its panel usable', async ({ page, workspace }) => {
-  test.setTimeout(60000)
+async function openNotesViewer(page: Page, workspace: Workspace) {
   const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
-  await publish('First notes', 'first.md', 'markdown', encode('# First'))
+  const notes = await publish('First notes', 'first.md', 'markdown', encode('# First'))
   await publish('Second notes', 'second.md', 'markdown', encode('# Second'))
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.goto(workspacePath(`/chats/${chat.id}`))
   const first = page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true })
   await first.click()
   const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
   await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+
+  return {
+    chat,
+    first,
+    viewer,
+    notesId: notes.id,
+  }
+}
+
+test('a file beside the conversation leaves its shortcuts, its files and its panel usable', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chat, first, viewer } = await openNotesViewer(page, workspace)
 
   // A bar that comes above the workspace, like the command of a new installation, stays readable.
   const top = async () => (await viewer.boundingBox())!.y
@@ -1264,21 +1248,12 @@ test('a file beside the conversation leaves its shortcuts, its files and its pan
 
 test('a file deleted elsewhere leaves its place without disturbing the message being written', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableChat(workspace)
-  const notes = await publish('First notes', 'first.md', 'markdown', new TextEncoder().encode('# First'))
-  await publish('Second notes', 'second.md', 'markdown', new TextEncoder().encode('# Second'))
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await page.getByRole('main').getByRole('button', { name: 'Open First notes', exact: true }).click()
-  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
-  await expect(viewer.getByRole('heading', { name: 'First', exact: true })).toBeVisible()
+  const { chat, viewer, notesId } = await openNotesViewer(page, workspace)
 
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.click()
   await page.keyboard.type('Before')
-  await workspace.api(`/api/chats/${chat.id}/delete-artifacts`, 'POST', { chatId: chat.id, latestArtifactIds: [notes.id] })
+  await workspace.api(`/api/chats/${chat.id}/delete-artifacts`, 'POST', { chatId: chat.id, latestArtifactIds: [notesId] })
   await expect(viewer).toHaveCount(0)
   await expect(message).toBeFocused()
   await page.keyboard.type(' and after')

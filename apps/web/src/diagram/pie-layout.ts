@@ -12,6 +12,7 @@ import {
   SERIES,
   textBlock,
   TITLE_FONT,
+  titleItem,
 } from './scene'
 import { DiagramError } from './types'
 
@@ -136,18 +137,8 @@ export function layoutPie(diagram: PieDiagram, measure: TextMeasure): Scene {
   }
 
   const width = Math.ceil(Math.max(legendX + legendWidth + MARGIN, titleBlock ? titleBlock.width + MARGIN * 2 : 0))
-  if (titleBlock) {
-    items.unshift({
-      kind: 'text',
-      x: width / 2,
-      y: MARGIN + titleBlock.height / 2,
-      lines: titleBlock.lines,
-      size: TITLE_FONT,
-      weight: 600,
-      anchor: 'middle',
-      fill: { tone: 'ink' },
-    })
-  }
+  if (titleBlock)
+    items.unshift(titleItem(titleBlock, width))
 
   return {
     width,

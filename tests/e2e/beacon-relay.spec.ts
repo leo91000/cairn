@@ -8,6 +8,7 @@ import { expect, test } from '@playwright/test'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
 test('Beacon startup preserves a caller deadline while Postgres is unresponsive', async () => {
   const sockets = new Set<import('node:net').Socket>()
@@ -99,7 +100,7 @@ test('claims an installation and sends after relay restarts and beacon session r
   let hostilePeer: WebSocket | undefined
   let service = beacon()
   try {
-    await expect.poll(() => fetch(`${url}/health`).then(response => response.ok).catch(() => false)).toBe(true)
+    await fixture.waitForBeacon(service, 7000)
     await page.goto(url)
     await page.getByLabel('Email address').fill(`relay-${Date.now()}@example.test`)
     await page.getByRole('button', { name: 'Send code', exact: true }).click()
@@ -109,7 +110,7 @@ test('claims an installation and sends after relay restarts and beacon session r
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     expect(code.length).toBeGreaterThanOrEqual(32)
-    expect(await page.getByText('This code expires in 10 minutes.')).toBeVisible()
+    await expect(page.getByText('This code expires in 10 minutes.')).toBeVisible()
     const installation = start('target/debug/cairn', {
       DATA_DIR: join(root, 'data'),
       AGENT_HOME: join(root, 'home'),
@@ -137,12 +138,18 @@ test('claims an installation and sends after relay restarts and beacon session r
     await expect(availability).toHaveText('Online')
     await page.reload()
     await expect(page.getByRole('heading', { name: 'A message through the relay', exact: true })).toBeVisible()
-    // A process restart really closes every relay socket, unlike stopping a listener.
-    const resumedStream = page.waitForResponse(response => response.url().includes('/api/installations/') && /\/stream\?/.test(response.url()) && response.status() === 200, { timeout: 20000 })
+    const chat = seed.store.list('chats')[0]!
+    const chatEndpoint = (url: string, endpoint: 'stream' | 'history') => {
+      const { pathname } = new URL(url)
+      return [chat.slug, chat.id].some(key => key && pathname.endsWith(`/api/chats/${key}/${endpoint}`))
+    }
+
+    // Only requests started after shutdown can demonstrate reconnection.
     await stop(service)
+    const resumedStream = page.waitForRequest(async request =>
+      chatEndpoint(request.url(), 'stream') && (await request.response())?.status() === 200, { timeout: 20000 })
     service = beacon()
-    await expect.poll(() => fetch(`${url}/health`).then(response => response.ok).catch(() => false)).toBe(true)
-    await resumedStream
+    await Promise.all([fixture.waitForBeacon(service, 7000), resumedStream])
     await expect(page.getByRole('alert')).toHaveCount(0)
     await expect(page.getByRole('heading', { name: 'A message through the relay', exact: true })).toBeVisible()
     await stop(installation)
@@ -159,24 +166,12 @@ test('claims an installation and sends after relay restarts and beacon session r
     })
     await expect(availability).toHaveText('Online', { timeout: 15000 })
     await expect(page.getByRole('alert')).toHaveCount(0)
-    await expect(availability).toHaveText('Online', { timeout: 15000 })
     await page.getByLabel('Message', { exact: true }).fill('After reconnection')
     await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
     await expect(page.getByText('After reconnection', { exact: true })).toBeVisible()
     // Renew the beacon session while keeping the same installation selected.
     // Use the existing account UI and a resident authenticator, as in #52.
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
+    await addVirtualAuthenticator(page)
     await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
@@ -203,14 +198,13 @@ test('claims an installation and sends after relay restarts and beacon session r
 
     // Seed a finished execution using the same fixture module as the native browser
     // journeys. Its detail is then read through the real beacon HTTP relay.
-    const chat = seed.store.list('chats')[0]!
     seed.chatRun(chat.id, 'Finished conversation')
     seed.store.updateRun(chat.id, { status: 'succeeded', summary: 'The **relayed agent reply** remains readable.', finishedAt: Date.now() })
     seed.store.event(chat.id, 'item.completed', 'The **relayed agent reply** remains readable.', { item: { id: 'relayed-reply', type: 'agent_message', text: 'The **relayed agent reply** remains readable.' } })
     // The conversation opens from its stream alone, without separate history reads.
     const historyReads: string[] = []
     const collectHistoryReads = (request: import('@playwright/test').Request) => {
-      if (request.url().includes(`/chats/${chat.id}/history?`))
+      if (chatEndpoint(request.url(), 'history'))
         historyReads.push(request.url())
     }
 
@@ -263,7 +257,7 @@ test('claims an installation and sends after relay restarts and beacon session r
     await refused
     await stop(service)
     service = beacon()
-    await expect.poll(() => fetch(`${url}/health`).then(response => response.ok).catch(() => false)).toBe(true)
+    await fixture.waitForBeacon(service, 7000)
     await page.goto(`${url}/installations/${identity.installationId}/`)
     await expect(page.getByRole('status', { name: 'Installation availability' })).toHaveText('Update required')
     await expect(page.getByRole('alert')).toContainText('Update required')

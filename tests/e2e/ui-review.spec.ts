@@ -24,8 +24,7 @@ isolatedWorkspaceTest('workspace lists keep their content and actions inside the
     auth: 'none',
   })
 
-  await page.goto(workspacePath('/plugins'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/plugins')
   const main = page.getByRole('main')
   const assertFits = async () => {
     await expect.poll(() => main.evaluate(pane => pane.scrollWidth - pane.clientWidth)).toBe(0)
@@ -61,8 +60,7 @@ test('reviews the open workspace layout and compact chat controls across themes 
   page.on('pageerror', error => errors.push(error.message))
   initializeRepository(workspace.projectPath)
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await page.goto(workspacePath('/chats'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/chats')
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
 
   for (const theme of ['dark', 'light'] as const) {
@@ -147,8 +145,7 @@ test('keeps projects compact and agent summaries readable with several resources
   const uiBuilder = workspace.service.agent({ name: 'UI builder', description: 'Builds interfaces, checks accessibility and reviews the mobile experience.', access: { projects: [projects[0]!.id] } })
   workspace.service.agent({ name: 'Code reviewer', description: 'Reviews changes across repositories and keeps regressions out.', access: { projects: projects.map(project => project.id) } })
   await page.emulateMedia({ reducedMotion: 'reduce' })
-  await page.goto(workspacePath('/projects'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/projects')
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
   for (const [resource, cards] of [['projects', '.project-card'], ['agents', 'li[data-agent-card]']] as const) {
     await page.goto(workspacePath(`/${resource}`))
@@ -243,8 +240,7 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
       reportedAt: Date.now(),
     },
   })
-  await page.goto(workspacePath('/projects'))
-  await authenticateWorkspace(page)
+  await authenticateWorkspace(page, '/projects')
   await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Edit Design system', exact: true }).click()
   const mode = page.getByRole('combobox', { name: 'New work starts from' })

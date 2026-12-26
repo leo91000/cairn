@@ -121,10 +121,7 @@ export function filPreviewPlacement(
   return alternate === undefined ? undefined : placeInColumn(alternate)
 }
 
-export function filPreviewFocusVisible(target: HTMLElement, scroller: HTMLElement) {
-  if (scroller.ownerDocument.activeElement !== target)
-    return false
-
+function filPreviewFocusVisible(target: HTMLElement, scroller: HTMLElement) {
   const bounds = target.getBoundingClientRect()
   const top = scroller.getBoundingClientRect().top + scroller.clientTop
   return bounds.top >= top && bounds.bottom <= top + scroller.clientHeight
@@ -185,7 +182,6 @@ export function visibleFilMenuControl(list: HTMLElement | undefined) {
 
 const sectionKeyPrefix = 'cairn.fil.collapsed.'
 const sectionKeys: FilSectionKey[] = ['needs', 'unread', 'running', 'waiting', 'recent']
-const sectionKeySet = new Set<unknown>(sectionKeys)
 const defaultCollapsed = new Set<FilSectionKey>(['recent'])
 
 function readSectionCollapsed(key: FilSectionKey): boolean {
@@ -218,8 +214,7 @@ if (typeof window !== 'undefined') {
     }
     else if (event.key.startsWith(sectionKeyPrefix)) {
       const section = event.key.slice(sectionKeyPrefix.length) as FilSectionKey
-      if (sectionKeySet.has(section))
-        unsavedOverrides.delete(section)
+      unsavedOverrides.delete(section)
       collapsedFilSections.value = stored()
     }
   })

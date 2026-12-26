@@ -492,13 +492,19 @@ export function apiUpload<T = any>(url: string, body: Blob, options: { method?: 
         return
       }
 
+      const ok = request.status >= 200 && request.status < 300
       let data: any = null
       try {
         data = JSON.parse(request.responseText)
       }
-      catch {}
+      catch (error) {
+        if (ok) {
+          reject(error)
+          return
+        }
+      }
 
-      if (request.status < 200 || request.status >= 300) {
+      if (!ok) {
         reject(failure(request.status, data))
         return
       }

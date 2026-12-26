@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import type { SkillFile } from '../../../../packages/contracts/contracts'
-import type { IconName } from '../icons'
 import type {
   DraftFile,
   PickedFile,
@@ -15,14 +14,9 @@ import {
   ref,
 } from 'vue'
 import {
-  BookOpen,
   ChevronRight,
   Download,
-  FileBox,
-  FileImage,
   FilePlus,
-  FileTerminal,
-  FileText,
   Folder,
   FolderOpen,
   MoreHorizontal,
@@ -40,8 +34,10 @@ import {
   formatBytes,
   skillFileKind,
   skillManifest,
+  skillPathsOverlap,
   visibleTreeRows,
 } from '../skill-bundle'
+import { skillFileIcons } from '../skill-ui'
 import Icon from './Icon.vue'
 
 // The skill's files as a collapsible tree. Rows select files; their menu (also on
@@ -69,6 +65,9 @@ const emit = defineEmits<{
 const collapsed = ref(new Set<string>())
 const tree = computed(() => buildSkillTree(props.files))
 const rows = computed(() => visibleTreeRows(tree.value, collapsed.value))
+const blockedRestores = computed(() => new Set(props.deleted
+  .filter(file => props.files.some(entry => skillPathsOverlap(entry.path, file.path)))
+  .map(file => file.path)))
 const list = ref<HTMLElement>()
 const menu = ref<HTMLElement>()
 const menuFor = ref<SkillTreeNode<DraftFile>>()
@@ -77,14 +76,6 @@ const dropFolder = ref<string | null>(null)
 const draggingPath = ref<string>()
 const internalType = 'application/x-cairn-skill-path'
 
-const kindIcons: Record<SkillFileKind, IconName> = {
-  manifest: BookOpen,
-  markdown: FileText,
-  script: FileTerminal,
-  image: FileImage,
-  text: FileText,
-  binary: FileBox,
-}
 const kindTones: Record<SkillFileKind, string> = {
   manifest: 'text-accent',
   markdown: 'text-muted',
@@ -180,6 +171,10 @@ function keydown(event: KeyboardEvent, node: SkillTreeNode<DraftFile>) {
   }
 }
 
+function menuItems() {
+  return Array.from(menu.value?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])
+}
+
 async function openMenu(node: SkillTreeNode<DraftFile>, x: number, y: number) {
   menuFor.value = node
   await nextTick()
@@ -190,7 +185,7 @@ async function openMenu(node: SkillTreeNode<DraftFile>, x: number, y: number) {
     left: `${Math.max(8, Math.min(x, innerWidth - width - 8))}px`,
     top: `${Math.max(8, y + height > innerHeight - 8 ? y - height - 8 : y)}px`,
   }
-  menu.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true })
+  menuItems()[0]?.focus({ preventScroll: true })
 }
 
 function openMenuFrom(event: MouseEvent, node: SkillTreeNode<DraftFile>) {
@@ -225,7 +220,7 @@ function menuKeydown(event: KeyboardEvent) {
   }
   else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
     event.preventDefault()
-    const items = Array.from(menu.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])
+    const items = menuItems()
     const current = items.indexOf(document.activeElement as HTMLButtonElement)
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
     items[next]?.focus()
@@ -357,7 +352,7 @@ defineExpose({ reveal })
             <span class="min-w-0 flex-1 truncate font-medium">{{ node.name }}</span>
           </template>
           <template v-else>
-            <Icon :name="kindIcons[skillFileKind(node.file)]" :size="16" :class="kindTones[skillFileKind(node.file)]" />
+            <Icon :name="skillFileIcons[skillFileKind(node.file)]" :size="16" :class="kindTones[skillFileKind(node.file)]" />
             <span class="min-w-0 flex-1 truncate" :class="node.path === skillManifest ? 'font-semibold' : ''">{{ node.name }}</span>
           </template>
         </button>
@@ -413,8 +408,8 @@ defineExpose({ reveal })
             type="button"
             class="grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-ink phone:size-9"
             :aria-label="`Restore ${file.path}`"
-            :disabled="files.some(entry => entry.path === file.path)"
-            :title="files.some(entry => entry.path === file.path) ? 'Another file uses this path' : 'Restore'"
+            :disabled="blockedRestores.has(file.path)"
+            :title="blockedRestores.has(file.path) ? 'Another file uses this path' : 'Restore'"
             @click="emit('restore', file.path)"
           >
             <Icon :name="Undo2" :size="14" />

@@ -6,7 +6,6 @@ import AccessChip from './AccessChip.vue'
 import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
 
-// "All, including future" or a chosen subset, with search and filters for long lists.
 const props = defineProps<{
   title: string
   noun: string
@@ -26,13 +25,18 @@ const mode = computed({
   },
 })
 const selected = computed(() => new Set(model.value ?? []))
+const hasUnavailable = computed(() => props.items.some(item => item.unavailable))
+const filterUnavailable = computed(() => hasUnavailable.value && unavailableOnly.value)
+const narrowed = computed(() => searchable.value && Boolean(query.value.trim() || selectedOnly.value || filterUnavailable.value))
 const filtered = computed(() => {
+  if (!narrowed.value)
+    return props.items
+
   const words = query.value.trim().toLowerCase()
   return props.items.filter(item => (!words || `${item.name} ${item.detail ?? ''}`.toLowerCase().includes(words))
     && (!selectedOnly.value || selected.value.has(item.id))
-    && (!unavailableOnly.value || item.unavailable))
+    && (!filterUnavailable.value || item.unavailable))
 })
-const narrowed = computed(() => Boolean(query.value.trim() || selectedOnly.value || unavailableOnly.value))
 // Selected keys whose target was deleted stay visible until removed.
 const missing = computed(() => (model.value ?? []).filter(id => !props.items.some(item => item.id === id)))
 
@@ -88,7 +92,7 @@ function clear() {
             Selected
           </button>
           <button
-            v-if="items.some(item => item.unavailable)"
+            v-if="hasUnavailable"
             type="button"
             class="min-h-8 rounded-full border px-3 text-2xs font-semibold phone:min-h-11"
             :class="unavailableOnly ? 'border-accent bg-soft text-accent' : 'border-line text-muted hover:bg-hover'"

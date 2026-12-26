@@ -86,7 +86,7 @@ async function load() {
 }
 
 function toggle(item: PluginResourceRef) {
-  const alreadySelected = selected.value.some(held => key(held) === key(item))
+  const alreadySelected = isSelected(item)
   if (!canSelectPluginResourceRoot(selected.value.length, alreadySelected))
     return
 
@@ -96,10 +96,7 @@ function toggle(item: PluginResourceRef) {
 }
 
 function canSelect(item: PluginResourceRef) {
-  return canSelectPluginResourceRoot(
-    selected.value.length,
-    selected.value.some(held => key(held) === key(item)),
-  )
+  return canSelectPluginResourceRoot(selected.value.length, isSelected(item))
 }
 
 watch(() => [props.pluginId, props.instanceId, type.value, query.value], () => {

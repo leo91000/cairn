@@ -13,7 +13,6 @@ import Markdown from './Markdown.vue'
 import MotionCollapse from './MotionCollapse.vue'
 
 // Only work that needs attention reports an outcome here; completion is implicit.
-// Reformat the reported time without remounting an expanded evidence panel.
 const props = defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
 
 const expanded = ref(false)
@@ -98,7 +97,6 @@ const appearing = ref(firstAppearance)
 .outcome-content :deep(.markdown > :last-child) {
   margin-bottom: 0;
 }
-/* The warning settles with a spring, from smaller and slightly turned. */
 .outcome-mark {
   animation: outcome-mark var(--duration-slow) var(--ease-spring) both;
 }

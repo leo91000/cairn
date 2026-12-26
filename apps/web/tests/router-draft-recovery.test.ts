@@ -6,6 +6,8 @@ import {
   vi,
 } from 'vitest'
 import { createMemoryHistory } from 'vue-router'
+import { simulateFullStorage } from './draft-quota-fixture'
+import { storage } from './storage-fixture'
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>()
@@ -18,21 +20,6 @@ vi.mock('vue-router', async (importOriginal) => {
 vi.mock('../src/views/Chats.vue', () => ({ default: { render: () => null } }))
 vi.mock('../src/views/Settings.vue', () => ({ default: { render: () => null } }))
 vi.mock('../src/views/Agents.vue', () => ({ default: { render: () => null } }))
-
-function storage(full = false) {
-  const entries = new Map<string, string>()
-  return {
-    get length() { return entries.size },
-    getItem: (key: string) => entries.get(key) ?? null,
-    key: (index: number) => [...entries.keys()][index] ?? null,
-    removeItem: (key: string) => entries.delete(key),
-    setItem(key: string, value: string) {
-      if (full)
-        throw new DOMException('Storage full', 'QuotaExceededError')
-      entries.set(key, value)
-    },
-  }
-}
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', storage())
@@ -86,13 +73,7 @@ it('carries the Account recovery snapshot pointer across Settings navigation unt
   const snapshotId = drafts.stashAccountDrafts(scope.accountId, scope.installationId)!
   drafts.clearPendingWorkspaceDrafts()
 
-  const baseSetItem = local.setItem.bind(local)
-  let localFull = true
-  vi.spyOn(local, 'setItem').mockImplementation((key, value) => {
-    if (localFull)
-      throw new DOMException('Storage full', 'QuotaExceededError')
-    baseSetItem(key, value)
-  })
+  const releaseQuota = simulateFullStorage(local)
 
   expect(drafts.restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
 
@@ -109,7 +90,7 @@ it('carries the Account recovery snapshot pointer across Settings navigation unt
   expect(currentState()?.cairnDraftReturnId).toBe(snapshotId)
 
   // Once the draft is durably persisted, subsequent workspace navigation no longer carries the pointer.
-  localFull = false
+  releaseQuota()
   drafts.saveWorkspaceDraft(chatKey, 'Persisted draft', 'false', { scope })
   history.state = null
   await router.push('/agents')

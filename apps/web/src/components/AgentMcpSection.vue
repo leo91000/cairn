@@ -16,18 +16,11 @@ const items = computed<SelectionItem[]>(() => props.mcps.map(connection => ({
   detail: toolSummary(connection),
   unavailable: connection.enabled ? undefined : 'Disabled on the installation',
 })))
-const selection = computed({
-  get: () => access.value.mcps,
-  // Leaving "All" starts with no connection chosen, as for projects and skills and on Android.
-  // Tool choices stay in the draft, also for connections no longer chosen, so choosing one again
-  // or going back to "All" restores them; only granted connections' choices are saved.
-  set: (value: string[] | null) => {
-    access.value.mcps = value
-  },
-})
 
 function toolSummary(connection: McpView) {
   const enabled = connection.tools.filter(tool => connection.enabledTools === null || connection.enabledTools.includes(tool.name)).length
+  // Keep tool choices in the draft when a connection is deselected so choosing it again or
+  // going back to "All" restores them. Only granted connections' choices are saved.
   const chosen = access.value.mcpTools[connection.id]
   return `${enabled} enabled on the connection · ${chosen ? `${chosen.length} chosen` : 'all enabled tools'}`
 }
@@ -35,7 +28,7 @@ function toolSummary(connection: McpView) {
 
 <template>
   <AgentSelection
-    v-model="selection"
+    v-model="access.mcps"
     title="MCP connections"
     noun="connection"
     :items="items"

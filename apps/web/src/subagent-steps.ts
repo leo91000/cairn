@@ -43,6 +43,15 @@ interface Reader {
 // Steps read in this page, by run and subagent, so reopening one shows them at once.
 const readers = shallowReactive(new Map<string, Reader>())
 
+function trimReaders() {
+  for (const [id, reader] of readers) {
+    if (readers.size <= MAX_SUBAGENTS)
+      break
+    if (!reader.users)
+      readers.delete(id)
+  }
+}
+
 function key(agent: ActivityArtifact) {
   const subagent = agent.subagent
   return subagent?.chatId && subagent.itemIds?.length && !subagent.delegation ? `${subagent.chatId}:${subagent.itemIds[0]}` : undefined
@@ -173,12 +182,6 @@ export function useSubagentSteps(agents: () => ActivityArtifact[], running: (age
         running: false,
       }
       readers.set(id, reader)
-      for (const [old, kept] of readers) {
-        if (readers.size <= MAX_SUBAGENTS)
-          break
-        if (!kept.users)
-          readers.delete(old)
-      }
     }
 
     const wasRunning = reader.running
@@ -187,6 +190,7 @@ export function useSubagentSteps(agents: () => ActivityArtifact[], running: (age
     if (!held.has(id)) {
       held.set(id, reader)
       reader.users++
+      trimReaders()
       // A reopened subagent continues from the steps read before; a read in progress
       // serves every reader that opened it.
       if (!reader.controller)
@@ -217,6 +221,7 @@ export function useSubagentSteps(agents: () => ActivityArtifact[], running: (age
       reader.controller?.abort()
       reader.controller = undefined
       reader.state.loading = false
+      trimReaders()
     }
   }
 

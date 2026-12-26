@@ -32,7 +32,6 @@ import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
-// Adds a project, or changes `project`.
 const props = defineProps<{
   project?: Project
   /** The plugins known so far, whose projects can be imported; read again here. */

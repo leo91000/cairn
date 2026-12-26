@@ -14,11 +14,6 @@ body:has(dialog[open]) {
   flex-shrink: 0;
 }
 
-.error-pill {
-  background: light-dark(#fceee9, var(--dark-danger-surface));
-  color: light-dark(#ab5750, var(--dark-danger));
-}
-
 .page-heading p {
   font-size: 12px;
   color: light-dark(#5c5a75, var(--dark-muted));
@@ -27,16 +22,6 @@ body:has(dialog[open]) {
 
 .page-heading > .button {
   flex-shrink: 0;
-}
-
-.panel-heading h2 {
-  font-size: 15px;
-}
-
-.panel-heading p {
-  font-size: 12px;
-  color: light-dark(#5c5a75, var(--dark-muted));
-  margin-top: 5px;
 }
 
 .empty h3 {
@@ -90,13 +75,10 @@ body:has(dialog[open]) {
     letter-spacing: -0.8px;
   }
   .page-heading p {
-    font-size: 12px;
     max-width: 260px;
     line-height: 1.8;
   }
   .page-heading > .button {
-    padding: 9px 11px;
-    font-size: 12px;
     margin-top: 0;
   }
   .page-heading > .button .ui-icon {
@@ -110,14 +92,6 @@ body:has(dialog[open]) {
     transition: none !important;
     scroll-behavior: auto !important;
   }
-}
-
-:root[data-theme="light"] {
-  color-scheme: light;
-}
-
-:root[data-theme="dark"] {
-  color-scheme: dark;
 }
 
 h1 {
@@ -134,13 +108,8 @@ h2 {
   margin: 0;
 }
 
-.activity-presence.live {
-  background: var(--color-accent);
-}
-
 @media (max-width: 640px) {
   h1 {
-    font-size: 30px;
     letter-spacing: -1.3px;
   }
   .page-heading > .button {

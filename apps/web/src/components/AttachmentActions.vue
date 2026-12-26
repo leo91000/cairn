@@ -8,7 +8,6 @@ import {
   canCopyImages,
   canShareFiles,
   copyImage,
-  downloadAttachment,
   reuseAttachmentKey,
   useAttachmentShare,
 } from '../attachment-media'
@@ -31,35 +30,12 @@ const sharing = useAttachmentShare(() => props.attachment)
 const copy = computed(() => canCopyImages() && isImage(props.attachment))
 const reusable = computed(() => !!reuse && !!props.attachment.chatId && reuse.chatId() === props.attachment.chatId)
 
-async function shareFile() {
-  try {
-    await sharing.share()
-  }
-  catch (error) { notify((error as Error).message || 'Unable to share this file.') }
-}
-
-async function prepareShare() {
-  if (!share)
-    return
-  try {
-    await sharing.prepare()
-  }
-  catch (error) { notify((error as Error).message || 'Unable to prepare this file for sharing.') }
-}
-
 async function copyFile() {
   try {
     await copyImage(props.attachment)
     notify('Image copied')
   }
   catch { notify('Unable to copy this image.') }
-}
-
-async function downloadFile() {
-  try {
-    await downloadAttachment(props.attachment, sharing.file.value)
-  }
-  catch (error) { notify((error as Error).message || 'Unable to download this file.') }
 }
 </script>
 
@@ -70,7 +46,7 @@ async function downloadFile() {
     title="More actions"
     :trigger-class="triggerClass"
     :width="248"
-    @open="prepareShare"
+    @open="share && sharing.prepare()"
   >
     <template #trigger>
       <Icon :name="MoreHorizontal" :size="16" />
@@ -90,7 +66,7 @@ async function downloadFile() {
         class="menu-item"
         :href="attachmentUrl(attachment)"
         :download="attachment.name"
-        @click.prevent="select(downloadFile)"
+        @click.prevent="select(sharing.download)"
       ><Icon :name="Download" :size="16" />Download</a>
       <button
         v-if="share"
@@ -99,7 +75,7 @@ async function downloadFile() {
         tabindex="-1"
         class="menu-item"
         :disabled="sharing.loading.value"
-        @click="sharing.file.value ? select(shareFile) : prepareShare()"
+        @click="sharing.file.value ? select(sharing.share) : sharing.prepare()"
       >
         <Icon :name="Share2" :size="16" />{{ sharing.loading.value ? 'Preparing file…' : sharing.file.value ? 'Share' : 'Prepare to share' }}
       </button>

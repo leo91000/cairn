@@ -1,24 +1,17 @@
 import type { Page } from '@playwright/test'
-import { randomUUID } from 'node:crypto'
+import type { BeaconSchema } from './isolated-beacon-fixture'
 import { join } from 'node:path'
-import process from 'node:process'
 import { chromium, expect, test } from '@playwright/test'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
-import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { withBeaconSchema } from './isolated-beacon-fixture'
 
 test('a member mutation refused behind another member upload succeeds exactly once through relay', async () => {
   test.setTimeout(120000)
-  const database = new URL(process.env.CAIRN_BEACON_TEST_DATABASE_URL!)
-  const schema = `capacity_${randomUUID().replaceAll('-', '')}`
-  executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
-  const isolated = new URL(database)
-  isolated.searchParams.set('options', `-c search_path=${schema}`)
-  const fixture = await beaconRelayFixture(4431)
-  const browser = await chromium.launch({ args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] })
+  await withBeaconSchema(4431, 'capacity', checkMemberCapacity)
+})
+
+async function checkMemberCapacity({ fixture, databaseUrl, schema }: BeaconSchema) {
   const { url, messages } = fixture
-  const owner = await (await browser.newContext()).newPage()
-  const holder = await (await browser.newContext()).newPage()
-  const member = await (await browser.newContext()).newPage()
 
   async function signIn(page: Page, email: string) {
     const before = messages.length
@@ -31,12 +24,13 @@ test('a member mutation refused behind another member upload succeeds exactly on
     await expect(page.getByRole('button', { name: 'Sign out', exact: true, includeHidden: true })).toBeAttached()
   }
 
+  const browser = await chromium.launch({ args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] })
   try {
-    const beacon = fixture.beacon(isolated.toString())
-    await expect.poll(() => {
-      expect(beacon.exitCode).toBeNull()
-      return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-    }).toBe(true)
+    const owner = await (await browser.newContext()).newPage()
+    const holder = await (await browser.newContext()).newPage()
+    const member = await (await browser.newContext()).newPage()
+    const beacon = fixture.beacon(databaseUrl)
+    await fixture.waitForBeacon(beacon, 7000)
     await signIn(owner, `${schema}-owner@example.test`)
     await owner.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await owner.getByLabel('Installation claim code').inputValue()
@@ -172,7 +166,5 @@ test('a member mutation refused behind another member upload succeeds exactly on
   }
   finally {
     await browser.close()
-    await fixture.close()
-    executeBeaconSql(database, `DROP SCHEMA ${schema} CASCADE`)
   }
-})
+}

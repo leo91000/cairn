@@ -12,11 +12,11 @@ const nodes = ref<any[] | null>(null)
 const busy = ref(false)
 const error = ref('')
 
-async function load() {
+async function run(operation: () => Promise<void>) {
   busy.value = true
   error.value = ''
   try {
-    nodes.value = (await pluginCommand({ kind: 'view', pluginId: props.plugin, instanceId: props.instance }, 'view')).view
+    await operation()
   }
   catch (e) {
     error.value = (e as Error).message
@@ -26,10 +26,8 @@ async function load() {
   }
 }
 
-async function act(action: string, payload: unknown, values?: Record<string, any>) {
-  busy.value = true
-  error.value = ''
-  try {
+function act(action: string, payload: unknown, values?: Record<string, any>) {
+  return run(async () => {
     const { result } = await pluginCommand({
       kind: 'action',
       pluginId: props.plugin,
@@ -40,16 +38,12 @@ async function act(action: string, payload: unknown, values?: Record<string, any
       nodes.value = result.view
     if (result.notice)
       notify(result.notice)
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    busy.value = false
-  }
+  })
 }
 
-onMounted(load)
+onMounted(() => run(async () => {
+  nodes.value = (await pluginCommand({ kind: 'view', pluginId: props.plugin, instanceId: props.instance }, 'view')).view
+}))
 </script>
 
 <template>

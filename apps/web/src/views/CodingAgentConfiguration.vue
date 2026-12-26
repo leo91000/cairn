@@ -267,7 +267,11 @@ function change(field: CodingAgentSetting, event: Event) {
   const entered = (event.target as HTMLInputElement).value
   fieldDrafts.value[field.path] = entered
   resetting = false
-  inheritedResets.value.delete(field.path)
+  if (entered === '' && agentId.value && !field.inherited)
+    inheritedResets.value.add(field.path)
+  else if (entered !== '')
+    inheritedResets.value.delete(field.path)
+
   clearTimeout(timer)
   ++generation
   let chosen: unknown = entered === '' ? null : entered

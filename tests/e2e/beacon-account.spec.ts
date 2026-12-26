@@ -1,9 +1,15 @@
-import { spawn } from 'node:child_process'
+import type { Server } from 'node:http'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import {
+  beaconRelayFixture,
+  executeBeaconSql,
+  spawnBeacon,
+  waitForBeaconHealth,
+} from './beacon-relay-fixture'
+import { addVirtualAuthenticator } from './virtual-authenticator'
 
 test('web diagnostics upload privately without an installation and honor opt-out', async ({ page }) => {
   test.setTimeout(60_000)
@@ -13,9 +19,9 @@ test('web diagnostics upload privately without an installation and honor opt-out
   executeBeaconSql(database, `CREATE SCHEMA ${schema}`)
   const isolated = new URL(database)
   isolated.searchParams.set('options', `-c search_path=${schema}`)
-  fixture.beacon(isolated.toString())
   try {
-    await expect.poll(() => fetch(`${fixture.url}/health`).then(response => response.ok).catch(() => false)).toBe(true)
+    const child = fixture.beacon(isolated.toString())
+    await fixture.waitForBeacon(child, 7000)
     await page.clock.install()
     await page.goto(fixture.url)
     await page.getByLabel('Email address').fill('performance-browser@example.test')
@@ -68,30 +74,32 @@ test('web diagnostics upload privately without an installation and honor opt-out
   }
 })
 
-test('beacon pages deny framing and enable HSTS only for an HTTPS beacon origin', async ({ page, request }) => {
-  const url = 'http://localhost:4398'
-  for (const origin of [url, 'https://localhost:4398']) {
-    const child = spawn('target/debug/cairn-beacon', [], {
-      env: {
-        ...process.env,
-        CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
-        CAIRN_BEACON_ORIGIN: origin,
-        CAIRN_BEACON_LISTEN: '127.0.0.1:4398',
-        CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
-        CAIRN_BEACON_EMAIL_FROM: 'Cairn <cairn@example.test>',
-      },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    })
-    const exited = once(child, 'exit')
-    let log = ''
-    child.stderr.on('data', chunk => log += chunk)
-    try {
-      await expect.poll(async () => {
-        if (child.exitCode !== null)
-          throw new Error(`Beacon exited: ${log}`)
-        return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-      }).toBe(true)
+const url = 'http://localhost:4398'
 
+async function withAccountBeacon(origin: string, run: () => Promise<void>, mail?: Server) {
+  const child = spawnBeacon({
+    CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
+    CAIRN_BEACON_ORIGIN: origin,
+    CAIRN_BEACON_LISTEN: '127.0.0.1:4398',
+    ...(mail && { CAIRN_BEACON_EMAIL_ENDPOINT: `http://127.0.0.1:${(mail.address() as { port: number }).port}/emails` }),
+    CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
+    CAIRN_BEACON_EMAIL_FROM: 'Cairn <cairn@example.test>',
+  })
+  try {
+    await waitForBeaconHealth(url, child, 7000)
+    await run()
+  }
+  finally {
+    child.kill('SIGTERM')
+    await child.closed
+    if (mail)
+      await new Promise<void>(resolve => mail.close(() => resolve()))
+  }
+}
+
+test('beacon pages deny framing and enable HSTS only for an HTTPS beacon origin', async ({ page, request }) => {
+  for (const origin of [url, 'https://localhost:4398']) {
+    await withAccountBeacon(origin, async () => {
       // The transport is loopback HTTP, as behind a TLS-terminating proxy.
       for (const route of ['/', '/index.html', '/installations/unavailable/agents']) {
         const response = await request.get(`${url}${route}`)
@@ -109,37 +117,12 @@ test('beacon pages deny framing and enable HSTS only for an HTTPS beacon origin'
       await page.setContent(`<iframe src="${url}/"></iframe>`)
       await framingBlocked
       await expect(page.frameLocator('iframe').getByLabel('Email address')).toHaveCount(0)
-    }
-    finally {
-      child.kill('SIGTERM')
-      await exited
-    }
+    })
   }
 })
 
 test('the privacy policy is public and linked from sign-in', async ({ page, request }) => {
-  const url = 'http://localhost:4398'
-  const child = spawn('target/debug/cairn-beacon', [], {
-    env: {
-      ...process.env,
-      CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
-      CAIRN_BEACON_ORIGIN: url,
-      CAIRN_BEACON_LISTEN: '127.0.0.1:4398',
-      CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
-      CAIRN_BEACON_EMAIL_FROM: 'Cairn <cairn@example.test>',
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
-  const exited = once(child, 'exit')
-  let log = ''
-  child.stderr.on('data', chunk => log += chunk)
-  try {
-    await expect.poll(async () => {
-      if (child.exitCode !== null)
-        throw new Error(`Beacon exited: ${log}`)
-      return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-    }).toBe(true)
-
+  await withAccountBeacon(url, async () => {
     const response = await request.get(`${url}/privacy`)
     expect(response.status()).toBe(200)
     expect(response.headers()['content-type']).toContain('text/html')
@@ -163,11 +146,7 @@ test('the privacy policy is public and linked from sign-in', async ({ page, requ
     await page.getByRole('link', { name: 'Privacy Policy' }).click()
     await expect(page).toHaveURL(`${url}/privacy`)
     await expect(page.getByRole('heading', { level: 1, name: 'Privacy Policy' })).toBeVisible()
-  }
-  finally {
-    child.kill('SIGTERM')
-    await exited
-  }
+  })
 })
 
 test('email sign-in works after a third party exhausts their challenge, persists and signs out', async ({ page, context, request }) => {
@@ -181,41 +160,8 @@ test('email sign-in works after a third party exhausts their challenge, persists
   })
   mail.listen(0, '127.0.0.1')
   await once(mail, 'listening')
-  const mailPort = (mail.address() as { port: number }).port
-  const url = 'http://localhost:4398'
-  const child = spawn('target/debug/cairn-beacon', [], {
-    env: {
-      ...process.env,
-      CAIRN_BEACON_DATABASE_URL: process.env.CAIRN_BEACON_TEST_DATABASE_URL,
-      CAIRN_BEACON_ORIGIN: url,
-      CAIRN_BEACON_LISTEN: '127.0.0.1:4398',
-      CAIRN_BEACON_EMAIL_ENDPOINT: `http://127.0.0.1:${mailPort}/emails`,
-      CAIRN_BEACON_EMAIL_KEY: 'fixture-only',
-      CAIRN_BEACON_EMAIL_FROM: 'Cairn <cairn@example.test>',
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  })
-  const exited = once(child, 'exit')
-  let log = ''
-  child.stderr.on('data', chunk => log += chunk)
-  try {
-    await expect.poll(async () => {
-      if (child.exitCode !== null)
-        throw new Error(`Beacon exited: ${log}`)
-      return fetch(`${url}/health`).then(response => response.ok).catch(() => false)
-    }).toBe(true)
-    const cdp = await context.newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
+  await withAccountBeacon(url, async () => {
+    const { cdp, authenticatorId } = await addVirtualAuthenticator(page)
     const email = `browser-${Date.now()}@example.test`
     // A third party knows the address and gets a challenge, but cannot read its inbox.
     const unsolicited = await request.post(`${url}/api/account/email-code`, {
@@ -280,27 +226,16 @@ test('email sign-in works after a third party exhausts their challenge, persists
     const secondDevice = await context.browser()!.newContext({ userAgent: 'Lost phone browser' })
     try {
       const otherPage = await secondDevice.newPage()
-      const otherCdp = await secondDevice.newCDPSession(otherPage)
-      await otherCdp.send('WebAuthn.enable')
-      const otherAuthenticator = await otherCdp.send('WebAuthn.addVirtualAuthenticator', {
-        options: {
-          protocol: 'ctap2',
-          transport: 'internal',
-          hasResidentKey: true,
-          hasUserVerification: true,
-          isUserVerified: true,
-          automaticPresenceSimulation: true,
-        },
-      })
+      const { cdp: otherCdp, authenticatorId: otherId } = await addVirtualAuthenticator(otherPage)
       const credentials = await cdp.send('WebAuthn.getCredentials', { authenticatorId })
       for (const credential of credentials.credentials)
-        await otherCdp.send('WebAuthn.addCredential', { authenticatorId: otherAuthenticator.authenticatorId, credential })
+        await otherCdp.send('WebAuthn.addCredential', { authenticatorId: otherId, credential })
       await otherPage.goto(url)
       await otherPage.getByRole('button', { name: 'Sign in with a passkey', exact: true }).click()
       await expect(otherPage.getByRole('heading', { name: 'No installations yet' })).toBeVisible()
       // These two virtual authenticators model a synced passkey. Carry forward
       // its updated counter rather than replaying the old cloned credential.
-      const updated = await otherCdp.send('WebAuthn.getCredentials', { authenticatorId: otherAuthenticator.authenticatorId })
+      const updated = await otherCdp.send('WebAuthn.getCredentials', { authenticatorId: otherId })
       for (const credential of updated.credentials) {
         await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: credential.credentialId })
         await cdp.send('WebAuthn.addCredential', { authenticatorId, credential })
@@ -405,10 +340,5 @@ test('email sign-in works after a third party exhausts their challenge, persists
     await page.bringToFront()
     await page.reload()
     await expect(page.getByLabel('Email address')).toBeVisible()
-  }
-  finally {
-    child.kill('SIGTERM')
-    await exited
-    await new Promise<void>(resolve => mail.close(() => resolve()))
-  }
+  }, mail)
 })

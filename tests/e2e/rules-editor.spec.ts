@@ -10,8 +10,7 @@ import { rulesFixture } from './rules-fixture'
 
 test('JavaScript produces a checked rule, runs on real events and reopens byte for byte', async ({ page, workspace }, info) => {
   const { agent, instanceId } = await rulesFixture(workspace)
-  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${agent.id}&instance=${instanceId}`)
   await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(new RegExp(agent.id))
@@ -90,8 +89,7 @@ return rule({
 
 test('highlighting follows native editing, scroll and composition', async ({ page, workspace }) => {
   await rulesFixture(workspace)
-  await page.goto(workspacePath('/rules/new'))
-  await signIn(page)
+  await signIn(page, '/rules/new')
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
   const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(500)}`
@@ -135,8 +133,7 @@ test('highlighting follows native editing, scroll and composition', async ({ pag
 
 test('highlighting keeps native text for dense, null-containing and oversized drafts', async ({ page, workspace }) => {
   await rulesFixture(workspace)
-  await page.goto(workspacePath('/rules/new'))
-  await signIn(page)
+  await signIn(page, '/rules/new')
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
 
@@ -195,8 +192,7 @@ test('highlighting keeps native text for dense, null-containing and oversized dr
 
 test('a stale agent or plugin selection cannot silently enable a fallback', async ({ page, workspace }) => {
   await rulesFixture(workspace)
-  await page.goto(workspacePath('/rules/new?agent=missing&instance=stale'))
-  await signIn(page)
+  await signIn(page, '/rules/new?agent=missing&instance=stale')
   await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/requested agent is unavailable/)
@@ -220,8 +216,7 @@ test('loads older versions by cursor without replacing newer versions', async ({
     const json = cursor === '1' ? { versions: [older] } : { versions: [newer], nextCursor: '1' }
     await route.fulfill({ json })
   })
-  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
-  await signIn(page)
+  await signIn(page, `/rules?rule=${rule.id}`)
   await page.getByRole('button', { name: 'Versions', exact: true }).click()
   const more = page.getByRole('button', { name: 'Load older versions' })
   await more.click()
@@ -239,8 +234,7 @@ test('loads older versions by cursor without replacing newer versions', async ({
 test('legacy rules remain editable without losing nested typed values', async ({ page, workspace }) => {
   const { definition } = await rulesFixture(workspace)
   const original = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
-  await page.goto(workspacePath(`/rules/${original.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${original.id}/edit`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/^return rule\(/)
   await page.getByRole('button', { name: /^Save version \d+$/ }).click()
@@ -264,8 +258,7 @@ test('large legacy lists compile and save without changing their values', async 
     },
   }))
   const original = await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, steps }, enabled: false })
-  await page.goto(workspacePath(`/rules/${original.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${original.id}/edit`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/^return rule\(/)
   expect(await editor.inputValue()).toContain('["__proto__"]')
@@ -277,8 +270,7 @@ test('large legacy lists compile and save without changing their values', async 
 
 test('Clock rules can save decimals expanded by browser JSON serialization', async ({ page, workspace }) => {
   const { agent } = await rulesFixture(workspace)
-  await page.goto(workspacePath(`/rules/new?agent=${agent.id}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${agent.id}`)
   await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill(`return rule({
@@ -309,8 +301,7 @@ test('the editor prevents lossy legacy integer conversions', async ({ page, work
     },
   }]
   const original = await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, steps }, enabled: false })
-  await page.goto(workspacePath(`/rules/${original.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${original.id}/edit`)
   await expect(page.getByText(/outside JavaScript’s safe range/)).toBeVisible()
   await expect(page.getByRole('button', { name: /^Save version \d+$/ })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveCount(0)
@@ -320,8 +311,7 @@ test('the editor prevents lossy legacy integer conversions', async ({ page, work
 
 test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
-  await page.goto(workspacePath('/rules/new'))
-  await signIn(page)
+  await signIn(page, '/rules/new')
   const name = page.getByRole('textbox', { name: 'Rule code', exact: true })
   await name.fill('Unsaved rule')
   await expectNewConversationFocusHandoff(page, name)
@@ -329,8 +319,7 @@ test('New conversation returns focus to an unsaved Rule field or opens the compo
 
 test('discarding a new Rule draft continues the keyboard navigation', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
-  await page.goto(workspacePath('/rules/new'))
-  await signIn(page)
+  await signIn(page, '/rules/new')
   await page.getByRole('textbox', { name: 'Rule code', exact: true }).fill('Unsaved rule')
 
   await page.keyboard.press('Control+k')
@@ -379,8 +368,7 @@ test('browser history between Rule editors keeps the draft or focuses the earlie
 test('retrying an uncommitted creation enables only the corrected rule', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${fixture.agent.id}`)
   await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const starter = await editor.inputValue()
@@ -410,8 +398,7 @@ test('a committed creation with an unavailable response keeps later edits for a 
   const fixture = await rulesFixture(workspace)
   const before = new Set((await workspace.api('/api/hook-rules')).rules.map((rule: any) => rule.id))
   await useRelayForHttpMocks(page)
-  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${fixture.agent.id}`)
   await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const starter = await editor.inputValue()
@@ -456,8 +443,7 @@ test('a committed creation with an unavailable response keeps later edits for a 
 test('a rule budget notification link opens its actual rule detail', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: false })
-  await page.goto(workspacePath('/rules'))
-  await signIn(page)
+  await signIn(page, '/rules')
   await page.goto(workspacePath(`/?rule=${rule.id}`))
   await expect(page).toHaveURL(new RegExp(`/rules\\?rule=${rule.id}$`))
   await expect(page.getByRole('heading', { name: fixture.definition.name, exact: true })).toBeVisible()
@@ -476,8 +462,7 @@ test('retrying a committed replacement recovers its version without a duplicate 
       return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Replacement response unavailable' }) })
     return route.fulfill({ response })
   })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill((await editor.inputValue()).replace('Support messages', 'Recovered replacement'))
   await page.getByRole('button', { name: /^Save version \d+$/ }).click()
@@ -491,8 +476,7 @@ test('retrying a committed replacement recovers its version without a duplicate 
 
 test('the default handler uses real event data and saves its settings separately', async ({ page, workspace }) => {
   const { agent, instanceId } = await rulesFixture(workspace)
-  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${agent.id}&instance=${instanceId}`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/await cairn.storeValue/)
   await editor.fill('await cairn.sto')
@@ -583,8 +567,7 @@ test('the settings fields save with the code and Discard returns to the saved ve
   const { agent, instanceId } = await rulesFixture(workspace)
   const code = 'await cairn.storeValue("sender", payload.author)'
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
-  await signIn(page)
+  await signIn(page, `/rules/new?agent=${agent.id}&instance=${instanceId}`)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/await cairn.storeValue/)
   await expect.poll(async () => (await editor.boundingBox())?.height).toBeGreaterThan(200)
@@ -650,8 +633,7 @@ test('a request the reader takes back stays until a conversation receives it', a
     enabled: true,
   })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath(`/rules/${rule.id}/edit`))
-  await signIn(page)
+  await signIn(page, `/rules/${rule.id}/edit`)
   const description = page.getByLabel('Description', { exact: true })
   await expect(description).toHaveValue('First line.\nSecond line.')
   await description.fill('First line.\nSecond line. Third.')

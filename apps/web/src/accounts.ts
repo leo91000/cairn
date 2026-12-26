@@ -187,7 +187,6 @@ export function resetLabel(seconds: number | null | undefined, now = Date.now())
   return seconds * 1000 <= now ? 'Reset time passed' : `Resets ${resetsIn(seconds, now)}`
 }
 
-/** Accounts of every coding agent and the sign-in in progress, kept current while mounted. */
 function requireCompleted(result: AccountMutationOutput) {
   if (result.kind === 'humanRequired')
     throw new Error(result.message)

@@ -86,7 +86,7 @@ const labels = {
 const running = computed(() => artifact.value.status === 'running' && props.active)
 const suspended = computed(() => running.value && props.suspended)
 const status = computed(() => suspended.value ? 'Suspended' : artifact.value.statusLabel ?? (running.value ? 'Running' : artifact.value.status === 'running' ? 'Stopped' : artifact.value.status === 'error' ? 'Failed' : artifact.value.status === 'info' ? 'Info' : 'Completed'))
-const blocks = computed(() => artifact.value.blocks.filter(block => block.label !== 'Command'))
+const blocks = computed(() => artifact.value.command ? artifact.value.blocks.filter(block => block.label !== 'Command') : artifact.value.blocks)
 const outputLines = computed(() => blocks.value.reduce((total, block) => total + (block.code ? block.code.trimEnd().split('\n').length : 0), 0))
 const diff = computed(() => {
   const diffs = artifact.value.blocks.filter(block => block.language === 'diff')
@@ -101,10 +101,17 @@ const diff = computed(() => {
   let added = 0
   let removed = 0
   for (const block of diffs) {
+    let inHunk = false
     for (const line of block.code.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++'))
+      if (line.startsWith('diff '))
+        inHunk = false
+      if (line.startsWith('@@'))
+        inHunk = true
+      if (!inHunk && /^(?:\+\+\+|---)[ \t]/.test(line))
+        continue
+      if (line.startsWith('+'))
         added++
-      if (line.startsWith('-') && !line.startsWith('---'))
+      if (line.startsWith('-'))
         removed++
     }
   }

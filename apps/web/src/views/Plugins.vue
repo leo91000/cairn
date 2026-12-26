@@ -26,6 +26,7 @@ import {
   useRecoveredFocus,
   useSteadyFocus,
 } from '../navigation-focus'
+import { usePluginAgentDisplay } from '../plugin-agent-display'
 import { effortLabels, pluginSetup } from '../plugin-setup'
 import {
   capabilityLabels,
@@ -44,6 +45,8 @@ const {
   load,
   retry,
 } = usePluginCatalog()
+const { agentIds, grantStatus } = usePluginAgentDisplay(() => catalog.value.connections.some(connection =>
+  catalog.value.packages.some(entry => entry.id === connection.pluginId && entry.manifest?.agentAccess)))
 const error = ref('')
 const failure = ref<HTMLElement>()
 const installedHeading = ref<HTMLElement>()
@@ -94,8 +97,9 @@ function card(entry: PluginEntry): Card {
 
   const online = connections.filter(connection => connectionState(connection).tone === 'ok').length
   const noun = instanceNoun(entry.manifest, connections.length).toLowerCase()
-  const agents = new Set(connections.flatMap(connection => connection.agentIds ?? [])).size
-  const granted = entry.manifest?.agentAccess ? ` · ${agents} agent${agents === 1 ? '' : 's'} authorized` : ''
+  const agents = new Set(connections.flatMap(agentIds)).size
+  const summary = grantStatus.value || `${agents} agent${agents === 1 ? '' : 's'} authorized`
+  const granted = entry.manifest?.agentAccess ? ` · ${summary}` : ''
   const effort = pluginSetup(entry).effort
   return {
     entry,

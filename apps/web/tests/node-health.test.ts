@@ -60,6 +60,15 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
   }
 }
 
+function nativeNode(overrides: Partial<ExecutionNode> = {}) {
+  return node({
+    capabilities: { ...node().capabilities, backend: 'native', kvm: false },
+    nativeEnabled: true,
+    nativeAccounts: ['person'],
+    ...overrides,
+  })
+}
+
 describe('node health', () => {
   it('reports a usable node with its free slots', () => {
     expect(nodeHealth(node())).toEqual({ state: 'ready', label: 'Ready', detail: '1 in use · 3 of 4 slots free' })
@@ -91,15 +100,7 @@ describe('node health', () => {
   })
 
   it('raises privilege changes and failed updates for the owner', () => {
-    const native = node({
-      capabilities: {
-        ...node().capabilities,
-        backend: 'native',
-        kvm: false,
-      },
-      nativeEnabled: true,
-      nativeAccounts: ['person'],
-    })
+    const native = nativeNode()
     expect(nodeHealth({ ...native, nativeModeProposal: { mode: 'administrator' } as ExecutionNode['nativeModeProposal'] })).toMatchObject({ state: 'attention', detail: 'An agent requested Native administrator' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'pending', executionReady: false })).toMatchObject({ state: 'updating', detail: 'Privilege change in progress' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'failed', executionReady: false })).toMatchObject({ state: 'attention', detail: 'The privilege change failed' })
@@ -116,13 +117,7 @@ describe('node health', () => {
   it('shows native supervisor recovery directly on the node', () => {
     const updateError = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
     const recovery = 'The native supervisor on this machine cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the machine is idle.'
-    const native = node({
-      executionReady: false,
-      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
-      nativeEnabled: true,
-      nativeAccounts: ['person'],
-      updateError,
-    })
+    const native = nativeNode({ executionReady: false, updateError })
     for (const warning of [{}, { budgetError: 'cgroup' }, { nativeModeStatus: 'pending' }, { maintenance: 'draining' }] as const)
       expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: recovery })
     expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining('native supervisor'))
@@ -136,13 +131,7 @@ describe('node health', () => {
 
   it('retains the supervisor recovery instruction beside an older readiness warning', () => {
     const updateError = 'Rerun the install command, then restart cairn-native-node.'
-    const native = node({
-      executionReady: false,
-      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
-      nativeEnabled: true,
-      nativeAccounts: ['person'],
-      updateError,
-    })
+    const native = nativeNode({ executionReady: false, updateError })
     for (const warning of [{ nativeModeStatus: 'pending' }, { budgetError: 'cgroup' }] as const) {
       const reasons = nodeDiagnostics({ ...native, ...warning })
       expect(reasons[0]).not.toContain(updateError)
@@ -274,16 +263,7 @@ describe('node health', () => {
     expect(away).toEqual({})
     const back = observeUnready([{ ...offline, status: 'online' }], away, 10 * 60_000 + 10_000)
     expect(nodeHealth({ ...offline, status: 'online' }, 0, null, null, back).state).toBe('updating')
-    const native = node({
-      capabilities: {
-        ...node().capabilities,
-        backend: 'native',
-        kvm: false,
-      },
-      nativeEnabled: true,
-      nativeAccounts: ['person'],
-      executionReady: false,
-    })
+    const native = nativeNode({ executionReady: false })
     expect(observeUnready([{ ...native, nativeModeStatus: 'pending' }], {}, 0)).toEqual({})
   })
 
@@ -306,15 +286,7 @@ describe('node health', () => {
   })
 
   it('reads deliberate choices as such: native execution switched off, an unused built-in runner', () => {
-    const native = node({
-      capabilities: {
-        ...node().capabilities,
-        backend: 'native',
-        kvm: false,
-      },
-      nativeEnabled: false,
-      nativeAccounts: ['person'],
-    })
+    const native = nativeNode({ nativeEnabled: false })
     expect(nodeHealth(native)).toEqual({ state: 'paused', label: 'Paused', detail: 'Native execution is disabled' })
     const unused = node({
       id: 'runner',

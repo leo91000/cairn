@@ -62,6 +62,7 @@ import {
   Zap,
 } from '../icons'
 import { keepFocusOn, restoreUnclaimedFocus, useSteadyFocus } from '../navigation-focus'
+import { usePluginAgentDisplay } from '../plugin-agent-display'
 import {
   pluginFieldAnswer,
   pluginFormSecrets,
@@ -124,7 +125,6 @@ const person = ref('')
 const completion = ref<FormResult | null>(null)
 const completionInputs = ref<Record<string, string>>({})
 const completing = ref(false)
-const copied = ref(false)
 // The setup assistant: its current step, the saved instance whose shared setup (such as
 // an OAuth client) a new one reuses, and the agents granted when it is created.
 const step = ref(0)
@@ -138,6 +138,7 @@ let asked = 0
 const entry = computed<PluginEntry | undefined>(() => catalog.value.packages.find(item => item.id === id.value))
 const manifest = computed(() => entry.value?.manifest)
 const connections = computed(() => catalog.value.connections.filter(item => item.pluginId === id.value))
+const { agentIds, grantStatus } = usePluginAgentDisplay(() => Boolean(manifest.value?.agentAccess && connections.value.length))
 const delegates = computed(() => delegating(manifest.value))
 const fields = computed(() => (manifest.value?.settings ?? []).filter(field => !field.hidden))
 const plainFields = computed(() => fields.value.filter(field => field.type !== 'secret'))
@@ -192,6 +193,8 @@ const signIn = useDeviceSignIn(() => id.value, () => void complete('credential')
     ...sharing.value,
   }),
 })
+const copiedFlow = ref<string>()
+const copied = computed(() => copiedFlow.value !== undefined && copiedFlow.value === signIn.flow.value?.id)
 // A sign-in holds the OAuth client and scopes it asked for: choosing another app or other
 // permissions afterwards needs a new sign-in rather than a save the installation refuses.
 const signInBasis = computed(() => {
@@ -288,13 +291,13 @@ function cancelRemoval() {
 }
 
 function agentNames(connection: PluginConnection) {
-  return agentDisplayNames(connection, state.agents, listKnown('agents'))
+  return agentDisplayNames({ agentIds: agentIds(connection) }, state.agents, listKnown('agents'))
 }
 
 function edit(connection: PluginConnection | null) {
   error.value = ''
   void signIn.cancel()
-  copied.value = false
+  copiedFlow.value = undefined
   editing.value = connection
   values.value = pluginFormValues(storedFields.value, connection?.settings)
   secrets.value = pluginFormSecrets()
@@ -305,7 +308,7 @@ function edit(connection: PluginConnection | null) {
   grants.value = []
   named.value = Boolean(connection)
   reuse.value = connection ? '' : sharedSources(steps.value, manifest.value?.settings ?? [], connections.value)[0]?.id ?? ''
-  if (!connection)
+  if (reuse.value)
     reused(reuse.value)
   form.value = {
     name: connection?.name ?? (manifest.value?.instances ? '' : manifest.value?.name ?? ''),
@@ -377,7 +380,7 @@ async function complete(changed?: string) {
     }
   }
   finally {
-    if (ask === asked)
+    if (ask === asked && typing === undefined)
       completing.value = false
   }
 }
@@ -395,8 +398,12 @@ function typed() {
     return
   clearTimeout(typing)
   // Saving waits for the package's answer about the new credential.
+  asked++
   completing.value = true
-  typing = setTimeout(() => void complete('credential'), 500)
+  typing = setTimeout(() => {
+    typing = undefined
+    void complete('credential')
+  }, 500)
 }
 
 /** Shows the reused instance's visible shared values; another app starts empty. */
@@ -592,15 +599,17 @@ async function remove() {
 }
 
 async function copyCode() {
-  const code = signIn.flow.value?.userCode
-  if (!code)
+  const flow = signIn.flow.value
+  if (!flow?.userCode)
     return
   try {
-    await navigator.clipboard.writeText(code)
-    copied.value = true
+    await navigator.clipboard.writeText(flow.userCode)
+    if (signIn.flow.value?.id === flow.id)
+      copiedFlow.value = flow.id
   }
   catch {
-    copied.value = false
+    if (signIn.flow.value?.id === flow.id)
+      copiedFlow.value = undefined
   }
 }
 
@@ -608,6 +617,7 @@ function closeEditor() {
   if (busy.value)
     return
   clearTimeout(typing)
+  typing = undefined
   void signIn.cancel()
   asked++
   secrets.value = pluginFormSecrets()
@@ -799,9 +809,10 @@ onBeforeUnmount(() => {
                 <template v-if="agentNames(connection).length">
                   Authorized agents: <b class="text-ink">{{ agentNames(connection).join(', ') }}</b>
                 </template>
-                <template v-else>
+                <template v-else-if="!grantStatus">
                   No agent can use it yet.
                 </template>
+                <span v-if="grantStatus" class="block">{{ grantStatus }}</span>
                 <RouterLink to="/agents" class="ml-1 text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
                   Manage on agent pages ›
                 </RouterLink>
@@ -1296,9 +1307,10 @@ onBeforeUnmount(() => {
                 <template v-if="agentNames(editing).length">
                   Authorized agents: <b>{{ agentNames(editing).join(', ') }}</b>
                 </template>
-                <template v-else>
+                <template v-else-if="!grantStatus">
                   No agent can use it yet.
                 </template>
+                <span v-if="grantStatus" class="block">{{ grantStatus }}</span>
               </p>
               <p class="text-2xs text-muted">
                 Change it from the Secrets &amp; plugins section of each agent. <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">

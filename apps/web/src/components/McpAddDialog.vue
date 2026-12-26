@@ -698,6 +698,10 @@ function editImportedEnvironment(server: McpDraft, variable: McpVariable, input:
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
 const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 
+function signInAfterImport(server: McpDraft) {
+  return !server.token && !usesAnonymousImport(server) && detectedAuth(probeOf(server)) === 'oauth'
+}
+
 function configMissing(server: McpDraft) {
   return server.env.filter(variable => variable.missing && !variable.value).length
     + (needsToken(server) && !server.token ? 1 : 0)
@@ -758,6 +762,8 @@ const footerHint = computed(() => {
       return 'Allow private network access for the servers that need it, or leave them out.'
     if (probingConfig.value)
       return slowConfig.value ? 'Some servers are slow to answer: they are added without a detected sign-in.' : 'Checking how each server signs in…'
+    if (selectedDrafts.value.some(signInAfterImport))
+      return 'Sign in to OAuth servers after adding them. Other new connections are tested immediately.'
     return 'Each server is tested right after it is added.'
   }
 
@@ -1016,14 +1022,13 @@ async function addSingle() {
   }
 }
 
-async function addConfig() {
+async function addConfig(testErrors: string[]) {
   // Keep the selected rows, and snapshot each request only when it is sent.
   const requests = selectedDrafts.value
   for (const server of requests)
     plannedStanzas.add(creationKey(server))
 
   const added: string[] = []
-  const testErrors: string[] = []
   try {
     for (const server of requests) {
       if (!sameCreateScope())
@@ -1082,17 +1087,18 @@ async function addConfig() {
 async function submit() {
   if (blocked.value || busy.value)
     return
+  const testErrors: string[] = []
   error.value = ''
   busy.value = 'Adding…'
   try {
     if (parsed.value.kind === 'config')
-      await addConfig()
+      await addConfig(testErrors)
     else
       await addSingle()
   }
   catch (e) {
     if (sameCreateScope())
-      error.value = (e as Error).message
+      error.value = [...testErrors, (e as Error).message].join('. ')
   }
   finally {
     busy.value = ''
@@ -1384,11 +1390,11 @@ function endpoint(server: McpDraft) {
               <span v-else-if="server.invalidHeaders" class="rounded-full bg-hover px-2 py-0.75 text-muted">Headers must be a name-value object</span>
               <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
               <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
-              <span v-else-if="server.env.some(variable => variable.missing && !variable.value) || (needsToken(server) && !server.token)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ server.env.filter(variable => variable.missing && !variable.value).length + (needsToken(server) && !server.token ? 1 : 0) }} to fill</span>
+              <span v-else-if="configMissing(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ configMissing(server) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
               <span v-else-if="detected.get(server.key) === 'unavailable'" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Check unavailable</span>
               <span v-else-if="probeOf(server)?.skipped" class="text-muted">Test after adding</span>
-              <span v-else-if="!server.token && !usesAnonymousImport(server) && detectedAuth(probeOf(server)) === 'oauth'" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
+              <span v-else-if="signInAfterImport(server)" class="rounded-full bg-soft px-2 py-0.75 text-accent">Sign in after</span>
               <span v-else-if="configProbeFailed(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning" :title="probeOf(server)?.error || undefined">Unreachable</span>
               <span v-else class="rounded-full bg-[light-dark(#dff3ee,#163a33)] px-2 py-0.75 text-success">Ready</span>
             </span>

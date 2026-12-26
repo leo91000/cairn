@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Page, Route } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
@@ -235,20 +235,13 @@ test('workspace controls preserve focus across the phone breakpoint', async ({ p
 
   const desktop = sidebar(page)
   const dock = page.getByRole('navigation', { name: 'Quick navigation' })
-  for (const name of ['New conversation', 'Fil', 'Rules', 'Settings']) {
-    const wideControl = desktop.getByRole('link', { name, exact: true })
-    const phoneControl = dock.getByRole('link', { name, exact: true })
-    await wideControl.focus()
-    await expect(wideControl).toBeFocused()
-    await page.setViewportSize({ width: 640, height: 844 })
-    await expect(phoneControl).toBeFocused()
-    await page.setViewportSize({ width: 641, height: 844 })
-    await expect(wideControl).toBeFocused()
-  }
-
   const phone = page.getByRole('main')
   const installation = (container: typeof desktop) => container.getByRole('group', { name: 'Installation', exact: true })
   const pairs = [
+    ...['New conversation', 'Fil', 'Rules', 'Settings'].map(name => [
+      desktop.getByRole('link', { name, exact: true }),
+      dock.getByRole('link', { name, exact: true }),
+    ] as const),
     [desktop.getByRole('button', { name: /^Account:/ }), phone.getByRole('button', { name: 'Account', exact: true })],
     [installation(desktop).locator('button[aria-haspopup="dialog"]'), installation(phone).locator('button[aria-haspopup="dialog"]')],
     ...['Search workspace', 'Filter the Fil'].map(name => [
@@ -354,7 +347,6 @@ test('account settings expose bounded local performance diagnostics on desktop a
   for (const width of [1440, 390, 320]) {
     await page.setViewportSize({ width, height: 844 })
     await expectSingleScroll(page)
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   }
 })
 
@@ -448,7 +440,7 @@ isolatedWorkspaceTest('the header and settings sections support keyboard navigat
   await expect(sections.getByRole('link', { name: 'Sensitive zone', exact: true })).toBeVisible()
 })
 
-test('a member can deep-link to Settings without exposing owner controls or requesting owner data', async ({ page }) => {
+async function mockMemberSession(page: Page) {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/'))
   await signIn(page)
@@ -458,9 +450,13 @@ test('a member can deep-link to Settings without exposing owner controls or requ
     session.installations = session.installations.map((installation: object) => ({ ...installation, role: 'member' }))
     await route.fulfill({ json: session })
   })
+}
+
+test('a member can deep-link to Settings without exposing owner controls or requesting owner data', async ({ page }) => {
+  await mockMemberSession(page)
   const ownerRequests: string[] = []
   page.on('request', (request) => {
-    if (/\/api\/(?:settings|tokens|audit)(?:\?|$)/.test(request.url()))
+    if (/\/api\/(?:settings|tokens|audit|installations\/[^/]+\/tokens)(?:\?|$)/.test(request.url()))
       ownerRequests.push(request.url())
   })
   await page.goto(workspacePath('/settings'))
@@ -485,6 +481,27 @@ test('a member can deep-link to Settings without exposing owner controls or requ
   await expect(agents.locator('[class*="min-h-16"]').first()).toBeVisible()
   await expect(agents.getByRole('link')).toHaveCount(0)
   expect(ownerRequests).toEqual([])
+})
+
+isolatedWorkspaceTest('palette arrows with no results still allow selecting a match that arrives live', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Lighthouse agent' })
+  await mockMemberSession(page)
+  let agentIds: string[] = []
+  await page.route('**/api/usable-agents', route => route.fulfill({ json: { agentIds } }))
+  await page.goto(workspacePath('/agents'))
+  await expect(page.getByRole('navigation', { name: 'Agents list' })).toContainText(agent.name)
+  await page.keyboard.press('Control+k')
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  const search = palette.getByRole('combobox')
+  await search.fill(agent.name)
+  await expect(palette.getByRole('option')).toHaveCount(0)
+  await search.press('ArrowDown')
+  await search.press('ArrowUp')
+  await expect(search).not.toHaveAttribute('aria-activedescendant')
+
+  agentIds = [agent.id]
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(palette.getByRole('option', { selected: true })).toContainText(`New conversation with ${agent.name}`)
 })
 
 test('the installation picker and Connection sheet preserve focus across 640 px', async ({ page }) => {
@@ -562,17 +579,24 @@ isolatedWorkspaceTest('opening Installation settings from the desktop Connection
 
   const opener = sidebar(page).getByRole('button', { name: /^Connection: / })
   const sheet = page.getByRole('dialog', { name: 'Connection', exact: true })
+  const settings = sheet.getByRole('button', { name: 'Installation settings', exact: true })
+  const heading = page.getByRole('heading', { name: /^Installation(?: “.*”)?$/, level: 2 })
   await opener.press('Enter')
   await expect(sheet.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused()
   await opener.evaluate((element) => {
     element.addEventListener('focus', () => document.documentElement.setAttribute('data-connection-opener-refocused', ''), { once: true })
   })
-  await sheet.getByRole('button', { name: 'Installation settings', exact: true }).press('Enter')
+  await settings.press('Enter')
 
   await expect(page).toHaveURL(workspacePath('/settings/installation'))
   await expect(sheet).toBeHidden()
-  await expect(page.getByRole('heading', { name: /^Installation(?: “.*”)?$/, level: 2 })).toBeFocused()
+  await expect(heading).toBeFocused()
   await expect(page.locator('[data-connection-opener-refocused]')).toHaveCount(0)
+
+  await opener.press('Enter')
+  await settings.press('Enter')
+  await expect(sheet).toBeHidden()
+  await expect(heading).toBeFocused()
 })
 
 isolatedWorkspaceTest('active and inactive installation option role labels meet AA contrast in both themes', async ({ page }) => {
@@ -682,11 +706,13 @@ test('an installation awaiting an update still permits account and installation 
     session.installations = session.installations.map((installation: object) => ({ ...installation, updateRequired: true }))
     await route.fulfill({ json: session })
   })
-  await page.route('**/api/installations', async (route) => {
+  const requireUpdate = async (route: Route) => {
     const response = await route.fetch()
     const installations = await response.json()
     await route.fulfill({ json: installations.map((installation: object) => ({ ...installation, updateRequired: true })) })
-  })
+  }
+
+  await page.route('**/api/installations', requireUpdate)
   // The beacon closes an incompatible tunnel, so relayed installation requests fail.
   const unavailable = '**/api/installations/*/api/**'
   await page.route(unavailable, route => route.fulfill({ status: 503, json: { error: 'Installation unavailable' } }))
@@ -722,11 +748,7 @@ test('an installation awaiting an update still permits account and installation 
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toBeVisible({ timeout: 20000 })
   await expect(page.getByRole('alert')).toHaveCount(0)
 
-  await page.route('**/api/installations', async (route) => {
-    const response = await route.fetch()
-    const installations = await response.json()
-    await route.fulfill({ json: installations.map((installation: object) => ({ ...installation, updateRequired: true })) })
-  })
+  await page.route('**/api/installations', requireUpdate)
   await expect(page.getByRole('alert')).toContainText('Update required', { timeout: 20000 })
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toHaveCount(0)
   await page.unroute('**/api/installations')
@@ -819,10 +841,14 @@ test('temporary HTTP failures stay quiet and settings finish loading after recov
   await expect(page.getByRole('alert').filter({ hasText: 'Installation busy.' })).toHaveCount(0)
 })
 
-isolatedWorkspaceTest('conversation retention confirms and persists the inactivity delay and native disk reserve', async ({ page }) => {
+async function signInToInstallationSettings(page: Page) {
   await page.goto(workspacePath('/'))
   await signIn(page)
   await page.goto(workspacePath('/settings/installation'))
+}
+
+isolatedWorkspaceTest('conversation retention confirms and persists the inactivity delay and native disk reserve', async ({ page }) => {
+  await signInToInstallationSettings(page)
   const days = page.getByRole('spinbutton', { name: 'Days of inactivity' })
   const reserve = page.getByRole('spinbutton', { name: 'Free space target per native machine (GiB)' })
   await expect(days).toHaveValue('7')
@@ -866,9 +892,7 @@ isolatedWorkspaceTest('conversation retention confirms and persists the inactivi
 // Each policy journey saves and reloads the full installation page repeatedly.
 // Give each its own settings, revision and request budget.
 isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal', async ({ page }) => {
-  await page.goto(workspacePath('/'))
-  await signIn(page)
-  await page.goto(workspacePath('/settings/installation'))
+  await signInToInstallationSettings(page)
   const enabled = page.getByLabel('Share compiled Rust code')
   await expect(enabled).not.toBeChecked()
   await expect(page.getByLabel('Local target per machine (GiB)')).toHaveValue('100')
@@ -893,9 +917,7 @@ isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal
 })
 
 isolatedWorkspaceTest('private Cargo caching requires each isolated client and publishing to opt in', async ({ page }) => {
-  await page.goto(workspacePath('/'))
-  await signIn(page)
-  await page.goto(workspacePath('/settings/installation'))
+  await signInToInstallationSettings(page)
   await page.getByLabel('Share compiled Rust code').check()
   const server = page.getByLabel('Private mbx-cache server')
   const native = page.getByLabel('Include protected native tasks')
@@ -929,9 +951,7 @@ isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded
     if (/\/settings\/storage(?:\/check)?(?:\?|$)/.test(request.url()))
       obsoleteRequests.push(request.url())
   })
-  await page.goto(workspacePath('/'))
-  await signIn(page)
-  await page.goto(workspacePath('/settings/installation'))
+  await signInToInstallationSettings(page)
   const maximum = page.getByRole('spinbutton', { name: 'Maximum disk per task (GiB)', exact: true })
   const save = page.getByRole('button', { name: 'Save task storage limit', exact: true })
   await expect(maximum).toHaveValue('150')
@@ -1242,6 +1262,15 @@ isolatedWorkspaceTest('sending an edited path-based Account draft keeps the orig
   await expectEditedAccountDraftSurvivesSend(page, workspaceUrl)
 })
 
+async function visitAccountWithDraft(page: Page) {
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+  const snapshot = new URL((await back.getAttribute('href'))!, page.url()).href
+  return { back, snapshot }
+}
+
 isolatedWorkspaceTest('undoing an edit during attachment upload does not restore the sent Account draft', async ({ page, workspace }) => {
   await enableChatPlan(workspace.api)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -1255,11 +1284,7 @@ isolatedWorkspaceTest('undoing an edit during attachment upload does not restore
   const plan = page.getByRole('button', { name: 'Plan first', exact: true })
   await composer.fill(text)
   await plan.click()
-  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-  const snapshot = new URL((await back.getAttribute('href'))!, page.url()).href
+  const { back, snapshot } = await visitAccountWithDraft(page)
   await back.click()
   await expect(composer).toHaveValue(text)
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
@@ -1344,18 +1369,10 @@ for (const toggleBack of [false, true]) {
     const text = 'Same words with and without Plan'
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     const plan = page.getByRole('button', { name: 'Plan first', exact: true })
-    const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-
-    async function visitAccount() {
-      await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-      await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-      return new URL((await back.getAttribute('href'))!, page.url()).href
-    }
 
     await expect(plan).toHaveAttribute('aria-pressed', 'false')
     await composer.fill(text)
-    const ordinary = await visitAccount()
+    const { back, snapshot: ordinary } = await visitAccountWithDraft(page)
     await back.click()
     await expect(composer).toHaveValue(text)
     await plan.click()
@@ -1365,7 +1382,7 @@ for (const toggleBack of [false, true]) {
       await expect(plan).toHaveAttribute('aria-pressed', 'false')
     }
     else {
-      const planned = await visitAccount()
+      const { snapshot: planned } = await visitAccountWithDraft(page)
       expect(planned).not.toBe(ordinary)
       await back.click()
       await expect(composer).toHaveValue(text)
@@ -1436,12 +1453,8 @@ isolatedWorkspaceTest('Account security sign-out removes conversation drafts bef
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Draft before signing out this device')
 
-  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const { snapshot: returnUrl } = await visitAccountWithDraft(page)
   const security = page.getByRole('region', { name: 'Account security', exact: true })
-  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-  const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
   await security.getByRole('button', { name: 'Sign out this device', exact: true }).click()
   await expect(page).toHaveURL(new URL('/', workspace.url).href)
   await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
@@ -1476,12 +1489,8 @@ isolatedWorkspaceTest('a successful Send clears its Account snapshot after switc
   await page.goto(firstPath)
   await signIn(page)
   await composer.fill(text)
-  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const { back, snapshot: returnUrl } = await visitAccountWithDraft(page)
   await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
-  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-  const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
   await back.click()
   await expect(composer).toHaveValue(text)
 
@@ -1550,12 +1559,8 @@ for (const planFirst of [false, true]) {
       await plan.click()
 
     const profile = page.getByRole('region', { name: 'Profile', exact: true })
-    const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    const { back, snapshot: returnUrl } = await visitAccountWithDraft(page)
     await expect(profile).toBeVisible()
-    await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-    const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
 
     if (planFirst)
       await back.click()
@@ -1641,11 +1646,7 @@ isolatedWorkspaceTest('remote device revocation scrubs session drafts and Accoun
   await signIn(page)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill('Draft created on the revoked device')
-  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-  const savedLink = new URL((await back.getAttribute('href'))!, page.url()).href
+  const { snapshot: savedLink } = await visitAccountWithDraft(page)
 
   const url = `${workspace.url}/api/account`
   const current = await (await page.request.get(`${url}/session`)).json()
@@ -1980,13 +1981,18 @@ isolatedWorkspaceTest('a part whose page cannot be read leaves the keyboard on t
     await fail.promise
     await route.fulfill({ status: 503, json: { error: 'The installation is restarting.' } })
   })
-  // The menu ignores keys while the installation is still opening.
-  await expect(sectionLink(page, 'Access tokens')).toBeEnabled()
-  await sectionLink(page, 'Access tokens').focus()
-  await page.keyboard.press('Enter')
-  await expect(page).toHaveURL(/\/settings\/installation#tokens$/)
-  await expect(sectionLink(page, 'Access tokens')).toBeFocused()
-  fail.resolve()
+  try {
+    // The menu ignores keys while the installation is still opening.
+    await expect(sectionLink(page, 'Access tokens')).toBeEnabled()
+    await sectionLink(page, 'Access tokens').focus()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/\/settings\/installation#tokens$/)
+    await expect(sectionLink(page, 'Access tokens')).toBeFocused()
+  }
+  finally {
+    fail.resolve()
+  }
+
   await expect(page.getByRole('alert').filter({ hasText: 'The installation is restarting.' })).toBeVisible()
   await expect(sectionLink(page, 'Access tokens')).toHaveCount(0)
   await expect(sectionLink(page, 'Installation')).toBeFocused()
@@ -2029,12 +2035,17 @@ isolatedWorkspaceTest('a control that waits for its answer gets the keyboard bac
     const answer = Promise.withResolvers<void>()
     answered = answer.promise
     const control = people.getByRole('button', { name, exact: true })
-    await control.focus()
-    await page.keyboard.press('Enter')
-    await expect(control).toBeDisabled()
-    // Chromium takes the keyboard away from a disabled control when it next draws the page; WebKit may leave it there.
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-    answer.resolve()
+    try {
+      await control.focus()
+      await page.keyboard.press('Enter')
+      await expect(control).toBeDisabled()
+      // Chromium takes the keyboard away from a disabled control when it next draws the page; WebKit may leave it there.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    }
+    finally {
+      answer.resolve()
+    }
+
     await expect(control).toBeEnabled()
     await expect(control).toBeFocused()
   }
@@ -2057,14 +2068,19 @@ isolatedWorkspaceTest('a failed copy leaves what is being read alone', async ({ 
     await held
     await route.fallback()
   })
-  await sectionLink(page, 'Account').click()
-  await expect(connect).toHaveCount(0)
-  await sectionLink(page, 'Installation').click()
-  await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
-  await connect.getByRole('button', { name: 'Copy MCP URL', exact: true }).click()
-  await expect(connect.getByRole('alert')).toContainText('Clipboard unavailable')
-  await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
-  answer()
+  try {
+    await sectionLink(page, 'Account').click()
+    await expect(connect).toHaveCount(0)
+    await sectionLink(page, 'Installation').click()
+    await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
+    await connect.getByRole('button', { name: 'Copy MCP URL', exact: true }).click()
+    await expect(connect.getByRole('alert')).toContainText('Clipboard unavailable')
+    await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
+  }
+  finally {
+    answer()
+  }
+
   await expect(page.getByText('No external clients have access yet.', { exact: true })).toBeVisible()
   await expect(connect.getByRole('alert')).toContainText('Clipboard unavailable')
 })

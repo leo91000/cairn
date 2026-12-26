@@ -45,6 +45,9 @@ const backend = computed(() => backendOf(access.value))
 const available = computed(() => nodesFor(props.nodes, backend.value))
 const searchable = computed(() => available.value.length >= 8)
 const visible = computed(() => {
+  if (!searchable.value)
+    return available.value
+
   const words = query.value.trim().toLowerCase()
   return available.value.filter(node => (!words || [nodeName(node, node.id), ...node.tags, ...(node.systemTags ?? [])].join(' ').toLowerCase().includes(words))
     && (!selectedOnly.value || runsOn(access.value, node.id) || exclusiveNodes.value.includes(node.id))
@@ -188,10 +191,6 @@ function prioritize(node: string) {
 function setExclusive(node: string, on: boolean) {
   const granted = exclusiveNodes.value.filter(id => id !== node)
   exclusiveNodes.value = on ? [...granted, node] : granted
-}
-
-function exclusiveBlocked(node: ExecutionNode) {
-  return runsOn(access.value, node.id) ? '' : 'Requires permission to run'
 }
 </script>
 
@@ -351,12 +350,12 @@ function exclusiveBlocked(node: ExecutionNode) {
         </div>
         <div class="flex min-w-0 items-center gap-3 @max-[720px]:col-span-2 @max-[720px]:justify-between @max-[720px]:border-t @max-[720px]:border-line/60 @max-[720px]:pt-2">
           <span class="hidden min-w-0 @max-[720px]:block">
-            <span class="block text-sm" :class="exclusiveBlocked(node) && !exclusiveNodes.includes(node.id) ? 'text-muted' : ''">Can reserve exclusively</span>
-            <span class="block text-2xs text-muted">{{ exclusiveBlocked(node) || 'Suspends other conversations' }}</span>
+            <span class="block text-sm" :class="!runsOn(access, node.id) && !exclusiveNodes.includes(node.id) ? 'text-muted' : ''">Can reserve exclusively</span>
+            <span class="block text-2xs text-muted">{{ runsOn(access, node.id) ? 'Suspends other conversations' : 'Requires permission to run' }}</span>
           </span>
-          <template v-if="exclusiveNodes.includes(node.id) && exclusiveBlocked(node)">
+          <template v-if="exclusiveNodes.includes(node.id) && !runsOn(access, node.id)">
             <span class="flex min-w-0 flex-wrap items-center gap-2 @max-[720px]:justify-end">
-              <AccessChip tone="unavailable">{{ runsOn(access, node.id) ? 'Inactive: unavailable on this runtime' : 'Inactive: cannot run here' }}</AccessChip>
+              <AccessChip tone="unavailable">Inactive: cannot run here</AccessChip>
               <UiButton
                 size="small"
                 :aria-label="`Remove exclusive reservation on ${nodeName(node, node.id)}`"
@@ -368,11 +367,11 @@ function exclusiveBlocked(node: ExecutionNode) {
             <UiSwitch
               power
               :model-value="exclusiveNodes.includes(node.id)"
-              :disabled="(Boolean(exclusiveBlocked(node)) && !exclusiveNodes.includes(node.id))"
+              :disabled="!runsOn(access, node.id)"
               :label="`Can reserve ${nodeName(node, node.id)} exclusively`"
               @update:model-value="setExclusive(node.id, $event)"
             />
-            <span v-if="exclusiveBlocked(node)" class="text-2xs text-muted @max-[720px]:hidden">{{ exclusiveBlocked(node) }}</span>
+            <span v-if="!runsOn(access, node.id)" class="text-2xs text-muted @max-[720px]:hidden">Requires permission to run</span>
           </span>
         </div>
       </div>

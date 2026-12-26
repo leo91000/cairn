@@ -3,9 +3,9 @@ import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import {
-  signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
@@ -20,8 +20,7 @@ async function start(workspace: Workspace, text: string, values: { agentId?: str
 }
 
 async function openHome(page: Page) {
-  await page.goto(workspacePath('/'))
-  await authenticateWorkspace(page)
+  await signIn(page, '/')
   await expect(page.getByRole('heading', { name: 'Fil', exact: true }).first()).toBeVisible({ timeout: 30000 })
 }
 
@@ -51,7 +50,8 @@ test('the home page answers a plain question in place and leads to what comes ne
 
   // A number typed in the composer is text; anywhere else it points at a choice.
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('2')
+  await message.press('2')
+  await expect(message).toHaveValue('2')
   await expect(message).toBeFocused()
   await message.fill('')
   await message.blur()
@@ -460,21 +460,25 @@ test('words given while the home message is being sent never join it', async ({ 
   await expect(page.getByRole('heading', { name: 'All balanced', level: 1 })).toBeVisible()
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await message.fill('Check the backups')
-  await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(() => sent.length).toBe(1)
-  for (const idea of await page.getByRole('button', { name: 'Review recent changes', exact: true }).all())
-    await expect(idea).toBeDisabled()
-
-  await page.keyboard.press('Control+k')
-  await page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox').fill('Sort the inbox')
-  await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
-  // The search stays open with the words, ready for another try.
   const search = page.getByRole('dialog', { name: 'Search and commands' })
-  await expect(search.getByRole('status')).toContainText('Your message is still being sent.')
-  await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
-  await expect(message).not.toHaveValue(/Sort the inbox/)
+  try {
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect.poll(() => sent.length).toBe(1)
+    for (const idea of await page.getByRole('button', { name: 'Review recent changes', exact: true }).all())
+      await expect(idea).toBeDisabled()
 
-  release.resolve()
+    await page.keyboard.press('Control+k')
+    await search.getByRole('combobox').fill('Sort the inbox')
+    await page.getByRole('option', { name: /^Give “Sort the inbox”/ }).click()
+    // The search stays open with the words, ready for another try.
+    await expect(search.getByRole('status')).toContainText('Your message is still being sent.')
+    await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
+    await expect(message).not.toHaveValue(/Sort the inbox/)
+  }
+  finally {
+    release.resolve()
+  }
+
   await expect(page).toHaveURL(/\/chats\/.+/)
   await expect(search.getByRole('status')).toHaveCount(0)
   await expect(search.getByRole('combobox')).toHaveValue('Sort the inbox')
@@ -611,8 +615,7 @@ test('an unsent message comes back with an agent that may work where its link as
   const website = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
   const other = await workspace.service.project({ name: 'Billing API', path: workspace.projectPath })
   workspace.service.agent({ name: 'Accountant', access: { projects: [other.id], skills: null, mcps: null } })
-  await page.goto(workspacePath(`/chats?project=${website.id}`))
-  await authenticateWorkspace(page)
+  await signIn(page, `/chats?project=${website.id}`)
   const message = page.getByRole('textbox', { name: 'Message', exact: true })
   await expectTarget(page, 'Project', 'Website')
   await message.fill('Check the invoices')

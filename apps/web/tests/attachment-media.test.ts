@@ -1,3 +1,4 @@
+import type { ChatAttachment } from '../../../packages/contracts/chats'
 import {
   afterEach,
   expect,
@@ -34,18 +35,23 @@ afterEach(() => {
   Object.assign(state, { installationId: '', accountId: '', csrf: '' })
 })
 
-it('retries a temporary preview failure after expiry even while its card remains mounted', async () => {
-  vi.useFakeTimers()
-  const attachment = {
-    id: 'temporary',
+function makeAttachment(id: string, name: string, mediaType: string, overrides: Partial<ChatAttachment> = {}): ChatAttachment {
+  return {
+    id,
     chatId: 'chat',
     digest: '',
     createdAt: 0,
-    name: 'brief.pdf',
+    name,
     size: 10,
-    kind: 'file' as const,
-    mediaType: 'application/pdf',
+    kind: 'file',
+    mediaType,
+    ...overrides,
   }
+}
+
+it('retries a temporary preview failure after expiry even while its card remains mounted', async () => {
+  vi.useFakeTimers()
+  const attachment = makeAttachment('temporary', 'brief.pdf', 'application/pdf')
   blob.mockRejectedValueOnce(new ApiError('Installation unavailable', 503))
   const first = loadPreview(attachment)
   expect(await first.promise).toBeNull()
@@ -61,16 +67,7 @@ it('retries a temporary preview failure after expiry even while its card remains
 
 it('retries temporary summary failures but keeps unsupported previews missing', async () => {
   vi.useFakeTimers()
-  const attachment = {
-    id: 'summary',
-    chatId: 'chat',
-    digest: '',
-    createdAt: 0,
-    name: 'notes.txt',
-    size: 10,
-    kind: 'file' as const,
-    mediaType: 'text/plain',
-  }
+  const attachment = makeAttachment('summary', 'notes.txt', 'text/plain')
   summary.mockRejectedValueOnce(new TypeError('offline'))
   expect(await loadSummary(attachment).promise).toBeNull()
   blob.mockRejectedValueOnce(new ApiError('Preview unavailable', 404))
@@ -86,16 +83,7 @@ it('retries temporary summary failures but keeps unsupported previews missing', 
 
 it('revokes a pending preview after it is evicted and finishes loading', async () => {
   const revoked = vi.spyOn(URL, 'revokeObjectURL')
-  const attachment = {
-    id: 'evicted-pending',
-    chatId: 'chat',
-    digest: '',
-    createdAt: 0,
-    name: 'image.png',
-    size: 10,
-    kind: 'image' as const,
-    mediaType: 'image/png',
-  }
+  const attachment = makeAttachment('evicted-pending', 'image.png', 'image/png', { kind: 'image' })
   let finish!: (blob: Blob) => void
   blob.mockImplementationOnce(() => new Promise<Blob>(resolve => finish = resolve))
   const pending = loadPreview(attachment)
@@ -114,16 +102,7 @@ it('revokes a pending preview after it is evicted and finishes loading', async (
 })
 
 it('downloads full originals through the binary stream route', async () => {
-  const attachment = {
-    id: 'original',
-    chatId: 'chat',
-    digest: '',
-    createdAt: 0,
-    name: 'archive.zip',
-    size: 10 * 1024 * 1024,
-    kind: 'file' as const,
-    mediaType: 'application/zip',
-  }
+  const attachment = makeAttachment('original', 'archive.zip', 'application/zip', { size: 10 * 1024 * 1024 })
   blob.mockResolvedValueOnce(new Blob([new Uint8Array(attachment.size)], { type: attachment.mediaType }))
   const original = await attachmentFile(attachment)
   expect(original.size).toBe(attachment.size)
@@ -133,16 +112,7 @@ it('downloads full originals through the binary stream route', async () => {
 })
 
 it('does not retry a failed download in a newly selected installation', async () => {
-  const attachment = {
-    id: 'switched-download',
-    chatId: 'chat',
-    digest: '',
-    createdAt: 0,
-    name: 'notes.txt',
-    size: 6,
-    kind: 'file' as const,
-    mediaType: 'text/plain',
-  }
+  const attachment = makeAttachment('switched-download', 'notes.txt', 'text/plain', { size: 6 })
   let fail!: (reason: Error) => void
   blob.mockImplementationOnce(() => new Promise<Blob>((_, reject) => fail = reject))
   const pending = attachmentFile(attachment)
@@ -153,16 +123,7 @@ it('does not retry a failed download in a newly selected installation', async ()
 })
 
 it('isolates previews and summaries between installations, accounts and sessions', async () => {
-  const attachment = {
-    id: 'restored-id',
-    chatId: 'restored-chat',
-    digest: '',
-    createdAt: 0,
-    name: 'brief.pdf',
-    size: 100,
-    kind: 'file' as const,
-    mediaType: 'application/pdf',
-  }
+  const attachment = makeAttachment('restored-id', 'brief.pdf', 'application/pdf', { chatId: 'restored-chat', size: 100 })
   blob.mockResolvedValue(new Blob(['preview'], { type: 'image/jpeg' }))
   const urls = new Set<string | null>()
   for (const scope of [
@@ -185,16 +146,7 @@ it('isolates previews and summaries between installations, accounts and sessions
 })
 
 it('types downloaded SVGs for image decoding without changing the server response', async () => {
-  const attachment = {
-    id: 'vector',
-    chatId: 'chat',
-    digest: '',
-    createdAt: 0,
-    name: 'logo.svg',
-    size: 100,
-    kind: 'file' as const,
-    mediaType: 'application/octet-stream',
-  }
+  const attachment = makeAttachment('vector', 'logo.svg', 'application/octet-stream', { size: 100 })
   blob.mockResolvedValue(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>'], { type: attachment.mediaType }))
   const url = await loadPreview(attachment).promise
   expect(blob).toHaveBeenCalledWith('/chats/chat/attachments/vector/stream')

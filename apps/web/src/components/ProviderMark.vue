@@ -3,7 +3,6 @@ import type { Provider } from '../../../../packages/contracts/accounts'
 import { brands } from '../accounts'
 import Icon from './Icon.vue'
 
-// Each coding agent's brand, on a rounded tile sized like an avatar.
 withDefaults(defineProps<{ provider: Provider, size?: number }>(), { size: 38 })
 </script>
 

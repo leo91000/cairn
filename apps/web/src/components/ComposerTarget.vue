@@ -5,7 +5,6 @@ import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import MenuButton from './MenuButton.vue'
 
-// Who works, and where: the two choices a new conversation starts with, inside its composer.
 const props = defineProps<{
   agents: readonly { id: string, name: string, description?: string | null }[]
   projects: readonly { value: string, label: string }[]

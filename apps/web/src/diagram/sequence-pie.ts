@@ -75,8 +75,7 @@ export function parseSequence(source: string): SequenceDiagram {
   const items: SequenceItem[] = []
   let autonumber: number | undefined
   let increment = 100
-  // Boxes group participant columns; they open and close like blocks but draw nothing here.
-  const open: 'block'[] = []
+  let blockDepth = 0
 
   const participant = (raw: string) => {
     const id = raw.trim()
@@ -171,19 +170,22 @@ export function parseSequence(source: string): SequenceDiagram {
       const block: SequenceItem = { type: 'block', kind, label: kind === 'rect' ? '' : cleanLabel(rest) }
       if (kind === 'rect' && COLOR.test(rest) && rest !== 'transparent')
         block.color = rest
-      open.push('block')
+      blockDepth++
       push(block)
       continue
     }
 
-    if ((keyword === 'else' || keyword === 'and' || keyword === 'option') && open.includes('block')) {
+    if ((keyword === 'else' || keyword === 'and' || keyword === 'option') && blockDepth > 0) {
       push({ type: 'branch', kind: keyword, label: cleanLabel(rest) })
       continue
     }
 
     if (line === 'end') {
-      if (open.pop() === 'block')
+      if (blockDepth > 0) {
+        blockDepth--
         push({ type: 'end' })
+      }
+
       continue
     }
 
@@ -227,10 +229,8 @@ export function parseSequence(source: string): SequenceDiagram {
     throw new DiagramError(`Unexpected “${line}”.`)
   }
 
-  for (const kind of open) {
-    if (kind === 'block')
-      items.push({ type: 'end' })
-  }
+  for (let i = 0; i < blockDepth; i++)
+    push({ type: 'end' })
 
   const diagram: SequenceDiagram = { kind: 'sequence', participants: [...participants.values()], items }
   if (title)
@@ -259,6 +259,9 @@ export function parsePie(source: string): PieDiagram {
       continue
     }
 
+    if (/^(?:accTitle|accDescr)\b/.test(line))
+      continue
+
     const separator = line.lastIndexOf(':')
     const value = separator > 0 ? line.slice(separator + 1).trim() : ''
     if (/^-?[\d.]+(?:e[+-]?\d+)?$/i.test(value)) {
@@ -271,8 +274,6 @@ export function parsePie(source: string): PieDiagram {
       continue
     }
 
-    if (/^(?:accTitle|accDescr)\b/.test(line))
-      continue
     throw new DiagramError(`Unexpected “${line}”.`)
   }
 
