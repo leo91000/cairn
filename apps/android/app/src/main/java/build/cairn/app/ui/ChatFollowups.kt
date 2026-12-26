@@ -2,14 +2,17 @@ package build.cairn.app.ui
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -26,6 +29,7 @@ internal data class FollowupEditor(val draft: String, val item: ChatFollowup? = 
 private val month = DateTimeFormatter.ofPattern("MMM", Locale.FRENCH)
 private val followupTime = DateTimeFormatter.ofPattern("EEE d MMM yyyy · HH:mm", Locale.FRENCH)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatFollowups(
     chat: Chat,
@@ -171,91 +175,156 @@ internal fun ChatFollowups(
     var selected by
         rememberSaveable(requestId) { mutableLongStateOf(if (item == null) 24L else 0L) }
     val date = Instant.ofEpochMilli(at).atZone(zone)
-    val valid =
-        at > System.currentTimeMillis() &&
-            body.isNotBlank() &&
-            body.codePointCount(0, body.length) <= 4000
+    val error =
+        when {
+            at <= System.currentTimeMillis() -> "Choisissez une date à venir."
+            body.codePointCount(0, body.length) > 4000 -> "4 000 caractères maximum."
+            else -> null
+        }
+    val saving by rememberUpdatedState(busy)
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography
 
-    AlertDialog(
-        onDismissRequest = { if (!busy) edit(null) },
-        title = { Text("Programmer un message") },
-        text = {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    body,
-                    { body = it },
-                    enabled = !busy,
-                    label = { Text("Message") },
-                    maxLines = 5,
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    for ((hours, label) in listOf(1L to "1 h", 24L to "24 h", 168L to "7 j")) {
-                        FilterChip(
-                            selected = selected == hours,
-                            onClick = {
-                                at = later(hours)
-                                selected = hours
-                            },
-                            label = { Text(label) },
-                            enabled = !busy,
-                        )
-                    }
-                }
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        DatePickerDialog(
-                                context,
-                                { _, y, m, d ->
-                                    TimePickerDialog(
-                                            context,
-                                            { _, h, minute ->
-                                                selected = 0L
-                                                at =
-                                                    ZonedDateTime.of(
-                                                            y,
-                                                            m + 1,
-                                                            d,
-                                                            h,
-                                                            minute,
-                                                            0,
-                                                            0,
-                                                            zone,
-                                                        )
-                                                        .toInstant()
-                                                        .toEpochMilli()
-                                            },
-                                            date.hour,
-                                            date.minute,
-                                            true,
-                                        )
-                                        .show()
-                                },
-                                date.year,
-                                date.monthValue - 1,
-                                date.dayOfMonth,
-                            )
-                            .show()
-                    },
-                ) {
-                    Text(followupTime.format(date) + " · " + zone.id)
-                }
+    ModalBottomSheet(
+        onDismissRequest = { edit(null) },
+        sheetState =
+            rememberModalBottomSheetState(
+                skipPartiallyExpanded = true,
+                confirmValueChange = { it != SheetValue.Hidden || !saving },
+            ),
+        containerColor = colors.surface,
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    when {
-                        at <= System.currentTimeMillis() -> "Choisissez une date à venir."
-                        body.codePointCount(0, body.length) > 4000 -> "4 000 caractères maximum."
-                        else ->
-                            "Cairn enverra ce message une fois dans cette conversation. Vous pouvez continuer à discuter."
+                    if (item == null) "Nouvelle relance" else "Modifier la relance",
+                    modifier = Modifier.weight(1f),
+                    style = style.titleLarge,
+                )
+                ActionIcon("Fermer", CairnIcons.Close, enabled = !busy) { edit(null) }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = body,
+                onValueChange = { body = it },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !busy,
+                label = { Text("Message") },
+                placeholder = { Text("Que vérifier à ce moment-là ?") },
+                minLines = 2,
+                maxLines = 4,
+                shape = MaterialTheme.shapes.large,
+                colors =
+                    OutlinedTextFieldDefaults.colors(
+                        unfocusedBorderColor = colors.outlineVariant,
+                        unfocusedContainerColor = colors.surfaceContainer,
+                    ),
+            )
+
+            Spacer(Modifier.height(20.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Date et heure", Modifier.weight(1f), style = style.titleSmall)
+                Text(zone.id, color = colors.onSurfaceVariant, style = style.bodySmall)
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((hours, label) in
+                    listOf(1L to "Dans 1 h", 24L to "Dans 24 h", 168L to "Dans 7 j")) {
+                    val active = hours == selected
+                    Surface(
+                        selected = active,
+                        onClick = {
+                            at = later(hours)
+                            selected = hours
+                        },
+                        modifier = Modifier.weight(1f),
+                        enabled = !busy,
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (active) colors.primaryContainer else colors.surfaceContainer,
+                        contentColor =
+                            if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                        border = if (active) BorderStroke(1.dp, colors.primary) else null,
+                    ) {
+                        Box(
+                            Modifier.heightIn(min = 44.dp).padding(4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(label, style = style.labelLarge, fontWeight = FontWeight.SemiBold)
+                        }
                     }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FollowupPicker(
+                    Modifier.weight(1.7f),
+                    CairnIcons.Calendar,
+                    "Changer la date",
+                    date.format(DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.FRENCH)),
+                    !busy,
+                ) {
+                    DatePickerDialog(
+                            context,
+                            { _, year, monthIndex, day ->
+                                selected = 0L
+                                at =
+                                    LocalDate.of(year, monthIndex + 1, day)
+                                        .atTime(date.toLocalTime())
+                                        .atZone(zone)
+                                        .toInstant()
+                                        .toEpochMilli()
+                            },
+                            date.year,
+                            date.monthValue - 1,
+                            date.dayOfMonth,
+                        )
+                        .show()
+                }
+                FollowupPicker(
+                    Modifier.weight(1f),
+                    CairnIcons.Clock,
+                    "Changer l’heure",
+                    date.format(DateTimeFormatter.ofPattern("HH:mm")),
+                    !busy,
+                ) {
+                    TimePickerDialog(
+                            context,
+                            { _, hour, minute ->
+                                selected = 0L
+                                at =
+                                    date
+                                        .toLocalDate()
+                                        .atTime(hour, minute)
+                                        .atZone(zone)
+                                        .toInstant()
+                                        .toEpochMilli()
+                            },
+                            date.hour,
+                            date.minute,
+                            true,
+                        )
+                        .show()
+                }
+            }
+            if (error != null) {
+                Text(
+                    error,
+                    Modifier.padding(top = 8.dp),
+                    color = colors.error,
+                    style = style.bodySmall,
                 )
             }
-        },
-        confirmButton = {
+
+            Spacer(Modifier.height(24.dp))
             Button(
-                enabled = valid && !busy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                enabled = !busy && error == null && body.isNotBlank(),
                 onClick = {
                     update(
                         UpdateChatFollowupInput(
@@ -269,11 +338,38 @@ internal fun ChatFollowups(
                     )
                 },
             ) {
-                Text("Programmer")
+                Text(
+                    if (item == null || item.suggestion) "Programmer" else "Enregistrer",
+                    style = style.titleMedium,
+                )
             }
-        },
-        dismissButton = {
-            TextButton(enabled = !busy, onClick = { edit(null) }) { Text("Fermer") }
-        },
-    )
+        }
+    }
+}
+
+@Composable
+private fun FollowupPicker(
+    modifier: Modifier,
+    icon: ImageVector,
+    description: String,
+    value: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = modifier,
+        enabled = enabled,
+        onClick = onClick,
+        shape = MaterialTheme.shapes.medium,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            Modifier.heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, description, Modifier.size(19.dp), tint = MaterialTheme.colorScheme.primary)
+            Text(value, style = MaterialTheme.typography.titleSmall)
+        }
+    }
 }

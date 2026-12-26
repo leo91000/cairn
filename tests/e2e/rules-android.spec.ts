@@ -469,9 +469,15 @@ test('native scheduled messages can be confirmed, edited and cancelled', async (
   await expect.poll(screen, { timeout: 20000 }).toContain('Programmé')
   await capture(info.outputPath('android-scheduled.png'))
   await tap('Modifier')
-  await tap('7 j')
+  await tap('Dans 7 j')
   await capture(info.outputPath('android-editor.png'))
-  await tap('Programmer')
+  for (const [label, picker] of [['Changer l’heure', 'TimePicker'], ['Changer la date', 'DatePicker']] as const) {
+    await tap(label)
+    await expect.poll(async () => (await screen()).includes(`android.widget.${picker}`), { timeout: 10000 }).toBe(true)
+    await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
+  }
+
+  await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(path)).scheduledTimes?.[0]).toBeGreaterThan(Date.now() + 6 * 86400000)
   await tap('Annuler')
   await expect.poll(async () => (await workspace.api(path)).followups ?? []).toHaveLength(0)
