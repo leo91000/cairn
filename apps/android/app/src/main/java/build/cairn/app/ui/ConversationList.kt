@@ -154,7 +154,12 @@ internal fun ConversationList(
                             }
                     }
                 }
-                feedSections(browser, current = selected, searching = term.isNotEmpty())
+                feedSections(
+                    browser,
+                    current = selected,
+                    searching = term.isNotEmpty(),
+                    swipeToDelete = false,
+                )
                 if (compact) item(key = "dock") { dock(Modifier) }
             }
         }
