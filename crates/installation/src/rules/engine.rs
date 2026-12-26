@@ -153,6 +153,7 @@ pub struct Engine {
     pub(crate) wake: tokio::sync::Notify,
     delivery_retries: Mutex<HashMap<(String, String), (Instant, u32)>>,
     maintenance: Mutex<Option<Instant>>,
+    pub(crate) trials: trial::Trials,
     clock_memberships: Mutex<clock::MembershipCheck>,
     last_resolution: Mutex<HashMap<String, Instant>>,
     last_execution: Mutex<HashMap<String, Instant>>,
@@ -206,6 +207,7 @@ mod handler;
 mod intake;
 mod steps;
 mod storage;
+pub(crate) mod trial;
 
 use intake::*;
 pub(crate) use steps::*;

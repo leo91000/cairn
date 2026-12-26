@@ -1,0 +1,427 @@
+//! What a rule would do with events, without doing it: the planner that runs a
+//! triggering, on a triggering that is never stored. Nothing here writes, calls a tool
+//! or reaches a conversation.
+use super::{
+    steps::{Mode, Plan},
+    *,
+};
+use cairn_contracts::{
+    HookRuleDefinition, HookRuleTrial, HookRuleTrialAction, HookRuleTrialOutcome,
+    HookRuleTrialSource, HookRuleTrigger, HookRuleTriggeringEvent, PluginInstanceId,
+    TryHookRuleOutput,
+};
+use std::time::Duration;
+
+const EVENTS: usize = 20;
+const OCCURRENCES: usize = 3;
+const ACTIONS: usize = 50;
+/// After this long, the remaining events are left out.
+const PATIENCE: Duration = Duration::from_secs(15);
+/// Trials running at once; live rules keep the other code workers.
+const TRIALS: usize = 2;
+/// The answer stays under the largest tool result.
+const MAX_BYTES: usize = 512 * 1024;
+
+pub(crate) struct Trials(tokio::sync::Semaphore);
+
+impl Default for Trials {
+    fn default() -> Self {
+        Self(tokio::sync::Semaphore::new(TRIALS))
+    }
+}
+
+pub(crate) struct Trying {
+    pub(crate) definition: HookRuleDefinition,
+    /// The rule being edited, whose remembered values and conversations count.
+    pub(crate) rule: Option<String>,
+    /// Whose events count; an agent of the installation reads those of everyone.
+    pub(crate) creator: Option<String>,
+}
+
+struct Candidate {
+    source: HookRuleTrialSource,
+    event: Json,
+}
+
+impl Candidate {
+    fn received_at(&self) -> i64 {
+        self.event["receivedAt"].as_i64().unwrap_or_default()
+    }
+}
+
+pub(crate) async fn run(s: &Service, trying: Trying) -> Result<TryHookRuleOutput> {
+    let _turn = s.rules.trials.0.try_acquire().map_err(|_| {
+        Error::too_many_requests("Other rules are being tried. Try again in a moment.")
+    })?;
+    let started = Instant::now();
+    let rule = trying.rule.clone().unwrap_or_else(id);
+    let values = {
+        let rule = rule.clone();
+        s.store.read(move |db| db.hook_rule_values(&rule)).await?
+    };
+    let mut output = TryHookRuleOutput {
+        trials: Vec::new(),
+        withheld: 0,
+        truncated: false,
+    };
+    let mut bytes = 0;
+
+    for candidate in candidates(s, &trying).await? {
+        if started.elapsed() > PATIENCE {
+            output.truncated = true;
+            break;
+        }
+
+        // The same check as a delivery: what the agent may not receive is not shown.
+        if let HookRuleTrigger::Plugin { instance_id, hook } = &trying.definition.trigger {
+            let agent = trying.definition.execution_agent_id.to_string();
+            let instance = instance_id.to_string();
+            let authorized = crate::plugins::grant_authorization::authorize_hook_delivery(
+                s,
+                &agent,
+                &instance,
+                hook,
+                &candidate.event["payload"],
+            );
+            let left = PATIENCE.saturating_sub(started.elapsed());
+            if !matches!(tokio::time::timeout(left, authorized).await, Ok(Ok(()))) {
+                output.withheld += 1;
+                continue;
+            }
+        }
+
+        let left = PATIENCE.saturating_sub(started.elapsed());
+        let attempt = attempt(s, &trying, &rule, candidate, values.clone());
+        let Ok(trial) = tokio::time::timeout(left, attempt).await else {
+            output.truncated = true;
+            break;
+        };
+        let trial = trial?;
+        bytes += serde_json::to_vec(&trial)?.len();
+        if bytes > MAX_BYTES {
+            output.truncated = true;
+            break;
+        }
+
+        output.trials.push(trial);
+    }
+
+    Ok(output)
+}
+
+async fn candidates(s: &Service, trying: &Trying) -> Result<Vec<Candidate>> {
+    let (hook, instance) = match &trying.definition.trigger {
+        HookRuleTrigger::Clock { cron, at, timezone } => {
+            let times = match (cron, at) {
+                (Some(cron), _) => {
+                    crate::service::next_occurrences(cron, timezone, now(), OCCURRENCES)?
+                }
+                (None, Some(at)) if *at > now() => vec![*at],
+                (None, _) => Vec::new(),
+            };
+            return times
+                .into_iter()
+                .map(|at| {
+                    Ok(Candidate {
+                        source: HookRuleTrialSource::Upcoming,
+                        event: clock::clock_event(&id(), Some(at), at, timezone, false, 0)?,
+                    })
+                })
+                .collect();
+        }
+        HookRuleTrigger::Plugin { instance_id, hook } => {
+            (hook.clone(), Some(instance_id.to_string()))
+        }
+        HookRuleTrigger::Cairn { hook } => (hook.key().to_owned(), None),
+    };
+
+    let creator = trying.creator.clone();
+    let (samples, history) = {
+        let (hook, instance) = (hook.clone(), instance.clone());
+        s.store
+            .read(move |db| {
+                let samples = match &instance {
+                    Some(instance) => db.hook_samples(instance, &hook, now())?,
+                    None => Vec::new(),
+                };
+                Ok((
+                    samples,
+                    history(db, creator.as_deref(), &hook, instance.as_deref())?,
+                ))
+            })
+            .await?
+    };
+    let fields = match &instance {
+        Some(instance) => payload_fields(s, instance, &hook).await?,
+        None => Vec::new(),
+    };
+
+    let mut found: Vec<Candidate> = samples
+        .into_iter()
+        .map(|sample| Candidate {
+            source: HookRuleTrialSource::Recent,
+            event: json!({
+                "id": id(),
+                "hook": hook,
+                "instanceId": instance,
+                "payload": sample.payload,
+                "receivedAt": sample.received_at,
+                "payloadFields": fields,
+            }),
+        })
+        .collect();
+    for event in history {
+        // An event kept both ways is one event.
+        if !found
+            .iter()
+            .any(|known| known.event["payload"] == event["payload"])
+        {
+            found.push(Candidate {
+                source: HookRuleTrialSource::History,
+                event,
+            });
+        }
+    }
+
+    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.received_at()));
+    found.truncate(EVENTS);
+    Ok(found)
+}
+
+/// The events these rules already reacted to, once each: their creator may read them.
+fn history(
+    db: &Db<'_>,
+    creator: Option<&str>,
+    hook: &str,
+    instance: Option<&str>,
+) -> Result<Vec<Json>> {
+    let mut statement = db.0.prepare_cached(
+        "SELECT t.event FROM hook_rule_triggerings t JOIN hook_rules r ON r.id=t.rule_id \
+         WHERE (?1 IS NULL OR r.creator_account_id=?1) AND json_extract(t.event,'$.hook')=?2 \
+         AND json_extract(t.event,'$.instanceId') IS ?3 \
+         GROUP BY t.event_id ORDER BY max(t.created_at) DESC LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![creator, hook, instance, EVENTS as i64], |row| {
+        crate::store::columns::json::<Json>(row, 0)
+    })?;
+    // One unreadable event does not hide the others.
+    Ok(rows.filter_map(std::result::Result::ok).collect())
+}
+
+async fn attempt(
+    s: &Service,
+    trying: &Trying,
+    rule: &str,
+    candidate: Candidate,
+    mut values: Map<String, Json>,
+) -> Result<HookRuleTrial> {
+    let event = &candidate.event;
+    let mut trial = HookRuleTrial {
+        source: candidate.source,
+        event: HookRuleTriggeringEvent {
+            hook: event["hook"].as_str().unwrap_or_default().to_owned(),
+            instance_id: event["instanceId"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .map(PluginInstanceId),
+            payload: event["payload"].clone(),
+            received_at: candidate.received_at(),
+        },
+        outcome: HookRuleTrialOutcome::Nothing,
+        actions: Vec::new(),
+        continues: false,
+        error: None,
+    };
+    let mut triggering = Triggering {
+        id: id(),
+        rule_id: rule.to_owned(),
+        version: 1,
+        event: candidate.event.clone(),
+        status: HookRuleTriggeringStatus::Running,
+        cursor: Cursor::default(),
+        pending: None,
+        in_flight: false,
+        actions: 0,
+        tool_calls: 0,
+        counted_at: None,
+        verify: false,
+        verify_since: None,
+        created_at: candidate.received_at(),
+    };
+    // An action that would have changed the conversations leaves their state unknown.
+    let mut unsure = false;
+    let mut skipped = false;
+
+    loop {
+        let plan = steps::plan_next(
+            s,
+            &trying.definition,
+            &triggering,
+            trying.creator.as_deref().unwrap_or_default(),
+            values.clone(),
+            Mode::Trial { unsure },
+        )
+        .await?;
+        let acting = match plan {
+            Plan::Done => break,
+            Plan::Overlap(_) => {
+                skipped = true;
+                break;
+            }
+            Plan::Fail(error) if error.contains(steps::UNKNOWN_RESULT) => {
+                trial.continues = true;
+                break;
+            }
+            Plan::Fail(error) => {
+                trial.error = Some(error);
+                break;
+            }
+            Plan::Act(_) if trial.actions.len() == ACTIONS => {
+                trial.continues = true;
+                break;
+            }
+            Plan::Act(acting) => *acting,
+        };
+        let RuleNode::Action { id, label, action } = &acting.node else {
+            return Err(Error::internal("The interpreter stopped on a block."));
+        };
+
+        // Whether one of its conversations works depends on what the trial did not do.
+        if unsure
+            && matches!(
+                action,
+                RuleAction::StartAgent {
+                    unless_rule_working: true,
+                    ..
+                }
+            )
+        {
+            trial.continues = true;
+            break;
+        }
+
+        let mut act = true;
+        let result = match action {
+            RuleAction::StartAgent {
+                unless_rule_working: true,
+                ..
+            } if working(s, rule).await? => {
+                act = false;
+                skipped = true;
+                Ok(json!({ "started": false, "skipped": true }))
+            }
+            RuleAction::StoreValue {
+                scope: RuleValueScope::Rule,
+                name,
+                ..
+            } => steps::rememberable(&acting.node, &acting.input).map(|()| {
+                values.insert(name.clone(), acting.input.clone());
+                acting.input.clone()
+            }),
+            RuleAction::Wait { .. } => steps::wait_seconds(&acting.node, &acting.input).map(
+                |seconds| json!({ "resumesAt": triggering.created_at + (seconds * 1000.0) as i64 }),
+            ),
+            _ => {
+                unsure |= !matches!(action, RuleAction::CallTool { .. });
+                sendable(action, &acting.input).map(|()| json!({ "cairnUnknownResult": true }))
+            }
+        };
+        if act {
+            trial
+                .actions
+                .push(described(id, label, action, &acting.input));
+        }
+
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                trial.error = Some(error);
+                break;
+            }
+        };
+        // A tree of steps names the results it reads; a handler tells when it reads one.
+        let unknown = result["cairnUnknownResult"] == true;
+        if unknown && trying.definition.handler.is_none() && reads(&trying.definition.steps, id) {
+            trial.continues = true;
+            break;
+        }
+
+        triggering.cursor = acting.cursor;
+        triggering.cursor.steps.insert(id.clone(), result);
+        triggering.actions += 1;
+    }
+
+    trial.outcome = if trial.error.is_some() {
+        HookRuleTrialOutcome::Failed
+    } else if !trial.actions.is_empty() {
+        HookRuleTrialOutcome::Acts
+    } else if skipped {
+        HookRuleTrialOutcome::Overlap
+    } else {
+        HookRuleTrialOutcome::Nothing
+    };
+    Ok(trial)
+}
+
+/// Whether an expression of these steps reads the result of `id`.
+fn reads(steps: &[RuleNode], id: &str) -> bool {
+    let steps = serde_json::to_string(steps).unwrap_or_default();
+    steps.contains("steps[")
+        || steps
+            .match_indices(&format!("steps.{id}"))
+            .any(|(at, found)| {
+                let next = steps[at + found.len()..].chars().next();
+                !next.is_some_and(|next| next.is_alphanumeric() || next == '_')
+            })
+}
+
+/// The checks of the engine on a text it sends.
+fn sendable(action: &RuleAction, input: &Json) -> std::result::Result<(), String> {
+    match action {
+        RuleAction::StartAgent { .. } => conversations::text_input(input, "prompt", "prompt"),
+        RuleAction::SteerConversation { .. } => {
+            conversations::text_input(input, "message", "message")
+        }
+        _ => return Ok(()),
+    }
+    .map(drop)
+    .map_err(|error| error.message)
+}
+
+async fn working(s: &Service, rule: &str) -> Result<bool> {
+    let rule = rule.to_owned();
+    s.store
+        .read(move |db| Ok(conversations::working_conversation(db, &rule)?.is_some()))
+        .await
+}
+
+fn described(id: &str, label: &str, action: &RuleAction, input: &Json) -> HookRuleTrialAction {
+    let mut described = HookRuleTrialAction {
+        node_id: id.to_owned(),
+        label: label.to_owned(),
+        kind: action_kind(action).into(),
+        input: input.clone(),
+        agent_id: None,
+        project_id: None,
+        instance_id: None,
+        tool: None,
+    };
+    match action {
+        RuleAction::StartAgent {
+            agent_id,
+            project_id,
+            ..
+        } => {
+            described.agent_id = Some(*agent_id);
+            described.project_id = *project_id;
+        }
+        RuleAction::CallTool {
+            instance_id, tool, ..
+        } => {
+            described.instance_id = Some(*instance_id);
+            described.tool = Some(tool.clone());
+        }
+        _ => {}
+    }
+    described
+}

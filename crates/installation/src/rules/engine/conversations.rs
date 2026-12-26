@@ -719,7 +719,7 @@ pub(super) struct Acting<'a> {
     pub executing: &'a HashSet<String>,
 }
 
-fn text_input(input: &Json, field: &str, what: &str) -> Result<String> {
+pub(super) fn text_input(input: &Json, field: &str, what: &str) -> Result<String> {
     let value = input[field]
         .as_str()
         .filter(|value| !value.trim().is_empty())

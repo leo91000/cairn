@@ -201,6 +201,9 @@ internal fun RuleDetailPanel(
                 )
             }
             RuleFlow(JsonObject(definition), catalog) { ruleAgentName(state, it) }
+            // Its history and remembered values are its creator's, whom the owner stands in for.
+            if (rule.allowed("edit") || state.isOwner)
+                RuleTrial(vm.api, id, JsonObject(definition), catalog) { ruleAgentName(state, it) }
             RuleLately(vm, id)
             SignalSection("Historique")
             key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
@@ -763,7 +766,7 @@ private fun TriggeringMark(status: String) {
 }
 
 @Composable
-private fun RuleDataDisclosure(title: String, value: JsonElement?) {
+internal fun RuleDataDisclosure(title: String, value: JsonElement?) {
     if (value == null || value is JsonNull) return
     var open by remember { mutableStateOf(false) }
     Column {

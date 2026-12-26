@@ -120,6 +120,14 @@ impl Db<'_> {
             params![instance, plugin, from, to, repositories],
         )?;
         self.0.execute(
+            "UPDATE plugin_hook_samples SET revision=?4 WHERE instance_id=?1 AND revision=?3 AND
+             (?2='gmail' OR (
+                (external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%')) AND
+                lower(json_extract(payload,'$.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
+        )?;
+        self.0.execute(
             "UPDATE hook_rule_admissions SET event=json_set(event,'$.revision',?4)
              WHERE instance_id=?1 AND json_extract(event,'$.revision')=?3 AND
              (?2='gmail' OR (
@@ -270,6 +278,14 @@ pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result
     {
         return Err(Error::bad("Invalid hook ID or payload."));
     }
+
+    s.plugins.samples.note(
+        &context.connection.id,
+        &context.connection.revision,
+        external,
+        name,
+        payload,
+    );
     // Most of a busy service's events have no listener: they skip the publication lock
     // and the write transaction entirely.
     let listened = {

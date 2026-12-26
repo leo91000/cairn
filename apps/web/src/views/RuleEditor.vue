@@ -27,6 +27,7 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import RuleCodeInput from '../components/RuleCodeInput.vue'
 import RuleDescribe from '../components/RuleDescribe.vue'
+import RuleTrial from '../components/RuleTrial.vue'
 import SavedRuleCode from '../components/SavedRuleCode.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
@@ -589,6 +590,13 @@ onBeforeUnmount(() => {
             </div>
           </details>
         </section>
+        <RuleTrial
+          :definition="ready ? definition ?? undefined : undefined"
+          :rule-id="rule?.id"
+          :catalog="catalog"
+          :agent-name="agentId => catalog?.agents.find(agent => agent.agentId === agentId)?.name ?? 'an agent'"
+          heading="h2"
+        />
         <section aria-labelledby="rule-reference" class="grid grid-cols-1 gap-3">
           <h2 id="rule-reference" class="text-lg! font-bold!">
             Reference

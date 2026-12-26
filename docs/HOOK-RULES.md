@@ -262,6 +262,39 @@ report the same conversation, rule list and detail include `repeatedOverlap`
 while that conversation still works. Manual runs count. This warning leaves
 the next occurrence and the rule's blocks unchanged.
 
+### Trying a rule
+
+`try_hook_rule` shows what a definition would do, without running anything
+([ADR-0108](adr/0108-recent-events-to-try-rules.md)). It takes a `definition`, saved or
+not, and refuses one with a problem. Source for the legacy builder goes through
+`validate_hook_rule` first, which returns its definition.
+Up to 20 events are tried, newest first:
+
+- `recent`: the latest events of the plugin instance. Cairn keeps 20 of them for each
+  instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
+  when the settings or the account of the instance change. A GitHub webhook event no rule
+  listens to is kept at most once a minute for each hook.
+- `history`: events the creator's rules already reacted to, or those of every rule through
+  `cairn_installation`, which reads all triggerings. Cairn hooks only have these.
+- `upcoming`: the next three dates of a schedule, or its single one.
+
+Each trial has an `outcome` (`nothing`, `acts`, `overlap` or `failed`) and the actions
+with their evaluated inputs, supposing that each one succeeds. The trial stops where an
+expression or the code reads the result of an action that did not run, or the state of
+conversations it would have changed: `continues` then tells that the rest depends on it.
+Code that only checks that a result exists, or its `typeof`, is not stopped: the result
+counts as an object.
+An event the execution agent may not receive is only counted in
+`withheld`, and `truncated` tells that time or size ran out before the oldest events.
+Conversations, quotas and remembered values are read as they are now. Hourly limits,
+memberships and refusals of a tool are not simulated. Two rules can be tried at once, for
+15 seconds each.
+
+Only the creator of a rule, the owner and an agent with installation access can pass its
+`ruleId`, which reads its remembered values and conversations. Without it, such an agent
+has no creator yet: the trial stops where a rule looks up a conversation by its key. The web and Android offer the trial in the editor
+and on the rule's page.
+
 ## Conversation keys
 
 A key is text of 1 to 200 characters, usually a template such as `discord:{{threadId}}`.
@@ -450,6 +483,7 @@ and `cairn_installation`:
 | `get_hook_rule_triggering` | `GET /hook-rule-triggerings/{triggeringId}` | read |
 | `list_hook_rule_runs` | `GET /hook-rules/runs?from&to&ruleId` | read |
 | `validate_hook_rule` | `POST /hook-rules/validate` | read |
+| `try_hook_rule` | `POST /hook-rules/try` | read |
 | `create_hook_rule` | `POST /hook-rules` | manage |
 | `replace_hook_rule` | `PUT /hook-rules/{ruleId}` | manage |
 | `set_hook_rule_enabled` | `POST /hook-rules/{ruleId}/enabled` | manage |

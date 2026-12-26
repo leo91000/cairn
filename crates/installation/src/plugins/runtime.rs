@@ -35,6 +35,17 @@ pub async fn load_secret_patterns(s: &Service) -> bool {
     true
 }
 
+/// Keeps the latest events for trying rules, and forgets what expired.
+pub async fn tidy_hooks(s: &Service) -> Result<()> {
+    let samples = s.plugins.samples.take();
+    s.store
+        .transaction(move |db| {
+            db.save_hook_samples(&samples, now())?;
+            db.prune_plugin_hooks(now())
+        })
+        .await
+}
+
 pub async fn maintain(s: Arc<Service>) {
     let mut active: HashMap<String, (String, CancellationToken, tokio::task::JoinHandle<()>)> =
         HashMap::new();
@@ -42,7 +53,7 @@ pub async fn maintain(s: Arc<Service>) {
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut patterns_loaded = false;
     loop {
-        let _ = s.store.transaction(|db| db.prune_plugin_hooks(now())).await;
+        let _ = tidy_hooks(&s).await;
         s.plugins.files.expire();
         s.plugins.oauth_flows.expire();
         let changed = tokio::select! {

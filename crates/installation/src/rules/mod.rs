@@ -1453,6 +1453,64 @@ pub(crate) async fn validate(
         .await
 }
 
+/// Shows what a definition would do with recent events, without doing it.
+pub(crate) async fn try_rule(
+    s: &Service,
+    input: TryHookRuleInput,
+    actor: Actor,
+) -> Result<TryHookRuleOutput> {
+    let checked = validate(
+        s,
+        ValidateHookRuleInput {
+            rule_id: input.rule_id,
+            code: None,
+            definition: Some(input.definition.clone()),
+        },
+        actor.clone(),
+    )
+    .await?;
+    if let Some(problem) = checked.problems.first() {
+        return Err(Error::bad(format!(
+            "Fix this rule before trying it: {}",
+            problem.message
+        )));
+    }
+
+    let viewer = actor.viewer();
+    let rule = input.rule_id.map(|rule| rule.to_string());
+    let edited = rule.clone();
+    let creator = s
+        .store
+        .read(move |db| {
+            actor.authorize(db)?;
+            let Some(rule) = edited else {
+                return Ok(viewer.account);
+            };
+            let row = required(db.hook_rule(&rule)?, "Rule not found")?;
+            // Its history and remembered values are the creator's.
+            if !viewer.owner
+                && viewer
+                    .account
+                    .is_some_and(|account| account != row.creator_account_id)
+            {
+                return Err(Error::forbidden(
+                    "Only the creator of a rule or the installation owner can try it.",
+                ));
+            }
+            Ok(Some(row.creator_account_id))
+        })
+        .await?;
+    engine::trial::run(
+        s,
+        engine::trial::Trying {
+            definition: input.definition,
+            rule,
+            creator,
+        },
+    )
+    .await
+}
+
 /// Every member sees the state of every triggering; its details only who may see them.
 pub(crate) async fn triggerings(
     s: &Service,

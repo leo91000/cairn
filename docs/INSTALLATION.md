@@ -103,8 +103,9 @@ candidate pending for repair and retry. The supervisor does not start a previous
 binary against the data. The replacement's stop, readiness and verification
 bounds remain within the twenty-minute lease.
 
-The current database uses schema 51. This release also opens schema 50 and
-upgrades it at startup by adding the table that stores conversation goals. An
+The current database uses schema 52. This release also opens schemas 50 and 51 and
+upgrades them at startup by adding the tables that store conversation goals and the
+events kept to try rules. An
 installation on schemas 39 to 49 must run Cairn v0.99.1 once first; an older one
 needs an earlier intermediate release that brings it to schema 39 or later. Follow the
 [data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades)

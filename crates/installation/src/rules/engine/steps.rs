@@ -403,10 +403,26 @@ pub(super) struct EngineFacts {
     pub(super) rule: String,
     pub(super) creator: String,
     pub(super) triggering: String,
+    pub(super) unsure: bool,
+}
+
+impl EngineFacts {
+    fn known(&self) -> std::result::Result<(), String> {
+        if self.unsure {
+            return Err(UNKNOWN_RESULT.into());
+        }
+        Ok(())
+    }
 }
 
 impl Facts for EngineFacts {
     fn conversation(&self, key: &str) -> std::result::Result<Option<Option<String>>, String> {
+        self.known()?;
+        // A trial by an agent has no creator yet, whose conversations would count.
+        if self.creator.is_empty() {
+            return Err(UNKNOWN_RESULT.into());
+        }
+
         let (creator, key) = (self.creator.clone(), key.to_owned());
         self.runtime
             .block_on(
@@ -435,6 +451,7 @@ impl Facts for EngineFacts {
     }
 
     fn rule_conversation_working(&self) -> std::result::Result<bool, String> {
+        self.known()?;
         let rule = self.rule.clone();
         let working = self
             .runtime
@@ -518,6 +535,74 @@ pub(super) fn refuse(db: &Db<'_>, t: &Triggering, error: &str) -> Result<Step> {
     Ok(Step::Done)
 }
 
+/// Whether planning serves a triggering, or a trial whose actions never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Live,
+    Trial {
+        /// An earlier action would have changed the conversations.
+        unsure: bool,
+    },
+}
+
+/// Also thrown by `handler.js`: a trial cannot tell what follows.
+pub(super) const UNKNOWN_RESULT: &str = "The result of an earlier action is not known.";
+
+/// The next action of a triggering, or how it ends. Reads, and never acts.
+pub(super) async fn plan_next(
+    s: &Service,
+    definition: &cairn_contracts::HookRuleDefinition,
+    triggering: &Triggering,
+    creator: &str,
+    values: Map<String, Json>,
+    mode: Mode,
+) -> Result<Plan> {
+    if let Some(handler) = &definition.handler {
+        return match handler::plan(s, definition, handler, triggering, values, mode).await {
+            Err(error) if mode != Mode::Live && error.status == 429 => Err(error),
+            plan => Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))),
+        };
+    }
+
+    let base = base(&triggering.event, values, triggering.created_at);
+    let (definition, cursor, pending) = (
+        definition.clone(),
+        triggering.cursor.clone(),
+        triggering.pending.clone(),
+    );
+    let deadline = std::time::Instant::now() + EVALUATION;
+    let facts = EngineFacts {
+        working: std::cell::Cell::default(),
+        store: s.store.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        rule: triggering.rule_id.clone(),
+        creator: creator.to_owned(),
+        triggering: triggering.id.clone(),
+        unsure: mode == Mode::Trial { unsure: true },
+    };
+    let planned = tokio::time::timeout(
+        EVALUATION,
+        tokio::task::spawn_blocking(move || {
+            evaluate::with_deadline(deadline, || {
+                let planned = plan(&definition, cursor, pending, base, &facts);
+                if matches!(planned, Plan::Done)
+                    && let Some(chat) = facts.working.take()
+                {
+                    return Plan::Overlap(chat);
+                }
+                planned
+            })
+        }),
+    )
+    .await;
+    match planned {
+        Err(_) => Ok(Plan::Fail(
+            "Evaluating this step took more than 10 seconds.".into(),
+        )),
+        Ok(planned) => planned.map_err(Error::internal),
+    }
+}
+
 pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
     let resumed = Instant::now();
     let Some(Loaded {
@@ -547,70 +632,32 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         return Ok(Step::Done);
     }
 
-    let planned = if let Some(handler) = &version.definition.handler {
-        let plan = handler::plan(s, &version.definition, handler, &triggering, values).await;
-        Ok(Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))))
-    } else {
-        let base = base(&triggering.event, values, triggering.created_at);
-        let (definition, cursor, pending) = (
-            version.definition.clone(),
-            triggering.cursor.clone(),
-            triggering.pending.clone(),
-        );
-        let deadline = std::time::Instant::now() + EVALUATION;
-        let facts = EngineFacts {
-            working: std::cell::Cell::default(),
-            store: s.store.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            rule: row.id.clone(),
-            creator: row.creator_account_id.clone(),
-            triggering: triggering.id.clone(),
-        };
-        tokio::time::timeout(
-            EVALUATION,
-            tokio::task::spawn_blocking(move || {
-                evaluate::with_deadline(deadline, || {
-                    let planned = plan(&definition, cursor, pending, base, &facts);
-                    if matches!(planned, Plan::Done)
-                        && let Some(chat) = facts.working.take()
-                    {
-                        return Plan::Overlap(chat);
-                    }
-                    planned
-                })
-            }),
-        )
-        .await
-    };
+    let planned = plan_next(
+        s,
+        &version.definition,
+        &triggering,
+        &row.creator_account_id,
+        values,
+        Mode::Live,
+    )
+    .await?;
     let (node, input, cursor) = match planned {
-        Err(_) => {
-            let error = "Evaluating this step took more than 10 seconds.";
-            finish(
-                s,
-                triggering,
-                HookRuleTriggeringStatus::Failed,
-                Some(error.into()),
-            )
-            .await?;
-            return Ok(Step::Done);
-        }
-        Ok(Err(error)) => return Err(Error::internal(error)),
-        Ok(Ok(Plan::Overlap(chat))) => {
+        Plan::Overlap(chat) => {
             if triggering.actions == 0 {
                 triggering.cursor.overlap = Some(chat);
             }
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Done)) => {
+        Plan::Done => {
             finish(s, triggering, HookRuleTriggeringStatus::Completed, None).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Fail(error))) => {
+        Plan::Fail(error) => {
             finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
             return Ok(Step::Done);
         }
-        Ok(Ok(Plan::Act(acting))) => {
+        Plan::Act(acting) => {
             let Acting {
                 node,
                 input,
@@ -847,8 +894,7 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
         RuleAction::StoreValue { name, .. } => {
-            if serde_json::to_vec(&input).map_or(true, |bytes| bytes.len() > 65_536) {
-                let error = format!("{}: a remembered value has at most 64 KiB.", node.id());
+            if let Err(error) = rememberable(&node, &input) {
                 finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
                 return Ok(Step::Done);
             }
@@ -903,13 +949,12 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
         RuleAction::Wait { .. } => {
-            let seconds = input.as_f64().filter(|seconds| {
-                (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds)
-            });
-            let Some(seconds) = seconds else {
-                let error = format!("{}: wait from 1 second to 7 days.", node.id());
-                finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
-                return Ok(Step::Done);
+            let seconds = match wait_seconds(&node, &input) {
+                Ok(seconds) => seconds,
+                Err(error) => {
+                    finish(s, triggering, HookRuleTriggeringStatus::Failed, Some(error)).await?;
+                    return Ok(Step::Done);
+                }
             };
             s.store
                 .transaction(move |db| {
@@ -955,6 +1000,23 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                 .await
         }
     }
+}
+
+pub(super) fn wait_seconds(node: &RuleNode, input: &Json) -> std::result::Result<f64, String> {
+    input
+        .as_f64()
+        .filter(|seconds| (1.0..=f64::from(validation::MAX_WAIT_SECONDS)).contains(seconds))
+        .ok_or_else(|| format!("{}: wait from 1 second to 7 days.", node.id()))
+}
+
+pub(super) fn rememberable(node: &RuleNode, input: &Json) -> std::result::Result<(), String> {
+    if serde_json::to_vec(input).map_or(true, |bytes| bytes.len() > 65_536) {
+        return Err(format!(
+            "{}: a remembered value has at most 64 KiB.",
+            node.id()
+        ));
+    }
+    Ok(())
 }
 
 /// A conversation action and the triggering it belongs to.

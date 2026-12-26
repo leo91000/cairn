@@ -1,0 +1,431 @@
+//! Trying a rule on events it did not receive: what it would do, without doing it.
+// The helpers below nest JSON literals, which read better by value.
+#![allow(clippy::needless_pass_by_value)]
+
+mod common;
+
+use axum::http::StatusCode;
+use cairn_installation::{
+    config::{MAIN_AGENT_ID, now},
+    rules::engine,
+    validation::text,
+};
+use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
+
+#[path = "fixtures/plugin_grants.rs"]
+mod fixture;
+
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
+
+use fixture::Fixture;
+use hooks::{MEMBER, OWNER, granted, queue_on};
+
+/// An event its source sent `age` milliseconds ago, that no rule listened to.
+async fn keep(f: &Fixture, external: &str, age: i64, payload: Value) {
+    let (instance, external) = (f.instance.clone(), external.to_owned());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO plugin_hook_samples \
+                 SELECT id,revision,?2,'message',?3,?4 FROM plugin_instances WHERE id=?1",
+                rusqlite::params![instance, external, payload.to_string(), now() - age],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn from(author: &str) -> Value {
+    json!({ "channel": "support", "author": author })
+}
+
+fn definition(f: &Fixture, steps: Value) -> Value {
+    json!({
+        "name": "Triage",
+        "description": "",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "steps": steps,
+        "limits": { "triggeringsPerHour": 60, "conversationsPerHour": 5 },
+    })
+}
+
+fn action(id: &str, action: Value) -> Value {
+    json!({ "type": "action", "id": id, "label": "", "action": action })
+}
+
+fn literal(value: Value) -> Value {
+    json!({ "type": "literal", "value": value })
+}
+
+fn post(f: &Fixture) -> Value {
+    json!({
+        "type": "callTool", "instanceId": f.instance, "tool": "grant_probe_post",
+        "input": {
+            "channel": literal(json!("support")),
+            "author": { "type": "template", "text": "by {{author}}" },
+        },
+    })
+}
+
+fn start(prompt: Value) -> Value {
+    json!({ "type": "startAgent", "agentId": MAIN_AGENT_ID, "prompt": prompt })
+}
+
+fn when_alice(then: Value) -> Value {
+    json!([{
+        "type": "if", "id": "known",
+        "condition": {
+            "type": "authorIn",
+            "author": { "type": "formula", "expression": "author" },
+            "people": [{ "resourceType": "person", "id": "alice" }],
+        },
+        "then": then,
+        "otherwise": [],
+    }])
+}
+
+async fn attempt(f: &Fixture, account: &str, body: Value) -> (StatusCode, Value) {
+    f.post(account, "/api/hook-rules/try", body).await
+}
+
+async fn tried(f: &Fixture, definition: Value) -> Value {
+    let (status, output) = attempt(f, OWNER, json!({ "definition": definition })).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    output
+}
+
+fn kinds(trial: &Value) -> Vec<&str> {
+    let actions = trial["actions"].as_array().unwrap();
+    actions.iter().map(|action| text(action, "kind")).collect()
+}
+
+async fn rows(f: &Fixture, table: &'static str) -> i64 {
+    f.s.store
+        .read(move |db| {
+            Ok(db
+                .0
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_rule_shows_what_it_would_do_with_recent_events_without_doing_it() {
+    let f = granted().await;
+    keep(&f, "old", 60_000, from("alice")).await;
+    keep(&f, "other", 30_000, from("bob")).await;
+    // The agent holds the support channel only.
+    let general = json!({ "channel": "general", "author": "alice" });
+    keep(&f, "general", 10_000, general).await;
+    keep(&f, "expired", 8 * 86_400_000, from("alice")).await;
+
+    let conversations = rows(&f, "conversations").await;
+    let prompt = json!({ "type": "template", "text": "Help {{author}}" });
+    let output = tried(
+        &f,
+        definition(&f, when_alice(json!([action("begin", start(prompt))]))),
+    )
+    .await;
+    assert_eq!(output["withheld"], 1, "{output}");
+    assert_eq!(output["truncated"], false);
+    let trials = output["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 2, "{output}");
+    assert_eq!(trials[0]["event"]["payload"], from("bob"));
+    assert_eq!(trials[0]["outcome"], "nothing");
+    assert_eq!(trials[0]["actions"], json!([]));
+
+    assert_eq!(trials[1]["event"]["payload"], from("alice"));
+    assert_eq!(trials[1]["source"], "recent");
+    assert_eq!(trials[1]["outcome"], "acts");
+    assert_eq!(trials[1]["continues"], false);
+    let begin = &trials[1]["actions"][0];
+    assert_eq!(begin["kind"], "startAgent");
+    assert_eq!(begin["agentId"], MAIN_AGENT_ID);
+    assert_eq!(begin["input"]["prompt"], "Help alice");
+
+    assert_eq!(rows(&f, "conversations").await, conversations);
+    assert_eq!(rows(&f, "hook_rule_triggerings").await, 0);
+}
+
+#[tokio::test]
+async fn a_trial_goes_on_after_known_results_and_stops_where_a_real_one_decides() {
+    let f = granted().await;
+    keep(&f, "one", 1000, from("alice")).await;
+    let remember = json!({
+        "type": "storeValue", "scope": "rule", "name": "last",
+        "value": { "type": "formula", "expression": "author" },
+    });
+    let steps = |prompt: Value| {
+        definition(
+            &f,
+            json!([
+                action("remember", remember.clone()),
+                action(
+                    "pause",
+                    json!({ "type": "wait", "seconds": literal(json!(60)) })
+                ),
+                action("post", post(&f)),
+                action("begin", start(prompt)),
+            ]),
+        )
+    };
+    let output = tried(&f, steps(literal(json!("Go")))).await;
+    let trial = &output["trials"][0];
+    assert_eq!(
+        kinds(trial),
+        ["storeValue", "wait", "callTool", "startAgent"],
+        "{output}"
+    );
+    assert_eq!(trial["continues"], false);
+
+    let reply = json!({ "type": "template", "text": "Answer {{steps.post.id}}" });
+    let output = tried(&f, steps(reply)).await;
+    let trial = &output["trials"][0];
+    assert_eq!(kinds(trial), ["storeValue", "wait", "callTool"], "{output}");
+    assert_eq!(trial["continues"], true);
+    assert_eq!(trial["actions"][2]["tool"], "grant_probe_post");
+    assert_eq!(trial["actions"][2]["input"]["author"], "by alice");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    assert_eq!(rows(&f, "hook_rule_values").await, 0);
+
+    let broken = json!({ "type": "formula", "expression": "author + 1" });
+    let output = tried(&f, definition(&f, json!([action("begin", start(broken))]))).await;
+    assert_eq!(output["trials"][0]["outcome"], "failed", "{output}");
+    assert!(output["trials"][0]["error"].is_string());
+
+    // What the engine would refuse once evaluated fails here too.
+    let instant = json!({ "type": "wait", "seconds": { "type": "formula", "expression": "0" } });
+    let steps = json!([
+        action("pause", instant),
+        action("begin", start(literal(json!("Go"))))
+    ]);
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(output["trials"][0]["outcome"], "failed", "{output}");
+    assert_eq!(kinds(&output["trials"][0]), ["wait"]);
+
+    let blank = action("begin", start(literal(json!(" "))));
+    let output = tried(&f, definition(&f, json!([blank]))).await;
+    assert_eq!(output["trials"][0]["outcome"], "failed", "{output}");
+    assert_eq!(output["trials"][0]["error"], "The prompt is empty.");
+
+    // Whether the first conversation still works is not known.
+    let mut alone = start(literal(json!("Go")));
+    alone["unlessRuleWorking"] = json!(true);
+    let steps = json!([
+        action("first", start(literal(json!("Go")))),
+        action("second", alone)
+    ]);
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(kinds(&output["trials"][0]), ["startAgent"], "{output}");
+    assert_eq!(output["trials"][0]["continues"], true);
+}
+
+#[tokio::test]
+async fn a_rule_written_as_code_is_tried_with_its_real_values() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    keep(&f, "one", 2000, from("alice")).await;
+    keep(&f, "two", 1000, from("bob")).await;
+    let mut definition = definition(&f, json!([]));
+    definition["handler"] = json!({
+        "tools": [{ "instanceId": f.instance, "tool": "grant_probe_post" }],
+        "startAgentId": MAIN_AGENT_ID,
+    });
+    definition["code"] = json!(format!(
+        "if (payload.author !== 'alice' || values.muted) return;\n\
+         await cairn.storeValue('last', payload.author);\n\
+         const posted = await cairn.callTool('{}', 'grant_probe_post', {{ channel: 'support' }});\n\
+         if (posted.ok) await cairn.startAgent({{ prompt: 'Follow up' }});",
+        f.instance
+    ));
+    let output = tried(&f, definition.clone()).await;
+    let trials = output["trials"].as_array().unwrap();
+    assert_eq!(trials[0]["outcome"], "nothing", "{output}");
+    assert_eq!(trials[1]["outcome"], "acts");
+    assert_eq!(trials[1]["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(trials[1]["continues"], true);
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+
+    // A result nothing reads leaves the rest known; a caught error does not.
+    for (code, expected, continues) in [
+        (
+            "await cairn.startAgent({ prompt: 'One' }); await cairn.startAgent({ prompt: 'Two' })",
+            2,
+            false,
+        ),
+        (
+            "const one = await cairn.startAgent({ prompt: 'One' });\n\
+             try { if (one.started) return } catch {}\n\
+             await cairn.startAgent({ prompt: 'Two' })",
+            1,
+            true,
+        ),
+        (
+            "await cairn.startAgent({ prompt: 'One' });\n\
+             if (!await cairn.ruleConversationWorking()) await cairn.startAgent({ prompt: 'Two' })",
+            1,
+            true,
+        ),
+        (
+            "const one = await cairn.startAgent({ prompt: 'One' });\n\
+             try { one.id.trim() } catch { throw new Error('No conversation') }",
+            1,
+            true,
+        ),
+        (
+            "if (Array.isArray(await cairn.startAgent({ prompt: 'One' }))) return;\n\
+             await cairn.startAgent({ prompt: 'Two' })",
+            1,
+            true,
+        ),
+    ] {
+        let mut other = definition.clone();
+        other["code"] = json!(code);
+        let output = tried(&f, other).await;
+        let trial = &output["trials"][0];
+        assert_eq!(kinds(trial).len(), expected, "{code}: {output}");
+        assert_eq!(trial["continues"], continues, "{code}");
+        assert_eq!(trial["outcome"], "acts");
+    }
+
+    // The saved rule remembers something: its edited version reads it.
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition, "enabled": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let id = text(&rule, "id").to_owned();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'muted','true',0)",
+                [id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let body = json!({ "ruleId": rule["id"], "definition": definition });
+    let (status, output) = attempt(&f, OWNER, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert_eq!(output["trials"][1]["outcome"], "nothing", "{output}");
+
+    let (status, refused) = attempt(&f, MEMBER, body).await;
+    assert!(status.is_client_error(), "{refused}");
+    assert!(refused.get("trials").is_none());
+}
+
+#[tokio::test]
+async fn a_trial_also_uses_events_the_creators_rules_received() {
+    let f = granted().await;
+    let steps = when_alice(json!([action("post", post(&f))]));
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition(&f, steps.clone()) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    queue_on(&f, &f.instance, "received", from("alice")).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), 1);
+
+    let output = tried(&f, definition(&f, steps.clone())).await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 1, "{output}");
+    assert_eq!(output["trials"][0]["source"], "history");
+    assert_eq!(output["trials"][0]["outcome"], "acts");
+
+    // Several rules that received the same events leave room for the others.
+    let (status, second) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition(&f, steps.clone()) }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    for count in 0..12 {
+        let payload =
+            json!({ "channel": "support", "author": "alice", "large": count.to_string() });
+        queue_on(&f, &f.instance, &format!("shared-{count}"), payload).await;
+    }
+    for _ in 0..12 {
+        engine::tick(&f.s).await.unwrap();
+    }
+    let posts = f.posts.load(Ordering::SeqCst);
+    let output = tried(&f, definition(&f, steps.clone())).await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 13, "{output}");
+
+    // An agent of the installation has no rules of its own: it reads every triggering.
+    let (status, chat) = f
+        .post(OWNER, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat = text(&chat, "id");
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": cairn_installation::config::id(), "text": "Try my rule." }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let bearer = fixture::running_conversation(&f.s, chat).await;
+    for input in [
+        json!({ "definition": definition(&f, steps.clone()) }),
+        json!({ "definition": definition(&f, steps.clone()), "ruleId": rule["id"] }),
+    ] {
+        let output = f
+            .mcp("/mcp-installation", &bearer, "try_hook_rule", input)
+            .await;
+        let trials = &hooks::mcp_result(&output)["trials"];
+        assert_eq!(trials.as_array().unwrap().len(), 13, "{output}");
+        assert_eq!(trials[12]["outcome"], "acts");
+    }
+
+    // Also kept from its source, it stays one event.
+    keep(&f, "received", 0, from("alice")).await;
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(output["trials"].as_array().unwrap().len(), 13, "{output}");
+    assert_eq!(output["trials"][0]["source"], "recent");
+    assert_eq!(f.posts.load(Ordering::SeqCst), posts);
+}
+
+#[tokio::test]
+async fn a_schedule_is_tried_on_its_next_occurrences() {
+    let f = granted().await;
+    let mut schedule = definition(
+        &f,
+        json!([action(
+            "begin",
+            start(json!({ "type": "template", "text": "Report for {{payload.scheduledAt}}" }))
+        )]),
+    );
+    schedule["trigger"] = json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" });
+    let output = tried(&f, schedule.clone()).await;
+    let trials = output["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 3, "{output}");
+    assert!(trials.iter().all(|trial| trial["source"] == "upcoming"));
+    let prompt = text(&trials[0]["actions"][0]["input"], "prompt");
+    assert!(prompt.contains("T09:00:00"), "{prompt}");
+    assert!(trials[0]["event"]["receivedAt"].as_i64() < trials[1]["event"]["receivedAt"].as_i64());
+
+    schedule["trigger"]["cron"] = json!("never");
+    let (status, refused) = attempt(&f, OWNER, json!({ "definition": schedule })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        text(&refused, "error").starts_with("Fix this rule before trying it"),
+        "{refused}"
+    );
+}

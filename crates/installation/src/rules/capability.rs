@@ -20,6 +20,8 @@ crate::capabilities::operations! {
         "What a rule may use: hooks with payload schemas, plugin tools with input schemas, action kinds, conditions, operators, Cairn CEL functions, variables, designatable agents and limits.";
     ValidateHookRule = "validate_hook_rule", "read" [outside], ValidateHookRuleInput => ValidateHookRuleOutput,
         "Validate without writing or performing actions. Pass definition with name, trigger, executionAgentId, limits, handler: {tools: [{instanceId, tool}], startAgentId?, projectId?}, steps: [], code: an async JavaScript body run per event with payload, event, values, now. Await cairn.startAgent({prompt,key?,author?,ifBound?,deduplicationKey?,unlessRuleWorking?}), cairn.callTool(instanceId,tool,input), cairn.storeValue(name,value,key?), cairn.ruleConversationWorking(), cairn.valueEquals(name,expected), cairn.wait(seconds), cairn.steerConversation(key,message), cairn.answerQuestion(key,answer), cairn.cancelConversation(key). Check problems and pass the returned definition to create_hook_rule or replace_hook_rule. Top-level code alone is the legacy builder.";
+    TryHookRule = "try_hook_rule", "read", TryHookRuleInput => TryHookRuleOutput,
+        "Show what a rule definition would do with up to 20 events, without performing any action: the latest events its source sent in the last seven days, those the creator's rules (every rule, through cairn_installation) already reacted to, or the next occurrences of a schedule. Each trial lists the actions the rule would run with their evaluated inputs, supposing each succeeds, up to the point where the real result of one decides what follows (continues). Conversations, quotas and remembered values are read as they are now; hourly limits and tool refusals are not simulated. Pass the definition validate_hook_rule returned. Its events count as content of others: through cairn_installation, save the rule disabled first if this conversation must write it.";
     PreviewSchedule = "preview_schedule", "read" [outside], SchedulePreviewInput => SchedulePreviewOutput,
         "Preview the next scheduled occurrences of a 5-field cron expression in an IANA timezone.";
     CreateHookRule = "create_hook_rule", "manage" [outside], CreateHookRuleInput => HookRule,
@@ -105,6 +107,9 @@ impl RuleOperation {
             }
             RuleOperationId::ValidateHookRule => {
                 serde_json::to_value(validate(s, decode(input)?, actor).await?)?
+            }
+            RuleOperationId::TryHookRule => {
+                serde_json::to_value(try_rule(s, decode(input)?, actor).await?)?
             }
             RuleOperationId::PreviewSchedule => {
                 serde_json::to_value(preview_schedule(s, decode(input)?, actor).await?)?

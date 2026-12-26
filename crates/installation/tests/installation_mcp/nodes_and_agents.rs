@@ -1458,6 +1458,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "get_hook_rule_triggering",
         "get_hook_rule_catalog",
         "validate_hook_rule",
+        "try_hook_rule",
         "create_hook_rule",
         "replace_hook_rule",
         "set_hook_rule_enabled",

@@ -140,7 +140,7 @@ pub(crate) fn clear_next_run(db: &Db<'_>, rule_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn clock_event(
+pub(super) fn clock_event(
     event_id: &str,
     scheduled_at: Option<i64>,
     emitted_at: i64,

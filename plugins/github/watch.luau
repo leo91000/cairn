@@ -521,6 +521,28 @@ local function eventTime(name: string, payload: any): string?
     return nil
 end
 
+-- A hook no rule listens to only serves to try rules: one a minute is enough, and a
+-- failure loses it.
+local sampled = {}
+local unsampledUntil = 0
+
+local function deliver(name: string, listeners: { string }, send: () -> ())
+    if table.find(listeners, name) then
+        send()
+        return
+    end
+    if math.max(slowUntil, unsampledUntil) > os.time() or (sampled[name] or 0) + 60 > os.time() then
+        return
+    end
+    sampled[name] = os.time()
+    -- When GitHub asks to wait here, only samples do: an event a rule listens to makes
+    -- its own request.
+    local slow = slowUntil
+    pcall(send)
+    unsampledUntil = slowUntil
+    slowUntil = slow
+end
+
 local function webhook(event: any)
     local repository = github.repository(event.repository)
     local payload = event.payload
@@ -546,22 +568,21 @@ local function webhook(event: any)
     spent = 0
     local listeners = event.listeningHooks or {}
     if event.name == "workflow_run" then
-        if not table.find(listeners, "workflow-run-completed") then
-            return
-        end
-        if slowUntil > os.time() then
-            cairn.fail("GitHub asked Cairn to wait before checking workflow access.")
-        end
-        local path = string.format("/repos/%s/actions/runs/%d", repository, run.id)
-        local access = conditionalGet(path, {})
-        if not access or access.status ~= 200 or type(access.json) ~= "table" or integer(access.json.id) ~= run.id then
-            cairn.fail("GitHub workflow access could not be verified.")
-        end
-        run.actor = run.actor or payload.sender
-        local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
-        if not completed(repository, run, key) then
-            cairn.fail("The workflow event could not enter the hook queue.")
-        end
+        deliver("workflow-run-completed", listeners, function()
+            if slowUntil > os.time() then
+                cairn.fail("GitHub asked Cairn to wait before checking workflow access.")
+            end
+            local path = string.format("/repos/%s/actions/runs/%d", repository, run.id)
+            local access = conditionalGet(path, {})
+            if not access or access.status ~= 200 or type(access.json) ~= "table" or integer(access.json.id) ~= run.id then
+                cairn.fail("GitHub workflow access could not be verified.")
+            end
+            run.actor = run.actor or payload.sender
+            local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
+            if not completed(repository, run, key) then
+                cairn.fail("The workflow event could not enter the hook queue.")
+            end
+        end)
         return
     end
     if event.name == "push" then
@@ -572,13 +593,15 @@ local function webhook(event: any)
     end
     local name, hook = translate({ type = kind, repo = { name = repository }, actor = payload.sender,
         created_at = eventTime(event.name, payload), payload = payload }, repository)
-    if not name or not table.find(listeners, name) then
+    if not name then
         return
     end
-    ensureRepositoryAccess(repository)
-    if not emit(name, event.id, hook) then
-        cairn.fail("The repository event could not enter the hook queue.")
-    end
+    deliver(name, listeners, function()
+        ensureRepositoryAccess(repository)
+        if not emit(name, event.id, hook) then
+            cairn.fail("The repository event could not enter the hook queue.")
+        end
+    end)
 end
 
 local function arm(schedule: any, delay: number)

@@ -125,8 +125,16 @@ impl CodeMode {
         code: &str,
         mut data: Value,
         replay: &mut dyn RuleReplay,
+        patient: bool,
     ) -> Result<()> {
         rule_numbers(&mut data, true)?;
+        // Live rules wait for a worker; a trial leaves the pool to them.
+        if !patient && self.slots.available_permits() == 0 {
+            return Err(Error::too_many_requests(
+                "Code workers are busy. Retry shortly.",
+            ));
+        }
+
         Box::pin(self.execute(None, code, data, &mut None, Some(replay))).await?;
         Ok(())
     }

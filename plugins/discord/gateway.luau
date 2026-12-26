@@ -1,7 +1,8 @@
 -- The Gateway session, in the instance's transport worker: identify or resume,
 -- heartbeats, the threads under the channel, admission of what is addressed to the
 -- bot, and hooks for what happens in the server. Cairn keeps the socket; conversations
--- keep only what allowed people wrote, hooks what anyone did when a rule listens.
+-- keep only what allowed people wrote; hooks keep what anyone did, when a rule listens or
+-- among the latest events kept to try rules.
 local discord = require("./lib/discord")
 local events = require("./events")
 

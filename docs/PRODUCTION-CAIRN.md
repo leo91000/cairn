@@ -53,8 +53,9 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 51. The manager upgrades schema 50 to it at
-startup, in one transaction that only adds the conversation goals table. It refuses
+New installations create schema 52. The manager upgrades schemas 50 and 51 to it at
+startup, in one transaction that only adds the tables for conversation goals and for
+the events kept to try rules. It refuses
 any other version without changing the database. To upgrade a database on schemas
 39 to 49, start Cairn v0.99.1 on it once, then install the current release. Before
 updating, stop the manager and keep a consistent database/WAL backup together
