@@ -15954,6 +15954,17 @@
           },
           "type": "array"
         },
+        "startedProjectIds": {
+          "description": "Projects the rule starts a conversation in, when it names them. Absent from an older installation.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "toolInstanceIds": {
           "description": "Plugin instances whose tools the rule calls.",
           "items": {

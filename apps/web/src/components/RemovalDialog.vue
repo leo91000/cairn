@@ -8,13 +8,14 @@ const props = defineProps<{
   name: string
   /** Removes it and tells the rest of the app, which must hear of it even once this page is left. */
   remove: () => Promise<unknown>
-  // Takes the keyboard after a removal, which takes along the control the dialog was opened from.
+  // Takes the keyboard when the control the dialog was opened from is gone, as after a removal.
   returnFocus?: HTMLElement
 }>()
 const emit = defineEmits<{ close: [] }>()
 const removing = ref(false)
 const error = ref('')
 let removed = false
+const opener = document.activeElement
 
 function close() {
   // The answer has nowhere else to be said.
@@ -42,7 +43,7 @@ async function confirm() {
 </script>
 
 <template>
-  <Modal title="Remove this item?" :return-focus="() => removed ? returnFocus : undefined" @close="close">
+  <Modal title="Remove this item?" :return-focus="() => removed || !opener?.isConnected ? returnFocus : undefined" @close="close">
     <div class="modal-body px-6.5 py-6 phone:p-5">
       <p>
         Remove “{{ name }}” from your workspace? Referenced items must

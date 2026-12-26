@@ -6,6 +6,7 @@ import type { HookRuleId } from './HookRuleId'
 import type { HookRuleOverlap } from './HookRuleOverlap'
 import type { HookRuleTrigger } from './HookRuleTrigger'
 import type { PluginInstanceId } from './PluginInstanceId'
+import type { ProjectId } from './ProjectId'
 
 export interface HookRuleSummary {
   id: HookRuleId
@@ -20,6 +21,10 @@ export interface HookRuleSummary {
    * Agents the rule starts, besides its execution agent.
    */
   startedAgentIds: Array<AgentId>
+  /**
+   * Projects the rule starts a conversation in, when it names them. Absent from an older installation.
+   */
+  startedProjectIds?: Array<ProjectId> | null
   /**
    * Plugin instances whose tools the rule calls.
    */

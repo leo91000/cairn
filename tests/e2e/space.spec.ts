@@ -11,6 +11,7 @@ import { mcpProvider } from '../fixtures/mcp-provider'
 import { limits, seedCodexAccount } from './accounts'
 import {
   expect,
+  expectSingleScroll,
   initializeRepository,
   signIn,
   isolatedWorkspaceTest as test,
@@ -18,6 +19,7 @@ import {
   workspacePath,
 } from './fixtures'
 import { expectTarget, openSettings, sectionLink } from './navigation'
+import { scheduleDefinition } from './schedule-fixture'
 
 test('a project card says what happens in it and starts a task there', async ({ page, workspace }) => {
   initializeRepository(workspace.projectPath)
@@ -66,6 +68,93 @@ test('a project card says what happens in it and starts a task there', async ({ 
   await expectTarget(page, 'Project', 'Design system')
 })
 
+test('a project page gathers its conversations, rules, agents and code', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  initializeRepository(workspace.projectPath)
+  const website = await workspace.service.project({
+    name: 'Website',
+    path: workspace.projectPath,
+    description: 'The public site.',
+    baseBranch: 'main',
+    sourceMode: 'local',
+  })
+  const other = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
+  const outside = workspace.service.agent({ name: 'Accountant', access: { projects: [other.id], skills: null, mcps: null } })
+  const designer = workspace.service.agent({ name: 'Designer' })
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Morning check', designer.id, 'Check the pages', website.id), enabled: true })
+  await workspace.api('/api/hook-rules', 'POST', { definition: scheduleDefinition('Elsewhere', designer.id, 'Go', other.id), enabled: true })
+  await workspace.api('/api/chats', 'POST', { projectId: website.id, agentId: designer.id })
+  await workspace.api('/api/chats', 'POST', { projectId: other.id })
+
+  await page.goto(workspacePath('/projects'))
+  await signIn(page)
+  await page.getByRole('link', { name: 'Website', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/projects/${website.id}`))
+  await expect(page.getByRole('heading', { name: 'Website', level: 1 })).toBeFocused()
+  const main = page.getByRole('main')
+  await expect(main.getByText('The public site.', { exact: true })).toBeVisible()
+  await expect(main.getByText('Nothing in progress here.', { exact: true })).toBeVisible()
+  const work = main.getByRole('region', { name: 'Recent work', exact: true })
+  await expect(work.getByRole('link')).toHaveCount(1)
+  await expect(work.getByRole('link')).toContainText('Designer')
+
+  const rules = main.getByRole('region', { name: 'Rules that start work here', exact: true })
+  await expect(rules.getByRole('link')).toHaveCount(1)
+  await expect(rules.getByRole('link')).toHaveAttribute('href', workspacePath(`/rules?rule=${rule.id}`))
+  const enabled = rules.getByRole('switch', { name: 'Enable Morning check', exact: true })
+  await enabled.press('Space')
+  await expect(enabled).not.toBeChecked()
+
+  const agents = main.getByRole('region', { name: 'Agents', exact: true })
+  await expect(agents.getByRole('link', { name: 'Designer' })).toHaveAttribute('href', workspacePath(`/agents/${designer.id}`))
+  await expect(agents.getByText(outside.name, { exact: true })).toHaveCount(0)
+  await expect(main.getByRole('region', { name: 'Code', exact: true })).toContainText('The local branch main')
+  await page.screenshot({ path: test.info().outputPath('project-page.png'), animations: 'disabled' })
+
+  // Edited in place, it keeps its page; the keyboard goes back to what opened the form.
+  const more = page.getByRole('button', { name: 'More for Website', exact: true })
+  await more.press('Enter')
+  await page.getByRole('menuitem', { name: 'Edit Website', exact: true }).press('Enter')
+  const editor = page.getByRole('dialog', { name: 'Edit project' })
+  await editor.getByLabel('Name', { exact: true }).fill('Public site')
+  await editor.getByRole('button', { name: 'Save project', exact: true }).press('Enter')
+  await expect(editor).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Public site', level: 1 })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'More for Public site', exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByRole('link', { name: 'Back to projects', exact: true })).toBeVisible()
+  await expectSingleScroll(page)
+  await page.screenshot({ path: test.info().outputPath('project-page-phone.png'), animations: 'disabled', fullPage: true })
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  // Alone in the Fil, then a new conversation there.
+  await page.getByRole('button', { name: 'More for Public site', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Show it alone in the Fil', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Show a project: Public site', exact: true })).toBeFocused()
+  await page.goBack()
+  await page.getByRole('heading', { name: 'Public site', level: 1 }).click()
+  await page.keyboard.press('c')
+  await expect(page).toHaveURL(workspacePath(`/chats?project=${website.id}`))
+  await expectTarget(page, 'Project', 'Public site')
+})
+
+test('a project page left empty by a deletion says so, and deleting there returns to the list', async ({ page, workspace }) => {
+  const website = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  await page.goto(workspacePath('/projects/00000000-0000-4000-8000-0000000000aa'))
+  await signIn(page)
+  await expect(page.getByText('This project no longer exists.')).toBeVisible()
+  await page.getByRole('main').getByRole('link', { name: 'Back to projects', exact: true }).last().click()
+  await page.getByRole('link', { name: 'Website', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath(`/projects/${website.id}`))
+  await page.getByRole('button', { name: 'More for Website', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete Website', exact: true }).click()
+  await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath('/projects'))
+  await expect(page.getByRole('link', { name: 'Website', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeFocused()
+})
+
 test('a project card puts what waits for the person first', async ({ page, workspace }) => {
   const system = (await workspace.api('/api/projects')).projects.find((project: { name: string }) => project.name === 'Design system')
   // This agent asks for an environment the test installation does not have.
@@ -108,11 +197,11 @@ test('a project card puts a question before a later failure, and an unread resul
   expect(await unread(result.id)).toBe(true)
   await page.goto(workspacePath('/projects'))
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
-  const link = card.getByRole('link').first()
+  const link = card.getByRole('link').nth(1)
   await expect(link).toHaveText('Name the colours')
   await expect(card).toContainText('Unread')
   // Tall enough for a finger.
-  for (const control of [link, card.getByRole('button', { name: 'Design system', exact: true })])
+  for (const control of [link, card.getByRole('link', { name: 'Design system', exact: true })])
     expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44)
 
   await start('Pick a font. fixture:cairn-question')
@@ -169,7 +258,7 @@ test('a project card shows a queued conversation before an unread result', async
   await page.goto(workspacePath('/projects'))
   await signIn(page)
   const card = page.getByTestId('project-card').filter({ has: page.getByRole('heading', { name: 'Design system', exact: true }) })
-  await expect(card.getByRole('link').first()).toContainText('Rebuild the settings page')
+  await expect(card.getByRole('link').nth(1)).toContainText('Rebuild the settings page')
   await expect(card).toContainText('Needs a free runner')
 })
 
@@ -867,7 +956,7 @@ test('a project whose removal ends after leaving the page is gone when coming ba
   await expect(page.locator('.toast')).toContainText('Removed')
   await sectionLink(page, 'Projects').click()
   await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Design system', exact: true })).toHaveCount(0)
 })
 
 test('a list asked for before a deletion does not bring the project back', async ({ page, workspace }) => {
@@ -875,7 +964,7 @@ test('a list asked for before a deletion does not bring the project back', async
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/projects'))
   await signIn(page)
-  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Design system', exact: true })).toBeVisible()
   await page.route(/\/api\/projects\/[^/]+$/, route => route.request().method() === 'DELETE'
     ? route.fulfill({ status: 200, json: { deleted: true } })
     : route.continue())
@@ -898,7 +987,7 @@ test('a list asked for before a deletion does not bring the project back', async
     await page.getByRole('button', { name: `More for ${name}`, exact: true }).click()
     await page.getByRole('menuitem', { name: /^(?:Remove|Delete)/ }).click()
     await page.getByRole('dialog', { name: 'Remove this item?' }).getByRole('button', { name: 'Remove', exact: true }).click()
-    await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+    await expect(page.getByRole('link', { name, exact: true })).toHaveCount(0)
   }
 
   await remove('Field notes')
@@ -908,7 +997,7 @@ test('a list asked for before a deletion does not bring the project back', async
   early.resolve()
   await answered
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
-  await expect(page.getByRole('button', { name: 'Design system', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Design system', exact: true })).toHaveCount(0)
   late.resolve()
 })
 
@@ -919,7 +1008,8 @@ test('a refused project keeps its form and the keyboard on Save', async ({ page 
     : route.continue())
   await page.goto(workspacePath('/projects'))
   await signIn(page)
-  await page.getByRole('button', { name: 'Design system', exact: true }).click()
+  await page.getByRole('button', { name: 'More for Design system', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Edit Design system', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'Edit project' })
   await editor.getByLabel('Name', { exact: true }).fill('Design tokens')
   const save = editor.getByRole('button', { name: 'Save project', exact: true })
@@ -1599,7 +1689,7 @@ test('a run that ends leaves the keyboard on the conversation of its project', a
   await work.focus({ timeout: 20000 })
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
   await expect(work).toHaveCount(0, { timeout: 20000 })
-  await expect(card.getByRole('link').first()).toBeFocused()
+  await expect(card.getByRole('link').nth(1)).toBeFocused()
 })
 
 test('a server fixed elsewhere keeps the keyboard, in its new place', async ({ page, workspace }) => {

@@ -58,6 +58,8 @@ describe('analytics', () => {
     expect(sanitizeAnalyticsUrl('https://cairn.build/skills/global/acme-secret-plan')).toBe('/skills/:scope/:name')
     expect(sanitizeAnalyticsUrl('/installations/acme/skills/550e8400-e29b-41d4-a716-446655440000/new')).toBe('/installations/:id/skills/:id/:name')
     expect(sanitizeAnalyticsUrl('/skills')).toBe('/skills')
+    expect(sanitizeAnalyticsUrl('/projects/secret-project')).toBe('/projects/:id')
+    expect(sanitizeAnalyticsUrl('/projects')).toBe('/projects')
     // An installation can be called like a page.
     expect(sanitizeAnalyticsUrl('/installations/skills/settings/agents')).toBe('/installations/:id/settings/agents')
     expect(sanitizeAnalyticsUrl('/installations/skills/skills/global/acme-secret-plan')).toBe('/installations/:id/skills/:scope/:name')
@@ -72,6 +74,7 @@ describe('analytics', () => {
     expect(normalizeAnalyticsScreen([{ path: '/chats/:id?' }], {})).toBe('chats')
     expect(normalizeAnalyticsScreen([{ path: '/settings/:section(account|installation|sensitive)?' }], { section: 'account' })).toBe('settings_account')
     expect(normalizeAnalyticsScreen([{ path: '/agents/:id' }], { id: 'a1' })).toBe('agent_detail')
+    expect(normalizeAnalyticsScreen([{ path: '/projects/:id' }], { id: 'p1' })).toBe('projects')
     expect(normalizeAnalyticsScreen([{ path: '/rules/:id/edit' }], { id: 'r1' })).toBe('rule_editor')
     expect(normalizeAnalyticsScreen([{ path: '/skills/:scope?/:name?' }], { scope: 'global', name: 'secret-plan' })).toBe('skills')
   })

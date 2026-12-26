@@ -170,7 +170,7 @@ export function writeStoredAnalyticsPreference(value: boolean) {
 }
 
 // What follows them in an address names something of the person's: an identifier, or a skill and its place.
-const namedAfter = new Set(['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules', 'conversations', 'artifacts', 'skills'])
+const namedAfter = new Set(['installations', 'chats', 'agents', 'plugins', 'mcps', 'rules', 'conversations', 'artifacts', 'skills', 'projects'])
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Strip slugs, UUIDs, queries and fragments from URLs before they reach PostHog. */
@@ -221,7 +221,7 @@ export function normalizeAnalyticsScreen(
     return 'agent_detail'
   if (template.includes('/configuration/') || template.startsWith('/settings/coding-agents/'))
     return 'coding_agent_config'
-  if (template === '/projects')
+  if (template === '/projects' || template.startsWith('/projects/'))
     return 'projects'
   if (template === '/skills' || template.startsWith('/skills/'))
     return 'skills'

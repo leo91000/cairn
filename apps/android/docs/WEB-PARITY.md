@@ -66,6 +66,25 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   again** for it, checks a pending change again when its discard fails, and offers to reload
   a configuration changed elsewhere as soon as a check finds it.
 
+## A page for each project (2026-12-26)
+
+- The web opens a project on its own page, as Android does: its current conversations and the latest
+  ones, the rules that start work there with their switch, the agents that may work there, its skills
+  and where its code comes from. The name on its card and the search lead to it; **Edit** and
+  **Delete** are in its menu, on the card and on the page. **Show it alone in the Fil** is Android's
+  **Ouvrir dans le Fil**, and also clears the Fil's search.
+- **The rules that start work there** are new on both. `list_hook_rules` tells them, for HTTP, public
+  MCP and `cairn_installation`, in `startedProjectIds`: the project chosen in the settings of
+  a rule written as code, or those its **Start a conversation** steps name. A rule that names none is on
+  no project's page. An installation not updated yet does not send the field, and both pages then say
+  so. Both list them all, and each opens in **Rules**. Android also leads to that list from the section;
+  the web offers to add a rule when there is none.
+- An owner opens an agent from the page; a member only sees the agents they may use. On both,
+  **New task** (web) and the field at the bottom (Android) start a conversation there with the default agent, or
+  the first one that may work in it, and are absent when no agent of the person can. On the web, `C` does the same,
+  or opens a plain conversation when none can.
+- The web's page lists each skill; Android counts them and leads to **Skills**.
+
 ## Shown project on the web (2026-12-26)
 
 - The Fil has a button under its title, **All projects**, that shows one project alone, as the
@@ -134,8 +153,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   button that starts a task there. Editing and deleting are in the card's menu.
   Android's list counts, in the same order, the questions, the conversations to handle,
   in progress and to read of each project, and opens a page for it with its current
-  and latest conversations, a link to the others in the **Fil**, and its skills. The web has no such page: its card shows one
-  conversation, and the Fil and Skills list the others.
+  and latest conversations, a link to the others in the **Fil**, and its skills. The web's card shows one
+  conversation, and also opens a page, see *A page for each project*.
 - **Connections** gathers the accounts and the tools in use on one page, as
   **Connexions** does. What waits for the owner comes first in each part, with the
   reason: a coding agent a conversation waits for without an account, an account to sign
@@ -248,7 +267,7 @@ phone.
   **Réglages**, without **Activité**. The web has the same tabs, see above.
 - **Règles** takes the same header; its middle shows which rules are listed: all of
   them, the account's own, or those of the agent or instance the page was opened
-  for. There is no project filter, because a rule does not carry a project.
+  for. There is no project filter: the page of a project lists the rules that start work in it.
   **Semaine** lists the coming days, then the event rules; **Toutes** lists every
   rule by state. Rules stopped by anything but their switch come first on both, and
   other stopped rules are on **Toutes**, or on **Semaine** when no rule is active.
@@ -267,8 +286,8 @@ phone.
 - **Projects**: the list gives each project's repository, branch and what its
   conversations are doing. A project has a page with its conversations, the agents
   that may work in it, its repository and its skills, and starts a conversation in it.
-  The web keeps its list and editor. Neither platform lists
-  the rules that target a project or files on its page.
+  The web has the same page, see *A page for each project*. Neither platform lists
+  files on it.
 - **Connexions** gathers on one owner page the coding-agent accounts, plugins (« Services »)
   and MCP servers. The web's Connections page does too, with the plugin catalogue and the
   MCP servers in two more tabs. What waits for

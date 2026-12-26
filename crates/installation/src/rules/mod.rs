@@ -662,12 +662,25 @@ fn summary(db: &Db<'_>, row: &RuleRow, viewer: &Viewer) -> Result<HookRuleSummar
     )?;
     let definition = &version.definition;
     let mut started_agent_ids = Vec::new();
+    let mut started_project_ids = Vec::new();
     let mut tool_instance_ids = Vec::new();
     validation::visit_actions(
         &validation::targets(definition),
         &mut |action| match action {
-            RuleAction::StartAgent { agent_id, .. } if !started_agent_ids.contains(agent_id) => {
-                started_agent_ids.push(*agent_id);
+            RuleAction::StartAgent {
+                agent_id,
+                project_id,
+                ..
+            } => {
+                if !started_agent_ids.contains(agent_id) {
+                    started_agent_ids.push(*agent_id);
+                }
+
+                if let Some(project) = project_id
+                    && !started_project_ids.contains(project)
+                {
+                    started_project_ids.push(*project);
+                }
             }
             RuleAction::CallTool { instance_id, .. }
                 if !tool_instance_ids.contains(instance_id) =>
@@ -690,6 +703,7 @@ fn summary(db: &Db<'_>, row: &RuleRow, viewer: &Viewer) -> Result<HookRuleSummar
         trigger: definition.trigger.clone(),
         execution_agent_id: definition.execution_agent_id,
         started_agent_ids,
+        started_project_ids: Some(started_project_ids),
         tool_instance_ids,
         blocks,
         repeated_overlap: engine::repeated_overlap(db, row, allowed.view_details)?,
