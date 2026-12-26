@@ -13,7 +13,7 @@ static WORKER: Mutex<Option<SyncSender<Report>>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Delivery {
+pub struct Delivery {
     pub queue_us: u64,
     pub dropped_reports_total: u64,
 }
@@ -91,7 +91,7 @@ fn run(receiver: &Receiver<Report>) {
 /// False means disabled or rejected. No diagnostic fallback runs on the caller.
 /// At most one report executes and sixteen wait; startup/queue failures and
 /// callback panics count as drops. Subscriber-owned IO errors are not observable.
-pub(crate) fn try_record(record: impl FnOnce(Delivery) + Send + 'static) -> bool {
+pub fn try_record(record: impl FnOnce(Delivery) + Send + 'static) -> bool {
     if !super::enabled() {
         return false;
     }
@@ -100,7 +100,7 @@ pub(crate) fn try_record(record: impl FnOnce(Delivery) + Send + 'static) -> bool
 
 /// Defer subscriber filtering as well as writing. Callers that own storage
 /// locks must not run a subscriber predicate before offering the report.
-pub(crate) fn try_record_detached(record: impl FnOnce(Delivery) + Send + 'static) -> bool {
+pub fn try_record_detached(record: impl FnOnce(Delivery) + Send + 'static) -> bool {
     if !tracing::level_enabled!(tracing::Level::INFO) {
         return false;
     }
@@ -120,8 +120,8 @@ pub(crate) fn try_record_detached(record: impl FnOnce(Delivery) + Send + 'static
 }
 
 /// Test-only barrier: release controlled sinks before flushing, never wait forever.
-#[cfg(test)]
-pub(crate) fn flush(timeout: std::time::Duration) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn flush(timeout: std::time::Duration) -> bool {
     let started = Instant::now();
     match WORKER.try_lock() {
         Ok(worker) if worker.is_none() => return true,

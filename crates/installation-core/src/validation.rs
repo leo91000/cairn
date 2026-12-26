@@ -5,8 +5,9 @@ use std::{collections::HashMap, sync::LazyLock};
 
 static SCHEMAS: LazyLock<Value> = LazyLock::new(|| {
     let mut schemas = serde_json::json!({});
-    let tools: Value = serde_json::from_str(include_str!("../schemas/mcp-tools.json"))
-        .expect("checked MCP tool schemas");
+    let tools: Value =
+        serde_json::from_str(include_str!("../../installation/schemas/mcp-tools.json"))
+            .expect("checked MCP tool schemas");
     for tool in tools.as_array().unwrap() {
         schemas[format!("mcp:{}", text(tool, "name"))] = tool["inputSchema"].clone();
     }
@@ -102,7 +103,7 @@ pub fn uuid(value: &str) -> Result<()> {
 
 /// Count wire bytes without allocating a second buffer for large raw engine
 /// payloads. Sizing a page must not decode or copy those payloads again.
-pub(crate) fn encoded_size(value: &impl Serialize) -> Result<usize> {
+pub fn encoded_size(value: &impl Serialize) -> Result<usize> {
     struct Counter(usize);
     impl std::io::Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

@@ -1,7 +1,7 @@
 //! DataChannel ingress uses the same dispatcher and credited stream implementation as the tunnel.
 use super::{StreamOutput, dispatch, request_failure};
 use crate::{
-    direct::DirectLease,
+    direct::{DirectLease, DirectTrafficHandler},
     error::{Error, Result},
 };
 use axum::Router;
@@ -167,6 +167,19 @@ impl DirectTraffic {
                 }
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl DirectTrafficHandler for DirectTraffic {
+    async fn serve(
+        &self,
+        router: Router,
+        lease: DirectLease,
+        input: mpsc::Receiver<Frame>,
+        output: mpsc::Sender<Frame>,
+    ) -> Result<()> {
+        DirectTraffic::serve(self, router, lease, input, output).await
     }
 }
 

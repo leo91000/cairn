@@ -1,12 +1,9 @@
 //! The authorized UDP peer. All application traffic uses the relay dispatcher.
 mod public_alias;
 
-use super::{DirectConnections, DirectEvent};
-use crate::{
-    error::{Error, Result},
-    relay::application::DirectTraffic,
-};
+use super::{DirectConnections, DirectEvent, DirectTrafficHandler};
 use axum::Router;
+use cairn_installation_core::error::{Error, Result};
 use cairn_protocol::direct::{DirectAuthorization, DirectSignal};
 use public_alias::{AliasRuntime, PublicAliases};
 use rtc::{
@@ -150,13 +147,14 @@ impl PeerConnectionEventHandler for PeerEvents {
     }
 }
 
-pub async fn run(
+pub async fn run_with_traffic<H: DirectTrafficHandler>(
     router: Router,
     direct: DirectConnections,
     config: PeerConfig,
+    traffic: H,
     stop: CancellationToken,
 ) {
-    run_inner(router, direct, config, stop, None).await;
+    run_inner(router, direct, config, traffic, stop, None).await;
 }
 
 /// Explicit construction seam for qualification launchers; the ordinary launcher
@@ -168,20 +166,22 @@ pub struct PeerDependencies {
 
 pub type PeerFactory = Arc<dyn Fn() -> PeerDependencies + Send + Sync>;
 
-pub async fn run_with_factory(
+pub async fn run_with_factory_and_traffic<H: DirectTrafficHandler>(
     router: Router,
     direct: DirectConnections,
     config: PeerConfig,
+    traffic: H,
     stop: CancellationToken,
     factory: PeerFactory,
 ) {
-    run_inner(router, direct, config, stop, Some(factory)).await;
+    run_inner(router, direct, config, traffic, stop, Some(factory)).await;
 }
 
-async fn run_inner(
+async fn run_inner<H: DirectTrafficHandler>(
     router: Router,
     direct: DirectConnections,
     config: PeerConfig,
+    traffic: H,
     stop: CancellationToken,
     factory: Option<PeerFactory>,
 ) {
@@ -189,7 +189,6 @@ async fn run_inner(
     let mut peers = HashMap::<String, mpsc::Sender<DirectSignal>>::new();
     let mut jobs = JoinSet::new();
     let mut peer_tasks = HashMap::<tokio::task::Id, String>::new();
-    let traffic = DirectTraffic::default();
     let reassembly = cairn_protocol::data_channel::ReassemblyBudget::default();
     loop {
         tokio::select! {
@@ -276,13 +275,13 @@ struct Negotiation {
     dependencies: Option<PeerDependencies>,
 }
 
-async fn serve_peer(
+async fn serve_peer<H: DirectTrafficHandler>(
     router: Router,
     direct: DirectConnections,
     negotiation: Negotiation,
     config: PeerConfig,
     failed: CancellationToken,
-    traffic: DirectTraffic,
+    traffic: H,
     reassembly: cairn_protocol::data_channel::ReassemblyBudget,
 ) -> Result<()> {
     let Negotiation {
