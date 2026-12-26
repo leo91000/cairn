@@ -147,7 +147,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
             }],
             CancellationToken::new(),
         );
-        tokio::time::timeout(Duration::from_secs(10), run)
+        step("archive prefetch", run)
     };
     let settled = || {
         staging_tree(&data).is_none()
@@ -156,7 +156,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     };
 
     // Space promised to the conversation is not available to a download.
-    prefetch().await.unwrap()?;
+    prefetch().await?;
     assert!(requests.try_recv().is_err());
     assert!(staging_tree(&data).is_none());
     // Nor does the refusal invalidate what the manager has observed.
@@ -166,7 +166,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
     // Most of the rest stays free for the next one.
     let unit = disk::archive_allocation_unit(&data)?;
     available.store(2 * (8 + archive_overhead(unit)?), Ordering::Relaxed);
-    prefetch().await.unwrap()?;
+    prefetch().await?;
     assert!(requests.try_recv().is_err());
 
     // A conversation's own transfer takes over at once.
@@ -176,7 +176,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         crate::file_lock::exclusive(&state.join("archive-download.lock"), "busy").unwrap()
     };
     let (yielded, transfer) = tokio::join!(prefetch(), foreground);
-    yielded.unwrap()?;
+    yielded?;
     assert!(settled() && !archive.path(&data).exists());
     drop(transfer);
 
@@ -189,7 +189,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         assert!(settled());
     };
     let (yielded, ()) = tokio::join!(prefetch(), refused);
-    yielded.unwrap()?;
+    yielded?;
     assert!(!archive.path(&data).exists());
     assert!(!stop_prefetch(&state).await?);
 
@@ -204,7 +204,7 @@ async fn prefetch_beside_conversation_child() -> Result<()> {
         drop(gate);
     };
     let (published, ()) = tokio::join!(prefetch(), observe);
-    published.unwrap()?;
+    published?;
     assert_eq!(fs::read(archive.path(&data))?, b"partrest");
     assert!(settled());
     Ok(())
@@ -475,13 +475,16 @@ async fn cold_archive_child() -> Result<()> {
     drop(file);
     available.store(u64::MAX, Ordering::Relaxed);
     let first = run();
-    stage(
-        &session,
-        &first,
-        std::slice::from_ref(&extra),
-        None,
-        false,
-        &CancellationToken::new(),
+    step(
+        "first stage of a peak that tips into the serialized path",
+        stage(
+            &session,
+            &first,
+            std::slice::from_ref(&extra),
+            None,
+            false,
+            &CancellationToken::new(),
+        ),
     )
     .await?;
     assert_eq!(
