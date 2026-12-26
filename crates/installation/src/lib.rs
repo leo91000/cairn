@@ -5,11 +5,15 @@ mod agent_administration;
 pub mod agent_avatars;
 pub mod agent_grants;
 mod agent_merge;
-mod agent_plan;
+
+pub(crate) use cairn_installation_core::agent_plan;
+
 pub mod api;
 pub mod artifacts;
 pub mod attachments;
-pub mod auth;
+
+pub use cairn_installation_core::auth;
+
 pub(crate) mod authorization;
 pub(crate) mod backend_migration;
 pub mod background_jobs;
@@ -30,7 +34,9 @@ pub use coding_agent::{
 pub(crate) use coding_agent::{codex_background, codex_login};
 
 pub mod config;
-pub mod context_usage;
+
+pub use cairn_installation_core::context_usage;
+
 pub mod conversation_deletion;
 pub mod conversation_lifecycle;
 mod conversation_sharing;
@@ -38,9 +44,13 @@ pub(crate) mod conversation_writers;
 pub mod delegation;
 pub mod direct;
 pub mod environment_expiration;
-pub mod error;
+
+pub use cairn_installation_core::error;
+
 pub mod execution;
-pub mod file_lock;
+
+pub use cairn_installation_core::file_lock;
+
 pub mod http;
 mod installation_mcp;
 pub mod live;
@@ -57,8 +67,10 @@ pub mod network;
 pub mod nodes;
 pub mod notifications;
 pub mod outcome;
-pub(crate) mod parallel;
-pub mod performance;
+
+pub(crate) use cairn_installation_core::parallel;
+pub use cairn_installation_core::performance;
+
 pub mod plugins;
 pub mod process;
 pub(crate) mod project_archives;
@@ -72,9 +84,13 @@ pub mod relay;
 mod resume_selection;
 pub mod rpc;
 pub mod rules;
-mod run_limits;
+
+pub(crate) use cairn_installation_core::run_limits;
+
 pub mod run_output;
-pub mod run_retry;
+
+pub use cairn_installation_core::run_retry;
+
 pub mod run_status;
 pub mod runner;
 pub mod runs;
@@ -85,9 +101,13 @@ pub mod store;
 pub mod supervisor;
 pub(crate) mod task_storage;
 pub mod timeline;
-pub mod tls;
+
+pub use cairn_installation_core::tls;
+
 pub mod toolkit;
-pub mod validation;
+
+pub use cairn_installation_core::validation;
+
 pub mod vault;
 pub mod waits;
 pub mod worker;

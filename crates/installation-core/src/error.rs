@@ -12,17 +12,19 @@ pub struct Error {
     pub oauth: Option<String>,
     pub code: Option<String>,
     /// Internal evidence from a revision guard, never supplied by a remote peer.
-    pub(crate) stale_agent_revision: bool,
+    pub stale_agent_revision: bool,
     /// Measured at native startup. Keep the canonical refusal string stable
     /// so that an older runner can still recognize a safe retry.
     pub disk_shortfall_bytes: Option<u64>,
     /// Internal identities in the order of the placement report. Never sent to a client.
-    pub(crate) capacity_nodes: Option<Box<[String]>>,
+    pub capacity_nodes: Option<Box<[String]>>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) const NATIVE_DISK_IO_FAILURE: &str = "native_disk_io_failure";
+pub const NATIVE_ATTEMPT_ENV: &str = "CAIRN_NATIVE_ATTEMPT_ID";
+
+pub const NATIVE_DISK_IO_FAILURE: &str = "native_disk_io_failure";
 
 impl Error {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
@@ -37,7 +39,7 @@ impl Error {
         }
     }
 
-    pub(crate) fn with_stale_agent_revision(mut self) -> Self {
+    pub fn with_stale_agent_revision(mut self) -> Self {
         self.stale_agent_revision = true;
         self
     }
@@ -124,7 +126,7 @@ impl Error {
     }
 
     /// Keep filesystem diagnostics on the server, including for private run paths.
-    pub(crate) fn io_at<'a>(
+    pub fn io_at<'a>(
         operation: &'static str,
         path: &'a std::path::Path,
     ) -> impl FnOnce(std::io::Error) -> Self + 'a {
@@ -134,7 +136,7 @@ impl Error {
         }
     }
 
-    pub(crate) fn io_between<'a>(
+    pub fn io_between<'a>(
         operation: &'static str,
         source: &'a std::path::Path,
         target: &'a std::path::Path,
@@ -212,7 +214,7 @@ fn native_io_error(kind: Option<std::io::ErrorKind>, native: bool) -> Option<Err
 }
 
 fn classify_io(kind: Option<std::io::ErrorKind>) -> Option<Error> {
-    let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
+    let native = std::env::var_os(NATIVE_ATTEMPT_ENV).is_some();
     native_io_error(kind, native)
 }
 
