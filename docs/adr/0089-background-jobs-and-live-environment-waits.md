@@ -152,7 +152,8 @@ checkpoint, which does not change. It stops counting as soon as the
 checkpoint names another attempt or the attempt is released. Retiring a held
 environment or deleting the conversation deletes it; after a turn that closed
 its environment directly (a failed or cancelled turn), the inactive record
-remains until the next retirement or the deletion. Scheduler
+remains until the next retirement or the deletion. While the cleanup of such a turn
+retries, the keep still shows until the environment is confirmed closed. Scheduler
 continuation, Stop, cancellation and restart are unchanged: a restarted manager
 fences the old environment as before and deletes its keep at once (recorded
 as run out if its time passed meanwhile), and a new environment starts without
