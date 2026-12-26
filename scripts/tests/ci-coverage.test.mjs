@@ -856,4 +856,68 @@ describe('parallel CI coverage', () => {
     expect(fullSteps[fullSetup].if).toBe('matrix.task == \'testDebugUnitTest\'')
     expect(fullSetup).toBeLessThan(fullSteps.findIndex(step => step.name === 'Unit tests or lint'))
   })
+
+  it('keeps release Cargo compilation parallel and caches heavy Docker layers before application copies', () => {
+    const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8')
+    const releaseStart = cargoToml.indexOf('[profile.release]')
+    expect(releaseStart).toBeGreaterThan(-1)
+    const nextSection = cargoToml.indexOf('\n[', releaseStart + 1)
+    const releaseSection = nextSection === -1 ? cargoToml.slice(releaseStart) : cargoToml.slice(releaseStart, nextSection)
+    expect(releaseSection).toMatch(/^\s*lto\s*=\s*"thin"\s*(?:#.*)?$/m)
+    expect(releaseSection).toMatch(/^\s*codegen-units\s*=\s*16\s*(?:#.*)?$/m)
+
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    const stageBody = (header) => {
+      const start = dockerfile.indexOf(header)
+      expect(start, header).toBeGreaterThan(-1)
+      const nextFrom = dockerfile.indexOf('\nFROM ', start + header.length)
+      return nextFrom === -1 ? dockerfile.slice(start) : dockerfile.slice(start, nextFrom)
+    }
+
+    // Exclude Rust integration tests and examples from every workspace crate in Docker builds.
+    expect(dockerfile).not.toMatch(/^COPY\s+(?:--\S+\s+)*crates\/[^/\s]+\/?(?:\s|$)/m)
+    expect(dockerfile).not.toMatch(/^COPY\s+(?:--\S+\s+)*crates\/[^/\s]+\/(?:tests|examples)\b/m)
+    expect(dockerfile).toContain('COPY crates/installation/src ./crates/installation/src')
+    expect(dockerfile).toContain('COPY crates/beacon/src ./crates/beacon/src')
+
+    // runtime-base stays independent of compiled Rust and frontend build stages.
+    const runtimeBaseStage = stageBody('FROM base AS runtime-base')
+    expect(runtimeBaseStage).not.toContain('--from=backend')
+    expect(runtimeBaseStage).not.toContain('--from=build')
+
+    // runtime keeps the application binary, frontend assets and non-root user.
+    const runtimeStage = stageBody('FROM runtime-base AS runtime')
+    expect(runtimeStage).toContain('COPY --from=backend /usr/local/bin/cairn /usr/local/bin/cairn')
+    expect(runtimeStage).toContain('COPY --from=build --chown=node:node /app/dist ./dist')
+    expect(runtimeStage).toContain('COPY --from=build --chown=node:node /app/package.json ./package.json')
+    expect(runtimeStage).toMatch(/^USER node$/m)
+
+    // Guest Docker installation stays independent of frontend builds and runs before copying cairn.
+    const guestStage = stageBody('FROM runtime-base AS guest')
+    expect(guestStage).not.toContain('--from=build')
+    const installDockerStep = guestStage.indexOf('RUN /opt/cairn-vm/install-docker')
+    const guestCairnCopy = guestStage.indexOf('COPY --from=backend /usr/local/bin/cairn')
+    expect(installDockerStep).toBeGreaterThan(-1)
+    expect(guestCairnCopy).toBeGreaterThan(installDockerStep)
+    expect(stageBody('FROM debian:bookworm-slim AS guest-disk')).toContain('--mount=from=guest,target=/rootfs,ro')
+
+    // Native tool/browser archiving runs before guest-disk, backend and frontend copies in final.
+    const finalStage = stageBody('FROM runtime-base AS final')
+    const bundleToolsRun = finalStage.indexOf('RUN node /opt/cairn-node/bundle-native-tools.mjs')
+    const bundleBrowserRun = finalStage.indexOf('node /opt/cairn-node/bundle-native-browser.mjs')
+    const finalGuestDiskCopy = finalStage.indexOf('COPY --from=guest-disk /root.ext4.zst')
+    const finalCairnCopy = finalStage.indexOf('COPY --from=backend /usr/local/bin/cairn')
+    const finalDistCopy = finalStage.indexOf('COPY --from=build --chown=node:node /app/dist ./dist')
+    const finalPkgCopy = finalStage.indexOf('COPY --from=build --chown=node:node /app/package.json ./package.json')
+    expect(bundleToolsRun).toBeGreaterThan(-1)
+    expect(bundleBrowserRun).toBeGreaterThan(bundleToolsRun)
+    const beforeBundling = finalStage.slice(0, bundleToolsRun)
+    expect(beforeBundling).not.toContain('--from=guest-disk')
+    expect(beforeBundling).not.toContain('--from=backend')
+    expect(beforeBundling).not.toContain('--from=build')
+    expect(finalGuestDiskCopy).toBeGreaterThan(bundleBrowserRun)
+    expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
+    expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
+    expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
 })
