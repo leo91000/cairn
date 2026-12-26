@@ -392,6 +392,15 @@ impl Execution<'_> {
                 delivery.waiting,
                 Some(NativeResume::WaitingForStorage { .. })
             );
+            let mut readiness_outage = super::super::held::TransportOutage::default();
+            let mut outage_logged = false;
+            let wait_expired = |quota: Option<Instant>| {
+                Error::conflict(if quota.is_some() {
+                    "Cairn could not confirm usable native workspace quota before resuming. Check available disk space and retry."
+                } else {
+                    "The native workspace stayed paused until this environment expired."
+                })
+            };
             loop {
                 let at = Instant::now();
                 let observe_before = at + remaining(observation_deadline());
@@ -420,9 +429,10 @@ impl Execution<'_> {
                     plan: continuation,
                 };
                 let readiness = if probe_first {
+                    let query_before = readiness_outage.query_deadline(Instant::now());
                     Some(
                         match tokio::time::timeout_at(
-                            wait_before,
+                            wait_before.min(query_before),
                             super::super::held::resume_readiness(
                                 self.s,
                                 self.run,
@@ -434,9 +444,11 @@ impl Execution<'_> {
                         .await
                         {
                             Ok(response) => response,
-                            Err(_) => {
-                                Err(Error::conflict("The native continuation deadline elapsed."))
+                            // The wait ended before the query was overdue.
+                            Err(_) if wait_before < query_before && !readiness_outage.ongoing() => {
+                                Err(wait_expired(window.quota_deadline))
                             }
+                            Err(_) => Err(super::super::held::readiness_unreachable()),
                         },
                     )
                 } else {
@@ -585,16 +597,36 @@ impl Execution<'_> {
                         "The native continuation deadline or lease expired before dispatch.",
                     ));
                 }
+                // A readiness query never reaches the workload. Losing its answer
+                // leaves the message unsent, so the wait it belongs to goes on.
+                let query_lost = !attempted_submission
+                    && response
+                        .as_ref()
+                        .is_err_and(super::super::held::observation_transport_failed);
+                if query_lost && !outage_logged {
+                    // An unstable node can lose every other query of a long wait.
+                    outage_logged = true;
+                    tracing::warn!(run = %self.id, attempt = %held.attempt, "Lost a native readiness query");
+                }
+                readiness_outage.observe(query_lost, Instant::now());
+                // Maintenance still ends a wait whose node does not answer.
+                let ask_again = readiness_outage.tolerated(Instant::now())
+                    && !launch.native.as_ref().is_some_and(NativeTurn::draining);
                 let observed_cutoff = match &response {
                     Ok(Event::ResumeQuotaPending {
                         retry_before_boot_ms,
                         ..
                     }) if native => Some(*retry_before_boot_ms),
                     _ if native && code == Some(RESUME_PAUSED_BY_STORAGE) => None,
+                    _ if ask_again => None,
+                    _ if query_lost => {
+                        return Err(super::super::held::readiness_unreachable());
+                    }
                     _ => return response,
                 };
-                // The controller refused before forwarding this request. A
-                // timeout or ambiguous reply never authorizes another dispatch.
+                // The controller refused before forwarding this request, or only
+                // a readiness query was lost. A timeout or ambiguous reply to a
+                // submission never authorizes another dispatch.
                 delivery.refused();
                 if self.checkpoint.took_idle() {
                     // Pressure can no longer release this place. An ordinary
@@ -637,22 +669,26 @@ impl Execution<'_> {
                 if attempted_submission {
                     delivery.turn = crate::config::id();
                 }
+                let retry_delay = Duration::from_millis(if readiness_outage.ongoing() {
+                    1_000
+                } else {
+                    250
+                });
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
                         () = self.cancel.cancelled() => {},
                         () = self.s.shutdown.cancelled() => {},
-                        () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
+                        () = tokio::time::sleep(budget.min(retry_delay)) => {}
                     }
                 }
                 if self.stopping() || admission_budget(window.quota_deadline).is_zero() {
-                    let message = if self.stopping() {
-                        "Execution stopped before launch."
-                    } else if window.quota_deadline.is_some() {
-                        "Cairn could not confirm usable native workspace quota before resuming. Check available disk space and retry."
+                    return Err(if self.stopping() {
+                        Error::conflict("Execution stopped before launch.")
+                    } else if readiness_outage.ongoing() {
+                        super::super::held::readiness_unreachable()
                     } else {
-                        "The native workspace stayed paused until this environment expired."
-                    };
-                    return Err(Error::conflict(message));
+                        wait_expired(window.quota_deadline)
+                    });
                 }
             }
         };
