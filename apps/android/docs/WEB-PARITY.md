@@ -69,7 +69,7 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 ## Trying a rule before enabling it (2026-12-26)
 
 - **Try it** on the web and **Essayer** on Android show what a rule would do with recent events, or
-  on its next dates, without running anything. Both are in the rule's editor, for the version last
+  on its next dates, without running any action. Both are in the rule's editor, for the version last
   checked, and on the page of a saved rule for its creator and the owner. Changing the rule clears
   the answer. The dates of a schedule are in its own time zone.
 - Each event says in one line what would happen; opening it shows the words the rule would use and what

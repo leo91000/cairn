@@ -145,7 +145,7 @@ internal fun trialSummary(tried: TryHookRuleOutput, trigger: String?): String =
     }
 
 /**
- * What a rule would do with the latest events, before it is enabled. Nothing is run. [definition]
+ * What a rule would do with the latest events, before it is enabled. No action is run. [definition]
  * is the checked one, null while it has a problem.
  */
 @Composable
@@ -214,8 +214,9 @@ internal fun RuleTrial(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SignalSection("Essayer")
         Note(
-            if (clock) "Voyez ce qu’elle ferait à ses prochaines dates. Rien n’est exécuté."
-            else "Voyez ce qu’elle ferait des derniers événements. Rien n’est exécuté."
+            if (clock)
+                "Voyez ce qu’elle ferait à ses prochaines dates. Aucune action n’est exécutée."
+            else "Voyez ce qu’elle ferait des derniers événements. Aucune action n’est exécutée."
         )
         // It stays enabled while it tries, so it keeps the keyboard.
         OutlinedButton(::attempt, enabled = definition != null) {

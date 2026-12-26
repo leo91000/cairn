@@ -426,24 +426,29 @@ async fn foreseen(
     action: &RuleAction,
     input: &Json,
 ) -> Result<std::result::Result<Option<Json>, String>> {
-    if let Err(error) = sendable(action, input) {
-        return Ok(Err(error));
-    }
-    let Some(creator) = creator(trying).filter(|_| !unsure) else {
-        return Ok(Ok(None));
+    let met = match creator(trying).filter(|_| !unsure) {
+        Some(creator) => {
+            let depth = conversations::chain_depth(event).saturating_add(1);
+            let (action, input) = (action.clone(), input.clone());
+            let met = s
+                .store
+                .read(move |db| conversations::foreseen(db, &creator, depth, &action, &input))
+                .await;
+            match met {
+                Ok(silent) => Ok(silent),
+                Err(error) if error.status < 500 => Err(error.message),
+                Err(error) => return Err(error),
+            }
+        }
+        None => Ok(None),
     };
 
-    let depth = conversations::chain_depth(event).saturating_add(1);
-    let (action, input) = (action.clone(), input.clone());
-    let foreseen = s
-        .store
-        .read(move |db| conversations::foreseen(db, &creator, depth, &action, &input))
-        .await;
-    match foreseen {
-        Ok(silent) => Ok(Ok(silent)),
-        Err(error) if error.status < 500 => Ok(Err(error.message)),
-        Err(error) => Err(error),
+    // A repeated start is recognized before its text is read.
+    let repeated = matches!(&met, Ok(Some(silent)) if silent["duplicate"] == true);
+    if !repeated && let Err(error) = sendable(action, input) {
+        return Ok(Err(error));
     }
+    Ok(met)
 }
 
 /// The checks of the engine on a text it sends.

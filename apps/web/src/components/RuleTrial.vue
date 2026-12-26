@@ -25,7 +25,7 @@ import Icon from './Icon.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
-// What a rule would do with the latest events, before it is enabled. Nothing is run.
+// What a rule would do with the latest events, before it is enabled. None of its actions is run.
 const props = defineProps<{
   /** The checked definition; none while it has a problem. */
   definition?: HookRuleDefinition
@@ -123,7 +123,7 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
       Try it
     </component>
     <p class="text-[13px] leading-relaxed text-muted">
-      See what it would do with {{ clock ? 'its next dates' : 'recent events' }}. Nothing is run.
+      See what it would do with {{ clock ? 'its next dates' : 'recent events' }}. No action is run.
     </p>
     <UiButton
       class="justify-self-start"

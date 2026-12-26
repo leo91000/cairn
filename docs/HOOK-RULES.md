@@ -264,7 +264,7 @@ the next occurrence and the rule's blocks unchanged.
 
 ### Trying a rule
 
-`try_hook_rule` shows what a definition would do, without running anything
+`try_hook_rule` shows what a definition would do, without running any of its actions
 ([ADR-0108](adr/0108-recent-events-to-try-rules.md)). It takes a `definition`, saved or
 not, and refuses one with a problem. Source for the legacy builder goes through
 `validate_hook_rule` first, which returns its definition.
@@ -272,9 +272,10 @@ Up to 20 events are tried, newest first:
 
 - `recent`: the latest events of the plugin instance. Cairn keeps 20 of them for each
   instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
-  when the instance is disabled or its account changes, and when its settings change. Gmail
-  then keeps its events, and GitHub those of the repositories it still watches, but not its
-  notifications. Those of the last seconds can be lost then. A GitHub webhook event no rule
+  when the instance is disabled or saved again, and when an agent's delegation is approved
+  again. A new name alone keeps those of Gmail and GitHub. GitHub also keeps them when its
+  watched repositories change, for those still watched and without its notifications. Those of
+  the last seconds can be lost even then. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events of the triggerings that the creator's rules retain, or those of every
   rule for a definition without `ruleId` through `cairn_installation`. An event that led to

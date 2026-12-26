@@ -9,9 +9,9 @@ had nothing to be tried on.
 ## Choices
 
 Cairn keeps the latest events of each plugin instance: 20 at most, for seven days,
-64 KiB each. Disabling the instance, or changing its account or settings, forgets them;
-new settings leave Gmail its events, and GitHub those of the repositories it still watches,
-without its notifications, as for events a rule waits for. The hook
+64 KiB each. Disabling the instance or saving it again forgets them, except
+for a new name on Gmail and GitHub, or a new choice of watched repositories on GitHub, which
+leave what they leave of the events a rule waits for. The hook
 with the most of them gives up its oldest one, so a busy channel does not push out a
 rare event. We considered keeping only the events that
 rules already received. That stores nothing more, but it helps to change a rule and
@@ -31,7 +31,8 @@ be a guess shown as a fact.
 
 Each event passes the check of a real delivery before it is evaluated or returned: the
 execution agent must hold the hook on the resources it names, and the creator must still
-use the agent of the conversation a Cairn hook tells of. The definition must be one
+use the agent of the conversation a Cairn hook tells of. As for a delivery, a hook held on
+some resources only can make the plugin ask its service which ones an event names. The definition must be one
 the caller could save for their own rights. A saved one, whose remembered values and
 history are read, can be tried by its creator, by the owner and by an agent with
 installation access, which already reads every triggering. At most two trials run at once,

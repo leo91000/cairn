@@ -685,8 +685,12 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
 
     // A start that sends nothing is no action, and its result is known.
     let again = json!({ "deduplicationKey": literal(json!("seen")) });
+    let mut silent = begin("open", again.clone());
+    silent["prompt"] = literal(json!(" "));
     for (first, chat) in [
         (begin("open", again), &open),
+        // As in the engine, before its text is read.
+        (silent, &open),
         (begin("held", json!({ "ifBound": steer })), &held),
     ] {
         let output = tried(&f, definition(&f, json!([action("first", first.clone())]))).await;
