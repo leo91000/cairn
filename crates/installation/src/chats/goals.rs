@@ -440,7 +440,9 @@ const PROTOCOL: &str = "Call cairn_workspace.update_goal with status complete on
     or the turn is long. Report blocked only when no useful work remains without someone else; \
     if you need an answer, also ask with cairn_workspace.ask_questions: it continues the goal. \
     Otherwise end the turn when it makes sense: Cairn starts the next one. If you are waiting \
-    for something external, use cairn_workspace.wait_for instead of ending the turn.";
+    for something external, use cairn_workspace.wait_for instead of ending the turn. Running \
+    containers stop before the next turn unless a background job, a pending wait or \
+    cairn_workspace.keep_environment holds the environment.";
 
 fn continuation_prompt(goal: &ChatGoal) -> String {
     format!(

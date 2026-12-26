@@ -115,9 +115,9 @@ which stops its containers and processes. Jobs keep their meaning. Running
 containers still hold the environment while a wait is pending, so a wait can
 still observe a service it started. The next turn of a goal
 ([ADR-0107: Pursue a goal over several turns](0107-conversation-goals.md)) is
-not a wait: it starts like one for a new message, so containers do not hold
-the environment for it. A goal turn continues in the previous environment only
-while a job or the agent's keep holds it.
+not a wait, and it leaves the previous environment no idle window: running
+containers do not hold that environment for it, and it closes at once unless a
+job or the agent's keep holds it. Only then does the goal's turn continue there.
 
 A keep preserves running containers. Commands launched from the turn's shell
 still stop with the turn, as before, so a service needed by the next message
