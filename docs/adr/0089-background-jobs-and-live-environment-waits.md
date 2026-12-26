@@ -110,7 +110,7 @@ Running containers alone no longer keep an environment. After a turn with no
 running managed job (`start_job`), and no running containers while a wait is
 pending, the environment follows
 the ordinary end of a turn: the idle window of
-[ADR-0105](0105-idle-native-environments.md) when it applies, then closure,
+[ADR-0105: idle native environments](0105-idle-native-environments.md) when it applies, then closure,
 which stops its containers and processes. Jobs keep their meaning. Running
 containers still hold the environment while a wait is pending, so a wait can
 still observe a service it started.
@@ -133,13 +133,13 @@ with the `cairn_workspace` tool `keep_environment`:
 - A new call replaces the keep, so it can shorten or extend it within the
   deadline. Zero ends it. A retried call (same tool-call identity) returns its
   first answer without changing the current keep; the same identity with other
-  arguments is refused. The environment remembers its last 16 keep calls for
-  this.
+  arguments is refused. Each applied call is remembered until an hour after
+  the environment's deadline, and deleted with the environment's keep.
 - Planning and read-only turns cannot keep an environment, as they cannot
   start jobs. They cannot call the tool at all, so a keep set earlier runs on
   through them until it ends or the person ends it.
 - While it lasts, the keep holds the environment whether or not anything runs
-  in it, and the environment is not idle in the sense of [ADR-0105](0105-idle-native-environments.md): node pressure on
+  in it, and the environment is not idle in the sense of [ADR-0105: idle native environments](0105-idle-native-environments.md): node pressure on
   idle environments does not close it.
 
 The keep belongs to one environment attempt and lasts across the later turns
@@ -171,7 +171,8 @@ The timeline shows each keep and its end through the shared reducer
 ([ADR-0078: Cairn timeline](0078-cairn-timeline.md)) as an `environmentKeep` notice: until when, the agent's reason, and
 whether the agent, the person or its own end time ended it. When the
 environment itself ends first, no separate keep end is written and the
-conversation no longer shows the keep. Stop, cancellation, the fixed deadline
+conversation no longer shows the keep; a keep that lasted to the fixed deadline
+is recorded as run out before the deadline card. Stop, cancellation, the fixed deadline
 and a failed turn have their own cards; a next message that needs a new
 environment, node maintenance and an agent time limit close it without one. The reason is read from
 the source event, never stored in the projection. `get_chat` and `list_chats`

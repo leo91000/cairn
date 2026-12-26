@@ -378,7 +378,7 @@ once (when the current turn ends, if one runs), stopping its running containers 
 containers with a pending wait, still hold it, or a queued message continues in it. Workspace files, the managed home and Docker images, named volumes
 and stopped containers remain; containers started with `--rm` and their anonymous
 volumes are deleted. The conversation is not paused, and a repeated call
-changes nothing ([ADR-0089](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
+changes nothing ([ADR-0089: background jobs and live environment waits](adr/0089-background-jobs-and-live-environment-waits.md#addendum-2026-12-25-containers-no-longer-keep-an-environment)).
 
 Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when

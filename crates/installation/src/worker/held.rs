@@ -312,6 +312,12 @@ pub(super) fn settle_retirement(
     let run = db
         .run_state(id)?
         .ok_or_else(|| Error::not_found("Run not found"))?;
+    if matches!(reason, Retirement::Deadline)
+        && let Some(attempt) = saved.runner_id()
+    {
+        // A keep that lasted to the fixed deadline ran out there.
+        super::keep::expire(db, id, attempt, held_deadline)?;
+    }
     // The keep belongs to the environment being retired.
     super::keep::forget(db, id)?;
     if let Some(deadline) = expired_at.or_else(|| {

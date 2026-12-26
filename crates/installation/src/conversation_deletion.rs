@@ -472,13 +472,13 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     }
     db.delete_checkpoint(run)?;
     crate::environment_expiration::forget_in(db, run)?;
+    crate::worker::keep::forget(db, run)?;
     for key in [
         format!("turn-speed:{run}"),
         format!("turn-returned:{run}"),
         format!("turn-settled:{run}"),
         format!("environment-control-failure:{run}"),
         crate::worker::idle::marker(run),
-        crate::worker::keep::key(run),
         format!("chat-error:{cid}"),
         crate::delegation::snapshot::key(cid),
         crate::delegation::tree::key(cid),

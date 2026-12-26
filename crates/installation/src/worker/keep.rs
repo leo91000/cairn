@@ -20,11 +20,21 @@ use serde_json::{Value, json};
 /// A keep cannot last longer than an environment can live.
 pub(crate) const MAX_SECONDS: i64 = crate::microvm::plan::MAX_ENVIRONMENT_MS / 1_000;
 const MAX_REASON_CHARS: usize = 200;
-/// Retried calls of earlier keeps still answer as they did, without changing the current one.
-const REMEMBERED_CALLS: usize = 16;
+/// An applied call stays answerable a while after its environment's deadline.
+const CALL_RETENTION_MS: i64 = 60 * 60 * 1_000;
 
 pub(crate) fn key(chat: &str) -> String {
     format!("environment-keep:{chat}")
+}
+
+fn calls_prefix(chat: &str) -> String {
+    format!("environment-keep-call:{chat}:")
+}
+
+/// Every applied call of an environment, so a retry answers as it did, without
+/// changing the current keep.
+fn call_key(chat: &str, attempt: &str, call: &str) -> String {
+    format!("{}{attempt}:{call}", calls_prefix(chat))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -42,15 +52,12 @@ struct Record {
     /// shortens the environment's idle window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     superseded: bool,
-    /// Calls already applied to this environment, with their arguments and answer.
-    #[serde(default)]
-    calls: Vec<Call>,
 }
 
+/// A call already applied to an environment, with its arguments and answer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Call {
-    request: String,
     arguments: String,
     answer: Value,
 }
@@ -131,6 +138,11 @@ pub(crate) fn view(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<ChatEnviro
 
 /// The environment closed: nothing of its keep remains.
 pub(crate) fn forget(db: &Db<'_>, chat: &str) -> Result<()> {
+    let calls = calls_prefix(chat);
+    db.0.execute(
+        "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
+        rusqlite::params![calls, format!("{calls}\u{10ffff}")],
+    )?;
     db.delete(&key(chat))
 }
 
@@ -335,10 +347,8 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
         return Err(Error::conflict("The environment was replaced."));
     }
     let previous = current(db, &chat)?.filter(|record| record.attempt == attempt);
-    if let Some(applied) = previous
-        .as_ref()
-        .and_then(|record| record.calls.iter().find(|applied| applied.request == call))
-    {
+    let call_key = call_key(&chat, &attempt, &call);
+    if let Some(applied) = db.kv_as::<Call>(&call_key)? {
         if applied.arguments != arguments {
             return Err(Error::conflict(
                 "This tool call was already applied with other arguments.",
@@ -364,11 +374,7 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
         expire(db, &chat, &attempt, at)?;
     }
 
-    let mut calls = previous
-        .as_ref()
-        .map(|record| record.calls.clone())
-        .unwrap_or_default();
-    let (answer, mut next) = if request.seconds == 0 {
+    let (answer, next) = if request.seconds == 0 {
         let answer = json!({ "kept": false, "deadline": timestamp(deadline) });
         let next = match previous {
             // A release also records a keep that ran out unnoticed during this turn.
@@ -390,7 +396,6 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
                 kept_at: at,
                 ended: Some(EnvironmentKeepEnd::Agent),
                 superseded: false,
-                calls: Vec::new(),
             },
         };
         (answer, next)
@@ -416,19 +421,17 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
             kept_at: at,
             ended: None,
             superseded: false,
-            calls: Vec::new(),
         };
         (answer, next)
     };
-    calls.push(Call {
-        request: call,
-        arguments,
-        answer: answer.clone(),
-    });
-    if calls.len() > REMEMBERED_CALLS {
-        calls.remove(0);
-    }
-    next.calls = calls;
+    db.set_as(
+        &call_key,
+        &Call {
+            arguments,
+            answer: answer.clone(),
+        },
+        Some(deadline.saturating_add(CALL_RETENTION_MS)),
+    )?;
     db.set_as(&key(&chat), &next, None)?;
     Ok(answer)
 }
@@ -601,6 +604,17 @@ mod tests {
             let changed = apply(db, call("first", 900, "Postgres", deadline), at + 3_000);
             assert_eq!(changed.unwrap_err().status, 409);
             assert_eq!(keep_events(db)?.len(), 2, "a retry announces nothing");
+
+            for index in 0..20 {
+                apply(
+                    db,
+                    call(&format!("later-{index}"), 120, "Later", deadline),
+                    at + 4_000,
+                )?;
+            }
+            let late = apply(db, call("first", 600, "Postgres", deadline), at + 5_000)?;
+            assert_eq!(late, first, "every call of the environment stays answered");
+            assert_eq!(view(db, CHAT, at + 5_000)?.unwrap().until, at + 124_000);
             Ok(())
         })
         .await;
@@ -705,6 +719,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keep_that_reaches_the_fixed_deadline_ran_out() {
+        with_store(|db| {
+            let at = now();
+            let deadline = at + 600_000;
+            apply(db, call("keep", MAX_SECONDS, "Postgres", deadline), at)?;
+            let mut saved = RunCheckpoint::load_in(db, CHAT)?.unwrap();
+            super::super::held::settle_retirement(
+                db,
+                CHAT,
+                &mut saved,
+                super::super::held::Retirement::Deadline,
+                deadline,
+                Some(deadline),
+            )?;
+            let ends = keep_events(db)?
+                .iter()
+                .filter_map(|keep| keep["ended"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            assert_eq!(ends, ["expired"]);
+            assert!(db.kv(&key(CHAT))?.is_none());
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_expired_keep_is_announced_once() {
         with_store(|db| {
             let at = now();
@@ -749,6 +789,10 @@ mod tests {
 
             forget(db, CHAT)?;
             assert!(db.kv(&key(CHAT))?.is_none());
+            assert!(
+                db.keys(&calls_prefix(CHAT))?.is_empty(),
+                "its calls go with it"
+            );
             Ok(())
         })
         .await;

@@ -4,7 +4,7 @@
 
 Running containers no longer keep a conversation's environment after a turn; an
 agent asks for it with `keep_environment`
-([ADR-0089](../../../docs/adr/0089-background-jobs-and-live-environment-waits.md)).
+([ADR-0089: background jobs and live environment waits](../../../docs/adr/0089-background-jobs-and-live-environment-waits.md)).
 Both apps show the keep and how it ended as an `environmentKeep` timeline notice
 from the shared reducer, and a notice while it lasts, placed with the environment
 cleanup error (above the composer on the web, above the conversation on Android): the end
