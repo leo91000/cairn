@@ -150,6 +150,10 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: build
       - name: Build the browser-test backend and frontend
         run: |
           cargo build --locked --workspace --bin cairn --bin cairn-beacon --example worker_fixture --example browser_fixture --example network_direct_client --example network_qualification --example native_storage_qualifier --example network_stun_server --example beacon_sql_fixture
@@ -179,6 +183,10 @@ jobs:
           name: network-qualification-bundle
           path: test-results/qualification-bundle/
           retention-days: 1
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -222,8 +230,16 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: rust-check
       - name: Check all Rust targets
         run: pnpm validate:pr rust
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -277,6 +293,11 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        if: inputs.ci-diagnostic != 'backend'
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: backend
       - name: Install the pinned nextest binary without fallback
         timeout-minutes: 3
         env:
@@ -325,6 +346,11 @@ jobs:
       - name: Check Rust documentation examples
         working-directory: ${{ env.CI_DIAGNOSTIC_SOURCE || github.workspace }}
         run: node "${CI_DIAGNOSTIC_BACKEND_LAUNCHER:-scripts/dev/test-backend.mjs}" --doc
+      - if: inputs.ci-diagnostic != 'backend'
+        uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -351,6 +377,10 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: cli-qualification
       - name: Qualify the resolved OpenCode release against its native adapter
         if: inputs.backend-only != true
         env:
@@ -524,6 +554,10 @@ jobs:
             qualify "$previous" "$resolved"
             qualify "$resolved" "$previous"
           fi
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:
@@ -586,6 +620,10 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
+      - id: rust-deps
+        uses: ./.github/actions/restore-rust-deps
+        with:
+          key: node-checks
       - name: Build the frontend used by installer and update fixtures
         run: pnpm exec vite build --config apps/web/vite.config.ts
       - name: Validate node supervisor and local disk runtime
@@ -599,6 +637,10 @@ jobs:
         env:
           CAIRN_NATIVE_DISPOSABLE_HOST: '1'
         run: node scripts/ci/qualify-native-quota.mjs
+      - uses: ./.github/actions/save-rust-deps
+        with:
+          cache-key: ${{ steps.rust-deps.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-deps.outputs.cache-hit }}
       - uses: ./.github/actions/observe-rust-build
         if: always()
         with:

@@ -230,12 +230,22 @@ private fun Modifier.underControls(extra: Int, top: Int): Modifier {
 
 /** Keep the press target in place while the reader is touching a link or a file. */
 @Composable
-internal fun Modifier.onReadingTap(close: (() -> Unit)?): Modifier {
+internal fun Modifier.onReadingTap(
+    /** Leaves out the taps that a control answers: choosing something keeps the field in use. */
+    besideControls: Boolean = false,
+    close: (() -> Unit)?,
+): Modifier {
     val action = rememberUpdatedState(close)
-    return pointerInput(Unit) {
+    return pointerInput(besideControls) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-            if (waitForUpOrCancellation(PointerEventPass.Initial) != null) action.value?.invoke()
+            if (waitForUpOrCancellation(PointerEventPass.Initial) == null) return@awaitEachGesture
+
+            // The same release, once the controls below have seen it.
+            val answered =
+                besideControls &&
+                    awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }
+            if (!answered) action.value?.invoke()
         }
     }
 }

@@ -525,12 +525,70 @@ describe('parallel CI coverage', () => {
     expect(reference.run).toContain('python3 scripts/ci/native_reference.py')
   })
 
-  it('keeps shared Rust preparation cold and preserves only exact native reference caching', () => {
+  it('uses bounded exact-key third-party Rust dependency caches without restore-keys or diagnostic bleed', () => {
     expect(existsSync(new URL('../../.github/actions/cache-rust/action.yaml', import.meta.url))).toBe(false)
+    const restoreAction = parse(readFileSync(new URL('../../.github/actions/restore-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const saveAction = parse(readFileSync(new URL('../../.github/actions/save-rust-deps/action.yaml', import.meta.url), 'utf8'))
+    const metaStep = restoreAction.runs.steps.find(step => step.id === 'meta')
+    expect(metaStep.env.CACHE_ROLE).toBe(`\${{ inputs.key }}`)
+    expect(metaStep.env.CACHE_OS).toBe(`\${{ runner.os }}`)
+    expect(metaStep.env.CACHE_HASH).toBe(`\${{ hashFiles('Cargo.lock', 'vendor/**') }}`)
+    expect(metaStep.run).toContain('rust1.97.1')
+    expect(metaStep.run).not.toContain('${{')
+
+    const restoreCache = restoreAction.runs.steps.find(step => step.uses === 'actions/cache/restore@v6.1.0')
+    expect(restoreCache.with['restore-keys']).toBeUndefined()
+    expect(restoreCache.with.path).not.toContain('target/debug/incremental')
+
+    const pruneStep = saveAction.runs.steps.find(step => step.id === 'prune')
+    const saveCache = saveAction.runs.steps.find(step => step.uses === 'actions/cache/save@v6.1.0')
+    expect(pruneStep.run).toBe('node scripts/ci/prune-rust-dep-cache.mjs')
+    expect(saveCache.with.path).toBe(restoreCache.with.path)
+    expect(saveAction.inputs['cache-hit'].required).toBe(false)
+
+    // Evaluate save-rust-deps ref and cache-hit gating expressions across branches, tags, and hits.
+    const evalSave = (expr, { ref, cacheHit, shouldSave = 'true' }) => runInNewContext(
+      expr
+        .replaceAll('inputs.cache-hit', 'cacheHit')
+        .replaceAll('steps.prune.outputs.should_save', 'shouldSave'),
+      {
+        github: { ref },
+        cacheHit,
+        shouldSave,
+        startsWith: (value, prefix) => value.startsWith(prefix),
+      },
+      { timeout: 1000 },
+    )
+    expect(evalSave(pruneStep.if, { ref: 'refs/tags/v1.0.0', cacheHit: '' })).toBe(true)
+    expect(evalSave(pruneStep.if, { ref: 'refs/heads/main', cacheHit: 'false' })).toBe(true)
+    expect(evalSave(pruneStep.if, { ref: 'refs/heads/feature', cacheHit: '' })).toBe(false)
+    expect(evalSave(pruneStep.if, { ref: 'refs/tags/v1.0.0', cacheHit: 'true' })).toBe(false)
+    expect(evalSave(saveCache.if, { ref: 'refs/tags/v1.0.0', cacheHit: '', shouldSave: 'true' })).toBe(true)
+    expect(evalSave(saveCache.if, { ref: 'refs/tags/v1.0.0', cacheHit: '', shouldSave: 'false' })).toBe(false)
+
     for (const name of ['build', 'rust-check', 'backend', 'cli-qualification', 'node-checks']) {
       const steps = quality.jobs[name].steps
       expect(steps.some(step => step.uses === './.github/actions/cache-rust')).toBe(false)
       expect(steps.some(step => step.uses?.startsWith('actions/cache'))).toBe(false)
+      expect(steps.some(step => step.run?.includes('rustup toolchain install 1.97.1')), name).toBe(true)
+      const beforeIndex = steps.findIndex(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'before-build')
+      const restoreIndex = steps.findIndex(step => step.uses === './.github/actions/restore-rust-deps')
+      const saveIndex = steps.findIndex(step => step.uses === './.github/actions/save-rust-deps')
+      const afterIndex = steps.findIndex(step => step.uses === './.github/actions/observe-rust-build' && step.with?.phase === 'after-build')
+      expect(restoreIndex, name).toBeGreaterThan(beforeIndex)
+      expect(saveIndex, name).toBeGreaterThan(restoreIndex + 1)
+      expect(afterIndex, name).toBeGreaterThan(saveIndex)
+
+      const restore = steps[restoreIndex]
+      const save = steps[saveIndex]
+      expect(restore.id, name).toBe('rust-deps')
+      expect(restore.with.key, name).toBe(name)
+      expect(save.with['cache-key'], name).toBe(`\${{ steps.rust-deps.outputs.cache-key }}`)
+      expect(save.with['cache-hit'], name).toBe(`\${{ steps.rust-deps.outputs.cache-hit }}`)
+      if (name === 'backend') {
+        expect(restore.if).toBe('inputs.ci-diagnostic != \'backend\'')
+        expect(save.if).toBe('inputs.ci-diagnostic != \'backend\'')
+      }
     }
 
     const referenceCaches = quality.jobs['native-runtime'].steps.filter(step => step.uses?.startsWith('actions/cache'))
