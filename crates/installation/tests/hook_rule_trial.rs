@@ -704,6 +704,29 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
         assert_eq!(trial["continues"], false);
     }
 
+    // A value remembered on a conversation changes nothing else, and is known.
+    let remember = |key: &str| {
+        json!({
+            "type": "storeValue", "scope": "conversation", "name": "last",
+            "key": literal(json!(key)), "value": literal(json!("Blue")),
+        })
+    };
+    let steps = json!([
+        action("first", remember("held")),
+        action("second", on("steerConversation", "held", "message"))
+    ]);
+    let output = tried(&f, definition(&f, steps)).await;
+    assert_eq!(output["trials"][0]["outcome"], "failed", "{output}");
+    let told = json!({ "type": "template", "text": "{{steps.first}}" });
+    let steps = json!([
+        action("first", remember("open")),
+        action("second", start(told))
+    ]);
+    let output = tried(&f, definition(&f, steps)).await;
+    let trial = &output["trials"][0];
+    assert_eq!(kinds(trial), ["storeValue", "startAgent"], "{output}");
+    assert_eq!(trial["actions"][1]["input"]["prompt"], "Blue");
+
     // What an earlier action would change is no longer known.
     let steps = json!([
         action("first", begin("free", json!({}))),

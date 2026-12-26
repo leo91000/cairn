@@ -274,7 +274,7 @@ Up to 20 events are tried, newest first:
   instance, for seven days, whether or not a rule listens, when they fit 64 KiB. They go
   when the instance is disabled or its account changes, and when its settings change. Gmail
   then keeps its events, and GitHub those of the repositories it still watches, but not its
-  notifications. A GitHub webhook event no rule
+  notifications. Those of the last seconds can be lost then. A GitHub webhook event no rule
   listens to is kept at most once a minute for each hook.
 - `history`: events of the triggerings that the creator's rules retain, or those of every
   rule for a definition without `ruleId` through `cairn_installation`. An event that led to

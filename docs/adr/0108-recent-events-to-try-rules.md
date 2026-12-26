@@ -21,7 +21,7 @@ They live apart from the rule engine's queue. Nothing acts on them, they carry n
 receipt, and removing the instance removes them. A busy service sends several events
 a second, which is why unlistened ones were never written. They gather in memory and
 the plugin maintenance pass writes them in the transaction it already runs every two
-seconds. A stop can lose the last ones, which only makes a trial shorter.
+seconds. A stop, or new settings, can lose the last ones, which only makes a trial shorter.
 
 A trial runs the planner of the engine on a triggering that is never stored. It supposes
 that each action succeeds, unless the conversation of its key would refuse it now, and stops where something reads a result nobody has: that of

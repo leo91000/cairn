@@ -72,8 +72,8 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   on its next dates, without running anything. Both are in the rule's editor, for the version last
   checked, and on the page of a saved rule for its creator and the owner. Changing the rule clears
   the answer. The dates of a schedule are in its own time zone.
-- Each event says in one line what would happen; opening it shows the words the rule would use and the
-  event itself. Both apps say when events were left out, because the rule may not receive them or
+- Each event says in one line what would happen; opening it shows the words the rule would use and what
+  it received. Both apps say when events were left out, because the rule may not receive them or
   because trying them all is too long or too large, and what is not foreseen.
 - `try_hook_rule` is the same for HTTP, public MCP and `cairn_installation`. An installation not
   updated yet refuses it, and both apps then ask to update it.

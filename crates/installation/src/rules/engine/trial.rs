@@ -372,6 +372,10 @@ async fn attempt(
                     act = false;
                     Ok(silent)
                 }
+                // It changes neither which conversations there are nor whether they work.
+                Ok(None) if matches!(action, RuleAction::StoreValue { .. }) => {
+                    Ok(acting.input["value"].clone())
+                }
                 Ok(None) => {
                     unsure = true;
                     Ok(steps::unknown_result())

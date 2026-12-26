@@ -341,7 +341,10 @@ private fun Trial(
                     Text(detail, style = MaterialTheme.typography.bodyMedium)
             }
             trialRest(trial).takeIf { it.isNotEmpty() }?.let { Note(it) }
-            if (showEvent) RuleDataDisclosure("Événement reçu", trial.event.payload)
+            RuleDataDisclosure(
+                if (showEvent) "Événement reçu" else "Ce qu’elle reçoit",
+                trial.event.payload,
+            )
         }
     }
 }

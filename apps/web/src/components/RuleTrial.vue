@@ -173,9 +173,9 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
               <p v-if="trialRest(trial)" class="text-muted">
                 {{ trialRest(trial) }}
               </p>
-              <details v-if="!clock">
+              <details>
                 <summary class="cursor-pointer text-xs font-semibold text-muted phone:min-h-11">
-                  The event
+                  {{ clock ? 'What it receives' : 'The event' }}
                 </summary>
                 <pre class="mt-2 max-h-80 overflow-auto rounded-xl bg-inset p-3 text-xs">{{ pretty(trial.event.payload) }}</pre>
               </details>
