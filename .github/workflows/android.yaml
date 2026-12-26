@@ -80,7 +80,7 @@ jobs:
 
   # Shards are balanced with apps/android/device-test-timings.json. Pure Robolectric
   # twins already run in `check (testDebugUnitTest)` and are excluded here via
-  # `--not-annotation build.cairn.app.ui.RobolectricTwin`, leaving ~35 minutes of
+  # `--not-annotation build.cairn.app.ui.RobolectricTwin`, leaving ~37 minutes of
   # real-device and required-capture tests under Lavapipe: four shards keep each one
   # near 9 minutes. Tests start once the build artifact arrives, up to about 6 minutes
   # in, and slow hosted runners take up to twice as long, so a shard can need

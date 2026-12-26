@@ -856,47 +856,66 @@ describe('parallel CI coverage', () => {
 
     // Every @RobolectricTwin class must be backed by a Robolectric test in src/test/
     // with no device-only @Test methods, and must not suppress any required CI capture.
-    const androidTestUiDir = new URL('../../apps/android/app/src/androidTest/java/build/cairn/app/ui/', import.meta.url)
-    const scrollTestUiDir = new URL('../../apps/android/app/src/scrollTest/java/build/cairn/app/ui/', import.meta.url)
-    const robolectricUiDir = new URL('../../apps/android/app/src/test/java/build/cairn/app/ui/', import.meta.url)
+    const kotlinFiles = (root) => {
+      const files = []
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const next = new URL(entry.isDirectory() ? `${entry.name}/` : entry.name, root)
+        if (entry.isDirectory())
+          files.push(...kotlinFiles(next))
+        else if (entry.name.endsWith('.kt'))
+          files.push(next)
+      }
+
+      return files
+    }
+
+    const androidTestDir = new URL('../../apps/android/app/src/androidTest/java/', import.meta.url)
+    const scrollTestDir = new URL('../../apps/android/app/src/scrollTest/java/', import.meta.url)
+    const robolectricDir = new URL('../../apps/android/app/src/test/java/', import.meta.url)
     const robolectricBases = new Set()
-    for (const file of readdirSync(robolectricUiDir)) {
-      if (!file.endsWith('.kt'))
+    for (const file of kotlinFiles(robolectricDir)) {
+      const source = readFileSync(file, 'utf8')
+      if (!/@RunWith\((?:Parameterized)?RobolectricTestRunner::class\)/.test(source) || /@Ignore\b/.test(source))
         continue
-      const source = readFileSync(new URL(file, robolectricUiDir), 'utf8')
       for (const match of source.matchAll(/class\s+\w+(?:\([^)]*\))?\s*:\s*(\w+)/g))
         robolectricBases.add(match[1])
     }
 
+    const scrollCases = new Map()
+    for (const file of kotlinFiles(scrollTestDir)) {
+      const name = file.pathname.split('/').at(-1).replace(/\.kt$/, '')
+      scrollCases.set(name, readFileSync(file, 'utf8'))
+    }
+
     const reportStep = android.jobs['device-report'].steps.find(step => step.env?.CAPTURES)
-    const requiredCaptureDirs = [...new Set(reportStep.env.CAPTURES.split(',').map(entry => entry.split('/')[0]))]
-    const nonTwinCaptureDirs = new Set()
-    for (const file of readdirSync(androidTestUiDir)) {
-      if (!file.endsWith('DeviceTest.kt'))
+    const requiredCaptures = reportStep.env.CAPTURES.split(',')
+    const producedCaptures = new Set()
+    for (const file of kotlinFiles(androidTestDir)) {
+      if (file.pathname.endsWith('/RobolectricTwin.kt'))
         continue
-      const source = readFileSync(new URL(file, androidTestUiDir), 'utf8')
+      const source = readFileSync(file, 'utf8')
       const baseMatch = /class\s+\w+\s*:\s*(\w+)/.exec(source)
-      if (source.includes('@RobolectricTwin')) {
-        expect(baseMatch, `${file} must extend a shared *Cases class`).not.toBeNull()
-        expect(robolectricBases.has(baseMatch[1]), `${file} base ${baseMatch[1]} must run under Robolectric`).toBe(true)
-        expect(source, `${file} must not define device-only @Test methods`).not.toMatch(/@Test\b/)
+      const isTwin = /^\s*@RobolectricTwin\b/m.test(source)
+      if (isTwin) {
+        expect(baseMatch, `${file.pathname} must extend a shared *Cases class`).not.toBeNull()
+        expect(robolectricBases.has(baseMatch[1]), `${file.pathname} base ${baseMatch[1]} must run under Robolectric`).toBe(true)
+        expect(source, `${file.pathname} must not define device-only @Test methods`).not.toMatch(/^\s*@Test\b/m)
       }
       else {
-        let combined = source
-        if (baseMatch) {
-          const baseFile = new URL(`${baseMatch[1]}.kt`, scrollTestUiDir)
-          if (existsSync(baseFile))
-            combined += `\n${readFileSync(baseFile, 'utf8')}`
-        }
-
-        for (const dir of requiredCaptureDirs) {
-          if (combined.includes(`"${dir}/`) || combined.includes(`"${dir}"`))
-            nonTwinCaptureDirs.add(dir)
+        const baseSource = baseMatch ? (scrollCases.get(baseMatch[1]) ?? '') : ''
+        const combined = `${source}\n${baseSource}`
+        for (const capturePath of requiredCaptures) {
+          const [dir, fileName] = capturePath.split('/')
+          const stem = fileName.replace(/\.png$/, '')
+          const writesDir = combined.includes(`filesDir, "${dir}`)
+          const writesFile = combined.includes(`"${fileName}"`) || combined.includes(`capture("${stem}")`)
+          if (writesDir && writesFile)
+            producedCaptures.add(capturePath)
         }
       }
     }
 
-    expect([...nonTwinCaptureDirs].sort()).toEqual([...requiredCaptureDirs].sort())
+    expect([...producedCaptures].sort()).toEqual([...requiredCaptures].sort())
   })
 
   it('uses Lavapipe for the Android device suites on headless runners', () => {
