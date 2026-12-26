@@ -4,8 +4,8 @@ This decision supersedes only the fixed rates of
 [ADR-0088 on native directories](0088-native-directories-and-direct-vm-images.md).
 A single execution on a fast pool can use free throughput. Several sustained
 transfers can share systemd's collective cap. A small interactive read from
-another execution restores individual caps unless the controller has already
-measured enough throughput for two-way sharing.
+another execution returns the slice to its collective cap unless the controller
+has already measured enough throughput for two-way sharing.
 
 ## Choices
 
@@ -42,6 +42,34 @@ the latency threshold, backing margin and aggregate loan limit through
 [local native settings](../NATIVE-NODES.md#tune-four-to-eight-concurrent-transfers).
 We keep these controls on the host that owns the physical device.
 Larger groups retain the conservative limits pending measurement.
+
+### One bulk transfer beside light peers
+
+An idle conversation still reads or writes a few kilobytes several times per
+second. Restoring every individual cap on each of those requests kept a lone
+compiler at 64 MiB/s on a nearly idle NVMe. One sustained transfer beside one or
+two light peers now borrows the rest of the slice, after reserving 64 MiB/s for
+each peer: 192 MiB/s with one peer and 128 MiB/s with two. A service that both
+reads and writes splits that share between its directions. The collective cap
+does not move, so the peers can always reach their protected rate. The loan
+starts on a calm queue with matching progress on both layers. It then tolerates
+the load it adds, and ends when requests queue up, when the short pressure watch
+alerts or when a peer stops being light. Because the peers keep their reserved
+rate, a short alert only pauses this loan for up to one second. When pressure of
+any kind ends three such loans within ten seconds, the next pause lasts 30 s, so
+an unsuitable disk is not probed continuously. A late check that shows a
+saturated disk also pauses for 30 s. A solo borrower joined by a light peer moves
+straight to this lower loan without waiting for a calm queue.
+
+### Isolated saturation
+
+A short flush, or an unrelated burst on the backing disk, can fill one 100 ms
+window. Suspending loans for 30 s after each one wasted most of the available
+bandwidth. A first saturated window now suspends loans for one second. Another
+within ten seconds suspends them for 30 s, as does a window observed late. An
+alert from the short pressure watch on any other loan counts as a first window. A
+disk that cannot sustain the transfer therefore gets one additional short
+attempt per 30 s pause.
 
 ### Two executions on a fast disk
 
