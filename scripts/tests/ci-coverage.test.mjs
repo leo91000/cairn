@@ -946,5 +946,24 @@ describe('parallel CI coverage', () => {
     ]) {
       expect(dockerfile.split(stub).length - 1, stub).toBe(2)
     }
+
+    // With autotests = false, every top-level tests/*.rs file must be either an
+    // explicit [[test]] entrypoint or declared as a module inside one of them.
+    for (const [crateDir, entrypoints] of [
+      ['../../crates/installation/tests/', ['integration.rs', 'cli_qualification.rs', 'worker.rs', 'project_measurement.rs']],
+      ['../../crates/beacon/tests/', ['integration.rs']],
+    ]) {
+      const directory = new URL(crateDir, import.meta.url)
+      const files = readdirSync(directory).filter(file => file.endsWith('.rs')).sort()
+      const registered = new Set(entrypoints)
+      for (const entrypoint of entrypoints) {
+        const content = readFileSync(new URL(entrypoint, directory), 'utf8')
+        for (const match of content.matchAll(/^mod\s+([a-z0-9_]+);/gm))
+          registered.add(`${match[1]}.rs`)
+      }
+
+      const orphaned = files.filter(file => !registered.has(file))
+      expect(orphaned, crateDir).toEqual([])
+    }
   })
 })
