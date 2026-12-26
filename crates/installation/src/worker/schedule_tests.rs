@@ -7006,6 +7006,46 @@ async fn a_live_lost_wakeup_recovers_or_ends_at_its_deadline_when_its_node_is_go
 }
 
 #[tokio::test]
+async fn only_an_expired_codex_wakeup_stops_waiting_for_its_history_check() {
+    let (_root, service, _, id, _) = fixture().await;
+    let state = service.store.run_state(&id).await.unwrap();
+    for (provider, wake, expired, stops) in [
+        ("codex", true, true, true),
+        ("codex", true, false, false),
+        ("codex", false, true, false),
+        ("claude", true, true, false),
+        ("opencode", true, true, false),
+    ] {
+        let run = json!({
+            "sessionId": "saved-session",
+            "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } } },
+            "chatExecution": { "messageId": "input", "recovery": true },
+            "waitInputId": wake.then_some("input"),
+        });
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt",
+            "launched": true,
+            "launchedTurn": "input",
+            "nativeResume": {
+                "state": "dispatched",
+                "deadline": now() + if expired { -1 } else { 60_000 },
+            },
+            "nativeRecoveryTurn": "wire-turn",
+            "remainingMs": null,
+        }))
+        .unwrap();
+        assert!(saved.native_history_for(&run).is_some(), "{provider}");
+        assert_eq!(
+            recovery_cannot_replay(Some(&saved), None, &state, &run),
+            stops,
+            "{provider}, wakeup {wake}, expired {expired}"
+        );
+    }
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn an_expired_native_dispatch_stays_uncertain() {
     // The deadline passes before recovery, or while the reconciliation is queued.
     for (provider, queued) in [("codex", false), ("claude", false), ("claude", true)] {

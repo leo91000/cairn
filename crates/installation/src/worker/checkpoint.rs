@@ -1394,6 +1394,19 @@ impl RunCheckpoint {
                 .is_some_and(|history| history.provider == crate::provider::Provider::Codex)
     }
 
+    /// A check that can no longer run in time must not wait for an absent node.
+    pub(super) fn codex_wakeup_expired(&self, run: &Value) -> bool {
+        self.wait_launch_claimed(run)
+            && matches!(
+                crate::provider::Provider::of_run(run),
+                Ok(crate::provider::Provider::Codex)
+            )
+            && self
+                .native_resume
+                .and_then(NativeResume::dispatched_until)
+                .is_some_and(|deadline| now() >= deadline)
+    }
+
     /// Leave the environment of a lost wakeup to the fence, as a restart does.
     pub(super) fn retire_lost_wakeup_environment(&mut self) {
         self.closing_held_generation = None;
