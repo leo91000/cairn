@@ -673,6 +673,10 @@ enum PauseCase {
     BeforeSubmission,
     BeforeResumedSubmission,
     CompletedDuringPause,
+    /// The provider had not confirmed the input when the pause was recorded.
+    Unacknowledged,
+    /// The paused attempt was itself checking an earlier delivery.
+    Reconciling,
 }
 
 #[tokio::test]
@@ -758,6 +762,8 @@ async fn planned_native_maintenance_signals_all_slots_before_waiting_for_one() {
 #[tokio::test]
 async fn planned_native_shutdown_resumes_claude() {
     planned_pause(Provider::Claude, false, PauseCase::Active).await;
+    planned_pause(Provider::Claude, false, PauseCase::Unacknowledged).await;
+    planned_pause(Provider::Claude, false, PauseCase::Reconciling).await;
 }
 
 #[tokio::test]
@@ -789,7 +795,7 @@ async fn planned_native_maintenance_resumes_antigravity() {
 }
 
 #[tokio::test]
-async fn planned_native_shutdown_without_a_matching_receipt_remains_uncertain() {
+async fn planned_native_shutdown_without_a_matching_receipt_requires_saved_history() {
     planned_pause(Provider::Claude, false, PauseCase::WrongReceipt).await;
 }
 
@@ -857,7 +863,15 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             deadline: Some(deadline),
         });
         saved.native_recovery_turn = Some(turn.clone());
-        saved.native_steering_ready = (!in_flight).then_some(true);
+        saved.native_steering_ready =
+            (!in_flight && case != PauseCase::Unacknowledged).then_some(true);
+        if case == PauseCase::Reconciling {
+            saved.native_history = serde_json::from_value(json!({
+                "messageId": "message", "sessionId": "session",
+                "provider": provider, "requireSaved": true,
+            }))
+            .unwrap();
+        }
         saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
             attempt: runner.clone(),
             generation: "generation".into(),
@@ -1095,7 +1109,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             let saved = RunCheckpoint::load_in(db, &run_id)?.unwrap();
             let resume = crate::worker::schedule::finish_recovery(db, &run_id, Some(&saved))?;
             let state = db.run_state(&run_id)?.unwrap();
-            assert_eq!(resume, matching, "{:?} {:?}", state.status, state.error);
+            assert!(resume, "{:?} {:?}", state.status, state.error);
             if matching {
                 assert_eq!(state.status, RunStatus::Queued);
                 let expected = if unsent { "previous" } else { "message" };
@@ -1104,6 +1118,12 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                 assert_eq!(published.controller_recoveries(), 0);
                 assert!(published.resumes_paused_native_input(&db.run(&run_id)?.unwrap()));
                 assert!(saved.pending_native_start_error.is_none());
+                // Claude Code cannot check an input it may not have accepted, so an
+                // ordinary turn keeps its continuation. An open question stays open.
+                assert_eq!(
+                    published.native_history.is_some(),
+                    provider == Provider::Codex || case == PauseCase::Reconciling
+                );
                 if agy {
                     let mut plan =
                         json!({ "execution": { "messageId": "message", "recovery": true } });
@@ -1118,10 +1138,21 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                     );
                 }
             } else {
-                assert_eq!(
-                    state.error.as_deref(),
-                    Some(NativeResume::UNCERTAIN_MESSAGE)
-                );
+                // Another turn's receipt proves nothing. Only the transcript entry of
+                // this exact input can continue it, never an ordinary resume.
+                let run = db.run(&run_id)?.unwrap();
+                let published = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                assert!(!state.resume_available);
+                assert!(published.native_replay_refused());
+                assert!(!published.resumes_paused_native_input(&run));
+                let mut plan =
+                    json!({ "sessionId": run["sessionId"], "execution": run["chatExecution"] });
+                published
+                    .native_history
+                    .unwrap()
+                    .configure(&run, &mut plan)?;
+                assert_eq!(plan["reconcileNativeInput"], true);
+                assert_eq!(plan["requireNativeInput"], true);
             }
             Ok(())
         })

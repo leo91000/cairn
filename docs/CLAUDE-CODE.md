@@ -25,6 +25,8 @@ Resuming a saved Claude session sends a fresh protocol message ID while keeping
 the original Cairn message and completion receipt. Claude ignores IDs already in
 its transcript, so replaying the original ID would acknowledge the request without
 continuing it. Completed receipts are replayed without starting another model turn.
+After an unplanned stop, a native continuation must
+[prove what the session received](RESTART-RECOVERY.md#dispatched-native-continuations).
 
 Before resuming, Cairn checks the selected session's generated `session-env/<session-id>/*.sh`
 files for NUL bytes. Corrupted files block launch with an error identifying the file.

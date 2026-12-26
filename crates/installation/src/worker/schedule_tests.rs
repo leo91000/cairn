@@ -3009,6 +3009,65 @@ async fn an_unresolved_antigravity_retry_that_expires_requests_fresh_input() {
 }
 
 #[tokio::test]
+async fn a_reconciliation_past_the_retry_window_stays_uncertain() {
+    for reconciling in [false, true] {
+        let (_root, service, _chat, id, _workspace) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                let cause = crate::run_retry::Cause::classify(&json!({
+                    "code": "server_error", "message": "Provider unavailable",
+                }))
+                .unwrap();
+                let retry = crate::run_retry::Retry::next(
+                    None,
+                    cause,
+                    now() - crate::run_retry::MAX_RECOVERY_MS - 1,
+                );
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        session_id: Some(Some("session".into())),
+                        retry: Some(retry),
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let history = reconciling.then(|| {
+                    json!({
+                        "messageId": "input", "sessionId": "session",
+                        "provider": "claude", "requireSaved": true,
+                    })
+                });
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "launched": true, "launchedTurn": "input",
+                    "nativeResume": { "state": "preparing", "deadline": now() + 60_000 },
+                    "nativeHistory": history,
+                }))?;
+                saved.store_in(db, &id)?;
+                assert!(super::super::retry::expire_in(db, &id)?);
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(state.status, RunStatus::Failed);
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(if reconciling {
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+                    } else {
+                        crate::run_retry::CHAT_RECOVERY_EXPIRED
+                    })
+                );
+                assert_eq!(state.resume_available, !reconciling);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
 async fn native_quota_rotation_survives_restart_before_replacement_placement() {
     let (_root, service, _chat, id, _workspace) = fixture().await;
     service
@@ -5277,6 +5336,46 @@ fn authenticated_capacity_refusal_restores_original_native_preparation() {
     assert!(dispatched.start_rejected == Some(true));
 }
 
+#[test]
+fn a_refused_reconciliation_stays_uncertain() {
+    use crate::{
+        background_jobs::protocol::NativeRecoveryRefusal, worker::checkpoint::NativeResume,
+    };
+    for reconciling in [false, true] {
+        let history = reconciling.then(|| {
+            json!({
+                "messageId": "input", "sessionId": "session",
+                "provider": "claude", "requireSaved": true,
+            })
+        });
+        let mut saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt", "completed": false,
+            "launched": true, "launchedTurn": "input", "launchedTurnBefore": "input",
+            "nativeResume": { "state": "dispatched", "deadline": now() + 15_000 },
+            "nativeRecoveryTurn": "controller-turn", "nativeHistory": history,
+        }))
+        .unwrap();
+        let refusal = NativeRecoveryRefusal {
+            attempt_id: "attempt".into(),
+            turn_id: "controller-turn".into(),
+            message: "The deadline expired before dispatch.".into(),
+            capacity: false,
+        };
+        assert!(saved.record_native_recovery_refusal(&refusal));
+        let settled = saved.settled().unwrap();
+        assert_eq!(settled.status, RunStatus::Failed);
+        let expected = if reconciling {
+            NativeResume::UNCERTAIN_MESSAGE
+        } else {
+            refusal.message.as_str()
+        };
+        assert_eq!(settled.error.as_deref(), Some(expected));
+        assert_eq!(saved.last_error(), refusal.message);
+        assert_eq!(saved.native_replay_refused(), reconciling);
+    }
+}
+
 #[tokio::test]
 async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisional_stop() {
     use crate::worker::checkpoint::NativeResume;
@@ -6676,87 +6775,222 @@ async fn an_admission_prepared_before_merge_cannot_register_after_resume() {
 
 #[tokio::test]
 async fn restarted_native_dispatch_reaches_history_reconciliation_after_fencing() {
-    let (_root, service, _, id, _) = fixture().await;
-    let run_id = id.clone();
-    service
-        .store
-        .transaction(move |db| {
-            let deadline = now() + 120_000;
-            db.change_run(
-                &id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Running),
-                    resume_available: Some(true),
-                    session_id: Some(Some("saved-session".into())),
-                    boundary: Some(json!({
-                        "chatExecution": { "messageId": "input", "recovery": true },
-                    })),
-                    ..Default::default()
-                },
-            )?;
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "native", "isolated": true },
-                "runnerId": "attempt", "launched": true, "launchedTurn": "input",
-                "nativeResume": { "state": "dispatched", "deadline": deadline },
-                "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
-                "heldEnvironment": {
-                    "attempt": "attempt", "generation": "generation", "expiresAt": deadline,
-                },
-            }))?;
-            saved.store_in(db, &id)?;
-            super::super::restore_after_restart(db)?;
-            assert!(db.run_state(&id)?.unwrap().recovery_pending);
-            let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
-            assert!(saved.held_environment.is_none());
-            let ready = finish_recovery(db, &id, Some(&saved))?;
-            let state = db.run_state(&id)?.unwrap();
-            assert!(ready, "{:?}", state.error);
-            assert_eq!(state.status, RunStatus::Queued);
-            assert!(!state.recovery_pending);
-            assert!(!state.resume_available);
-            let next = RunCheckpoint::load_in(db, &id)?.unwrap();
-            assert!(next.native_replay_refused());
-            assert_eq!(next.controller_recoveries(), 1);
-            assert_eq!(
-                next.native_resume,
-                Some(crate::worker::checkpoint::NativeResume::Preparing { deadline })
-            );
-            let history = next.native_history.as_ref().unwrap();
-            let run = db.run(&id)?.unwrap();
-            let mut plan =
-                json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
-            history.configure(&run, &mut plan)?;
-            assert_eq!(plan["reconcileNativeInput"], true);
-            assert_eq!(plan["execution"]["recovery"], true);
-            assert!(plan["requireNativeInput"].is_null());
-            plan["sessionId"] = "other".into();
-            assert!(history.configure(&run, &mut plan).is_err());
-            crate::chats::pause_in(db, &id, true)?;
-            assert!(!eligible_run(db, &id)?);
-            crate::chats::pause_in(db, &id, false)?;
-            assert!(eligible_run(db, &id)?);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service.worker.cancel(&service, &run_id).await.unwrap();
-    let stopped = service.store.run_state(&run_id).await.unwrap();
-    assert_eq!(stopped.status, RunStatus::Cancelled);
-    assert!(!stopped.resume_available);
-    assert_eq!(
-        stopped.summary,
-        "Run stopped. Send a new message to continue."
-    );
-    service.shutdown.cancel();
+    for provider in ["codex", "claude"] {
+        let (_root, service, _, id, _) = fixture().await;
+        let run_id = id.clone();
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({ "snapshot": { "agent": { "provider": provider } } }),
+                )?;
+                let deadline = now() + 120_000;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Running),
+                        resume_available: Some(true),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "input", "recovery": true },
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                    "nativeResume": { "state": "dispatched", "deadline": deadline },
+                    "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
+                    "heldEnvironment": {
+                        "attempt": "attempt", "generation": "generation", "expiresAt": deadline,
+                    },
+                }))?;
+                saved.store_in(db, &id)?;
+                super::super::restore_after_restart(db)?;
+                assert!(db.run_state(&id)?.unwrap().recovery_pending);
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert!(saved.held_environment.is_none());
+                let ready = finish_recovery(db, &id, Some(&saved))?;
+                let state = db.run_state(&id)?.unwrap();
+                assert!(ready, "{:?}", state.error);
+                assert_eq!(state.status, RunStatus::Queued);
+                assert!(!state.recovery_pending);
+                assert!(!state.resume_available);
+                let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert!(next.native_replay_refused());
+                assert_eq!(next.controller_recoveries(), 1);
+                assert_eq!(
+                    next.native_resume,
+                    Some(crate::worker::checkpoint::NativeResume::Preparing { deadline })
+                );
+                let history = next.native_history.as_ref().unwrap();
+                let run = db.run(&id)?.unwrap();
+                let mut plan =
+                    json!({ "sessionId": "saved-session", "execution": run["chatExecution"] });
+                history.configure(&run, &mut plan)?;
+                assert_eq!(plan["reconcileNativeInput"], true);
+                assert_eq!(plan["execution"]["recovery"], true);
+                // Codex can still deliver an input its history lacks. Claude Code only continues.
+                assert_eq!(plan["requireNativeInput"] == true, provider == "claude");
+                plan["sessionId"] = "other".into();
+                assert!(history.configure(&run, &mut plan).is_err());
+                crate::chats::pause_in(db, &id, true)?;
+                assert!(!eligible_run(db, &id)?);
+                crate::chats::pause_in(db, &id, false)?;
+                assert!(eligible_run(db, &id)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.worker.cancel(&service, &run_id).await.unwrap();
+        let stopped = service.store.run_state(&run_id).await.unwrap();
+        assert_eq!(stopped.status, RunStatus::Cancelled);
+        assert!(!stopped.resume_available);
+        assert_eq!(
+            stopped.summary,
+            "Run stopped. Send a new message to continue."
+        );
+        service.shutdown.cancel();
+    }
 }
 
 #[tokio::test]
-async fn dispatched_wakeup_preserves_the_claim_and_stop_wins_before_history() {
-    for stop in [true, false] {
+async fn an_expired_native_dispatch_stays_uncertain() {
+    // The deadline passes before recovery, or while the reconciliation is queued.
+    for (provider, queued) in [("codex", false), ("claude", false), ("claude", true)] {
         let (_root, service, _, id, _) = fixture().await;
         service
             .store
             .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({ "snapshot": { "agent": { "provider": provider } } }),
+                )?;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Running),
+                        resume_available: Some(true),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "input", "recovery": true },
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let deadline = now() + if queued { 120_000 } else { -1 };
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                    "nativeResume": { "state": "dispatched", "deadline": deadline },
+                    "nativeRecoveryTurn": "wire-turn", "remainingMs": null,
+                }))?;
+                saved.store_in(db, &id)?;
+                super::super::restore_after_restart(db)?;
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert_eq!(finish_recovery(db, &id, Some(&saved))?, queued);
+                if queued {
+                    let mut next = RunCheckpoint::load_in(db, &id)?.unwrap();
+                    next.native_resume = Some(crate::worker::checkpoint::NativeResume::Preparing {
+                        deadline: now() - 1,
+                    });
+                    next.store_in(db, &id)?;
+                    expire_native_preparation(db, &id)?;
+                }
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(state.status, RunStatus::Failed);
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE)
+                );
+                assert!(!state.resume_available);
+                assert!(RunCheckpoint::native_replay_refused_in(db, &id)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_without_recoveries_left_stays_uncertain() {
+    // Without a dispatch, nothing was delivered and the exhausted budget is the whole story.
+    for dispatched in [false, true] {
+        let (_root, service, _, id, _) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({ "snapshot": { "agent": { "provider": "claude" } } }),
+                )?;
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        session_id: Some(Some("saved-session".into())),
+                        boundary: Some(json!({
+                            "chatExecution": { "messageId": "input", "recovery": true },
+                        })),
+                        ..Default::default()
+                    },
+                )?;
+                let resume = json!({
+                    "state": if dispatched { "dispatched" } else { "preparing" },
+                    "deadline": now() + 60_000,
+                });
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "launched": true, "launchedTurn": "input",
+                    "nativeResume": resume, "remainingMs": 60_000,
+                    "nativeRecoveryTurn": dispatched.then_some("wire-turn"),
+                    "controllerRecoveries":
+                        crate::worker::execution::MAX_CONTROLLER_RECOVERIES,
+                }))?;
+                saved.store_in(db, &id)?;
+                assert!(!finish_recovery(db, &id, Some(&saved))?);
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(state.status, RunStatus::Failed);
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(if dispatched {
+                        crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE
+                    } else {
+                        "Execution recovery budget exhausted. Working files were preserved."
+                    })
+                );
+                assert_eq!(
+                    RunCheckpoint::native_replay_refused_in(db, &id)?,
+                    dispatched
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
+    }
+}
+
+#[tokio::test]
+async fn dispatched_wakeup_preserves_the_claim_and_stop_wins_before_history() {
+    for (provider, stop) in [
+        ("codex", true),
+        ("codex", false),
+        ("claude", true),
+        ("claude", false),
+    ] {
+        let (_root, service, _, id, _) = fixture().await;
+        service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary_fixture(
+                    &id,
+                    &json!({ "snapshot": { "agent": { "provider": provider } } }),
+                )?;
                 let time = now();
                 db.change_run(
                     &id,

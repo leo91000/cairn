@@ -465,6 +465,8 @@ async fn run_to_end(c: &Config, p: Value) -> (Result<()>, Vec<Value>) {
 async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
     use axum::{Router, body::Bytes, routing::post};
     const REPLY: &str = "Native Claude Code local model passed.";
+    const STEERING: &str = "Also mention the steering.";
+    const CONTINUATION: &str = "Continue the interrupted conversation.";
     let binary = std::env::var("CLAUDE_NATIVE_BIN").expect("set CLAUDE_NATIVE_BIN");
     let resume = std::env::var("CLAUDE_NATIVE_RESUME_BIN").unwrap_or_else(|_| binary.clone());
     let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -475,6 +477,31 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
             post(move |body: Bytes| async move {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 recorded.lock().unwrap().push(request.clone());
+                let messages = request["messages"].to_string();
+                let steered = messages.contains(STEERING) && !messages.contains(CONTINUATION);
+                if steered {
+                    // The interrupted turn never gets a reply to its steering.
+                    std::future::pending::<()>().await;
+                }
+                let tool = messages.contains("Wait once")
+                    && !messages.contains("tool_result")
+                    && request["tools"].to_string().contains("\"Bash\"");
+                let (block, delta, stop) = if tool {
+                    (
+                        json!({ "type": "tool_use", "id": "toolu_wait", "name": "Bash", "input": {} }),
+                        json!({
+                            "type": "input_json_delta",
+                            "partial_json": json!({ "command": "sleep 2" }).to_string(),
+                        }),
+                        "tool_use",
+                    )
+                } else {
+                    (
+                        json!({ "type": "text", "text": "" }),
+                        json!({ "type": "text_delta", "text": REPLY }),
+                        "end_turn",
+                    )
+                };
                 // A streamed Messages API reply, as Server-Sent Events named by their type.
                 let body = [
                     json!({
@@ -492,17 +519,13 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
                     json!({
                         "type": "content_block_start",
                         "index": 0,
-                        "content_block": { "type": "text", "text": "" },
+                        "content_block": block,
                     }),
-                    json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": { "type": "text_delta", "text": REPLY },
-                    }),
+                    json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
                     json!({ "type": "content_block_stop", "index": 0 }),
                     json!({
                         "type": "message_delta",
-                        "delta": { "stop_reason": "end_turn" },
+                        "delta": { "stop_reason": stop },
                         "usage": { "output_tokens": 8 },
                     }),
                     json!({ "type": "message_stop" }),
@@ -568,6 +591,7 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
 
     c.claude_bin = launcher("claude-resume", &resume);
     let first_turn = requests.lock().unwrap().len();
+    p["backend"] = "native".into();
     p["sessionId"] = session.clone().into();
     p["execution"]["messageId"] = "follow-up".into();
     p["execution"]["text"] = "Continue in the same session. Do not call tools.".into();
@@ -577,10 +601,10 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
         .to_string_lossy()
         .into_owned()
         .into();
-    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
-        .await
-        .expect("native resume timed out");
-    server.abort();
+    let (result, events) =
+        tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p.clone()))
+            .await
+            .expect("native resume timed out");
     result.unwrap();
     assert!(completes(&events), "{events:?}");
     assert!(
@@ -604,6 +628,78 @@ async fn native_cli_executes_and_resumes_a_session_against_a_local_model() {
             }),
         "The follow-up request did not include the first turn"
     );
+
+    // The manager stops during a turn that already took steering, and loses its
+    // acknowledgement. The transcript authorizes one continuation, which reaches
+    // the model without a second copy of either message.
+    let steering = "b3a1c0de-5f0e-4b7e-9d55-0d6f7a1b2c3d";
+    p["execution"]["messageId"] = "interrupted".into();
+    p["execution"]["text"] = "Wait once, then reply.".into();
+    p["output"] = root.path().join("interrupted.md").to_str().unwrap().into();
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(64);
+    let interrupted = tokio::spawn({
+        let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+        async move { claude_process::run(&c, p, tx, stop).await }
+    });
+    let mut delivered = false;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                event = rx.recv() => {
+                    let Some(event) = event else { break };
+                    if !delivered && event["type"] == "chat.delivered" {
+                        delivered = true;
+                        let messages =
+                            json!([{ "id": steering, "text": STEERING, "attachments": [] }]);
+                        std::fs::write(
+                            root.path().join("inbox/messages.json"),
+                            messages.to_string(),
+                        )
+                        .unwrap();
+                    }
+                }
+                _ = poll.tick() => {
+                    let requests = requests.lock().unwrap();
+                    if requests
+                        .iter()
+                        .any(|request| request["messages"].to_string().contains(STEERING))
+                    {
+                        stop.cancel();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("Claude Code never took the steering");
+    assert!(interrupted.await.unwrap().is_err());
+
+    let interrupted_turn = requests.lock().unwrap().len();
+    p["reconcileNativeInput"] = true.into();
+    p["execution"]["recovery"] = true.into();
+    p["nativeHistoryPrompt"] = CONTINUATION.into();
+    let (result, events) = tokio::time::timeout(Duration::from_secs(120), run_to_end(&c, p))
+        .await
+        .expect("native reconciliation timed out");
+    server.abort();
+    result.unwrap();
+    assert!(completes(&events), "{events:?}");
+    let delivered = events
+        .iter()
+        .filter(|event| event["type"] == "chat.delivered")
+        .map(|event| event["messageId"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, ["interrupted", steering]);
+    let requests = requests.lock().unwrap();
+    let continued = requests[interrupted_turn..]
+        .iter()
+        .map(|request| request["messages"].to_string())
+        .rfind(|messages| messages.contains(CONTINUATION))
+        .expect("The continuation never reached the model");
+    assert_eq!(continued.matches("Wait once, then reply.").count(), 1);
+    assert_eq!(continued.matches(STEERING).count(), 1);
 }
 
 const HOUR: i64 = 3_600_000;
@@ -1471,6 +1567,220 @@ async fn native_questions_are_denied_with_the_common_tool_instructions() {
     assert_eq!(decision["behavior"], "deny");
     assert!(text(decision, "message").contains("cairn_workspace.ask_questions"));
     assert!(decision["updatedInput"].is_null());
+}
+
+const UNCERTAIN: &str = "The native continuation may already have reached the agent. Check its partial output and send a new message to continue.";
+
+#[tokio::test]
+async fn a_reconciled_native_turn_never_repeats_its_steering() {
+    const FIRST: &str = "b3a1c0de-5f0e-4b7e-9d55-0d6f7a1b2c3d";
+    const SECOND: &str = "c4b2d1ef-6a1f-4c8f-8e66-1e7a8b2c3d4e";
+    let steering = |id: &str| json!({ "id": id, "text": format!("Push {id}"), "attachments": [] });
+    for case in ["saved", "missing", "foreign"] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let mut p = plan(&root, "fixture:hang fixture:echo private wait result");
+        p["backend"] = "native".into();
+        p["sessionId"] = RESUMED_SESSION.into();
+        // The manager lost every acknowledgement, so the inbox keeps each message. The
+        // second attempt is a reconciliation that stops after its own steering.
+        let mut inbox = Vec::new();
+        for sent in [FIRST, SECOND] {
+            inbox.push(steering(sent));
+            let stop = CancellationToken::new();
+            let (tx, mut rx) = mpsc::channel(64);
+            let attempt = tokio::spawn({
+                let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+                async move { claude_process::run(&c, p, tx, stop).await }
+            });
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while let Some(event) = rx.recv().await {
+                    if event["type"] != "chat.delivered" {
+                        continue;
+                    }
+                    if event["messageId"] == "original" {
+                        std::fs::write(
+                            root.path().join("inbox/messages.json"),
+                            json!(inbox).to_string(),
+                        )
+                        .unwrap();
+                    } else if event["messageId"] == sent {
+                        stop.cancel();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(attempt.await.unwrap().is_err());
+            p["reconcileNativeInput"] = true.into();
+            p["execution"]["recovery"] = true.into();
+            p["nativeHistoryPrompt"] = "fixture:hang fixture:echo Continue.".into();
+        }
+
+        let transcript = c
+            .home
+            .join(".claude/projects/fixture")
+            .join(format!("{RESUMED_SESSION}.jsonl"));
+        let content = std::fs::read_to_string(&transcript).unwrap();
+        let mut entries = content
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 4);
+        match case {
+            "missing" => drop(entries.pop()),
+            "foreign" => entries[1]["sessionId"] = "other".into(),
+            _ => {}
+        }
+        let content = entries.iter().map(|entry| format!("{entry}\n"));
+        std::fs::write(&transcript, content.collect::<String>()).unwrap();
+
+        p["nativeHistoryPrompt"] = "Continue the interrupted conversation.".into();
+        let (result, events) =
+            tokio::time::timeout(Duration::from_secs(8), run_to_end(&c, p.clone()))
+                .await
+                .unwrap();
+        let inputs = std::fs::read_to_string(c.home.join(".claude/inputs.jsonl")).unwrap();
+        for sent in [FIRST, SECOND] {
+            let text = format!("Push {sent}");
+            assert_eq!(inputs.matches(&text).count(), 1, "{case}");
+        }
+        if case != "saved" {
+            assert_eq!(result.unwrap_err().message, UNCERTAIN, "{case}");
+            assert!(events.is_empty(), "{case}: {events:?}");
+            continue;
+        }
+        result.unwrap();
+        assert!(completes(&events));
+        let delivered = events
+            .iter()
+            .filter(|event| event["type"] == "chat.delivered")
+            .map(|event| event["messageId"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, ["original", FIRST, SECOND]);
+    }
+}
+
+#[tokio::test]
+async fn a_dispatched_native_input_continues_only_from_its_saved_transcript_entry() {
+    let transcript = |c: &Config| {
+        c.home
+            .join(".claude/projects/fixture")
+            .join(format!("{RESUMED_SESSION}.jsonl"))
+    };
+    let edit = |path: std::path::PathBuf, change: fn(&mut Value)| {
+        let content = std::fs::read_to_string(&path).unwrap();
+        let mut entry = serde_json::from_str::<Value>(content.trim()).unwrap();
+        change(&mut entry);
+        std::fs::write(&path, format!("{entry}\n")).unwrap();
+    };
+    for case in [
+        "saved",
+        "other message",
+        "other session",
+        "no submission",
+        "no transcript",
+        "torn transcript",
+        "other entry",
+        "subagent entry",
+        "foreign entry",
+        "quoted entry",
+        "no prompt",
+    ] {
+        let root = TempDir::new().unwrap();
+        let c = setup(&root);
+        let submission = root.path().join("result.claude-submission.json");
+        let mut p = plan(&root, "fixture:hang fixture:echo private wait result");
+        p["backend"] = "native".into();
+        p["sessionId"] = RESUMED_SESSION.into();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        let first = tokio::spawn({
+            let (c, p, stop) = (c.clone(), p.clone(), stop.clone());
+            async move { claude_process::run(&c, p, tx, stop).await }
+        });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "chat.delivered" {
+                    stop.cancel();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(first.await.unwrap().is_err());
+
+        p["reconcileNativeInput"] = true.into();
+        p["execution"]["recovery"] = true.into();
+        p["nativeHistoryPrompt"] = "Continue the interrupted conversation.".into();
+        match case {
+            "saved" => {}
+            "other message" => p["execution"]["messageId"] = "another".into(),
+            "other session" => edit(submission.clone(), |saved| {
+                saved["sessionId"] = "7be6ad0c-ff2f-4a68-93c1-2f0a4aef9ef5".into();
+            }),
+            "no submission" => std::fs::remove_file(&submission).unwrap(),
+            "no transcript" => std::fs::remove_file(transcript(&c)).unwrap(),
+            "torn transcript" => {
+                let content = std::fs::read(transcript(&c)).unwrap();
+                std::fs::write(transcript(&c), &content[..content.len() - 3]).unwrap();
+            }
+            "other entry" => edit(transcript(&c), |entry| entry["type"] = "attachment".into()),
+            "subagent entry" => edit(transcript(&c), |entry| entry["isSidechain"] = true.into()),
+            "foreign entry" => edit(transcript(&c), |entry| entry["sessionId"] = "other".into()),
+            "quoted entry" => edit(transcript(&c), |entry| {
+                let wire = entry["uuid"].take();
+                entry["uuid"] = "another".into();
+                entry["message"]["content"][0]["text"] = wire;
+            }),
+            "no prompt" => p["nativeHistoryPrompt"] = "".into(),
+            _ => unreachable!(),
+        }
+
+        let inputs = || {
+            std::fs::read_to_string(c.home.join(".claude/inputs.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // A second lost attempt still proves the original input, never its own prompt.
+        for attempt in 1..=2 {
+            let saved = std::fs::read(&submission).ok();
+            let (result, events) =
+                tokio::time::timeout(Duration::from_secs(8), run_to_end(&c, p.clone()))
+                    .await
+                    .unwrap();
+            if case != "saved" {
+                assert_eq!(result.unwrap_err().message, UNCERTAIN, "{case}");
+                assert!(events.is_empty(), "{case}: {events:?}");
+                assert_eq!(inputs().len(), 1, "{case}");
+                break;
+            }
+            result.unwrap();
+            assert!(completes(&events));
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["type"] == "chat.delivered"
+                        && event["messageId"] == "original")
+            );
+            assert_eq!(std::fs::read(&submission).ok(), saved);
+            let inputs = inputs();
+            assert_eq!(inputs.len(), attempt + 1);
+            assert_eq!(
+                inputs[attempt]["message"]["content"],
+                json!([{ "type": "text", "text": "Continue the interrupted conversation." }])
+            );
+            assert_ne!(inputs[attempt]["uuid"], inputs[0]["uuid"]);
+            // The completed reply was saved but the manager never recorded it.
+            let receipt = root.path().join("result.claude-receipt.json");
+            let (replayed, events) = run_to_end(&c, p.clone()).await;
+            replayed.unwrap();
+            assert!(completes(&events));
+            std::fs::remove_file(receipt).unwrap();
+        }
+    }
 }
 
 #[tokio::test]

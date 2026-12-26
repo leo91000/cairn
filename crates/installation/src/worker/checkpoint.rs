@@ -982,7 +982,11 @@ impl RunCheckpoint {
             }
             // A pause receipt proves that the wrapper stopped, not that
             // the provider accepted its input. Preserve that distinction.
+            // Claude Code cannot check an input it had not accepted yet, so a
+            // confirmed pause keeps its ordinary continuation.
             if !unsent
+                && crate::provider::Provider::of_run(run).ok()
+                    != Some(crate::provider::Provider::Claude)
                 && self.native_resume == dispatched
                 && let Some(history) = self.native_history_for(run)
             {
@@ -1124,7 +1128,8 @@ impl RunCheckpoint {
             self.settled = Some(None);
         } else {
             self.last_error = Some(Some(refusal.message.clone()));
-            self.settled = Some(Some(Settled::failure(RunStatus::Failed, &refusal.message)));
+            let message = self.native_start_failure(&refusal.message);
+            self.settled = Some(Some(Settled::failure(RunStatus::Failed, message)));
         }
         true
     }
@@ -1312,7 +1317,9 @@ impl RunCheckpoint {
         let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
             return None;
         };
-        let Ok(provider @ (Provider::Codex | Provider::Opencode)) = Provider::of_run(run) else {
+        let Ok(provider @ (Provider::Codex | Provider::Opencode | Provider::Claude)) =
+            Provider::of_run(run)
+        else {
             return None;
         };
         let session = run["sessionId"].as_str().filter(|id| !id.is_empty())?;
@@ -1342,7 +1349,9 @@ impl RunCheckpoint {
             return None;
         }
 
-        let require_saved = self.native_steering_ready == Some(true)
+        // Claude Code's transcript can prove a delivery, but not rule one out.
+        let require_saved = provider == Provider::Claude
+            || self.native_steering_ready == Some(true)
             || (self.native_history.is_none() && self.resumes_paused_native_input(run))
             || self
                 .native_history
@@ -1368,6 +1377,18 @@ impl RunCheckpoint {
         self.native_recovery_turn = None;
         self.native_steering_ready = None;
         true
+    }
+
+    /// The reason a continuation failed. A reconciliation that never started follows a
+    /// delivery that may have done work, so it keeps the uncertain outcome instead.
+    pub(super) fn native_start_failure<'a>(&self, reason: &'a str) -> &'a str {
+        if self.native_history.is_some()
+            && !matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
+        {
+            NativeResume::UNCERTAIN_MESSAGE
+        } else {
+            reason
+        }
     }
 
     pub(super) fn preparing_native_history(&self) -> bool {

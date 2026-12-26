@@ -1218,9 +1218,13 @@ impl Execution<'_> {
         let mut native_recovery_boot_id = None;
         let mut native_resume_quota_required = None;
         if prepared["backend"] == "native"
-            && let Some(until) = self
+            && let Some((until, expired)) = self
                 .checkpoint
-                .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+                .read(|saved| {
+                    let until = saved.native_resume?.preparing_until()?;
+                    let reason = "The original native continuation deadline elapsed.";
+                    Some((until, saved.native_start_failure(reason)))
+                })
                 .await
         {
             let until = self
@@ -1234,7 +1238,7 @@ impl Execution<'_> {
                 super::super::held::resume_clock(s, self.run, runner),
             )
             .await
-            .map_err(|_| Error::conflict("The original native continuation deadline elapsed."))??;
+            .map_err(|_| Error::conflict(expired))??;
             let boot_budget = local_deadline
                 .saturating_duration_since(received_at)
                 .as_millis() as u64;
@@ -1344,9 +1348,15 @@ impl Execution<'_> {
         authorization: &crate::plugins::run_credentials::Authorization,
     ) -> Result<()> {
         let stage = self.stage_remote_workspace(runner_url, runner, node_id, authorization);
-        let Some(deadline) = self
+        let Some((deadline, expired)) = self
             .checkpoint
-            .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+            .read(|saved| {
+                let deadline = saved.native_resume?.preparing_until()?;
+                Some((
+                    deadline,
+                    saved.native_start_failure(NativeResume::PREPARATION_EXPIRED),
+                ))
+            })
             .await
         else {
             return stage.await;
@@ -1357,7 +1367,7 @@ impl Execution<'_> {
             .map_or(deadline, |limit| limit.min(deadline));
         let remaining = Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64);
         if remaining.is_zero() {
-            return Err(Error::conflict(NativeResume::PREPARATION_EXPIRED));
+            return Err(Error::conflict(expired));
         }
         // The persisted placement owns fencing even if the request has
         // started staging files on the node when this future is dropped.
@@ -1365,7 +1375,7 @@ impl Execution<'_> {
             biased;
             () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
             () = self.s.shutdown.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
-            () = tokio::time::sleep(remaining) => Err(Error::conflict(NativeResume::PREPARATION_EXPIRED)),
+            () = tokio::time::sleep(remaining) => Err(Error::conflict(expired)),
             result = stage => result,
         }
     }
@@ -1535,9 +1545,9 @@ impl Execution<'_> {
                     {
                         let preparing = c.native_resume.and_then(NativeResume::preparing_until);
                         if preparing != Some(deadline) || now() >= deadline {
-                            return Err(Error::conflict(
+                            return Err(Error::conflict(c.native_start_failure(
                                 "Recovered native continuation is no longer available for launch.",
-                            ));
+                            )));
                         }
                     }
                     if let Some(native) = &admission
@@ -2760,7 +2770,7 @@ impl Execution<'_> {
             return error.to_owned();
         }
         if !saved.last_error().is_empty() {
-            return saved.last_error().to_owned();
+            return saved.native_start_failure(saved.last_error()).to_owned();
         }
         // A conversation shows what continues it: its returned message or its held queue (ADR-0091).
         let next = "";
