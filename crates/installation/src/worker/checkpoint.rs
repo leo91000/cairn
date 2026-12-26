@@ -1370,6 +1370,31 @@ impl RunCheckpoint {
         })
     }
 
+    /// The answer to a Codex wakeup was lost while its manager kept running. Once the
+    /// environment is fenced, the saved thread can tell whether Codex received it.
+    pub(super) fn reconciles_lost_wakeup(&self, run: &Value) -> bool {
+        let within_deadline = matches!(
+            self.native_resume,
+            Some(NativeResume::Dispatched { deadline: Some(deadline) }) if now() < deadline
+        );
+
+        within_deadline
+            && self.wait_launch_claimed(run)
+            && self.native_resume_uncertain()
+            && self.native_steering_ready != Some(true)
+            && self
+                .native_history_for(run)
+                .is_some_and(|history| history.provider == crate::provider::Provider::Codex)
+    }
+
+    /// Leave the environment of a lost wakeup to the fence, as a restart does.
+    pub(super) fn retire_lost_wakeup_environment(&mut self) {
+        self.closing_held_generation = None;
+        if let Some(held) = self.held_environment.take() {
+            self.retired_environment_deadline = Some(held.expires_at);
+        }
+    }
+
     pub(super) fn prepare_native_history(&mut self, run: &Value) -> bool {
         let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
             return false;

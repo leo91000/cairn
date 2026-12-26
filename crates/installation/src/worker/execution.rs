@@ -560,6 +560,9 @@ async fn record_failure_for_revision(
     let id = run_id.to_owned();
     let summary = run_output::redact(&error.message, sensitive);
     let unavailable = error.is_unavailable();
+    // Only a lost or unreadable answer leaves the delivery to be checked. A refusal
+    // or a revoked access ends the turn.
+    let answer_lost = matches!(error.status, 502..=504);
     let capacity = crate::nodes::placement::is_no_capacity(error);
     let capacity_retry_ms = if error.code.as_deref()
         == Some(crate::nodes::placement::RECLAMATION_MEASUREMENT_PENDING)
@@ -653,6 +656,19 @@ async fn record_failure_for_revision(
                 unavailable,
                 cancelled || expired || shutdown.is_cancelled(),
             );
+            let reconcile_wakeup = answer_lost
+                && !cancelled
+                && !expired
+                && !shutdown.is_cancelled()
+                && (saved.controller_recoveries() < MAX_CONTROLLER_RECOVERIES
+                    || saved.has_controller_recovery_reservation())
+                && db
+                    .run(&id)?
+                    .is_some_and(|run| saved.reconciles_lost_wakeup(&run));
+            if reconcile_wakeup {
+                saved.retire_lost_wakeup_environment();
+            }
+            let recover_controller = recover_controller || reconcile_wakeup;
             if recover_controller && !saved.has_controller_recovery_reservation() {
                 saved.controller_recoveries = Some(saved.controller_recoveries() + 1);
                 saved.controller_recovery_reservation = saved.runner_id().map(str::to_owned);
@@ -688,7 +704,7 @@ async fn record_failure_for_revision(
                 "Native turn paused. The saved conversation will resume automatically."
             } else if native_uncertain && shutdown.is_cancelled() {
                 "Recovering after worker restart."
-            } else if native_uncertain {
+            } else if native_uncertain && !reconcile_wakeup {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else if status == RunStatus::Failed {
                 let message = saved.native_start_failure(&summary);
@@ -714,7 +730,9 @@ async fn record_failure_for_revision(
             // A retry already reserved by this transaction is progress. Keep
             // the diagnostic in the run log without ending the conversation
             // with a failure card. A refusal or spent budget remains an error.
-            let retrying = recover_controller && status == RunStatus::Queued && !replay_refused;
+            let retrying = recover_controller
+                && status == RunStatus::Queued
+                && (!replay_refused || reconcile_wakeup);
             if retrying {
                 let reason = if needs_fence {
                     super::schedule::RETRY_AFTER_STOP
@@ -734,7 +752,7 @@ async fn record_failure_for_revision(
                 EventKind::Error
             };
             db.change_run(&id, patch)?;
-            if unavailable && !paused && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
+            if unavailable && !reconcile_wakeup && !paused && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
                 saved.pending_native_start_error = Some(message.to_owned());
             } else {
                 db.event(&id, &kind, message, None)?;
