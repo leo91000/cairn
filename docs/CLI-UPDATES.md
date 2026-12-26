@@ -87,10 +87,11 @@ runtime stage.
 Direct Docker builds must pass these build arguments too; see
 [deployment setup](DEPLOYMENT.md) and the [agent toolkit](TOOLKIT.md).
 
-After the `backend` job succeeds, the separate `cli-qualification` job runs the
-real engine releases it resolved through their adapters, with its own 30-minute
-budget, without credentials and without inference against a vendor. As in
-production, the CLIs may still contact their vendors' public endpoints:
+Once `resolve` succeeds, the separate `cli-qualification` job runs in parallel
+with `backend` and qualifies the real engine releases it resolved through their
+adapters, with its own 30-minute budget, without credentials and without
+inference against a vendor. As in production, the CLIs may still contact their
+vendors' public endpoints:
 
 - OpenCode lists its provider and model catalog. It executes a turn against a
   local model server, without loading global config, and its session resumes with

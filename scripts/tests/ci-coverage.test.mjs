@@ -68,9 +68,10 @@ describe('parallel CI coverage', () => {
 
   it('runs the full backend suite in one nextest pass without a duplicate preflight compile', () => {
     const steps = quality.jobs.backend.steps
-    expect(steps.some(step => step.name === 'Qualify native controller concurrency before building every test binary')).toBe(false)
+    const nextestSteps = steps.filter(step => step.run?.includes('--nextest'))
+    expect(nextestSteps).toHaveLength(1)
     const suite = steps.find(step => step.name === 'Run backend tests across binaries with isolated credentials')
-    expect(suite).toBeDefined()
+    expect(nextestSteps[0]).toBe(suite)
     expect(suite.run).toContain('node scripts/dev/test-backend.mjs --nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
@@ -349,7 +350,7 @@ describe('parallel CI coverage', () => {
       }
     }
 
-    for (const diagnostic of ['backend', 'native']) {
+    for (const diagnostic of ['backend', 'native', 'storage']) {
       for (const backendOnly of [false, true]) {
         for (const cliResult of ['success', 'failure', 'cancelled', 'skipped']) {
           const inputs = { 'ci-diagnostic': diagnostic, 'backend-only': backendOnly }
@@ -634,11 +635,24 @@ describe('parallel CI coverage', () => {
     const containers = job.steps.findIndex(step => step.run?.includes('python3 tests/installation_update_containers.py'))
     expect(web).toBeGreaterThan(-1)
     expect(containers).toBeGreaterThan(web)
-    expect(job.steps[containers].run).toContain('pnpm test:backend --workspace --example native_storage_qualifier')
+    const nodeRuns = job.steps.map(step => step.run ?? '').join('\n')
+    for (const required of [
+      'pnpm validate:pr deploy',
+      'python3 scripts/tests/guest_projects_test.py',
+      'bash tests/installation-installer-container.sh',
+      'python3 tests/installation_update_containers.py',
+      'pnpm test:backend --workspace --example native_storage_qualifier',
+      'node scripts/ci/qualify-native-quota.mjs',
+    ]) {
+      expect(nodeRuns, required).toContain(required)
+    }
+
     // Unit/integration tests already executed by the backend job must not be duplicated in node-checks.
-    expect(job.steps[containers].run).not.toContain('--test worker')
-    expect(job.steps[containers].run).not.toContain('microvm::pool::')
+    for (const duplicate of ['--lib', '--test worker', 'storage::', 'native::directory::', 'microvm::pool::', 'runner::'])
+      expect(nodeRuns, duplicate).not.toContain(duplicate)
+
     const quotaScript = readFileSync(new URL('../ci/qualify-native-quota.mjs', import.meta.url), 'utf8')
+    expect(quotaScript).toContain('\'--workspace\', \'--lib\', \'--no-run\'')
     expect(quotaScript).toContain('\'--workspace\', \'--bin\', \'cairn\'')
   })
 

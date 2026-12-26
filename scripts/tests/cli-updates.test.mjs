@@ -159,6 +159,7 @@ describe('application image tool versions', () => {
     const qualification = jobs['cli-qualification']
     expect(qualification).toBeDefined()
     expect(qualification.needs).toBe('resolve')
+    expect(qualification.if).not.toContain('needs.backend')
     expect(qualification.if).toContain('inputs.backend-only != true')
     expect(qualification.if).toContain('inputs.ci-diagnostic == \'none\' || inputs.ci-diagnostic == \'\'')
     expect(qualification.if).toContain('needs.resolve.result == \'success\'')
