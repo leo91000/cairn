@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       ci-diagnostic:
-        description: Capture backend/native diagnostics or check direct storage during development; never release provenance
+        description: Capture backend/native diagnostics, or check direct storage or a macOS node during development; never release provenance
         type: choice
-        options: [none, backend, native, storage]
+        options: [none, backend, native, storage, macos]
         default: none
       backend-diagnostic-selector:
         description: Fixed backend diagnostic workload; ignored outside ci-diagnostic=backend
@@ -68,6 +68,10 @@ jobs:
       backend-only: ${{ inputs.backend-only }}
       diagnostic-candidate: ${{ inputs.diagnostic-candidate }}
       diagnostic-reference: ${{ inputs.diagnostic-reference }}
+  macos-development:
+    name: Native node on macOS
+    if: github.event_name == 'workflow_dispatch' && inputs.ci-diagnostic == 'macos'
+    uses: ./.github/workflows/macos-native.yaml
   vm-discard-qualification:
     name: Direct VM discard implementation qualification
     needs: resolve

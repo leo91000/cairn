@@ -1,0 +1,33 @@
+name: Native node on macOS
+# Manual only. GitHub's hosted Macs are disposable, so the installer can change them.
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  node:
+    name: Installation and executions
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: cargo build --locked -p cairn-installation --bin cairn
+      - name: Install, run, crash, update and remove a node
+        env:
+          CAIRN_NATIVE_DISPOSABLE_HOST: '1'
+        run: /usr/bin/python3 scripts/tests/macos_node_test.py target/debug/cairn
+  rust:
+    name: Rust tests
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - name: Test the modules with macOS implementations
+        run: cargo test --locked -p cairn-installation --lib -- native::launchd native::quota host:: guest:: background_jobs::

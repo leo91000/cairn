@@ -316,7 +316,11 @@ pub async fn stop(attempt: &str) -> Result<()> {
 /// Suspend or resume every process of an attempt. Report the pause only once an
 /// inventory finds no running member.
 pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
-    let directory = job_directory(&super::state_dir(), attempt)?;
+    set_paused_in(&super::state_dir(), attempt, paused).await
+}
+
+async fn set_paused_in(state: &Path, attempt: &str, paused: bool) -> Result<()> {
+    let directory = job_directory(state, attempt)?;
     let refused = || Error::unavailable("Native storage CPU transition was refused.");
     let record = Membership::read(&directory)?.ok_or_else(refused)?;
 
@@ -451,8 +455,14 @@ fn environment(launch: &Launch<'_>) -> Result<serde_json::Map<String, Value>> {
         .join("runs")
         .join(text(launch.plan, "runId"))
         .join("chat-input");
+    // Engines start `cairn` by name, for their MCP servers and job commands.
+    let binary = std::env::current_exe()?;
+    let binaries = binary
+        .parent()
+        .ok_or_else(|| Error::internal("The node binary has no directory."))?;
     let path = format!(
-        "{}:{}:{SYSTEM_PATH}",
+        "{}:{}:{}:{SYSTEM_PATH}",
+        binaries.display(),
         tools.join("bin").display(),
         launch.home.join(".local/bin").display()
     );
@@ -483,8 +493,23 @@ fn environment(launch: &Launch<'_>) -> Result<serde_json::Map<String, Value>> {
     }
 }
 
+/// Agents see real paths, so the volume must sit where the manager expects its data.
+fn check_data_root(plan: &Value) -> Result<()> {
+    let expected = Path::new(text(plan, "guestDataRoot")).join("runs");
+    let pool = super::workspace::data_root(&super::state_dir());
+    if expected.canonicalize().ok() == Some(pool.canonicalize()?) {
+        return Ok(());
+    }
+    Err(Error::unavailable(format!(
+        "This Mac keeps conversations in {}, but its manager expects {}.",
+        pool.display(),
+        expected.display()
+    )))
+}
+
 /// Writes the job definition and returns the command that submits it.
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
+    check_data_root(launch.plan)?;
     let directory = job_directory(&super::state_dir(), launch.id)?;
     let socket = directory.join(SOCKET);
     let binary = std::env::current_exe()?;

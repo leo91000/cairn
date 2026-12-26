@@ -26,6 +26,7 @@ pub const O_TMPFILE: c_int = 0x4000_0000;
 
 pub const S_IFMT: u32 = ::libc::S_IFMT as u32;
 pub const S_IFREG: u32 = ::libc::S_IFREG as u32;
+pub const S_IFIFO: u32 = ::libc::S_IFIFO as u32;
 pub const S_IFLNK: u32 = ::libc::S_IFLNK as u32;
 pub const S_IFDIR: u32 = ::libc::S_IFDIR as u32;
 
@@ -33,6 +34,7 @@ pub const __WALL: c_int = 0;
 pub const P_PIDFD: idtype_t = ::libc::P_PID;
 
 pub const CGROUP2_SUPER_MAGIC: c_long = 0x6367_7270;
+pub const TMPFS_MAGIC: c_long = 0x0102_1994;
 pub const CLONE_FS: c_int = 0x200;
 pub const CLONE_NEWNS: c_int = 0x0002_0000;
 pub const CLONE_NEWNET: c_int = 0x4000_0000;
@@ -53,6 +55,9 @@ pub const RESOLVE_BENEATH: u64 = 0x08;
 pub const STATX_BASIC_STATS: c_uint = 0x07ff;
 pub const STATX_MNT_ID: c_uint = 0x1000;
 pub const STATX_ATTR_MOUNT_ROOT: c_int = 0x2000;
+pub const FALLOC_FL_KEEP_SIZE: c_int = 0x01;
+pub const FALLOC_FL_PUNCH_HOLE: c_int = 0x02;
+pub const POSIX_FADV_DONTNEED: c_int = 4;
 pub const FICLONE: c_ulong = 0x4004_9409;
 
 pub const PR_SET_DUMPABLE: c_int = 4;
@@ -68,6 +73,7 @@ pub const PR_CAP_AMBIENT_LOWER: c_ulong = 3;
 const UNSUPPORTED: c_long = -1;
 pub const SYS_capget: c_long = UNSUPPORTED;
 pub const SYS_capset: c_long = UNSUPPORTED;
+pub const SYS_ioprio_get: c_long = UNSUPPORTED;
 pub const SYS_ioprio_set: c_long = UNSUPPORTED;
 pub const SYS_mount_setattr: c_long = UNSUPPORTED;
 pub const SYS_move_mount: c_long = UNSUPPORTED;
@@ -223,6 +229,10 @@ pub fn minor(device: u64) -> c_uint {
     ::libc::minor(device as ::libc::dev_t) as c_uint
 }
 
+pub fn makedev(major: c_uint, minor: c_uint) -> u64 {
+    ::libc::makedev(major as i32, minor as i32) as u64
+}
+
 pub unsafe fn prctl(_: c_int, _: c_ulong, _: c_ulong, _: c_ulong, _: c_ulong) -> c_int {
     unsupported()
 }
@@ -251,6 +261,15 @@ pub unsafe fn umount2(_: *const c_char, _: c_int) -> c_int {
 
 pub unsafe fn fallocate(_: c_int, _: c_int, _: off_t, _: off_t) -> c_int {
     unsupported()
+}
+
+/// Returns its error, as the POSIX functions do.
+pub unsafe fn posix_fallocate(_: c_int, _: off_t, _: off_t) -> c_int {
+    ::libc::ENOSYS
+}
+
+pub unsafe fn posix_fadvise(_: c_int, _: off_t, _: off_t, _: c_int) -> c_int {
+    ::libc::ENOSYS
 }
 
 pub unsafe fn statx(_: c_int, _: *const c_char, _: c_int, _: c_uint, _: *mut self::statx) -> c_int {

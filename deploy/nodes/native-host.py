@@ -369,6 +369,8 @@ def json_request(manager, endpoint, payload=None, token=None):
         return json.loads(data)
 
 
+# macos-host.py reuses this supervisor with its own platform and host checks.
+PLATFORM = ('linux', 'x86_64')
 # The release contract with the manager (native/releases.rs). Version 4 ships
 # every coding engine in one tool bundle plus a content-addressed Patchright
 # browser bundle (Google Chrome). Release requests name it, so the manager can tell
@@ -381,6 +383,8 @@ TOOLS_COMPRESSED = 768 * 1024 * 1024
 BROWSER_EXTRACTED = 1024 * 1024 * 1024
 BROWSER_COMPRESSED = 512 * 1024 * 1024
 BROWSER_MANIFEST = 4 * 1024 * 1024
+# Selects another platform's artifacts on the manager.
+ENDPOINT_SUFFIX = ''
 ARTIFACTS = {
     'binary': ('sha256', 'size', 'binaryPath', 'cairn', 0o555),
     'tools': ('toolsSha256', 'toolsSize', 'toolsPath', 'tools.zip', 0o400),
@@ -409,11 +413,9 @@ def validate_release(value):
             raise ValueError('Invalid native release digest.')
     if value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL:
         raise PrerequisiteError('protocol')
-    if value.get('os') != 'linux' or value.get('arch') != 'x86_64':
+    if (value.get('os'), value.get('arch')) != PLATFORM:
         raise ValueError('Native release platform is incompatible.')
-    if (value.get('binaryPath') != '/internal/nodes/native-binary'
-            or value.get('toolsPath') != '/internal/nodes/native-tools'
-            or value.get('browserPath') != '/internal/nodes/native-browser'):
+    if any(value.get(kind + 'Path') != '/internal/nodes/native-' + kind + ENDPOINT_SUFFIX for kind in ARTIFACTS):
         raise ValueError('Unexpected native artifact endpoint.')
     for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', TOOLS_COMPRESSED), ('browserSize', BROWSER_COMPRESSED)):
         if not isinstance(value.get(field), int) or not 0 < value[field] <= maximum:
@@ -452,7 +454,7 @@ def download(manager, release, directory, tools=False, kind=None, code=None, tok
 
 
 def tool_inventory(manifest):
-    if not isinstance(manifest, dict) or manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
+    if not isinstance(manifest, dict) or manifest.get('version') != 1 or (manifest.get('os'), manifest.get('arch')) != PLATFORM:
         raise ValueError('Unknown native tool manifest.')
     expected = {'bin/codex', 'bin/codex-code-mode-host', 'bin/claude', 'bin/opencode', 'bin/node', 'bin/gh', 'bin/agy'}
     entries = manifest.get('files', [])
@@ -521,7 +523,7 @@ def verify_installed(directory, release):
 
 
 def browser_inventory(manifest):
-    if not isinstance(manifest, dict) or manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
+    if not isinstance(manifest, dict) or manifest.get('version') != 1 or (manifest.get('os'), manifest.get('arch')) != PLATFORM:
         raise ValueError('Unknown native browser manifest.')
     entries = manifest.get('files', [])
     if not isinstance(entries, list) or not entries or not all(isinstance(entry, dict) for entry in entries):
@@ -821,6 +823,19 @@ def require_storage():
             raise PrerequisiteError('e2fsprogs')
 
 
+def check_host():
+    require_storage()
+    require_docker_host()
+    configure_docker_apparmor(prepare_docker_tools())
+
+
+def request_release(manager, code=None, token=None):
+    query = {'nativeHostProtocol': NATIVE_HOST_PROTOCOL, 'os': PLATFORM[0], 'arch': PLATFORM[1]}
+    if code:
+        query['code'] = code
+    return validate_release(json_request(manager, '/internal/nodes/native-release', query, token=token))
+
+
 def install(manager):
     manager = origin(manager)
     if (ROOT / 'data/node/identity.json').exists():
@@ -832,9 +847,7 @@ def install(manager):
         raise PrerequisiteError('cgroup') from error
     if not {'cpu', 'memory', 'pids', 'io'} <= controllers:
         raise PrerequisiteError('cgroup')
-    require_storage()
-    require_docker_host()
-    configure_docker_apparmor(prepare_docker_tools())
+    check_host()
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(ROOT, 0o700)
     (ROOT / 'data').mkdir(mode=0o700, exist_ok=True)
@@ -842,7 +855,7 @@ def install(manager):
     code = getpass.getpass('Native node enrollment code: ').strip()
     if not re.fullmatch('[A-Za-z0-9_-]{43}', code):
         raise ValueError('Invalid native enrollment code.')
-    release = json_request(manager, '/internal/nodes/native-release', {'code': code, 'nativeHostProtocol': NATIVE_HOST_PROTOCOL})
+    release = request_release(manager, code=code)
     directory = prepare(manager, release, code=code)
     try:
         workload = pwd.getpwnam('cairn-workload')
@@ -990,9 +1003,7 @@ def wait_for_drain(manager, token):
 
 
 def run():
-    require_storage()
-    require_docker_host()
-    configure_docker_apparmor(prepare_docker_tools())
+    check_host()
     manager = origin(json.loads((ROOT / 'settings.json').read_text())['manager'])
     identity = json.loads((ROOT / 'data/node/identity.json').read_text())
     token = identity['token']
@@ -1010,13 +1021,10 @@ def run():
             draining = False
             try:
                 complete_update(manager, token, current)
-                release = validate_release(json_request(manager, '/internal/nodes/native-release',
-                                                        {'nativeHostProtocol': NATIVE_HOST_PROTOCOL}, token=token))
+                release = request_release(manager, token=token)
                 if not installed_matches(current, release):
-                    require_storage()
+                    check_host()
                     candidate = prepare(manager, release, token=token)
-                    require_docker_host()
-                    configure_docker_apparmor(prepare_docker_tools())
                     verify_workload_tools(candidate)
                     if STOP:
                         break

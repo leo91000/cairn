@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::native::bases_warmer::Wanted;
 
 #[tokio::test]

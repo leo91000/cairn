@@ -1,4 +1,6 @@
 use super::{bases::*, capacity::Shortage, disk, spares::SpareUse};
+#[cfg(not(target_os = "linux"))]
+use crate::linux_abi as libc;
 use crate::{
     microvm::budget::Budget,
     project_archives::Archive,

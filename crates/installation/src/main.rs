@@ -371,19 +371,21 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
         } else {
             tokio::net::UnixStream::connect(
                 cairn_installation::guest::environment().join("control.sock"),
-            ).await?
+            )
+            .await?
         };
     #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(Error::internal(std::io::Error::last_os_error()));
     }
-    let plan: Value = serde_json::from_slice(&tokio::fs::read(cairn_installation::guest::plan()).await?)?;
-    let _docker_activation = if cfg!(target_os = "linux")
-        && cairn_installation::native::administrator(&plan) {
-        Some(cairn_installation::native::docker::administrator::activate_on_request()?)
-    } else {
-        None
-    };
+    let plan: Value =
+        serde_json::from_slice(&tokio::fs::read(cairn_installation::guest::plan()).await?)?;
+    let _docker_activation =
+        if cfg!(target_os = "linux") && cairn_installation::native::administrator(&plan) {
+            Some(cairn_installation::native::docker::administrator::activate_on_request()?)
+        } else {
+            None
+        };
     let launch = provider_launch(&plan, false).await?;
     let remaining = plan["expires"].as_i64().map_or(86_400_000, |expiry| {
         expiry
@@ -463,10 +465,7 @@ async fn provider_launch(
     let state_home = home.join(adapter.state_directory());
     for engine in cairn_installation::provider::Provider::ALL {
         let adapter = engine.adapter();
-        adapter.isolate_environment(
-            &mut env,
-            &home.join(adapter.state_directory()),
-        );
+        adapter.isolate_environment(&mut env, &home.join(adapter.state_directory()));
     }
 
     adapter.configure_environment(&mut env, &state_home);

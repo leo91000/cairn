@@ -124,3 +124,8 @@ pub(crate) fn open_directory_path(
 
     Ok(format!("/proc/self/fd/{}/.", directory.as_raw_fd()).into())
 }
+
+/// The running Cairn inode, even after an update replaced its file.
+pub(crate) fn running_executable() -> std::io::Result<String> {
+    Ok(format!("/proc/{}/exe", std::process::id()))
+}

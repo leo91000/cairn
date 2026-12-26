@@ -3063,7 +3063,7 @@ use crate::attempt_fixture::*;
 #[cfg(test)]
 use crate::run_fixture::DbRunFixture;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod preparation_measurements;
 
 #[cfg(test)]

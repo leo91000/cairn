@@ -613,7 +613,7 @@ class NativeHostTests(unittest.TestCase):
 
             def open_release(request, timeout):
                 self.assertEqual(request.selector, '/internal/nodes/native-release')
-                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 4})
+                self.assertEqual(json.loads(request.data), {'nativeHostProtocol': 4, 'os': 'linux', 'arch': 'x86_64'})
                 if len(delays) == len(outcomes):
                     host.STOP = True
                     return io.BytesIO(json.dumps(current).encode())
@@ -690,7 +690,7 @@ class NativeHostTests(unittest.TestCase):
                     nonlocal maintenance
                     if path.endswith('/native-release'):
                         # The manager learns that this supervisor speaks the current protocol.
-                        self.assertEqual({'nativeHostProtocol': 4}, body)
+                        self.assertEqual({'nativeHostProtocol': 4, 'os': 'linux', 'arch': 'x86_64'}, body)
                         return candidate_release
                     self.assertEqual(token, 'synthetic-node-token')
                     if body['action'] == 'drain':

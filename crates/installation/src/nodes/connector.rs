@@ -171,7 +171,11 @@ async fn register(origin: &url::Url, directory: &Path, file: &mut tokio::fs::Fil
         .trim();
     let request = EnrollRequest {
         code,
-        name: "Linux node",
+        name: if cfg!(target_os = "macos") {
+            "Mac"
+        } else {
+            "Linux node"
+        },
         capabilities: capabilities(directory)?,
         runtime_id: super::component_runtime(),
     };

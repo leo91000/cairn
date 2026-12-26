@@ -14,6 +14,7 @@ pub(crate) use system::{
 };
 pub(crate) use system::{
     available_memory_mi_b, boot_id, cpu_count, memory_mi_b, open_directory_path, process_start,
+    running_executable,
 };
 
 /// The architecture name used by node contracts and release metadata.

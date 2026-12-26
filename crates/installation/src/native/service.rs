@@ -3308,7 +3308,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod start_measurements;
 
 #[cfg(test)]

@@ -1995,7 +1995,7 @@ fn prepare_stdio_tool_selections(plan: &mut Value) -> Result<Vec<tempfile::Named
         ];
         args.extend(original_args.iter().cloned());
         // Use the running, trusted Cairn inode in both guest and native execution.
-        server["command"] = format!("/proc/{}/exe", std::process::id()).into();
+        server["command"] = crate::host::running_executable()?.into();
         server["args"] = json!(args);
         files.push(file);
     }
@@ -2019,7 +2019,7 @@ fn selected_mcp_commands_use_the_running_filter_and_original_arguments() {
     let restricted = &servers["restricted"];
     assert_eq!(
         restricted["command"],
-        format!("/proc/{}/exe", std::process::id())
+        crate::host::running_executable().unwrap()
     );
     assert_eq!(
         restricted["args"],

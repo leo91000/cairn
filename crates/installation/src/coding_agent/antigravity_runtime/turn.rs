@@ -720,7 +720,19 @@ impl Drop for Group {
     }
 }
 
+/// Each process's parent and process group.
+#[cfg(target_os = "macos")]
+fn processes() -> Vec<(i32, i32, i32)> {
+    crate::host::processes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(crate::host::process)
+        .map(|process| (process.pid, process.parent as i32, process.group as i32))
+        .collect()
+}
+
 /// Each process's parent and process group, from `/proc`.
+#[cfg(target_os = "linux")]
 fn processes() -> Vec<(i32, i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();

@@ -147,6 +147,7 @@ describe('parallel CI coverage', () => {
       'ci-storage.yaml': ['workflow_call'],
       'cli-watch.yaml': ['workflow_dispatch'],
       'firecracker-discard.yaml': ['workflow_dispatch'],
+      'macos-native.yaml': ['workflow_call', 'workflow_dispatch'],
       'nested-android.yaml': ['workflow_dispatch'],
       'webkit-dependency-regression.yaml': ['workflow_dispatch'],
     })

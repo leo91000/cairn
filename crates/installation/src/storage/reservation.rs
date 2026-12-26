@@ -363,6 +363,8 @@ pub(crate) fn reserved(directory: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "linux"))]
+    use crate::linux_abi as libc;
     use std::os::fd::AsRawFd;
 
     #[tokio::test]

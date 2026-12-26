@@ -26,9 +26,9 @@ pub mod workspace;
 
 #[cfg(test)]
 mod heartbeat_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod plan_measurements;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod plan_tests;
 
 use crate::{

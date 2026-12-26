@@ -41,6 +41,8 @@ struct Short {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Process {
     pub pid: i32,
+    /// The current parent: another process once the first one exited.
+    pub parent: u32,
     pub unique: u64,
     /// The process that forked this one, even after it exits.
     pub parent_unique: u64,
@@ -63,6 +65,7 @@ pub(crate) fn process(pid: i32) -> Option<Process> {
     let short = info::<Short>(pid, PROC_PIDT_SHORTBSDINFO)?;
     Some(Process {
         pid,
+        parent: short.parent,
         unique: identifiers.unique,
         parent_unique: identifiers.parent_unique,
         group: short.group,
@@ -236,4 +239,12 @@ pub(crate) fn memory_footprint(pid: i32) -> u64 {
         return 0;
     }
     unsafe { usage.assume_init() }.ri_phys_footprint
+}
+
+/// Each installed version keeps its own directory, so this path stays the same file.
+pub(crate) fn running_executable() -> io::Result<String> {
+    std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("The executable path is not text"))
 }
