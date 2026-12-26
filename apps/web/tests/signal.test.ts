@@ -5,6 +5,8 @@ import { exclusiveSuspensionLabel } from '../src/run-status'
 import {
   backgroundWait,
   filOf,
+  filOfProject,
+  filProjectCounts,
   filReadShortcutItem,
   filSections,
   filThread,
@@ -46,6 +48,26 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     ...values,
   }
 }
+
+it('narrows the Fil to one project and counts what each project has to follow', () => {
+  const fil = filOf([
+    chat('asks', { projectId: 'website', pendingQuestions: 1, status: 'running' }),
+    chat('works', { projectId: 'website', status: 'running' }),
+    chat('read', { projectId: 'website', status: 'succeeded', finishedAt: 1 }),
+    chat('failed', { projectId: 'api', status: 'failed' }),
+    chat('free', { status: 'running' }),
+  ])
+  expect(filOfProject(fil, undefined)).toBe(fil)
+
+  const website = filOfProject(fil, 'website')
+  expect(filSections(website).map(section => [section.key, section.items.map(item => item.chatId)])).toEqual([
+    ['needs', ['asks']],
+    ['running', ['works']],
+    ['recent', ['read']],
+  ])
+  expect(filSections(filOfProject(fil, 'gone'))).toEqual([])
+  expect([...filProjectCounts(fil)].sort()).toEqual([['', 1], ['api', 1], ['website', 2]])
+})
 
 it('marks only a focused Fil row or the currently open conversation with E', () => {
   const { all } = filViews(filOf([

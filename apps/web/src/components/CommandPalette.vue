@@ -12,7 +12,6 @@ import {
   watch,
 } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { defaultAgent } from '../agent-use'
 import { canStartChatAs, state } from '../api'
 import { chatList } from '../chat-list'
 import { matchedText, paletteRunsHighlightedCommand, paletteStartsTask } from '../command-palette-keys'
@@ -84,7 +83,7 @@ type Command = {
   at?: number
 } & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
-const starting = computed(() => props.agentId || defaultAgent(state.usableAgents, state.agents))
+const starting = computed(() => props.agentId)
 const startingName = computed(() => starting.value === MAIN_AGENT_ID ? 'the main agent' : state.agents.find(agent => agent.id === starting.value)?.name ?? 'your agent')
 
 const actions = computed<Command[]>(() => {

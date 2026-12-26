@@ -3,6 +3,7 @@ import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
 import {
   accessRows,
   accessSummary,
+  agentForProject,
   canDirectChat,
   canUseAgent,
   chatAccessList,
@@ -102,6 +103,21 @@ it('applies only the changed member when responses arrive out of order', () => {
   expect(withAccess(afterSecond, 'a', [first])).toEqual([second, first])
   expect(withAccess([first, second], 'a', [second])).toEqual([second])
   expect(withAccess([first], 'a', [first])).toEqual([first])
+})
+
+it('proposes the default agent in a project, else the first one that may work there', () => {
+  const everywhere = { access: { projects: null } }
+  const agents = [
+    { id: MAIN_AGENT_ID, access: { projects: ['cairn'] } },
+    { id: 'designer', access: { projects: ['website'] } },
+    { id: 'ops', ...everywhere },
+  ]
+  expect(agentForProject(null, agents, 'cairn')).toBe(MAIN_AGENT_ID)
+  expect(agentForProject(null, agents, 'website')).toBe('designer')
+  // A member only gets an agent they may use.
+  expect(agentForProject(['ops'], agents, 'website')).toBe('ops')
+  // Nobody may work there: the usual agent stays proposed.
+  expect(agentForProject(null, agents.slice(0, 2), 'elsewhere')).toBe(MAIN_AGENT_ID)
 })
 
 it('names the requesting conversation\'s agent in a delegated task\'s read-only notice while it exists', () => {

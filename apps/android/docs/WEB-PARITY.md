@@ -66,14 +66,35 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   again** for it, checks a pending change again when its discard fails, and offers to reload
   a configuration changed elsewhere as soon as a check finds it.
 
+## Shown project on the web (2026-12-26)
+
+- The Fil has a button under its title, **All projects**, that shows one project alone, as the
+  project name does in the middle of Android's header. Its menu gives each project the number of
+  conversations to follow, counted as on Android. It is absent while the installation has no project.
+- The shown project narrows the sections, the agents at work and **Mark all as read**, whose label
+  then names the project. The Fil's search looks inside it. The number on the **Fil** icon and the
+  home page's questions still cover every project, as the dock badge does on Android.
+- A new conversation starts in the shown project, with the default agent or the first one that may
+  work there. A link that names an agent keeps it, and takes the project when that agent may use it.
+  On the web the composer stays beside the Fil: showing another project moves it while it is empty,
+  unless a link chose its project, and leaves a message already being written with its agent and
+  project, also when the reader opens another conversation and comes back, or reloads the page. A
+  link that names an agent or a project, or asks for none, still decides that part.
+  The command palette offers its words to the agent the composer opens with. Describing a rule
+  starts with the main agent and no project, on both.
+- The choice stays while the page is open on that installation; **Find in the Fil** on an agent's page
+  shows every project again, as that agent's work may be anywhere. On Android it stays while the app
+  shows that installation's pages: an outage, or a member opening an agent from the search, shows every
+  project again. There it also narrows the list of **Agents** and the conversations drawer, which has
+  the same choice; the web's list of agents and its conversation switcher keep every project.
+
 ## Web redesign, fifth step: machines (2026-12-25)
 
 - The web page is named **Machines**, as on Android, and says “machine” wherever it said
   “node” in its own text: agent permissions, placement of a conversation, storage and
   settings. Its address stays `/nodes`; the API, the MCP tools and most errors the server
-  sends keep their words. Android says “machine” on this page and in its dialogs; its other
-  screens still say “node”: an agent's permissions (**Nodes**), a conversation's placement
-  and migration, the retention setting and live sessions.
+  sends keep their words. Android says « machine » in the same places: this page, an agent's
+  permissions, a conversation's placement and migration, the retention setting and live sessions.
 - Both apps list the machines by name, so a refresh does not move them.
 - **Each machine is a card**: its state, the conversations on its slots, the free slots, the
   memory and disk in use against their limits and the agents allowed there. A machine that
@@ -186,7 +207,7 @@ operations and MCP tools do not change.
   conversation, and the Fil stays the home screen, as on phones on the web.
 - **Recent pairs**: on wide windows, a new conversation offers the last agents and
   projects used together; phones on the web keep their agent and project buttons. The home page replaces them with starting ideas when nothing needs the person.
-  Android proposes the shown project and its first usable agent instead.
+  Android lists them under « Récents ». Both propose the shown project first, see *Shown project on the web*.
 - **All balanced**: the home page says when nothing needs the person, as the Fil does
   on Android.
 - **Conversation panel**: Overview, Files and Messages, like the right drawer of the
@@ -272,8 +293,8 @@ phone.
   which leads to **Compte Cairn**. The Fil scrolls underneath, blurred.
 - **Shown project**: it filters the Fil and becomes the project proposed for new
   conversations, with the default agent or, when it may not use that project, the
-  first one that may. The dock badge still counts every project. On the web, the
-  Fil's search already covers projects.
+  first one that may. The dock badge still counts every project. The web has the same choice
+  under the title of its Fil, see *Shown project on the web*.
 - **Sections**: **À traiter**, **À lire**, **En cours**, **Prévues** and
   **Récentes**, in the same order and with the same rules as the web, which keeps
   its English labels. One chip per present section shows that section alone.
@@ -289,8 +310,8 @@ phone.
 - **Conversation**: the conversations button carries the number of items to read;
   the agent's avatar opens the panel and moves while the agent works.
 
-`fil_filtered` (chosen section or `all`) and `fil_project_filtered` (boolean
-`filtered`) exist only on Android, like the controls they measure. They contain
+`fil_filtered` (chosen section or `all`) exists only on Android, like the chips it
+measures. `fil_project_filtered` (boolean `filtered`) is the same on both. They contain
 no title, name or identifier.
 
 ## Editing an agent’s identity
