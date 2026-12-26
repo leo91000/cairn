@@ -68,6 +68,7 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
         } catch (cause: CancellationException) {
             throw cause
         } catch (cause: Exception) {
+            error = cause.message ?: "Impossible de modifier le partage."
             // The change may have been made all the same.
             if (current != null)
                 current =
@@ -78,7 +79,6 @@ internal fun ConversationSharing(vm: CairnViewModel, chatId: String, close: () -
                     } catch (_: Exception) {
                         null
                     }
-            error = cause.message ?: "Impossible de modifier le partage."
         } finally {
             busy = false
         }

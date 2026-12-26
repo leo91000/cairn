@@ -88,11 +88,14 @@ abstract class ChatJourneyCases {
                 screenshot("conversation-sharing", dialog = true)
                 // A lost answer leaves the link as the installation has it.
                 lostShareAnswers.set(1)
-                compose.onNode(hasText("Remplacer le lien")).performScrollTo().performClick()
+                compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
                 waitText("Réponse perdue")
+                waitText("Créer le lien")
                 compose
                     .onNodeWithText("https://example.test/conversations/fixture-link")
-                    .assertExists()
+                    .assertDoesNotExist()
+                compose.onNode(create).performScrollTo().performClick()
+                waitText("https://example.test/conversations/fixture-link")
                 compose.onNodeWithText("Révoquer le lien").performScrollTo().performClick()
                 waitText("Le lien ne fonctionne plus.")
                 compose.onNodeWithText("Réponse perdue").assertDoesNotExist()
