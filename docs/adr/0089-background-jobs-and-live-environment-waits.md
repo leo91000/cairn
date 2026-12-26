@@ -130,8 +130,8 @@ with the `cairn_workspace` tool `keep_environment`:
   deadline. It never moves that deadline; the answer says when it was cut.
   A keep does not override the run's other limits: an agent time limit or an
   account wait can still close the environment before `until`.
-  The reason is masked for known token formats before it is stored, like an
-  exclusive reservation's reason.
+  Before it is stored, the reason is masked like a job name: known token
+  formats and the credentials the run has seen.
 - A new call replaces the keep, so it can shorten or extend it within the
   deadline. Zero ends it. A retried call (same tool-call identity) returns its
   first answer without changing the current keep; the same identity with other
