@@ -159,13 +159,14 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
         relay.installation.clone(),
         relay.stop.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Reconnecting is fixture setup, bounded like the first relay connection.
+    tokio::time::timeout(common::RELAY_STARTUP_LIMIT, async {
         while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("installation must become accessible through the relay again");
     let response = relay
         .get(&format!("{path}?history={history}"))
         .header("last-event-id", cursor.to_string())

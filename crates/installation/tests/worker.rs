@@ -393,9 +393,10 @@ impl Fixture {
     }
 
     /// A session exists before the restart fixture's first turn saves its work.
-    async fn until_restart_ready(&self, id: &str) -> Value {
+    #[track_caller]
+    fn until_restart_ready(&self, id: &str) -> impl Future<Output = Value> {
         let marker = self.run_directory(id).join("codex/fixture-restart.json");
-        self.until(id, |run| {
+        self.until(id, move |run| {
             let ready = std::fs::read(&marker)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -403,7 +404,6 @@ impl Fixture {
             run["sessionId"] == "fixture-chat"
                 && ready.is_some_and(|saved| saved["cwd"] == run["workspace"])
         })
-        .await
     }
 
     /// Returns the active execution count reported by the live worker process.
@@ -420,7 +420,8 @@ impl Fixture {
     }
 
     /// Waits for the live worker to remove every execution from its active set.
-    async fn until_worker_quiescent(&self) -> u64 {
+    #[track_caller]
+    fn until_worker_quiescent(&self) -> impl Future<Output = u64> {
         eventually(
             WORKER_FIXTURE_TIMEOUT,
             WORKER_HEALTH_POLL_INTERVAL,
@@ -435,7 +436,6 @@ impl Fixture {
                 Some(active_runs)
             },
         )
-        .await
     }
 
     /// Creates a chat and sends it `message`.
@@ -447,7 +447,8 @@ impl Fixture {
     }
 
     /// Waits until the chat has a run and returns its id.
-    async fn chat_run(&self, chat_id: &str) -> String {
+    #[track_caller]
+    fn chat_run(&self, chat_id: &str) -> impl Future<Output = String> {
         eventually(
             WORKER_FIXTURE_TIMEOUT,
             Duration::from_millis(30),
@@ -457,20 +458,23 @@ impl Fixture {
                     .map(str::to_owned)
             },
         )
-        .await
     }
 
     /// Waits until `condition` holds for the chat's details.
-    async fn until_chat(&self, chat_id: &str, condition: impl AsyncFn(&Value) -> bool) {
+    #[track_caller]
+    fn until_chat(
+        &self,
+        chat_id: &str,
+        condition: impl AsyncFn(&Value) -> bool,
+    ) -> impl Future<Output = ()> {
         eventually(
             Duration::from_secs(10),
             Duration::from_millis(30),
-            async || {
+            async move || {
                 let detail = self.service.chat_detail(chat_id).await.unwrap();
                 condition(&detail).await.then_some(())
             },
         )
-        .await;
     }
 
     fn run_directory(&self, run: &str) -> PathBuf {
