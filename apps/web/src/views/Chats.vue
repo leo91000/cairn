@@ -84,6 +84,7 @@ import ActivityFeed from '../components/ActivityFeed.vue'
 import AgentAvatar from '../components/AgentAvatar.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
 import AttachMenu from '../components/AttachMenu.vue'
+import ChatFollowups from '../components/ChatFollowups.vue'
 import ChatQuestions from '../components/ChatQuestions.vue'
 import ChatSideQuestions from '../components/ChatSideQuestions.vue'
 import ChatSwitcher from '../components/ChatSwitcher.vue'
@@ -126,6 +127,7 @@ import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
   ArrowUpRight,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronUp,
@@ -1812,6 +1814,13 @@ async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: bool
   finally { busy.value = false }
 }
 
+const followups = ref<InstanceType<typeof ChatFollowups>>()
+
+function scheduledDraft(chat: string, original: string) {
+  if (detail.value?.id === chat && draft.value === original && !editing.value)
+    draft.value = ''
+}
+
 async function updateGoal(update: ChatGoalAction) {
   if (!detail.value || busy.value)
     return false
@@ -2709,6 +2718,15 @@ function key(event: KeyboardEvent) {
               </div>
             </details>
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
+            <ChatFollowups
+              v-if="detail"
+              :key="`followups:${streamPath}`"
+              ref="followups"
+              :chat="detail"
+              :disabled="busy"
+              :read-only="readOnly || noAgent"
+              @scheduled="scheduledDraft"
+            />
             <GoalBar
               v-if="detail?.goal"
               :key="`goal:${streamPath}`"
@@ -2852,6 +2870,17 @@ function key(event: KeyboardEvent) {
                        the message for the next one; stop when the field is empty. Without access a
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      v-if="detail && !editing && !readOnly && !noAgent && !planRequested && !attachments.length && !compactComposer && !goalCommand(draft)"
+                      type="button"
+                      class="round-action text-muted hover:bg-hover"
+                      aria-label="Schedule message"
+                      title="Schedule message"
+                      :disabled="busy"
+                      @click="followups?.open(draft)"
+                    >
+                      <Icon :name="CalendarClock" :size="18" />
+                    </button>
                     <button
                       v-if="steers && !editing && hasDraft && !readOnly"
                       type="button"

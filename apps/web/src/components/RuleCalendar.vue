@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Chat } from '../../../../packages/contracts/chats'
 import type { HookRuleOccurrence } from '../../../../packages/contracts/generated/typescript/HookRuleOccurrence'
 import type { HookRuleRun } from '../../../../packages/contracts/generated/typescript/HookRuleRun'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
@@ -12,7 +13,7 @@ import {
   watch,
 } from 'vue'
 import { useRoute } from 'vue-router'
-import { ChevronLeft, ChevronRight } from '../icons'
+import { CalendarClock, ChevronLeft, ChevronRight } from '../icons'
 import { restoreUnclaimedFocus } from '../navigation-focus'
 import {
   calendarOffset,
@@ -29,6 +30,7 @@ import RuleRunMark from './RuleRunMark.vue'
 
 // The week of the rules: what ran, with how it ended, then what is planned.
 const props = defineProps<{
+  chats?: Chat[]
   rules: HookRuleSummary[]
   runs: HookRuleRun[]
   upcoming: HookRuleOccurrence[]
@@ -49,10 +51,17 @@ const scroller = ref<HTMLElement>()
 const heading = ref<HTMLElement>()
 
 const byId = computed(() => new Map(props.rules.map(rule => [rule.id, rule])))
+// Give each message its own lane identity so the calendar never groups it as a repeated rule.
+const messages = computed(() => new Map<string, { chat: Chat, at: number }>(props.chats?.flatMap(chat =>
+  (chat.scheduledTimes ?? []).map((at, index) => [`message:${chat.id}:${index}`, { chat, at }] as const),
+)))
 const week = computed(() => calendarWeek(
   monday.value,
   props.runs.filter(run => byId.value.has(run.ruleId)),
-  props.upcoming.filter(run => byId.value.has(run.ruleId)),
+  [
+    ...props.upcoming.filter(run => byId.value.has(run.ruleId)),
+    ...Array.from(messages.value, ([ruleId, { at }]) => ({ ruleId, at })),
+  ],
 ))
 const empty = computed(() => week.value.days.every(day => !day.entries.length && !day.often.length))
 const hasOften = computed(() => week.value.days.some(day => day.often.length))
@@ -273,6 +282,18 @@ const pill = 'press pointer-events-auto inline-flex h-10 items-center justify-ce
                 :style="{ top: `${entry.top}px`, height: `${ENTRY_HEIGHT}px` }"
               >
                 <RouterLink
+                  v-if="messages.has(entry.ruleId)"
+                  class="entry bg-soft text-accent!"
+                  :to="`/chats/${encodeURIComponent(messages.get(entry.ruleId)!.chat.id)}`"
+                  :title="`${messages.get(entry.ruleId)!.chat.title}, ${time.format(entry.at)}`"
+                >
+                  <Icon :name="CalendarClock" :size="16" />
+                  <span class="sr-only">{{ messages.get(entry.ruleId)!.chat.paused ? 'Paused message' : 'Scheduled message' }}</span>
+                  <span class="min-w-0 flex-1 truncate">{{ messages.get(entry.ruleId)!.chat.title || 'Message' }}</span>
+                  <time class="shrink-0 text-2xs tabular-nums">{{ time.format(entry.at) }}</time>
+                </RouterLink>
+                <RouterLink
+                  v-else
                   :to="{ query: { ...route.query, rule: entry.ruleId } }"
                   class="entry"
                   :data-rule-entry="entry.ruleId"

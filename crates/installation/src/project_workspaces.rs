@@ -370,6 +370,10 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                 "Outcome saved.".into()
             })
         }
+        "schedule_followup" => ToolResult::from_result(
+            crate::chats::followups::for_agent(s, bearer, args).await,
+            summary,
+        ),
         "update_goal" => {
             ToolResult::from_result(crate::chats::goals::report(s, bearer, args).await, |_| {
                 "Goal updated. End this turn after your final reply.".into()
@@ -495,6 +499,7 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::artifacts::sharing::tool(),
         crate::outcome::tool(),
         crate::chats::goals::tool(),
+        crate::chats::followups::tool(),
         crate::chats::questions::ask_tool(),
         crate::chats::questions::list_tool(),
         crate::chats::questions::cancel_tool(),

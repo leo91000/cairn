@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Chat } from '../../../../packages/contracts/chats'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import { computed, ref, watch } from 'vue'
@@ -18,6 +19,7 @@ import Icon from './Icon.vue'
 import UiSwitch from './UiSwitch.vue'
 
 const props = defineProps<{
+  chats?: Chat[]
   rules: HookRuleSummary[]
   catalog: HookRuleCatalog | null
   busy: boolean
@@ -36,19 +38,35 @@ const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-di
 const month = new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric' })
 const weekday = new Intl.DateTimeFormat('en', { weekday: 'short' })
 const dayLabel = new Intl.DateTimeFormat('en', { dateStyle: 'full' })
-const dates = computed(() => new Set(agenda.value.upcoming.map(item => item.date.toDateString())))
-const weekStart = ref<Date>()
-const selectedDay = ref<string>()
-const week = computed(() => agendaWeek(weekStart.value ?? agenda.value.upcoming[0]?.date ?? new Date()))
-const visible = computed(() => {
-  if (selectedDay.value)
-    return agenda.value.upcoming.filter(item => item.date.toDateString() === selectedDay.value)
-  if (weekStart.value) {
-    const days = new Set(week.value.map(day => day.toDateString()))
-    return agenda.value.upcoming.filter(item => days.has(item.date.toDateString()))
+
+interface Slot {
+  key: string
+  rule?: HookRuleSummary
+  chat?: Chat
+  date: Date
+}
+
+const upcoming = computed(() => {
+  const slots: Slot[] = agenda.value.upcoming.map(({ rule, date }) => ({ rule, date, key: rule.id }))
+  for (const chat of props.chats ?? []) {
+    chat.scheduledTimes?.forEach((at, index) => slots.push({ chat, date: new Date(at), key: `chat-${chat.id}-${index}` }))
   }
 
-  return agenda.value.upcoming
+  return slots.sort((a, b) => a.date.getTime() - b.date.getTime())
+})
+const dates = computed(() => new Set(upcoming.value.map(item => item.date.toDateString())))
+const weekStart = ref<Date>()
+const selectedDay = ref<string>()
+const week = computed(() => agendaWeek(weekStart.value ?? upcoming.value[0]?.date ?? new Date()))
+const visible = computed(() => {
+  if (selectedDay.value)
+    return upcoming.value.filter(item => item.date.toDateString() === selectedDay.value)
+  if (weekStart.value) {
+    const days = new Set(week.value.map(day => day.toDateString()))
+    return upcoming.value.filter(item => days.has(item.date.toDateString()))
+  }
+
+  return upcoming.value
 })
 
 function resetDates() {
@@ -74,7 +92,7 @@ function triggerLabel(rule: HookRuleSummary) {
 
 <template>
   <div class="agenda">
-    <section v-if="agenda.upcoming.length" class="min-w-0" aria-label="Upcoming">
+    <section v-if="upcoming.length" class="min-w-0" aria-label="Upcoming">
       <div class="rounded-[20px] bg-soft p-3 text-accent">
         <div class="flex items-center pl-2">
           <span class="flex-1 text-lg font-bold" aria-live="polite">{{ month.formatRange(week[0], week[6]) }}</span>
@@ -113,14 +131,26 @@ function triggerLabel(rule: HookRuleSummary) {
       <p v-if="!visible.length" class="p-3 text-muted" role="status">
         No next runs this week.
       </p>
-      <div v-for="{ rule, date } in visible" :key="rule.id" class="slot flex items-center gap-3">
+      <div v-for="{ rule, chat, date, key } in visible" :key="key" class="slot flex items-center gap-3">
         <div class="w-10 shrink-0 text-center">
           <span class="block text-xs text-muted">{{ weekday.format(date) }}</span>
           <b class="text-xl">{{ date.getDate() }}</b>
           <span class="block text-xs text-muted">{{ date.toLocaleString('en', { month: 'short' }) }}</span>
         </div>
         <div class="axis" />
+        <RouterLink
+          v-if="chat"
+          class="entry my-1.5 min-w-0 flex-1 rounded-[16px] border border-line bg-surface"
+          :to="`/chats/${encodeURIComponent(chat.slug || chat.id)}`"
+        >
+          <span class="min-w-0 flex-1">
+            <b>{{ chat.title || chat.agentName }}</b>
+            <span class="meta"><Icon :name="Clock" :size="15" />{{ chat.paused ? 'Paused message' : 'Scheduled message' }}</span>
+          </span>
+          <time :datetime="date.toISOString()" class="font-bold text-accent tabular-nums">{{ time.format(date) }}</time>
+        </RouterLink>
         <button
+          v-else-if="rule"
           class="entry my-1.5 min-w-0 flex-1 rounded-[16px] border border-line bg-surface"
           :data-responsive-nav="`rule-${rule.id}`"
           :aria-label="`Open ${rule.name}`"

@@ -585,7 +585,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
             if method == "tools/list" {
                 // Plugin tools such as 1Password's appear only for agents granted an instance.
                 let tools = value["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 16);
+                assert_eq!(tools.len(), 17);
                 assert!(tools.iter().any(|tool| tool["name"] == "start_job"));
                 assert!(
                     !tools
@@ -594,6 +594,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
                 );
                 for name in [
                     "ask_questions",
+                    "schedule_followup",
                     "wait_for",
                     "acquire_exclusive",
                     "release_exclusive",
@@ -692,6 +693,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     for (name, arguments) in [
         ("open_project", json!({ "projectId": id() })),
         ("publish_artifact", json!({ "path": "result.md" })),
+        ("schedule_followup", json!({})),
         ("wait_for", json!({ "delay": 60 })),
         (
             "report_outcome",
@@ -803,7 +805,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
-    assert_eq!(tool_names(&listing).len(), 16);
+    assert_eq!(tool_names(&listing).len(), 17);
     assert!(tool_names(&listing).contains(&"start_job".to_owned()));
 }
 
@@ -2329,4 +2331,63 @@ async fn a_goal_launches_its_next_turn_once_its_question_is_closed() {
         prompt.contains("<goal>\nShip it\n</goal>") && prompt.contains("turn 1 of 50"),
         "{prompt}"
     );
+}
+
+#[tokio::test]
+async fn workspace_suggestions_require_confirmation_and_cannot_target_another_chat() {
+    let (_root, s, _) = fixture().await;
+    let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let token = running_run_token(&s, &run).await;
+    let request = json!({
+        "name": "schedule_followup",
+        "arguments": {
+            "action": "suggest",
+            "id": id(),
+            "at": 4_102_444_800_000_i64,
+            "text": "Check the error rate",
+        },
+    });
+    let mut elsewhere = request.clone();
+    elsewhere["arguments"]["chatId"] = id().into();
+    let denied = workspace_rpc(&s, &token, "tools/call", elsewhere).await;
+    assert_eq!(denied["result"]["isError"], true);
+    for _ in 0..2 {
+        let reply = workspace_rpc(&s, &token, "tools/call", request.clone()).await;
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    let detail = s.chat_detail(text(&chat, "id")).await.unwrap();
+    assert_eq!(detail["followups"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["followups"][0]["suggestion"], true);
+    assert!(detail["scheduledTimes"].is_null());
+}
+
+#[tokio::test]
+async fn workspace_scheduling_requires_a_person_to_have_started_the_turn() {
+    use cairn_installation::native::policy::CALLER;
+
+    let (_root, s, _) = fixture().await;
+    for person in [None, Some("member".to_owned())] {
+        let (chat, current) = CALLER
+            .scope(person.clone(), run(&s, Value::Null, MAIN_AGENT_ID))
+            .await;
+        let token = running_run_token(&s, &current).await;
+        let at = 4_102_444_800_000_i64;
+        let request = json!({
+            "name": "schedule_followup",
+            "arguments": {
+                "action": "schedule",
+                "id": id(),
+                "at": at,
+                "text": "Check the error rate",
+            },
+        });
+        let response = workspace_rpc(&s, &token, "tools/call", request).await;
+        assert_eq!(
+            response["result"]["isError"] == true,
+            person.is_none(),
+            "{response}"
+        );
+        let detail = s.chat_detail(text(&chat, "id")).await.unwrap();
+        assert_eq!(detail["scheduledTimes"], json!(person.map(|_| vec![at])));
+    }
 }

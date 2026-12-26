@@ -30,7 +30,11 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     cancellation or lost supervision stops the environment and is reported; jobs are never \
     restarted implicitly. This wait continues the original task, not a request for more \
     authorization. New user input replaces the wait; pause holds it, stop or deletion cancels it. \
-    At wakeup verify observations and external effects before repeating actions.";
+    At wakeup verify observations and external effects before repeating actions. \
+    For a separate one-time check later in this conversation use cairn_workspace.schedule_followup \
+    with action schedule only on explicit request. When recommending a later check, use action \
+    suggest for a clickable proposal. A suggestion needs confirmation. Scheduled messages survive \
+    intervening replies and do not defer this turn. Confirm scheduling only after tool success.";
 
 /// Probe one observer-sized batch on registration; the durable observer checks the rest.
 const INITIAL_PLUGIN_CHECKS: usize = 4;

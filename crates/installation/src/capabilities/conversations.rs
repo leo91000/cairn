@@ -63,6 +63,8 @@ crate::capabilities::operations! {
         "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. This also stops all working delegated descendants. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.";
     CompactChat = "compact_chat", "run", ChatInput => Chat,
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Supports Codex, Claude Code and Antigravity with ACP. Check get_chat for chat.compaction availability and chat.contextUsage.";
+    UpdateChatFollowup = "update_chat_followup", "run", UpdateChatFollowupInput => ChatFollowup,
+        "Schedule a one-time text message in this conversation. Use schedule with a stable new UUID id, text and future at (Unix ms), or suggest for an inactive proposal. Read get_chat chat.followups for id and revision. Supply both to change or confirm with schedule (text and at required), send now with send, or remove with cancel. Only schedule or send when requested.";
     UpdateChatGoal = "update_chat_goal", "run", UpdateChatGoalInput => Chat,
         "Pause, resume or clear the conversation's goal (chat.goal). Set one by sending a message with message.goal true. An active goal starts another turn after each successful one until the agent reports it complete or blocked, or its automatic turns run out. pause and clear let the current turn finish; use stop_chat to interrupt it, which also pauses the goal. resume continues the work, including after a stopped or failed turn, and renews the automatic turns if the goal had stopped or the queue was paused between turns.";
     DeleteChat = "delete_chat", "manage", ConfirmChatInput => Chat,
@@ -262,6 +264,10 @@ impl ChatOperation {
             }
             ChatOperationId::CompactChat => {
                 let input: ChatInput = decode(input)?;
+                serde_json::to_value(input)?
+            }
+            ChatOperationId::UpdateChatFollowup => {
+                let input: UpdateChatFollowupInput = decode(input)?;
                 serde_json::to_value(input)?
             }
             ChatOperationId::UpdateChatGoal => {

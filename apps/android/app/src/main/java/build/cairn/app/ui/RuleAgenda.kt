@@ -92,6 +92,8 @@ internal fun RuleAgenda(
     modifier: Modifier = Modifier,
     list: LazyListState = rememberLazyListState(),
     padding: PaddingValues = PaddingValues(),
+    chats: List<Chat> = emptyList(),
+    openConversation: (String) -> Unit = {},
     /** What comes above the rules. */
     top: LazyListScope.() -> Unit = {},
 ) {
@@ -99,6 +101,11 @@ internal fun RuleAgenda(
     val (active, blocked) = rules.partition { it.list("blocks").isEmpty() }
     val (broken, stopped) = blocked.partition(::ruleNeedsCare)
     val (clocks, events) = active.partition { it.obj("trigger").text("type") == "clock" }
+    val messages = chats.flatMap { chat ->
+        chat.scheduledTimes.orEmpty().mapIndexed { index, at ->
+            Triple("chat:${chat.id}:$index", chat, Instant.ofEpochMilli(at).atZone(zone))
+        }
+    }
     val upcoming =
         remember(clocks, zone) {
             clocks
@@ -107,7 +114,9 @@ internal fun RuleAgenda(
                 }
                 .sortedBy { it.second }
         }
-    val dates = upcoming.map { it.second.toLocalDate() }.toSet()
+    val dates =
+        (upcoming.map { it.second.toLocalDate() } + messages.map { it.third.toLocalDate() })
+            .toSortedSet()
     var week by rememberSaveable { mutableStateOf<LocalDate?>(null) }
     var day by rememberSaveable { mutableStateOf<LocalDate?>(null) }
     fun resetDates() {
@@ -119,14 +128,16 @@ internal fun RuleAgenda(
     }
     val monday =
         week ?: dates.firstOrNull()?.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-    val visible = upcoming.filter { (_, date) ->
+    fun shown(date: ZonedDateTime): Boolean {
         val local = date.toLocalDate()
-        when {
+        return when {
             day != null -> local == day
             week != null -> local.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)) == week
             else -> true
         }
     }
+    val visible = upcoming.filter { shown(it.second) }
+    val scheduled = messages.filter { shown(it.third) }.sortedBy { it.third }
     val today = LocalDate.now(zone)
 
     LazyColumn(modifier.testTag("rules"), state = list, contentPadding = padding) {
@@ -176,7 +187,7 @@ internal fun RuleAgenda(
                 }
             }
         }
-        if (monday != null && upcoming.isNotEmpty()) {
+        if (monday != null && dates.isNotEmpty()) {
             item(key = "week") {
                 WeekStrip(
                     monday,
@@ -192,7 +203,26 @@ internal fun RuleAgenda(
                     select = { day = if (day == it) null else it },
                 )
             }
-            if (visible.isEmpty())
+            if (scheduled.isNotEmpty()) {
+                item(key = "messages") {
+                    SignalSection("Messages programmés", scheduled.size, RuleInset)
+                }
+                itemsIndexed(scheduled, key = { _, entry -> entry.first }) { index, (_, chat, time)
+                    ->
+                    RuleRowFrame(false, index < scheduled.lastIndex, 64.dp) {
+                        SignalRow(
+                            chat.title.ifBlank { chat.agentName },
+                            agendaDay(time.toLocalDate(), today) +
+                                if (chat.paused) " · En pause" else "",
+                            leading = {
+                                Text(calendarTime.format(time), Modifier.widthIn(min = 52.dp))
+                            },
+                            onClick = { openConversation(chat.id) },
+                        )
+                    }
+                }
+            }
+            if (visible.isEmpty() && scheduled.isEmpty())
                 item(key = "week:empty") {
                     Note(
                         "Aucune prochaine exécution cette semaine.",

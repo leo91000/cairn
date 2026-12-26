@@ -45,6 +45,8 @@ fn summary(chat: &Value) -> Result<Value> {
         "contextUsage",
         "compaction",
         "goal",
+        "followups",
+        "scheduledTimes",
         "environmentExpired",
         "environmentExpiredAt",
         "environmentExpirationCause",
@@ -486,6 +488,7 @@ pub(crate) async fn invoke(
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
             ChatOperationId::ForkChat
+            | ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::EditChatMessage
             | ChatOperationId::ResolveChatDelivery => {
@@ -531,7 +534,8 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
                 })
             }
-            ChatOperationId::SendChatMessage
+            ChatOperationId::UpdateChatFollowup
+            | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
             | ChatOperationId::AskChatSideQuestion
             | ChatOperationId::EditChatMessage
@@ -648,6 +652,18 @@ pub(crate) async fn invoke(
                 commit_authority,
             )
             .await
+        }
+        ChatOperationId::UpdateChatFollowup => {
+            let input = serde_json::from_value(args)?;
+            let result = s
+                .store
+                .transaction(move |db| {
+                    commit_authority.authorize(db)?;
+                    chats::followups::update(db, input, &origin)
+                })
+                .await?;
+            s.worker.notify();
+            Ok(serde_json::to_value(result)?)
         }
         ChatOperationId::UpdateChatGoal => {
             let input: cairn_contracts::UpdateChatGoalInput =

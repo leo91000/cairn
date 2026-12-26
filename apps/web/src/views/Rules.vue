@@ -24,6 +24,7 @@ import { listHookRuleVersions } from '../../../../packages/contracts/generated/l
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
 import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
+import { chatList } from '../chat-list'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
@@ -91,6 +92,9 @@ const listInput = computed(() => ({
   ...(typeof route.query.agent === 'string' ? { agentId: route.query.agent } : {}),
   ...(typeof route.query.instance === 'string' ? { instanceId: route.query.instance } : {}),
 }))
+const datedChats = computed(() => filter.value === 'all' && (wide.value || !query.value) && !listInput.value.instanceId
+  ? chatList.value.filter(chat => chat.scheduledTimes?.length && (!listInput.value.agentId || chat.agentId === listInput.value.agentId))
+  : [])
 const listScope = computed(() => JSON.stringify([pageSession.value, listInput.value]))
 const filters = computed(() => [
   { value: 'all' as const, label: 'All', count: rules.value.length },
@@ -539,6 +543,7 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
         :catalog="catalog"
         :selected="chosenId"
         :week-runs="weekCount"
+        :chats="datedChats"
         :elsewhere="!currentWeek"
         :failed="failed"
         :loading="loading"
@@ -560,7 +565,7 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
         {{ shownError || error }}
       </UiAlert>
       <template v-if="!chosenId">
-        <div v-if="!rules.length && !loading" class="grid min-h-0 flex-1 place-items-center overflow-y-auto px-6 pt-6 pb-24">
+        <div v-if="!rules.length && !datedChats.length && !loading" class="grid min-h-0 flex-1 place-items-center overflow-y-auto px-6 pt-6 pb-24">
           <Empty v-if="!error" title="No rules yet" :description="noRules">
             <UiButton :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
               <Icon :name="Plus" :size="16" />Create a rule
@@ -571,10 +576,11 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
           v-else
           v-model:monday="monday"
           :rules="calendarRules"
+          :chats="datedChats"
           :runs="weekRuns?.runs ?? []"
           :upcoming="upcoming"
           :now="now"
-          :loaded="!!weekRuns"
+          :loaded="!!weekRuns || (!loading && !rules.length)"
           :error="week.error.value"
           :outdated="week.outdated.value"
           :runs-truncated="concerns(weekRuns?.runsTruncated)"
@@ -651,8 +657,9 @@ const listAction = 'grid size-8.5 place-items-center rounded-[11px] text-muted h
       </div>
       <div ref="ruleList" class="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-5 pb-6 [scrollbar-width:thin]" data-testid="rules">
         <RuleAgenda
-          v-if="visible.length"
+          v-if="visible.length || datedChats.length"
           :key="listScope + filter + query"
+          :chats="datedChats"
           :rules="visible"
           :catalog="catalog"
           :busy="!listConfirmed || toggling"

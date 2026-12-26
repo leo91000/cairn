@@ -1659,3 +1659,40 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
         .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
 }
+
+#[tokio::test]
+async fn scheduled_followups_match_public_mcp_and_installation_tools() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, client) = active_run(&s, &main).await;
+        let (target, _) = active_run(&s, &main).await;
+        let chat = text(&target, "chatId");
+        let invoke = client.caller(internal, &["read", "run"]);
+        let request = json!({
+            "chatId": chat,
+            "action": "schedule",
+            "id": uuid::Uuid::new_v4(),
+            "text": "Check again",
+            "at": 4_102_444_800_000_i64,
+        });
+        let saved = invoke("update_chat_followup", request.clone()).await;
+        assert_ne!(saved["result"]["isError"], true, "{saved}");
+        let read = invoke("get_chat", json!({ "chatId": chat })).await;
+        assert_eq!(result(&read)["chat"]["followups"][0], *result(&saved));
+        let cancelled = invoke(
+            "update_chat_followup",
+            json!({
+                "chatId": chat,
+                "action": "cancel",
+                "id": request["id"],
+                "revision": result(&saved)["revision"],
+            }),
+        )
+        .await;
+        assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
+        let read = invoke("get_chat", json!({ "chatId": chat })).await;
+        assert!(result(&read)["chat"]["followups"].is_null());
+    }
+}

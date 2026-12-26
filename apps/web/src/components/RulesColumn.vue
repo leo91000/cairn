@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Chat } from '../../../../packages/contracts/chats'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
 import { computed } from 'vue'
@@ -6,6 +7,7 @@ import { useRoute } from 'vue-router'
 import { state } from '../api'
 import { blockTitles, describeTrigger } from '../hook-rules'
 import {
+  CalendarClock,
   CalendarRange,
   CircleX,
   Search,
@@ -19,6 +21,7 @@ import Icon from './Icon.vue'
 
 // The list beside a rule: the week, then what each rule waits for.
 const props = defineProps<{
+  chats?: Chat[]
   rules: HookRuleSummary[]
   catalog: HookRuleCatalog | null
   selected?: string
@@ -43,6 +46,11 @@ const {
   move,
   clear,
 } = useListSearch(query)
+
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+const messages = computed(() => (props.chats ?? [])
+  .flatMap(chat => (chat.scheduledTimes ?? []).map(at => ({ chat, at })))
+  .sort((a, b) => a.at - b.at))
 
 const own = computed(() => props.rules.filter(rule => rule.creatorAccountId === state.accountId))
 // The choice only means something when someone else also has rules here.
@@ -128,7 +136,25 @@ const row = 'flex scroll-mt-13 items-center gap-3 rounded-[14px] px-2.5 transiti
       </button>
     </div>
 
-    <p v-if="!shown.length" role="status" class="px-2.5 py-4 text-[13px] text-muted">
+    <template v-if="messages.length && !query">
+      <h2 class="mt-4 mb-1 px-2.5 font-sans text-[13px]! font-semibold! text-muted">
+        Scheduled messages
+      </h2>
+      <RouterLink
+        v-for="({ chat, at }, index) in messages"
+        :key="`${chat.id}-${index}`"
+        :to="`/chats/${encodeURIComponent(chat.id)}`"
+        :class="row"
+        class="min-h-14 py-2 hover:bg-table-hover"
+      >
+        <span class="grid size-9 shrink-0 place-items-center rounded-[11px] bg-soft text-accent"><Icon :name="CalendarClock" :size="18" /></span>
+        <span class="min-w-0 flex-1">
+          <span class="block truncate text-sm font-semibold">{{ chat.title || chat.agentName }}</span>
+          <span class="block truncate text-[13px] text-muted">{{ chat.paused ? 'Paused · ' : '' }}{{ date.format(at) }}</span>
+        </span>
+      </RouterLink>
+    </template>
+    <p v-if="!shown.length && (!messages.length || query)" role="status" class="px-2.5 py-4 text-[13px] text-muted">
       {{ loading ? 'Loading the rules…' : unavailable && !rules.length ? 'The rules could not be loaded.' : query ? `No rule matches “${query.trim()}”.` : mine ? 'You have no rules yet.' : 'No rules yet' }}
     </p>
     <template v-for="group in groups" :key="group.title">

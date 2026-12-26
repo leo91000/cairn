@@ -305,7 +305,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `update_chat_followup`, `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `update_chat_goal`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -340,6 +340,30 @@ agent choices, leaving a paused queue paused. Questionnaire answers and plan
 approvals (`requiresPlanApproval`) can only be dismissed. Review the current plan
 and obtain fresh approval before submitting a new implementation request. Repeating the same decision returns the original `resentMessageId`
 (null for dismissal). A conflicting decision is refused.
+
+Use `update_chat_followup` (run) for a one-time message in an existing
+conversation. Use a fresh UUID `id`, `chatId`, `action: "schedule"`, `text`
+(1–4000 characters) and a future `at` in Unix milliseconds. Use `suggest`
+instead for an inactive proposal. Reuse the same ID for a retry.
+`get_chat` includes the pending items in `chat.followups`. Pass the current
+`id` and `revision` with `schedule` and both values to edit or confirm, or
+with `send` or `cancel` to send immediately or remove. The conversation
+list includes only confirmed `scheduledTimes`. The two MCP surfaces use
+the same operation and permissions as the apps.
+
+A conversation holds up to 20 scheduled messages and suggestions. Scheduling
+reserves no runner. At the deadline the installation admits the text to the
+ordinary queue once, with the conversation's then-current defaults. A paused
+queue, an outstanding wait or a full queue holds the message. An offline
+installation catches up on restart. A new message does not cancel the
+schedule. Deleting the conversation removes it. Normal retention applies
+to working files. The message should describe what to check on its own.
+
+Within a turn, `cairn_workspace.schedule_followup` takes the same creation
+fields without `chatId`. It can only target the current conversation. Use
+`schedule` on explicit request in a turn started by a person, or `suggest`
+to offer a clickable action. Planning turns have neither option. This tool
+does not end the current turn. Use `wait_for` for unfinished work.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws
 one, or a message a failed or stopped turn returned to the caller (`returnedTo`);

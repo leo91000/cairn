@@ -1281,6 +1281,15 @@
             "null"
           ]
         },
+        "followups": {
+          "items": {
+            "$ref": "#/definitions/ChatFollowup"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "goal": {
           "anyOf": [
             {
@@ -1459,6 +1468,17 @@
         "revision": {
           "default": "",
           "type": "string"
+        },
+        "scheduledTimes": {
+          "description": "Confirmed send times for the calendar. Message bodies are detail-only.",
+          "items": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "sideQuestionReason": {
           "default": null,
@@ -1854,6 +1874,36 @@
       },
       "required": [
         "messageId"
+      ],
+      "type": "object"
+    },
+    "ChatFollowup": {
+      "properties": {
+        "at": {
+          "format": "int64",
+          "maximum": 253402300799999,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "suggestion": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "text",
+        "at",
+        "suggestion"
       ],
       "type": "object"
     },
@@ -11645,6 +11695,53 @@
       ],
       "type": "object"
     },
+    "UpdateChatFollowupInput": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "pattern": "^(schedule|suggest|send|cancel)$",
+          "type": "string"
+        },
+        "at": {
+          "description": "Unix milliseconds, in the future.",
+          "format": "int64",
+          "maximum": 253402300799999,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "chatId",
+        "id",
+        "action"
+      ],
+      "type": "object"
+    },
     "UpdateChatGoalInput": {
       "additionalProperties": false,
       "properties": {
@@ -12507,6 +12604,7 @@
     "ChatDeliveryResolution": "deserialize",
     "ChatEvent": "deserialize",
     "ChatExecution": "deserialize",
+    "ChatFollowup": "deserialize",
     "ChatGoal": "deserialize",
     "ChatHistoryWindowOutput": "serialize",
     "ChatInput": "deserialize",
@@ -12795,6 +12893,7 @@
     "TimelineChange": "serialize",
     "TimelineEntry": "serialize",
     "TurnTiming": "serialize",
+    "UpdateChatFollowupInput": "deserialize",
     "UpdateChatGoalInput": "deserialize",
     "UpdateMcpInput": "deserialize",
     "UpdateNodeInput": "deserialize",
