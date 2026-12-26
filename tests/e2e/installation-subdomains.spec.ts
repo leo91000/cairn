@@ -279,7 +279,7 @@ async function runInstallationSubdomainJourney(
       await expect(page.getByText('This subdomain is reserved.')).toBeVisible()
       const accountTab = await page.context().newPage()
       await accountTab.goto(`${origin}/installations/${installation.slug}/settings/account`)
-      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(accountTab.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       const previousTab = await page.context().newPage()
       await previousTab.goto(`${hostedOrigin}/chats#open`)
       await expect(previousTab.getByLabel('Message', { exact: true })).toBeVisible()
@@ -298,7 +298,7 @@ async function runInstallationSubdomainJourney(
       await accountTab.bringToFront()
       await accountTab.getByRole('button', { name: 'Open current address' }).click()
       await expect(accountTab).toHaveURL(`${origin}/installations/leo/settings/account`)
-      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(accountTab.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       await accountTab.close()
 
       for (const base of [hostedOrigin, `${origin}/installations/${installation.slug}`, `${origin}/installations/${installation.id}`]) {
@@ -316,7 +316,7 @@ async function runInstallationSubdomainJourney(
       // These settings load after the address form. A 401 on any of their reads
       // would sign out the owner before the subdomain PUT reaches Beacon.
       await expect(page.getByRole('spinbutton', { name: 'Maximum disk per task (GiB)' })).toBeVisible()
-      await expect(page.getByRole('switch', { name: /chat Plan mode/ })).toBeVisible()
+      await expect(page.getByRole('switch', { name: 'Offer Plan in the composer' })).toBeVisible()
       await expect(page.getByRole('spinbutton', { name: 'Days of inactivity' })).toBeVisible()
       await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
       await page.context().clearCookies({ name: 'cairn_session' })
@@ -361,7 +361,7 @@ async function runInstallationSubdomainJourney(
       const retained = await installationRequest('/api/chats', 'POST', {})
       const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
       await page.goto(accountUrl)
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       await page.evaluate(({
         accountId,
         installationId,
@@ -425,7 +425,7 @@ async function runInstallationSubdomainJourney(
       await enableChatPlan(installationRequest)
       const chat = await installationRequest('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
       await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       await page.evaluate(({ accountId, installationId, chat }) => {
         const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
         const scope = `account:${accountId}:${generation}:${installationId}`
@@ -460,7 +460,7 @@ async function runInstallationSubdomainJourney(
 
       for (const text of ['', phrase]) {
         await page.goto(accountUrl)
-        await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+        await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
         await page.keyboard.press('Control+k')
         await expect(search).toBeFocused()
         if (text)
@@ -501,7 +501,7 @@ async function runInstallationSubdomainJourney(
       const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
       const text = 'Plan saved on central Beacon'
       await page.goto(accountUrl)
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       await page.evaluate(({
         accountId,
         installationId,
@@ -547,7 +547,7 @@ async function runInstallationSubdomainJourney(
       await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
       await tab.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
       const request = await navigation
-      await expect(tab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(tab.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       const accountUrl = new URL(request.url())
       expect(accountUrl.searchParams.get('workspace_return')).toBe(workspace)
       const id = accountUrl.searchParams.get(opaqueDraftId)
@@ -888,7 +888,7 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('link', { name: 'Settings', exact: true }).click()
       await expect(page.getByRole('button', { name: 'Open account settings', exact: true })).toBeVisible()
       await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       expect(new URL(page.url()).origin).toBe(origin)
       await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
       await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
@@ -898,7 +898,7 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).press('Enter')
       await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
       await page.keyboard.press('Enter')
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
       await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
       expect(new URL(page.url()).origin).toBe(origin)
@@ -991,6 +991,13 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
       await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
+
+      // A part of the account's page opens on the account's own address, at that part.
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Appearance', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await expect(page).toHaveURL(url => url.origin === origin && url.pathname.endsWith('/settings/account') && url.hash === '#appearance')
+      await expect(page.getByRole('heading', { name: 'Appearance', exact: true })).toBeFocused()
+
       await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
       const extra = await page.evaluate(async (protocol) => {
         const session = await (await fetch('/api/account/session')).json()
@@ -1062,14 +1069,14 @@ async function runInstallationSubdomainJourney(
     await expect(page).toHaveURL(`${hostedOrigin}/`)
     const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
     await page.goto(accountUrl)
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     await page.keyboard.press('Control+k')
     await expect(page.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
     await page.keyboard.press('Enter')
     await expect(page).toHaveURL(`${hostedOrigin}/chats`)
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
     await page.goto(accountUrl)
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     await page.evaluate(({ accountId, id, chatId }) => {
       const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
       const key = `cairn-chat-draft:account:${accountId}:${generation}:${id}:${chatId}`
@@ -1118,7 +1125,7 @@ async function runInstallationSubdomainJourney(
       sessionStorage.removeItem(`${key}:plan`)
     }, { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(`${hostedOrigin}/settings/account`)
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     const redirectedAccountUrl = new URL(page.url())
     expect(redirectedAccountUrl.origin).toBe(origin)
     expect(redirectedAccountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
@@ -1170,7 +1177,7 @@ async function runInstallationSubdomainJourney(
       expect(decodeURIComponent(value)).not.toContain('draft=')
     }
 
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     await returnFromAccountWithKeyboard(page.getByRole('link', { name: 'Back to Cairn', exact: true }))
     await expect(page).toHaveURL(`${hostedOrigin}/`)
     await expect(composer).toHaveValue(unsent)
@@ -1298,7 +1305,7 @@ async function runInstallationSubdomainJourney(
     await expect(rulesHeading).toBeVisible()
     await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
     await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)
     await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
     await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
@@ -1316,7 +1323,7 @@ async function runInstallationSubdomainJourney(
     await page.keyboard.press('s')
     const accountSection = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Account', exact: true })
     await accountSection.press('Enter')
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin !== workspaceOrigin || !new URLSearchParams(location.search).has('cairn_workspace_keyboard'))
@@ -1365,7 +1372,7 @@ async function runInstallationSubdomainJourney(
     await page.goto(`${hostedOrigin}/settings`)
     const account = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Account', exact: true })
     await account.press('Enter')
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
     await expect(page).toHaveURL(url => url.origin === origin)
     await returnFromAccountWithKeyboard(page.getByRole('button', { name: 'Back to settings', exact: true }))
     await expect(page).toHaveURL(`${hostedOrigin}/settings`)

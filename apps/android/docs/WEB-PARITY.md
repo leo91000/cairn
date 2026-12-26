@@ -18,6 +18,24 @@ management, warn about credentials and host sudo, preserve concurrent decisions
 on reload and record a boolean on the existing agent save events. The server
 enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
+## Web redesign, seventh step: settings, sign-in and authorizations (2026-12-25)
+
+- **An assistant's authorization** shows a switch for each right when it asks for several.
+  All start on; the approval covers those left on, and cannot be given with none. Both apps
+  keep the declared name marked as unverified, the redirect destination and the proof of
+  identity before approving. Android repeats the rights left on in its confirmation sheet
+  and after the decision; the web returns to the assistant at once.
+- **Settings** opens on cards in both apps. In wide windows the web lists the parts of each
+  page beside it: sign-in and devices, notifications, appearance, people, access tokens and
+  recent changes. Each has an address, such as `/settings/account#appearance`. Android and
+  the web on a phone list pages instead.
+- The web names a signed-in device by its browser and system. The account's devices, its
+  access history, its deletion, and the installation's people and invitations are managed
+  on the web. Android shows people only in the access of an agent.
+- **Signing in** to the web asks for the email address, then the code, beside the stones;
+  Google, GitHub and passkeys come after the address. Without an installation, the web gives the
+  command to run on a machine and accepts a machine's code or an invitation.
+
 ## Web redesign, sixth step: skills and coding-agent settings (2026-12-25)
 
 - **Skills** opens a skill to read it, as Android does: its instructions first, then its
@@ -1064,18 +1082,16 @@ on both platforms through the shared installation OAuth service. The public MCP
 and `cairn_installation` already use the same connection settings operations;
 OAuth consent stays with the signed-in person.
 
-Web and Android share the Signal Pur presentation for account sign-in and MCP OAuth
-authorization: a calm beacon backdrop, unified provider order (passkey first, then
-Google and GitHub with brand marks, then email code), an 8-digit segmented code
-input with inline resend cooldown, and styled Beacon HTML pages for native GitHub
-handover confirmation and completion.
+Web and Android show the Cairn stones on account sign-in and MCP OAuth authorization,
+Google and GitHub with their brand marks, an 8-digit segmented code input with inline
+resend cooldown, and styled Beacon HTML pages for native GitHub handover confirmation
+and completion.
 
 Android's pages outside the workspace (`AuthScreens.kt`) reach the same sign-in methods as the web's.
 What follows is specific to the phone. The web does not remember the last sign-in, propose a
 passkey, or resume a change by itself:
 
-- The welcome page keeps the e-mail field at the bottom, with the providers above it. The
-  code is asked for as a conversation. A complete code is sent once on its own; correcting a
+- The welcome page keeps the e-mail field at the bottom, with the providers above it. A complete code is sent once on its own; correcting a
   refused one takes a tap, since each try counts. « Coller le code » reads the clipboard only
   when tapped.
 - The address and the method of the last sign-in stay on the device after signing out, to
@@ -1092,8 +1108,8 @@ passkey, or resume a change by itself:
 
 MCP OAuth consent (`Authorize.vue` on web and `AuthorizeScreen.kt` on Android) offers the same
 decision on both: the client-to-Cairn bridge, a name marked as unverified, the client's domain and
-its full redirect destination (`HTTPS` vs local app), an installation selector across owned
-installations (web defaults to the account's last-used installation and opens consent on Beacon's
+its full redirect destination (`HTTPS` vs local app), the installation with its state, chosen among
+those owned when there are several (web defaults to the account's last-used installation and opens consent on Beacon's
 `/authorize` page even from a workspace link; Android defaults to its current installation), and the
 requested scopes. Android marks both `run` and `manage` as elevated; web marks `run` only. When
 `/mcp/oauth/preview` reports `confirmationRequired`, web confirms the identity on the page before
@@ -1650,7 +1666,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Area | Native Android implementation | Validation |
 | --- | --- | --- |
 | Installation subdomain | When enabled, Settings → Installation → Web address and Android’s Réglages → Adresse web let only the owner change the Beacon slug. Both explain redirects and browser draft storage. Web opens the new origin. Android also offers the editor on its offline and update-required screen, updates its selection in place and keeps using the canonical Beacon origin and UUID for requests. Like renaming the installation, this requires a Beacon account session outside public MCP and `cairn_installation` grants. | Beacon `installation_hosts`, web `beacon-location`, Chromium/WebKit `installation-subdomains`, shared JVM and device `CairnAccountCases` |
-| Beacon account actions | Sessions, sign-in methods, invitations, members, MCP authorizations and notification devices stay in web and Android with their existing account proofs and native presentation. Per the owner arbitration (#395), they are outside public MCP / `cairn_installation` parity. Both apps retain generated account method calls and models; the response now contains only `methods`. Account reads stay at Beacon independently of installation transport. See `docs/BEACON-CAPABILITIES.md`. | Shared Rust/TS/Kotlin contract corpus, Beacon account/security tests, both tool catalogue exclusion tests, browser account/provider journeys, `NativeAccountCases` on JVM/device |
+| Beacon account actions | Sign-in methods, MCP authorizations and notification devices stay in web and Android with their existing account proofs and native presentation; the account's devices and history, its deletion, invitations and members are managed on the web. Per the owner arbitration (#395), they are outside public MCP / `cairn_installation` parity. Both apps retain generated account method calls and models; the response now contains only `methods`. Account reads stay at Beacon independently of installation transport. See `docs/BEACON-CAPABILITIES.md`. | Shared Rust/TS/Kotlin contract corpus, Beacon account/security tests, both tool catalogue exclusion tests, browser account/provider journeys, `NativeAccountCases` on JVM/device |
 | Typed project lifecycle (#402) | Web and Android use the Rust-generated project model, settings and clients for listing, creating, replacing with the expected revision and deleting. Both keep the editor open on a conflict, preserve creation identities across uncertain responses and retain plugin import as a separate operation. HTTP owner writes, public MCP read/manage scopes and live installation grants remain unchanged. Platform difference: web dialog in English; native Material editor in French. | Backend projects, project_workspaces, creation_retries, http, agent_grants and installation_mcp; generated Rust/TS/Kotlin corpus; workspace/UI project browser flows and ResourceSaveCases on JVM/device. |
 | Relational agent permissions (#404) | Both apps retain the generated permission/settings/preview contracts from A2 and the same owner review, expected-revision conflict and native presentation. Null means all resources; empty lists mean none. Nodes and plugin screens show read-only lists projected from the authoritative relations. Resource technical settings cannot overwrite exclusivity. Public MCP and `cairn_installation` use the same profile commands and retain explicit refusals for permission expansion and sensitive owner approvals. No agent confirmation flow is added. | `agent_grants`, `plugin_agents`, `native_nodes`, `exclusive`, `discord`, `installation_mcp`; shared contract corpus, agent access browser journeys and AgentPage/AgentEditing JVM/device cases. |
 | Typed node inventory and enrollment (#410) | Both apps consume the Rust-generated inventory, capabilities, budgets, configuration revision, enrollment, storage policy and native privilege contracts. A stale configuration keeps the editor open; heartbeat observations retain its revision. All storage policy fields are editable in both apps. A saved policy is applied to the node at once; when the node does not confirm it, it retries on health updates, with the same saved-but-unconfirmed error in both apps. HTTP, public MCP and `cairn_installation` use the same command registry. Machine credentials, certificate pinning, single-use codes, current native owner proofs and backend identity remain unchanged. Web keeps English dialogs; Android keeps French Material editors. Placement, reservations and publications remain at their A10/A11 boundaries. | `nodes`, `native_nodes`, `relay_startup`, Beacon `node_channel`, both tool parity suites, Rust/TS/Kotlin node corpus, node browser journeys and `NodePlacementCases` on JVM/device. |

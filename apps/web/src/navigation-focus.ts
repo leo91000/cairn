@@ -1,9 +1,11 @@
-import type { Ref } from 'vue'
+import type { InjectionKey, Ref } from 'vue'
 import type { FilSection } from './signal'
 import {
+  inject,
   nextTick,
   onBeforeUpdate,
   onUpdated,
+  provide,
   ref,
   watch,
   watchPostEffect,
@@ -95,9 +97,10 @@ export function focusIsClipped(target: Element, { scrollPadding = false }: Focus
   return bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom
 }
 
+/** Browsers take the keyboard from a disabled control a little later: it no longer holds it. */
 export function focusIsUnclaimed(document: Document) {
   const active = document.activeElement
-  return !active || active === document.body || active === document.documentElement
+  return !active || active === document.body || active === document.documentElement || active.matches(':disabled')
 }
 
 export function restoreUnclaimedFocus(document: Document, target: HTMLElement | null | undefined) {
@@ -157,6 +160,64 @@ export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement 
     if (held && next)
       keepFocusOn(held, held.isConnected ? null : next())
   })
+}
+
+const sectionFocus: InjectionKey<{ before: () => void, after: () => void }> = Symbol('section focus')
+
+/**
+ * A section whose controls are disabled while it saves, or leave once used, keeps the keyboard:
+ * on the control just used when it comes back, otherwise on the title of the section once it is gone.
+ * One that stays there but disabled is for the part that saves: see `useBusyFocus`.
+ */
+export function useSectionFocus(section: Readonly<Ref<HTMLElement | null | undefined>>, title: () => HTMLElement | null | undefined) {
+  let held: HTMLElement | undefined
+  let updating = false
+  // The section and its rows update one after the other: only the first of them still sees where the keyboard was.
+  const before = () => {
+    if (updating)
+      return
+
+    updating = true
+    const active = document.activeElement
+    if (active instanceof HTMLElement && section.value?.contains(active) && !active.closest('dialog'))
+      held = active
+    else if (!focusIsUnclaimed(document) || !held?.matches(':disabled'))
+      held = undefined
+  }
+
+  const after = () => {
+    updating = false
+    if (!held || (held.isConnected && held.matches(':disabled')))
+      return
+
+    keepFocusOn(held, held.isConnected ? null : title())
+    held = undefined
+  }
+
+  onBeforeUpdate(before)
+  onUpdated(after)
+  provide(sectionFocus, { before, after })
+}
+
+/** A row draws its own controls, so it updates without its section, which still looks after the keyboard. */
+export function useSectionRowFocus() {
+  const section = inject(sectionFocus, undefined)
+  if (!section)
+    return
+
+  onBeforeUpdate(section.before)
+  onUpdated(section.after)
+}
+
+/** A panel replaced by the confirmation of an identity, and back, leaves the keyboard on the title of what it shows. */
+export function useSwappedFocus(swapped: () => unknown, root: Readonly<Ref<HTMLElement | null | undefined>>) {
+  watch(swapped, async () => {
+    // What was only hidden is shown again after the update.
+    await nextTick()
+    const shown = [...root.value?.querySelectorAll<HTMLElement>('[data-confirmation-title], [data-section-title]') ?? []]
+    if (focusIsUnclaimed(document))
+      shown.some(focusAndReveal)
+  }, { flush: 'post' })
 }
 
 export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
@@ -257,6 +318,8 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
     return
   }
 
+  if (path === '/settings/account' && focusHeading(main, '[data-account-panel] h2'))
+    return
   if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
     return
   if (path === '/settings/sensitive' && focusHeading(main, '[data-sensitive-panel] h2'))

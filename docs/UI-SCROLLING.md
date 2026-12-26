@@ -22,7 +22,11 @@ Dialogs use their existing scroll container. Tool lists and skill previews grow
 inside it; editable text controls and floating select popups retain their native
 interaction. The list beside the rail scrolls
 independently from the content; the rail only scrolls when the window is too short
-for it. The home and new-conversation pages scroll as a whole, composer included.
+for it. A part of a settings page opened from that list is brought to the top of the page,
+and stays there while what is above it loads, until the person scrolls, clicks or types.
+The home and new-conversation pages scroll as a whole, composer included.
+The panel that shows the command to add an installation, above the page, scrolls on its own
+when it would fill more than 60% of the window: the page below keeps its place.
 
 Tailwind layout utilities in `App.vue`, `Tasks.vue`, `RunWorkspace.vue`, and
 `ActivityFeed.vue` own the shrinking viewport chain. Contextual and short-screen

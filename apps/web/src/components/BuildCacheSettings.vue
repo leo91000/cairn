@@ -5,17 +5,27 @@ import { getBuildCacheSettings } from '../../../../packages/contracts/generated/
 import { saveBuildCacheSettings } from '../../../../packages/contracts/generated/saveBuildCacheSettings'
 import { analytics } from '../analytics'
 import { api, notify } from '../api'
+import { useBusyFocus } from '../navigation-focus'
+import SettingsSection from './SettingsSection.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
 const current = ref<BuildCacheSettings>()
 const draft = ref<BuildCacheSettings>()
 const busy = ref(false)
+const section = ref<InstanceType<typeof SettingsSection>>()
+// Nothing is left to save after a success: the title takes over from the button.
+useBusyFocus(() => busy.value, () => section.value?.heading)
 const error = ref('')
 const canSave = computed(() => {
   const value = draft.value
   return value && Number.isInteger(value.localGiB) && value.localGiB >= 1 && value.localGiB <= 4096
     && JSON.stringify(value) !== JSON.stringify(current.value)
+})
+
+const remote = computed(() => {
+  const value = draft.value
+  return Boolean(value && (value.serverUrl || value.bucket || value.endpoint || value.region || value.publish))
 })
 
 async function request(save = false) {
@@ -65,19 +75,23 @@ onMounted(() => request())
 </script>
 
 <template>
-  <section class="panel border-b border-line settings-section mb-5.5 px-0 py-7 phone:py-5">
-    <h2>Cargo build cache</h2>
-    <p class="text-sm text-muted my-3">
+  <SettingsSection ref="section" title="Cargo build cache">
+    <template #description>
       For trusted projects only. On machines with the Cairn mbx shim, native administrator tasks with unrestricted shell access (YOLO) can reuse each other’s binaries. Applies to new turns.
-    </p>
-    <UiAlert v-if="error" class="my-3">
+    </template>
+    <UiAlert v-if="error" class="my-4!">
       {{ error }}
-      <UiButton :disabled="busy" @click="request()">
+      <UiButton
+        size="small"
+        class="mt-3 flex rounded-full"
+        :disabled="busy"
+        @click="request()"
+      >
         Reload build cache settings
       </UiButton>
     </UiAlert>
-    <form v-if="draft" class="grid gap-4 max-w-xl" @submit.prevent="request(true)">
-      <label><input v-model="draft.enabled" type="checkbox" :disabled="busy"> Share compiled Rust code</label>
+    <form v-if="draft" class="grid min-w-0 grid-cols-1 gap-4 py-5" @submit.prevent="request(true)">
+      <label class="check"><input v-model="draft.enabled" type="checkbox" :disabled="busy"> Share compiled Rust code</label>
       <label>Local target per machine (GiB)<input
         v-model.number="draft.localGiB"
         type="number"
@@ -86,12 +100,12 @@ onMounted(() => request())
         required
         :disabled="busy"
       ></label>
-      <p class="text-xs text-muted">
+      <p class="text-[13px] leading-relaxed text-muted">
         Active files can temporarily exceed the target. Leave both destinations empty for local administrator caching only.
       </p>
       <label v-if="!draft.serverUrl">S3 bucket (optional)<input v-model.trim="draft.bucket" maxlength="63" :disabled="busy"></label>
       <template v-if="draft.bucket || draft.endpoint || draft.region">
-        <p class="text-xs text-muted">
+        <p class="text-[13px] leading-relaxed text-muted">
           Install dedicated credentials on each machine. For Cloudflare R2 paste the HTTPS S3 endpoint without a trailing slash. The region fills in automatically. Leave the endpoint blank for AWS.
         </p>
         <label>S3 endpoint<input
@@ -118,23 +132,32 @@ onMounted(() => request())
           @change="!draft.serverUrl && resetRemote()"
         ></label>
         <template v-if="draft.serverUrl">
-          <p class="text-sm text-muted">
+          <p class="text-[13px] leading-relaxed text-muted">
             Use an HTTPS origin without a trailing slash. Provision a project token in each workload. Only writable turns can participate.
             Every reader, including administrators, may run binaries published by these tasks. Enable sharing only if you trust all writers.
           </p>
-          <label><input v-model="draft.protectedNative" type="checkbox" :disabled="busy"> Include protected native tasks</label>
-          <label><input v-model="draft.virtualMachines" type="checkbox" :disabled="busy"> Include virtual machines</label>
+          <label class="check"><input v-model="draft.protectedNative" type="checkbox" :disabled="busy"> Include protected native tasks</label>
+          <label class="check"><input v-model="draft.virtualMachines" type="checkbox" :disabled="busy"> Include virtual machines</label>
         </template>
       </template>
-      <template v-if="draft.serverUrl || draft.bucket || draft.endpoint || draft.region || draft.publish">
-        <label><input v-model="draft.publish" type="checkbox" :disabled="busy"> Allow participating tasks to publish binaries</label>
-        <UiButton type="button" :disabled="busy" @click="resetRemote">
+      <label v-if="remote" class="check"><input v-model="draft.publish" type="checkbox" :disabled="busy"> Allow participating tasks to publish binaries</label>
+      <div class="flex flex-wrap gap-2">
+        <UiButton type="submit" class="rounded-full" :disabled="busy || !canSave">
+          Save build cache settings
+        </UiButton>
+        <UiButton
+          v-if="remote"
+          type="button"
+          class="rounded-full"
+          :disabled="busy"
+          @click="resetRemote"
+        >
           Remove remote cache
         </UiButton>
-      </template>
-      <UiButton type="submit" :disabled="busy || !canSave">
-        Save build cache settings
-      </UiButton>
+      </div>
     </form>
-  </section>
+    <p v-else-if="busy" role="status" class="py-4 text-[13px] text-muted">
+      Loading build cache settings…
+    </p>
+  </SettingsSection>
 </template>

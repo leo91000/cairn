@@ -65,6 +65,7 @@ import AccountMenu from './components/AccountMenu.vue'
 import AccountMethods from './components/AccountMethods.vue'
 import AccountSecurity from './components/AccountSecurity.vue'
 import AuthStage from './components/AuthStage.vue'
+import CairnStones from './components/CairnStones.vue'
 import EmailSignIn from './components/EmailSignIn.vue'
 import Icon from './components/Icon.vue'
 import InstallationClaimCode from './components/InstallationClaimCode.vue'
@@ -72,6 +73,8 @@ import InstallationSharing from './components/InstallationSharing.vue'
 import Modal from './components/Modal.vue'
 import NotificationSettings from './components/NotificationSettings.vue'
 import PendingInvitations from './components/PendingInvitations.vue'
+import SettingsRow from './components/SettingsRow.vue'
+import SettingsSection from './components/SettingsSection.vue'
 import SocialBrandIcon from './components/SocialBrandIcon.vue'
 import UiAlert from './components/UiAlert.vue'
 import UiButton from './components/UiButton.vue'
@@ -80,12 +83,14 @@ import WebUpdateNotice from './components/WebUpdateNotice.vue'
 import { restoreInstallationDrafts, transferInstallationDrafts, transferParameter } from './draft-transfer'
 import { resetFilView } from './fil-view'
 import {
-  KeyRound,
+  Fingerprint,
+  House,
+  LogOut,
   Settings,
 } from './icons'
 import { useInstallationAvailability } from './installation-availability'
-import { installationKey } from './installation-context'
-import { focusAfterAsyncAction } from './navigation-focus'
+import { connectionTone, installationKey } from './installation-context'
+import { focusAfterAsyncAction, restoreUnclaimedFocus } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
 import {
   accountDraftReturnParam,
@@ -115,6 +120,18 @@ const options = ref({ google: false, github: false, passkeys: false })
 const showMethods = ref(false)
 const showSecurity = ref(false)
 const showIdentityConfirmation = ref(false)
+const accountStage = ref<InstanceType<typeof AuthStage>>()
+const accountView = computed(() => showIdentityConfirmation.value ? 'confirmation' : showSecurity.value ? 'security' : showMethods.value ? 'methods' : undefined)
+// Outside an installation each of these replaces the page: the keyboard goes to its title, and back to what opened it.
+watch(accountView, async (_view, left) => {
+  await nextTick()
+  const stage: HTMLElement | undefined = accountStage.value?.$el
+  if (!stage || !session.value?.authenticated)
+    return
+
+  restoreUnclaimedFocus(document, left && stage.querySelector<HTMLElement>(`[data-opens="${left}"]`))
+  || restoreUnclaimedFocus(document, stage.querySelector<HTMLElement>('h1[tabindex="-1"]'))
+}, { flush: 'post' })
 const confirmationTitle = ref('')
 const showNotifications = ref(false)
 const showPerformance = ref(false)
@@ -122,15 +139,12 @@ const ready = ref(false)
 const navigationPending = ref(false)
 const email = ref('')
 const hasAlternativeSignIn = computed(() => options.value.passkeys || options.value.google || options.value.github)
-const hasBothOAuthProviders = computed(() => options.value.google && options.value.github)
 const busy = ref(false)
 const methodBusy = ref(false)
 const error = ref('')
 const claimCode = ref('')
 const claimPending = ref(false)
 const claimCodePanel = ref<InstanceType<typeof InstallationClaimCode>>()
-const showSharing = ref(false)
-const showInvitations = ref(false)
 const confirmLeave = ref(false)
 const invitationsPage = new URLSearchParams(window.location.search).has('invitations')
 const editingName = ref(false)
@@ -141,6 +155,7 @@ const domainSuffix = new URL(beaconOrigin).host
 const deviceCode = ref('')
 const deviceReview = ref<DeviceReview | null>(null)
 const claimStatus = ref('')
+const deviceError = ref('')
 const confirmDetach = ref(false)
 const confirmForget = ref(false)
 const installation = ref<BeaconInstallation | null>(null)
@@ -210,7 +225,7 @@ watch(session, (value) => {
 
   if (installationHost && accountPage) {
     const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
-    redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId, keyboard))
+    redirect(`${accountSettingsUrl(installationHost, false, state.accountId, state.installationId, keyboard)}${window.location.hash}`)
     return
   }
 
@@ -366,6 +381,7 @@ async function signOut() {
     deviceCode.value = ''
     deviceReview.value = null
     claimStatus.value = ''
+    deviceError.value = ''
     confirmDetach.value = false
     confirmForget.value = false
     state.installationId = ''
@@ -459,7 +475,7 @@ async function leaveInstallation() {
 
 async function reviewDevice() {
   busy.value = true
-  error.value = ''
+  deviceError.value = ''
   claimStatus.value = ''
   deviceReview.value = null
   try {
@@ -467,7 +483,7 @@ async function reviewDevice() {
     deviceReview.value = { ...value, code: deviceCode.value }
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to review the installation.'
+    deviceError.value = cause instanceof Error ? cause.message : 'Unable to review the installation.'
   }
   finally {
     busy.value = false
@@ -478,7 +494,7 @@ async function approveDevice() {
   if (!deviceReview.value)
     return
   busy.value = true
-  error.value = ''
+  deviceError.value = ''
   claimStatus.value = ''
   try {
     await installationRequest('device-claim', { code: deviceReview.value.code, confirmation: deviceReview.value.confirmation })
@@ -487,7 +503,7 @@ async function approveDevice() {
     claimStatus.value = 'Installation approved. Finish cairn claim, then restart your manager and refresh installations.'
   }
   catch (cause) {
-    error.value = cause instanceof Error ? cause.message : 'Unable to claim the installation.'
+    deviceError.value = cause instanceof Error ? cause.message : 'Unable to claim the installation.'
   }
   finally {
     busy.value = false
@@ -688,11 +704,28 @@ async function saveSubdomain() {
   }
 }
 
+const renameButton = ref<InstanceType<typeof UiButton>>()
+const nameField = ref<HTMLInputElement>()
+
+async function openRename() {
+  installationName.value = installation.value?.name ?? ''
+  editingName.value = true
+  await nextTick()
+  nameField.value?.focus()
+}
+
+async function closeRename() {
+  editingName.value = false
+  await nextTick()
+  restoreUnclaimedFocus(document, renameButton.value?.$el)
+}
+
 async function renameInstallation() {
   if (!installation.value || busy.value)
     return
   busy.value = true
   error.value = ''
+  let renamed = false
   try {
     const response = await fetch(`/api/installations/${encodeURIComponent(installation.value.id)}`, {
       method: 'PATCH',
@@ -703,7 +736,7 @@ async function renameInstallation() {
     if (!response.ok)
       throw new Error(result.error || 'Unable to rename this installation.')
     installation.value.name = result.name
-    editingName.value = false
+    renamed = true
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Unable to rename this installation.'
@@ -711,6 +744,14 @@ async function renameInstallation() {
   finally {
     busy.value = false
   }
+
+  if (renamed) {
+    await closeRename()
+    return
+  }
+
+  await nextTick()
+  restoreUnclaimedFocus(document, nameField.value)
 }
 
 const { addressChanged } = useInstallationAvailability(session)
@@ -728,6 +769,16 @@ const accountReturnUrl = computed(() => {
     return undefined
 
   return accountWorkspaceDestination(installation.value, session.value.installations, accountWorkspaceReturn, accountReturn, accountUrlParams.get(accountDraftReturnParam))
+})
+
+const installationSummary = computed(() => {
+  if (!installation.value)
+    return ''
+
+  const status = installationStatus(installation.value)
+  if (status !== 'Online')
+    return status
+  return state.transportRoute === 'direct' ? 'Online, connected directly' : 'Online, through the relay'
 })
 
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.
@@ -871,12 +922,22 @@ onMounted(async () => {
       v-if="claimCode || claimPending"
       ref="claimCodePanel"
       :code="claimCode"
-      class="border-b border-line px-4 py-3"
+      class="max-h-[60dvh] shrink-0 overflow-y-auto overscroll-contain border-b border-line px-4 py-3"
     >
-      <UiButton size="small" :disabled="busy" @click="loadSession">
+      <UiButton
+        size="small"
+        class="rounded-full"
+        :disabled="busy"
+        @click="loadSession"
+      >
         Refresh installations
       </UiButton>
-      <UiButton size="small" :disabled="busy" @click="claimCode = ''">
+      <UiButton
+        size="small"
+        class="rounded-full"
+        :disabled="busy"
+        @click="claimCode = ''"
+      >
         Close
       </UiButton>
     </InstallationClaimCode>
@@ -900,31 +961,18 @@ onMounted(async () => {
       :key="`${state.accountId}:${installation.id}`"
       @new-composer="showIdentityConfirmation = false"
     >
-      <template #settings-account>
+      <template v-if="installationSubdomains && centralAccount" #settings-account-action>
         <UiButton
-          v-if="installationSubdomains && centralAccount"
           size="small"
+          class="rounded-full"
           :disabled="busy || methodBusy || state.redirecting"
           @click="accountReturnUrl ? navigateInstallation(installation, accountReturnUrl, $event.detail === 0) : openInstallation(installation)"
         >
           Back to installation
         </UiButton>
-        <section aria-label="Profile" class="border-b border-line py-6">
-          <h2>Profile</h2>
-          <p class="mt-3 break-all text-muted">
-            {{ session.account?.email }}
-          </p>
-        </section>
-        <section aria-label="Notifications" class="border-b border-line py-6">
-          <h2 class="mb-4">
-            Notifications
-          </h2>
-          <NotificationSettings />
-        </section>
-        <div class="border-b border-line py-6">
-          <PerformanceSettings :performance="performanceDiagnostics" />
-        </div>
-        <div class="border-b border-line py-6">
+      </template>
+      <template #settings-account>
+        <div class="min-w-0">
           <AccountMethods
             :email="session.account?.email || ''"
             :options="options"
@@ -938,69 +986,94 @@ onMounted(async () => {
             @signed-out="accountSessionEnded"
           />
         </div>
-        <section aria-label="Account security" class="border-b border-line py-6">
+        <section aria-label="Account security" class="min-w-0">
           <AccountSecurity
             :email="session.account?.email || ''"
             :passkeys="options.passkeys"
+            part="devices"
             embedded
-            @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
+            @confirm-identity="openIdentityConfirmation('Confirm identity before signing out other devices')"
             @signed-out="accountSessionEnded"
           />
         </section>
+        <NotificationSettings embedded />
       </template>
-      <template #settings-installation>
-        <section aria-label="General" class="border-b border-line py-6">
-          <h2>General</h2>
-          <dl class="mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-3 text-sm">
-            <dt class="text-muted">
-              Name
-            </dt><dd class="break-words">
+      <template #settings-account-end>
+        <PerformanceSettings :performance="performanceDiagnostics" embedded />
+        <AccountSecurity
+          :email="session.account?.email || ''"
+          :passkeys="options.passkeys"
+          part="deletion"
+          embedded
+          @signed-out="accountSessionEnded"
+        />
+      </template>
+      <template #settings-installation-heading>
+        <header class="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-3">
+          <span class="grid size-19 shrink-0 place-items-center rounded-3xl border border-line bg-surface phone:size-15 phone:rounded-[18px]"><CairnStones class="w-13 phone:w-10" /></span>
+          <div class="min-w-0 flex-1 basis-52">
+            <h2 class="text-[32px]! leading-tight! font-bold! tracking-[-0.03em]! wrap-anywhere outline-none phone:text-[27px]!" :aria-label="`Installation “${installation.name}”`">
               {{ installation.name }}
-            </dd>
-            <dt class="text-muted">
-              Owner
-            </dt>
-            <dd class="break-all">
-              {{ installation.role === 'owner' ? session.account?.email : 'The account that shared this installation' }}
-            </dd>
-            <dt class="text-muted">
-              Your access
-            </dt><dd>{{ installation.role === 'owner' ? 'Owner' : 'Member' }}</dd>
-          </dl>
-          <div class="mt-5 flex flex-wrap gap-3">
-            <UiButton
-              v-if="installation.role === 'owner'"
-              size="small"
-              :disabled="busy"
-              @click="editingName = !editingName; installationName = installation.name"
-            >
-              Rename installation
-            </UiButton>
-            <UiButton size="small" :disabled="busy" @click="addInstallation">
-              Add an installation
-            </UiButton>
+            </h2>
+            <p class="mt-0.5 flex items-center gap-2 text-[15px] text-muted">
+              <span class="size-1.75 shrink-0 rounded-full" :class="connectionTone(installation, state.transportRoute)" aria-hidden="true" />
+              {{ installationSummary }}
+            </p>
           </div>
-          <form v-if="editingName" class="mt-5 flex flex-wrap items-end gap-3" @submit.prevent="renameInstallation">
-            <label>Installation name<input
+          <UiButton
+            v-if="installation.role === 'owner'"
+            ref="renameButton"
+            size="small"
+            class="rounded-full"
+            aria-label="Rename installation"
+            :aria-expanded="editingName"
+            :disabled="busy"
+            @click="editingName ? closeRename() : openRename()"
+          >
+            Rename
+          </UiButton>
+          <form v-if="editingName" class="settings-card flex w-full min-w-0 flex-wrap items-end gap-2 rounded-[20px] border border-line bg-surface p-5 phone:p-4" @submit.prevent="renameInstallation">
+            <label class="flex-1 basis-56">Installation name<input
+              ref="nameField"
               v-model="installationName"
               required
               maxlength="100"
               :disabled="busy"
             ></label>
-            <UiButton type="submit" :disabled="busy">
-              Save installation name
-            </UiButton>
-            <UiButton :disabled="busy" @click="editingName = false">
+            <UiButton class="rounded-full" :disabled="busy" @click="closeRename">
               Cancel
             </UiButton>
+            <UiButton
+              type="submit"
+              variant="primary"
+              class="rounded-full"
+              :disabled="busy"
+            >
+              Save installation name
+            </UiButton>
           </form>
-        </section>
-        <section v-if="installationHost && installation.role === 'owner'" aria-label="Web address" class="border-b border-line py-6">
-          <h2>Web address</h2>
-          <form class="mt-4 grid gap-3 text-sm" @submit.prevent="saveSubdomain">
+        </header>
+      </template>
+      <template #settings-installation>
+        <SettingsSection title="General" label="General">
+          <SettingsRow label="Owner" :detail="installation.role === 'owner' ? session.account?.email : 'The account that shared this installation'" />
+          <SettingsRow label="Your access" :detail="installation.role === 'owner' ? 'Owner' : 'Member'" />
+          <SettingsRow label="Another installation" detail="Keeps other conversations and accounts apart, on a machine of its own.">
+            <UiButton
+              size="small"
+              class="rounded-full"
+              :disabled="busy"
+              @click="addInstallation"
+            >
+              Add an installation
+            </UiButton>
+          </SettingsRow>
+        </SettingsSection>
+        <SettingsSection v-if="installationHost && installation.role === 'owner'" title="Web address" label="Web address">
+          <form class="grid min-w-0 grid-cols-1 gap-3 py-5 text-sm" @submit.prevent="saveSubdomain">
             <label>
               Installation subdomain
-              <span class="mt-1 flex items-center gap-1">
+              <span class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
                 <input
                   v-model="subdomain"
                   required
@@ -1008,113 +1081,160 @@ onMounted(async () => {
                   autocapitalize="none"
                   autocomplete="off"
                   :spellcheck="false"
-                  class="min-w-0 max-w-sm"
+                  class="min-w-40 flex-1 basis-40"
                   :disabled="busy"
                   aria-describedby="subdomain-help"
                   @input="subdomainError = ''"
                 >
-                <span aria-hidden="true" class="text-muted">.{{ domainSuffix }}</span>
+                <span aria-hidden="true" class="font-normal wrap-anywhere text-muted">.{{ domainSuffix }}</span>
               </span>
             </label>
-            <p id="subdomain-help" class="max-w-prose text-muted">
+            <p id="subdomain-help" class="text-[13px] leading-relaxed text-muted">
               Use lowercase letters, digits and internal hyphens. Old addresses stay reserved and redirect here.
               Save any browser drafts before changing the address. They stay on the old site.
             </p>
-            <UiAlert v-if="subdomainError">
+            <UiAlert v-if="subdomainError" class="my-0!">
               {{ subdomainError }}
             </UiAlert>
-            <UiButton class="justify-self-start" type="submit" :disabled="busy || !subdomain || subdomain === installationHost">
+            <UiButton class="justify-self-start rounded-full" type="submit" :disabled="busy || !subdomain || subdomain === installationHost">
               Save subdomain
             </UiButton>
           </form>
-        </section>
-        <section aria-label="Members and invitations" class="border-b border-line py-6">
-          <h2 class="mb-4">
-            Members &amp; invitations
-          </h2>
-          <div class="flex flex-wrap gap-3">
-            <UiButton
-              v-if="installation.role === 'owner'"
-              size="small"
-              :disabled="busy"
-              @click="showSharing = !showSharing"
-            >
-              Share installation
-            </UiButton>
-            <UiButton size="small" :disabled="busy" @click="showInvitations = !showInvitations">
-              Invitations
-            </UiButton>
-          </div>
-          <InstallationSharing v-if="showSharing && installation.role === 'owner'" :installation-id="installation.id" @close="showSharing = false" />
-          <PendingInvitations v-if="showInvitations" @accepted="id => openInstallation({ id, name: '' })" />
-        </section>
-      </template>
-      <template #settings-installation-heading>
-        <h2 class="text-xl font-heading break-words">
-          Installation “{{ installation.name }}”
-        </h2>
+        </SettingsSection>
+        <InstallationSharing v-if="installation.role === 'owner'" :installation-id="installation.id" :owner-email="session.account?.email || ''" />
+        <PendingInvitations @accepted="id => openInstallation({ id, name: '' })" />
       </template>
       <template #settings-sensitive>
-        <section aria-label="Installation access" class="rounded-xl border border-danger/30 bg-danger-surface p-5">
-          <h2 class="text-danger">
-            Installation access
-          </h2>
-          <p class="my-4 text-sm text-muted">
-            These actions change access to {{ installation.name }}. Data stays on the machine.
-          </p>
-          <div class="flex flex-wrap gap-3">
-            <template v-if="installation.role === 'owner'">
-              <UiButton variant="danger-outline" :disabled="busy" @click="confirmDetach = true">
+        <SettingsSection
+          title="Installation access"
+          label="Installation access"
+          :description="`These actions change access to ${installation.name}. Data stays on the machine.`"
+          danger
+        >
+          <template v-if="installation.role === 'owner'">
+            <SettingsRow label="Detach" detail="Access through Cairn stops. The machine can be claimed again.">
+              <UiButton
+                v-if="!confirmDetach"
+                variant="danger-outline"
+                size="small"
+                class="rounded-full"
+                :disabled="busy"
+                @click="confirmDetach = true"
+              >
                 Detach installation
               </UiButton>
-              <UiButton variant="danger-outline" :disabled="busy" @click="confirmForget = true">
+            </SettingsRow>
+            <div v-if="confirmDetach" class="grid gap-3 pb-5 text-sm">
+              <p>Detach this installation? Access through Cairn will stop. Its data stays on the machine, which can be claimed again.</p>
+              <div class="flex flex-wrap gap-2">
+                <UiButton
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="openIdentityConfirmation('Confirm identity before detaching this installation')"
+                >
+                  Confirm identity
+                </UiButton>
+                <UiButton
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="confirmDetach = false"
+                >
+                  Cancel detachment
+                </UiButton>
+                <UiButton
+                  variant="danger"
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="detachInstallation"
+                >
+                  Confirm detachment
+                </UiButton>
+              </div>
+            </div>
+            <SettingsRow label="Revoke and forget" detail="Its credentials and shared access stop working for good.">
+              <UiButton
+                v-if="!confirmForget"
+                variant="danger-outline"
+                size="small"
+                class="rounded-full"
+                :disabled="busy"
+                @click="confirmForget = true"
+              >
                 Revoke and forget installation
               </UiButton>
-            </template>
-            <UiButton
-              v-else
-              variant="danger-outline"
-              :disabled="busy"
-              @click="confirmLeave = true"
-            >
-              Leave installation
-            </UiButton>
-          </div>
-          <div v-if="confirmLeave" class="grid gap-3 border-b border-line px-4 py-3">
-            <p>Leave this shared installation? You will need a new invitation to return.</p>
-            <UiButton variant="danger" :disabled="busy" @click="leaveInstallation">
-              Confirm leaving
-            </UiButton>
-            <UiButton :disabled="busy" @click="confirmLeave = false">
-              Cancel leaving
-            </UiButton>
-          </div>
-          <div v-if="confirmDetach" class="grid gap-3 border-b border-line px-4 py-3">
-            <p>Detach this installation? Access through Cairn will stop. Its data stays on the machine, which can be claimed again.</p>
-            <UiButton :disabled="busy" @click="openIdentityConfirmation('Confirm identity before detaching this installation')">
-              Confirm identity
-            </UiButton>
-            <UiButton variant="danger" :disabled="busy" @click="detachInstallation">
-              Confirm detachment
-            </UiButton>
-            <UiButton :disabled="busy" @click="confirmDetach = false">
-              Cancel detachment
-            </UiButton>
-          </div>
-          <div v-if="confirmForget" class="grid gap-3 border-b border-line px-4 py-3">
-            <p>Revoke this installation permanently? Its credentials and shared access will stop working. Claim the machine again to return.</p>
-            <p>Its data stays on the machine.</p>
-            <UiButton :disabled="busy" @click="openIdentityConfirmation('Confirm identity before revoking this installation')">
-              Confirm identity
-            </UiButton>
-            <UiButton variant="danger" :disabled="busy" @click="forgetInstallation">
-              Confirm revocation
-            </UiButton>
-            <UiButton :disabled="busy" @click="confirmForget = false">
-              Cancel revocation
-            </UiButton>
-          </div>
-        </section>
+            </SettingsRow>
+            <div v-if="confirmForget" class="grid gap-3 pb-5 text-sm">
+              <p>Revoke this installation permanently? Its credentials and shared access will stop working. Claim the machine again to return.</p>
+              <p>Its data stays on the machine.</p>
+              <div class="flex flex-wrap gap-2">
+                <UiButton
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="openIdentityConfirmation('Confirm identity before revoking this installation')"
+                >
+                  Confirm identity
+                </UiButton>
+                <UiButton
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="confirmForget = false"
+                >
+                  Cancel revocation
+                </UiButton>
+                <UiButton
+                  variant="danger"
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="forgetInstallation"
+                >
+                  Confirm revocation
+                </UiButton>
+              </div>
+            </div>
+          </template>
+          <template v-else>
+            <SettingsRow label="Leave" detail="You lose access to its agents and conversations.">
+              <UiButton
+                v-if="!confirmLeave"
+                variant="danger-outline"
+                size="small"
+                class="rounded-full"
+                :disabled="busy"
+                @click="confirmLeave = true"
+              >
+                Leave installation
+              </UiButton>
+            </SettingsRow>
+            <div v-if="confirmLeave" class="grid gap-3 pb-5 text-sm">
+              <p>Leave this shared installation? You will need a new invitation to return.</p>
+              <div class="flex flex-wrap gap-2">
+                <UiButton
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="confirmLeave = false"
+                >
+                  Cancel leaving
+                </UiButton>
+                <UiButton
+                  variant="danger"
+                  size="small"
+                  class="rounded-full"
+                  :disabled="busy"
+                  @click="leaveInstallation"
+                >
+                  Confirm leaving
+                </UiButton>
+              </div>
+            </div>
+          </template>
+        </SettingsSection>
       </template>
     </App>
     <Modal v-if="showIdentityConfirmation" title="Confirm identity" @close="showIdentityConfirmation = false">
@@ -1132,13 +1252,21 @@ onMounted(async () => {
       </div>
     </Modal>
   </div>
-  <AuthStage v-else label="Cairn account" :busy="busy">
+  <AuthStage
+    v-else
+    ref="accountStage"
+    split
+    label="Cairn account"
+    :busy="busy"
+    :lit="session?.authenticated && !session.installations.length ? 1 : 3"
+    :headline="session?.authenticated ? (session.installations.length ? 'Welcome back.' : 'Now, a machine.') : undefined"
+    :tagline="session?.authenticated ? (session.installations.length ? 'Choose where to pick things up.' : 'Your account is the first stone. A machine is the second: it is where your agents work.') : undefined"
+  >
     <template v-if="!ready">
       <div class="flex flex-col items-center py-4 text-center">
         <div v-if="busy" class="souffle-halo mb-4 size-14" aria-hidden="true">
           <span class="souffle-core grid size-9 place-items-center rounded-xl border border-line bg-surface">
-            <img class="cairn-mark-light size-5.5" src="/brand/cairn-symbol.svg" alt="">
-            <img class="cairn-mark-dark size-5.5" src="/brand/cairn-symbol-dark.svg" alt="">
+            <CairnStones class="w-6" />
           </span>
         </div>
         <p v-if="busy" role="status" class="text-sm font-medium text-muted">
@@ -1147,20 +1275,21 @@ onMounted(async () => {
         <UiAlert v-if="error" class="w-full text-left">
           {{ error }}
         </UiAlert>
-        <UiButton v-if="!busy" class="mt-3 w-full" @click="loadSession">
+        <UiButton v-if="!busy" class="mt-3 w-full rounded-full" @click="loadSession">
           Try again
         </UiButton>
       </div>
     </template>
     <AccountSecurity
       v-else-if="session?.authenticated && (showSecurity || showIdentityConfirmation)"
+      class="settings-card"
       :email="session.account?.email || ''"
       :passkeys="options.passkeys"
       :confirmation-only="showIdentityConfirmation"
       :confirmation-title="confirmationTitle"
       :return-label="showSecurity ? 'Back to account security' : 'Back to installation'"
       @close="showIdentityConfirmation ? showIdentityConfirmation = false : showSecurity = false"
-      @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
+      @confirm-identity="openIdentityConfirmation('Confirm identity before signing out other devices')"
       @confirmed="identityConfirmed"
       @signed-out="accountSessionEnded"
     />
@@ -1178,109 +1307,159 @@ onMounted(async () => {
       @signed-out="accountSessionEnded"
       @close="showMethods = false; error = ''"
     />
-    <template v-else-if="session?.authenticated">
-      <h1 class="font-heading text-2xl mb-3">
-        {{ installation?.name || (session.installations.length ? 'Your installations' : 'No installations yet') }}
-      </h1>
-      <p class="text-muted mb-5 wrap-anywhere">
-        You’re signed in as {{ session.account?.email }}.
-      </p>
-      <PendingInvitations @accepted="id => openInstallation({ id, name: '' })" />
-      <div>
-        <p v-if="!session.installations.length" class="text-muted mb-6 text-sm">
+    <div v-else-if="session?.authenticated" class="grid min-w-0 grid-cols-1 gap-6">
+      <header>
+        <h1 class="text-[25px]! leading-tight! font-bold! wrap-anywhere outline-none" tabindex="-1">
+          {{ installation?.name || (session.installations.length ? 'Your installations' : 'No installations yet') }}
+        </h1>
+        <p class="mt-1.5 text-sm wrap-anywhere text-muted">
+          You’re signed in as {{ session.account?.email }}.
+        </p>
+      </header>
+      <UiAlert v-if="error" class="my-0!">
+        {{ error }}
+      </UiAlert>
+      <ul v-if="session.installations.length" class="settings-card rounded-[20px] border border-line bg-surface px-5 phone:px-4">
+        <SettingsRow
+          v-for="item in session.installations"
+          :key="item.id"
+          tag="li"
+          :icon="House"
+          :label="item.name"
+          :detail="installationStatus(item)"
+        >
+          <UiButton
+            size="small"
+            class="rounded-full"
+            :aria-label="`Open ${item.name}`"
+            @click="openInstallation(item)"
+          >
+            Open
+          </UiButton>
+        </SettingsRow>
+      </ul>
+      <div class="grid min-w-0 grid-cols-1 gap-3">
+        <p v-if="!session.installations.length" class="text-sm text-muted">
           Your Cairn account is ready. Choose Add an installation to get a command,
           then run it on your Linux x86-64 machine. The installation
           will appear here; choose Refresh installations once it is connected.
         </p>
-        <div class="grid gap-2.5 mb-6">
-          <UiButton
-            v-for="item in session.installations"
-            :key="item.id"
-            class="w-full"
-            @click="openInstallation(item)"
-          >
-            {{ item.name }} · {{ installationStatus(item) }}
-          </UiButton>
+        <div class="flex flex-wrap gap-2.5">
           <UiButton
             variant="primary"
-            class="w-full"
+            class="flex-1 basis-48 rounded-full"
             :disabled="busy"
             @click="addInstallation"
           >
             Add an installation
           </UiButton>
-          <UiButton class="w-full" :disabled="busy" @click="loadSession">
+          <UiButton class="flex-1 basis-48 rounded-full bg-surface" :disabled="busy" @click="loadSession">
             Refresh installations
           </UiButton>
         </div>
-        <form class="grid gap-3 mb-6 border-t border-line pt-5" @submit.prevent="reviewDevice">
-          <label>Device claim code<input
-            v-model="deviceCode"
-            required
-            maxlength="30"
-            autocomplete="off"
-            :disabled="busy"
-          ></label>
-          <p class="text-xs text-muted">
-            Only approve a code displayed by a machine you control.
-          </p>
-          <UiButton type="submit" class="w-full" :disabled="busy">
-            Review installation
-          </UiButton>
-          <div
-            v-if="deviceReview"
-            role="dialog"
-            aria-label="Confirm installation claim"
-            class="grid gap-3 rounded-xl border border-line bg-inset p-4"
-          >
-            <p class="font-semibold">
-              Claim {{ deviceReview.name }}?
-            </p>
-            <label>Installation fingerprint<input :value="deviceReview.fingerprint" readonly></label>
-            <p class="text-xs text-muted">
-              Compare this fingerprint with cairn claim in the terminal on a machine you control.
-              This machine will store your conversations, coding-agent accounts and secrets.
-              Do not approve a code sent by someone else, even if they ask you to sign in.
-            </p>
-            <UiButton variant="primary" :disabled="busy" @click="approveDevice">
-              Claim this installation
-            </UiButton>
-            <UiButton :disabled="busy" @click="deviceReview = null">
-              Cancel claim
-            </UiButton>
-          </div>
-          <p v-if="claimStatus" role="status" class="text-sm text-success">
-            {{ claimStatus }}
-          </p>
-        </form>
         <InstallationClaimCode
           v-if="claimCode || claimPending"
           ref="claimCodePanel"
           :code="claimCode"
-          class="mb-6 rounded-xl border border-line bg-inset p-4"
         />
       </div>
-      <UiAlert v-if="error">
-        {{ error }}
-      </UiAlert>
-      <div class="grid gap-2 border-t border-line pt-4">
-        <UiButton class="w-full" :disabled="busy" @click="showNotifications = true">
+      <PendingInvitations @accepted="id => openInstallation({ id, name: '' })" />
+      <SettingsSection title="A code from a machine" description="Only approve a code displayed by a machine you control.">
+        <form class="grid min-w-0 grid-cols-1 gap-3 py-5" @submit.prevent="reviewDevice">
+          <div class="flex min-w-0 flex-wrap items-end gap-2">
+            <label class="flex-1 basis-44">Device claim code<input
+              v-model="deviceCode"
+              required
+              maxlength="30"
+              autocomplete="off"
+              :disabled="busy"
+            ></label>
+            <UiButton type="submit" class="rounded-full" :disabled="busy">
+              Review installation
+            </UiButton>
+          </div>
+          <div
+            v-if="deviceReview"
+            role="dialog"
+            aria-label="Confirm installation claim"
+            class="grid min-w-0 grid-cols-1 gap-3 rounded-2xl border border-line bg-inset p-4"
+          >
+            <p class="font-semibold wrap-anywhere">
+              Claim {{ deviceReview.name }}?
+            </p>
+            <label>Installation fingerprint<input :value="deviceReview.fingerprint" readonly></label>
+            <p class="text-[13px] leading-relaxed text-muted">
+              Compare this fingerprint with cairn claim in the terminal on a machine you control.
+              This machine will store your conversations, coding-agent accounts and secrets.
+              Do not approve a code sent by someone else, even if they ask you to sign in.
+            </p>
+            <div class="flex flex-wrap justify-end gap-2">
+              <UiButton class="rounded-full" :disabled="busy" @click="deviceReview = null; deviceError = ''">
+                Cancel claim
+              </UiButton>
+              <UiButton
+                variant="primary"
+                class="rounded-full"
+                :disabled="busy"
+                @click="approveDevice"
+              >
+                Claim this installation
+              </UiButton>
+            </div>
+          </div>
+          <UiAlert v-if="deviceError" class="my-0!">
+            {{ deviceError }}
+          </UiAlert>
+          <p v-if="claimStatus" role="status" class="text-sm text-success">
+            {{ claimStatus }}
+          </p>
+        </form>
+      </SettingsSection>
+      <div class="flex flex-wrap gap-2 border-t border-line pt-5" role="group" aria-label="Your account">
+        <UiButton
+          size="small"
+          class="rounded-full"
+          :disabled="busy"
+          @click="showNotifications = true"
+        >
           Notifications
         </UiButton>
-        <UiButton class="w-full" :disabled="busy" @click="showPerformance = true">
+        <UiButton
+          size="small"
+          class="rounded-full"
+          :disabled="busy"
+          @click="showPerformance = true"
+        >
           Performance diagnostics
         </UiButton>
-        <UiButton class="w-full" :disabled="busy" @click="openMethods">
+        <UiButton
+          size="small"
+          class="rounded-full"
+          :disabled="busy"
+          data-opens="methods"
+          @click="openMethods"
+        >
           Sign-in methods
         </UiButton>
-        <UiButton class="w-full" :disabled="busy" @click="showSecurity = true">
+        <UiButton
+          size="small"
+          class="rounded-full"
+          :disabled="busy"
+          data-opens="security"
+          @click="showSecurity = true"
+        >
           Account security
         </UiButton>
-        <UiButton class="w-full" :disabled="busy" @click="signOut">
-          Sign out
+        <UiButton
+          size="small"
+          class="rounded-full"
+          :disabled="busy"
+          @click="signOut"
+        >
+          <Icon :name="LogOut" :size="15" />Sign out
         </UiButton>
       </div>
-    </template>
+    </div>
     <EmailSignIn
       v-else
       v-model:email="email"
@@ -1289,53 +1468,44 @@ onMounted(async () => {
       :request="accountRequest"
       @signed-in="session = $event"
     >
-      <div v-if="hasAlternativeSignIn" class="grid gap-2.5 mb-5">
-        <UiButton
-          v-if="options.passkeys"
-          class="h-11 w-full rounded-[11px] border-transparent bg-soft text-accent enabled:hover:bg-soft/80"
-          :disabled="busy"
-          @click="passkey()"
-        >
-          <Icon :name="KeyRound" :size="16" />
-          Sign in with a passkey
-        </UiButton>
-        <div
-          v-if="options.google || options.github"
-          class="grid gap-2.5"
-          :class="hasBothOAuthProviders ? 'grid-cols-2 phone:grid-cols-1' : 'grid-cols-1'"
-        >
+      <template v-if="hasAlternativeSignIn">
+        <div class="auth-divider mt-7 mb-4" aria-hidden="true">
+          or
+        </div>
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(96px,1fr))] gap-2.5">
           <UiButton
             v-if="options.google"
-            class="h-11 w-full rounded-[11px] bg-surface"
+            class="h-12 rounded-full bg-surface"
+            aria-label="Continue with Google"
             :disabled="busy"
             @click="oauth('google')"
           >
-            <SocialBrandIcon provider="google" />
-            <span><span v-if="hasBothOAuthProviders" class="sr-only">Continue with </span>{{ hasBothOAuthProviders ? 'Google' : 'Continue with Google' }}</span>
+            <SocialBrandIcon provider="google" />Google
           </UiButton>
           <UiButton
             v-if="options.github"
-            class="h-11 w-full rounded-[11px] bg-surface"
+            class="h-12 rounded-full bg-surface"
+            aria-label="Continue with GitHub"
             :disabled="busy"
             @click="oauth('github')"
           >
-            <SocialBrandIcon provider="github" />
-            <span><span v-if="hasBothOAuthProviders" class="sr-only">Continue with </span>{{ hasBothOAuthProviders ? 'GitHub' : 'Continue with GitHub' }}</span>
+            <SocialBrandIcon provider="github" />GitHub
+          </UiButton>
+          <UiButton
+            v-if="options.passkeys"
+            class="h-12 rounded-full bg-surface"
+            aria-label="Sign in with a passkey"
+            :disabled="busy"
+            @click="passkey()"
+          >
+            <Icon :name="Fingerprint" :size="17" />Passkey
           </UiButton>
         </div>
-      </div>
-
-      <div v-if="hasAlternativeSignIn" class="auth-divider mb-5" aria-hidden="true">
-        or by email
-      </div>
+      </template>
     </EmailSignIn>
 
     <template v-if="ready && !session?.authenticated" #footer>
-      <div class="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1">
-        <a class="underline underline-offset-3 hover:text-ink" href="/privacy">Privacy Policy</a>
-        <span aria-hidden="true">·</span>
-        <span>Your agents keep running on your installations.</span>
-      </div>
+      <a class="underline underline-offset-3 hover:text-ink" href="/privacy">Privacy Policy</a>
     </template>
   </AuthStage>
   <Modal v-if="session?.authenticated && showNotifications" title="Notifications" @close="showNotifications = false">

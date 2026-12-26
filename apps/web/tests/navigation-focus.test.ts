@@ -92,6 +92,15 @@ it.each([0, 1])('requests composer focus only for keyboard activation of a New c
   expect(open).toHaveBeenCalledWith(detail === 0, opener)
 })
 
+it('takes the keyboard back from a disabled control the browser has not let go of yet', () => {
+  const save = focusTarget(true, true)
+  const title = focusTarget()
+  const document = { activeElement: save.element } as unknown as Document
+
+  expect(restoreUnclaimedFocus(document, title.element)).toBe(true)
+  expect(title.focus).toHaveBeenCalledOnce()
+})
+
 it('leaves modified New conversation link activation to the browser and blocks disabled navigation', () => {
   const open = vi.fn()
   const preventDefault = vi.fn()

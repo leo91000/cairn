@@ -297,7 +297,7 @@ internal fun PeopleSection(
             if (people.loaded && people.rows.isEmpty() && people.invited.isEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text(
-                    "Aucun membre pour l’instant. Invitez des personnes depuis « Membres et invitations » dans les réglages de l’installation sur le web, puis choisissez ici qui peut utiliser $name.",
+                    "Aucun membre pour l’instant. Invitez des personnes depuis « People » dans les réglages de l’installation sur le web, puis choisissez ici qui peut utiliser $name.",
                     Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -103,6 +103,7 @@ import {
   phoneSettingsReturnSection,
   settingsPage,
 } from './settings-paths'
+import { settingsSectionId, settingsSectionRequest } from './settings-sections'
 import { typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
 import { useSpaceNotes } from './space-status'
@@ -441,6 +442,12 @@ function focusMain() {
 }
 
 function focusDestination(path: string) {
+  const section = path.startsWith('/settings/') && settingsSectionId(path.slice('/settings/'.length), route.hash)
+  if (section) {
+    settingsSectionRequest.value = { id: section, keyboard: true }
+    return
+  }
+
   focusNavigationDestination(mainScroller.value, path, sidebarBackLink.value)
 }
 
@@ -1114,6 +1121,12 @@ function submitSnooze() {
             </template>
             <template #installation>
               <slot name="settings-installation" />
+            </template>
+            <template #account-action>
+              <slot name="settings-account-action" />
+            </template>
+            <template #account-end>
+              <slot name="settings-account-end" />
             </template>
             <template v-if="$slots['settings-installation-heading']" #installation-heading>
               <slot name="settings-installation-heading" />

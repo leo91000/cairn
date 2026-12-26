@@ -151,7 +151,7 @@ export function workspaceRouter(base = '/') {
     if (installationSubdomains && installationRoute && state.ready && state.authenticated
       && !centralAccount && to.path === '/settings/account') {
       const keyboard = to.query[accountKeyboardFocusParam] === '1'
-      redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard))
+      redirect(`${accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard)}${to.hash}`)
       return false
     }
 

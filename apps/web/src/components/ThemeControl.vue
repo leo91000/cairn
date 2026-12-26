@@ -105,8 +105,8 @@ onBeforeUnmount(() => window.removeEventListener('resize', dismiss))
         <label
           v-for="choice in choices"
           :key="choice.value"
-          class="theme-choice relative flex flex-col gap-[7px] border border-line rounded-[10px] cursor-pointer bg-inset text-ink p-3.5 m-0 phone:p-2.5"
-          :class="{ selected: themePreference === choice.value }"
+          class="theme-choice relative m-0 flex cursor-pointer flex-col border border-line text-ink"
+          :class="[compact ? 'gap-1 rounded-xl bg-inset px-3 py-2.5' : 'gap-0 rounded-[18px] bg-surface p-2 pb-2.5', { selected: themePreference === choice.value }]"
         >
           <input
             type="radio"
@@ -116,9 +116,9 @@ onBeforeUnmount(() => window.removeEventListener('resize', dismiss))
             :data-responsive-nav="compact ? undefined : `appearance-${choice.value}`"
             @change="choose(choice.value)"
           >
-          <span v-if="!compact" class="theme-preview flex gap-1.5 h-16 rounded-[6px] bg-[#f2f1ff] border border-[#c2c0d6] mb-1.5 overflow-hidden border-[#d8d5f0] phone:h-13 p-[7px]" :data-preview="choice.value"><i /><span><i /><i /><i /></span></span>
-          <span class="theme-choice-title flex items-center gap-2 text-xs text-ink phone:gap-[5px]"><Icon :name="choice.icon" :size="16" /><strong>{{ choice.label }}</strong><Icon v-if="themePreference === choice.value" :name="Check" :size="14" /></span>
-          <small>{{ choice.description }}</small>
+          <span v-if="!compact" class="theme-preview flex h-18 gap-1.5 overflow-hidden rounded-xl p-2 phone:h-14" :data-preview="choice.value"><i /><span><i /><i /><i /></span></span>
+          <span class="theme-choice-title flex min-w-0 items-center gap-2 text-[13px] text-ink phone:gap-1.5" :class="compact ? '' : 'px-1.5 pt-2.5 phone:px-0.5'"><Icon :name="choice.icon" :size="16" class="phone:hidden" /><strong class="min-w-0 truncate">{{ choice.label }}</strong><Icon v-if="themePreference === choice.value" :name="Check" :size="15" /></span>
+          <small v-if="compact">{{ choice.description }}</small>
         </label>
       </fieldset>
     </div>

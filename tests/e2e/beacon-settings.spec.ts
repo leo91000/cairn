@@ -82,7 +82,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
 
       await sidebar(tab).getByRole('button', { name: /^Account:/ }).click()
       await tab.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-      await expect(tab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(tab.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
       expect(new URL(tab.url()).origin).toBe(new URL(workspaceUrl).origin)
       expect(decodeURIComponent(tab.url())).not.toContain(text)
 
@@ -180,7 +180,7 @@ test('a long Account email reflows inside the phone and narrow desktop panes', a
   await page.goto(workspacePath('/settings/account'))
   await signIn(page)
   const methods = page.getByRole('region', { name: 'Sign-in methods' })
-  await expect(methods.getByText(`${email} · Keep at least one sign-in method.`)).toBeVisible()
+  await expect(methods.getByText('Keep at least one sign-in method.')).toBeVisible()
 
   for (const width of [320, 641]) {
     await page.setViewportSize({ width, height: 844 })
@@ -370,10 +370,9 @@ isolatedWorkspaceTest('the header and settings sections support keyboard navigat
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toBeVisible()
 
   await page.getByRole('button', { name: 'Rename installation', exact: true }).click()
-  const general = await page.getByRole('heading', { name: 'General', exact: true }).boundingBox()
-  const nameField = await page.getByRole('textbox', { name: 'Installation name', exact: true }).boundingBox()
-  expect(nameField!.x).toBeCloseTo(general!.x, 0)
+  await expect(page.getByRole('textbox', { name: 'Installation name', exact: true })).toBeFocused()
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Rename installation', exact: true })).toBeFocused()
 
   const account = sidebar(page).getByRole('button', { name: /^Account: / })
   await account.press('ArrowDown')
@@ -388,7 +387,7 @@ isolatedWorkspaceTest('the header and settings sections support keyboard navigat
   await expect(account).toBeFocused()
   await expect(page).toHaveURL(/\/settings\/installation$/)
   await account.click()
-  await page.getByRole('heading', { name: 'Settings', exact: true }).click()
+  await page.getByRole('heading', { name: 'General', exact: true }).click()
   await expect(menu).not.toBeVisible()
 
   await account.click()
@@ -406,14 +405,14 @@ isolatedWorkspaceTest('the header and settings sections support keyboard navigat
   await account.press('ArrowDown')
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/settings\/account$/)
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Appearance', exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Audit log', exact: true }).getByText('installation · claimed', { exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Account security', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Access history', exact: true }).getByText('installation · claimed', { exact: true })).toBeVisible()
   await expectSingleScroll(page)
   await page.reload()
   await expect(page).toHaveURL(/\/settings\/account$/)
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
 
   const sections = page.getByRole('navigation', { name: 'Settings sections', exact: true })
   await sections.getByRole('link', { name: 'Sensitive zone', exact: true }).click()
@@ -425,7 +424,7 @@ isolatedWorkspaceTest('the header and settings sections support keyboard navigat
   await expect(page).toHaveURL(/\/settings\/sensitive$/)
 
   await page.goto(workspacePath('/settings'))
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
   await expect(sections.getByRole('link', { name: 'Account', exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(sections.locator('[aria-current]')).toHaveCount(1)
 
@@ -470,7 +469,7 @@ test('a member can deep-link to Settings without exposing owner controls or requ
   await expect(page).toHaveURL(/\/settings\/installation$/)
   await expect(page.getByRole('heading', { name: 'General', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Rename installation', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Share installation', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'People', exact: true })).toHaveCount(0)
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toHaveCount(0)
   await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
   await page.reload()
@@ -478,7 +477,7 @@ test('a member can deep-link to Settings without exposing owner controls or requ
   await expect(page.getByRole('button', { name: 'Detach installation', exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
 
   // Agent pages are the owner's: a member reads the list without links that would lead back here.
   await page.goto(workspacePath('/agents'))
@@ -653,7 +652,24 @@ test('the installation picker offers adding an installation after the options, a
   await expect(command).toHaveValue(/--claim-code/)
   await expect(command).toBeFocused()
   await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Copy the installation command', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(page.getByLabel('Installation claim code', { exact: true })).toBeFocused()
+
+  // A short window scrolls the panel above the page instead of cutting off its last buttons.
+  await page.setViewportSize({ width: 800, height: 330 })
+  const close = page.getByRole('button', { name: 'Close', exact: true })
+  await close.scrollIntoViewIfNeeded()
+  await expect(close).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('main')).toBeInViewport()
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  // Without a clipboard, the command is selected and the page says to copy it.
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('blocked')) } }))
+  await page.getByRole('button', { name: 'Copy the installation command', exact: true }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'The command is selected' })).toBeVisible()
+  await expect(command).toBeFocused()
+  expect(await command.evaluate((field: HTMLTextAreaElement) => field.selectionEnd! - field.selectionStart! === field.value.length)).toBe(true)
 })
 
 test('an installation awaiting an update still permits account and installation settings', async ({ page }) => {
@@ -683,7 +699,7 @@ test('an installation awaiting an update still permits account and installation 
   await expect(page.getByRole('alert')).toContainText('Update required')
   await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'General', exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Members & invitations', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'People', exact: true })).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(1)
   await expect(page.getByRole('heading', { name: 'Worker environment', exact: true })).toHaveCount(0)
   expect(installationDataRequests).toEqual([])
@@ -719,8 +735,8 @@ test('an installation awaiting an update still permits account and installation 
   await expect(page.getByRole('button', { name: 'Detach installation', exact: true })).toBeVisible()
   await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Account security', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Account security', exact: true })).toBeVisible()
 })
 
 test('account method changes keep header actions disabled while the request is pending', async ({ page }) => {
@@ -927,8 +943,9 @@ isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded
 
   await maximum.fill('75')
   await expectUncovered(maximum)
-  await save.click()
+  await save.press('Enter')
   await expect(page.getByText('Task storage limit saved', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Storage per task', exact: true })).toBeFocused()
   await page.reload()
   await expect(maximum).toHaveValue('75')
 
@@ -965,7 +982,7 @@ isolatedWorkspaceTest('task storage limit is installation-wide, revision-guarded
 })
 
 test('opening Account from scrolled phone Settings resets scroll and focuses Back to settings', async ({ page }) => {
-  await page.setViewportSize({ width: 320, height: 568 })
+  await page.setViewportSize({ width: 320, height: 420 })
   await page.goto(workspacePath('/settings'))
   await signIn(page)
   const main = page.getByRole('main')
@@ -1190,7 +1207,7 @@ isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited pa
 
   await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
 
   const tab = await openAccountReturnInNewTab(page)
   try {
@@ -1387,7 +1404,7 @@ isolatedWorkspaceTest('browser Back and Forward cannot restore a sent quota-limi
 
   await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+  const profile = page.getByRole('region', { name: 'Profile', exact: true })
   const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
   await expect(profile).toBeVisible()
   await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
@@ -1425,7 +1442,7 @@ isolatedWorkspaceTest('Account security sign-out removes conversation drafts bef
   const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
   await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
   const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
-  await security.getByRole('button', { name: 'Revoke this device', exact: true }).click()
+  await security.getByRole('button', { name: 'Sign out this device', exact: true }).click()
   await expect(page).toHaveURL(new URL('/', workspace.url).href)
   await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft:')))).toEqual([])
@@ -1461,7 +1478,7 @@ isolatedWorkspaceTest('a successful Send clears its Account snapshot after switc
   await composer.fill(text)
   await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
   await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Profile', exact: true })).toBeVisible()
   const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
   await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
   const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
@@ -1532,7 +1549,7 @@ for (const planFirst of [false, true]) {
     if (planFirst)
       await plan.click()
 
-    const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+    const profile = page.getByRole('region', { name: 'Profile', exact: true })
     const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
     await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
@@ -1837,4 +1854,197 @@ isolatedWorkspaceTest('reloading Settings keeps a quota-backed draft and Plan ch
   await expect(page).toHaveURL(chatsUrl)
   await expect(composer).toHaveValue(text)
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
+})
+
+isolatedWorkspaceTest('the settings list opens each part of a page, from the pointer, the keyboard and its address', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 620 })
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  const sections = page.getByRole('navigation', { name: 'Settings sections', exact: true })
+  const scroller = page.getByRole('main').locator('.page')
+  const heading = (name: string) => page.getByRole('heading', { name, exact: true })
+  const distance = (name: string) => heading(name).evaluate((element) => {
+    const owner = element.closest('.page')!
+    const top = element.getBoundingClientRect().top - owner.getBoundingClientRect().top
+    // The last part of a page stops where the page ends.
+    const atEnd = owner.scrollTop + owner.clientHeight >= owner.scrollHeight - 1
+    return atEnd && top >= 0 && top < owner.clientHeight ? 0 : top
+  })
+  const expectOpened = async (name: string) => {
+    await expect.poll(() => distance(name)).toBeLessThan(80)
+    expect(await distance(name)).toBeGreaterThanOrEqual(0)
+  }
+
+  await expect(heading('Where you are signed in')).toBeVisible()
+  await expect(sections.locator('[aria-current]')).toHaveText('Account')
+
+  await sections.getByRole('link', { name: 'Appearance', exact: true }).click()
+  await expect(page).toHaveURL(/\/settings\/account#appearance$/)
+  await expectOpened('Appearance')
+  await expect(sections.locator('[aria-current]')).toHaveText('Appearance')
+  await expect(sections.locator('[aria-current]')).toHaveAttribute('aria-current', 'location')
+
+  // Asked for again, after the person scrolled away.
+  await page.mouse.move(800, 300)
+  await page.mouse.wheel(0, -4000)
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0)
+  await sections.getByRole('link', { name: 'Appearance', exact: true }).click()
+  await expectOpened('Appearance')
+
+  // The address also says where the person came from, with which drafts: a part of the page keeps that.
+  await page.goto(workspacePath('/settings/account?return_to=%2Fchats#appearance'))
+  await expect(sections.locator('[aria-current]')).toHaveText('Appearance')
+  await sections.getByRole('link', { name: 'Notifications', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings\/account\?.*return_to=.*#notifications$/)
+  await expect(heading('Notifications')).toBeFocused()
+
+  await sections.getByRole('link', { name: 'Access tokens', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings\/installation#tokens$/)
+  await expect(heading('Access tokens and connected apps')).toBeFocused()
+  await expectOpened('Access tokens and connected apps')
+
+  await page.goBack()
+  await expect(page).toHaveURL(/\/settings\/account\?.*#notifications$/)
+  await expect(sections.locator('[aria-current]')).toHaveText('Notifications')
+
+  // The parts above load after the page opens.
+  await page.goto(workspacePath('/settings/installation#changes'))
+  await expectOpened('Recent changes')
+  await expect(heading('Worker environment')).toBeVisible()
+  await expectOpened('Recent changes')
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(workspacePath('/settings'))
+  await expect(sections.getByRole('link', { name: 'Account', exact: true })).toBeVisible()
+  await expect(sections.getByRole('link', { name: 'Notifications', exact: true })).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('devices of the same kind stay apart, and an unread history is not an empty one', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  const chrome = (version: number) => `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36`
+  await page.route('**/api/account/sessions', route => route.fulfill({
+    json: {
+      sessions: [140, 141].map((version, index) => ({
+        id: `device-${version}`,
+        device: chrome(version),
+        createdAt: `2026-12-0${index + 1}T10:00:00Z`,
+        expiresAt: '2027-01-01T10:00:00Z',
+        current: index === 0,
+      })),
+    },
+  }))
+  await page.reload()
+  await expect(page.getByText(chrome(140), { exact: true })).toBeVisible()
+  await expect(page.getByText(chrome(141), { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /^Sign out Chrome on Linux, signed in .*2026/ })).toHaveCount(1)
+
+  await page.route('**/api/account/audit', route => route.fulfill({ status: 503, json: { error: 'Try later.' } }))
+  await page.reload()
+  await expect(page.getByText('Your access history could not be read.', { exact: true })).toBeVisible()
+  await expect(page.getByText('No recent access changes.', { exact: true })).toHaveCount(0)
+})
+
+isolatedWorkspaceTest('a part whose page cannot be read leaves the keyboard on that page in the list', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  const fail = Promise.withResolvers<void>()
+  await page.route(/\/api\/settings$/, async (route) => {
+    await fail.promise
+    await route.fulfill({ status: 503, json: { error: 'The installation is restarting.' } })
+  })
+  await sectionLink(page, 'Access tokens').focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings\/installation#tokens$/)
+  await expect(sectionLink(page, 'Access tokens')).toBeFocused()
+  fail.resolve()
+  await expect(page.getByRole('alert').filter({ hasText: 'The installation is restarting.' })).toBeVisible()
+  await expect(sectionLink(page, 'Access tokens')).toHaveCount(0)
+  await expect(sectionLink(page, 'Installation')).toBeFocused()
+
+  // The address still names the part that left: its page opens on its title instead.
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: /^Installation(?: “.*”)?$/, level: 2 })).toBeFocused()
+  await expect(page).toHaveURL(/\/settings\/installation$/)
+})
+
+isolatedWorkspaceTest('a control that waits for its answer gets the keyboard back when the rows after it change', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let answered = Promise.resolve()
+  const members = ['first', 'second'].map(name => ({ id: name, email: `${name}@example.test` }))
+  await page.route('**/api/installations/*/sharing', async (route) => {
+    await answered
+    await route.fulfill({ json: { members, invitations: [] } })
+  })
+  await page.route('**/api/installations/*/sharing/members/*', async (route) => {
+    await answered
+    await route.fulfill({ status: 403, json: { error: 'Confirm your identity first.' } })
+  })
+  await page.goto(workspacePath('/settings/installation'))
+  await signIn(page)
+
+  const people = page.getByRole('region', { name: 'People', exact: true })
+  for (const name of ['Refresh people', 'Remove first@example.test']) {
+    const answer = Promise.withResolvers<void>()
+    answered = answer.promise
+    const control = people.getByRole('button', { name, exact: true })
+    await control.focus()
+    await page.keyboard.press('Enter')
+    await expect(control).toBeDisabled()
+    // Chromium takes the keyboard away from a disabled control when it next draws the page; WebKit may leave it there.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    answer.resolve()
+    await expect(control).toBeEnabled()
+    await expect(control).toBeFocused()
+  }
+
+  await expect(people.getByRole('alert')).toContainText('Confirm your identity first.')
+})
+
+isolatedWorkspaceTest('a failed copy leaves what is being read alone', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new Error('blocked')) } }))
+  await page.goto(workspacePath('/settings/installation'))
+  await signIn(page)
+  const connect = page.getByRole('region', { name: 'Connect from ChatGPT or Claude', exact: true })
+  await expect(connect).toBeVisible()
+
+  // Known settings show at once on the next visit, while what has access is read again.
+  let answer = () => {}
+  const held = new Promise<void>(resolve => answer = resolve)
+  await page.route(/\/tokens$/, async (route) => {
+    await held
+    await route.fallback()
+  })
+  await sectionLink(page, 'Account').click()
+  await expect(connect).toHaveCount(0)
+  await sectionLink(page, 'Installation').click()
+  await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
+  await connect.getByRole('button', { name: 'Copy MCP URL', exact: true }).click()
+  await expect(connect.getByRole('alert')).toContainText('Clipboard unavailable')
+  await expect(page.getByText('Loading clients…', { exact: true })).toBeVisible()
+  answer()
+  await expect(page.getByText('No external clients have access yet.', { exact: true })).toBeVisible()
+  await expect(connect.getByRole('alert')).toContainText('Clipboard unavailable')
+})
+
+isolatedWorkspaceTest('a refused Plan switch goes back and says why', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/settings/installation'))
+  await signIn(page)
+  const plan = page.getByRole('switch', { name: 'Offer Plan in the composer', exact: true })
+  await expect(plan).toBeVisible()
+  const before = await plan.isChecked()
+  await page.route('**/api/settings/chat-plan', route => route.request().method() === 'PUT'
+    ? route.fulfill({ status: 503, json: { error: 'The installation is restarting.' } })
+    : route.fallback())
+  await plan.focus()
+  await page.keyboard.press('Space')
+  await expect(page.getByRole('region', { name: 'Chat Plan mode', exact: true }).getByRole('alert')).toContainText('The installation is restarting.')
+  await expect(plan).toBeChecked({ checked: before })
+  await expect(plan).toBeFocused()
 })
