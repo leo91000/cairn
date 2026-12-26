@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.*
@@ -426,6 +427,40 @@ class ComposerStateTest {
         assertEquals("haiku", composer.model)
         assertTrue(composer.planning)
         assertEquals("", composer.submissionId)
+    }
+
+    @Test
+    fun `a goal starts with its own turn and comes back as a command`() {
+        val composer = composer("/goal Publier")
+        val context = context(CREATED)
+        composer.persist(vm, context.draftKey, vm.draftScope, null)
+        composer.send(vm, context, "queue", plan = false, objective = "Publier")
+        until { !vm.state.value.busy }
+
+        val message = posts("/chats/$CREATED/messages").single()
+        assertEquals("Publier", message["text"]!!.jsonPrimitive.content)
+        assertTrue(message["goal"]!!.jsonPrimitive.boolean)
+        assertEquals("", composer.text)
+
+        val goal =
+            build.cairn.contracts.ChatGoal(
+                createdAt = 1,
+                maxTurns = 50,
+                objective = "Publier",
+                status = "paused",
+                turns = 0,
+                updatedAt = 1,
+            )
+        val returned = ChatMessage(id = "goal", text = "Publier", status = "cancelled")
+        composer.restore(listOf(returned), "claude", goal)
+        assertEquals("/goal Publier", composer.text)
+
+        // An edit under way keeps its text and becomes the command again.
+        composer.edit(returned, "claude")
+        composer.field.setTextAndPlaceCursorAtEnd("Publier demain")
+        composer.keepReturnedEdit(returned, goal)
+        assertNull(composer.editing)
+        assertEquals("/goal Publier demain", composer.text)
     }
 
     @Test

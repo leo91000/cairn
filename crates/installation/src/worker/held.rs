@@ -293,9 +293,11 @@ pub(super) enum Retirement<'a> {
 
 pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::ExecutionState) -> Result<bool> {
     Ok(run.status == RunStatus::Succeeded
-        && db
-            .conversation(&run.chat_id)?
-            .is_some_and(|chat| chat.wakeup.is_none()))
+        && db.conversation(&run.chat_id)?.is_some_and(|chat| {
+            // The next turn of a goal starts by itself: this one left nothing unfinished.
+            chat.wakeup
+                .is_none_or(|wakeup| crate::chats::goals::owns(&wakeup.id))
+        }))
 }
 
 /// Record who owns retirement and the outcome to publish after the outer fence.

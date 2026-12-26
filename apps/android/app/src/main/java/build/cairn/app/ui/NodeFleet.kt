@@ -86,6 +86,7 @@ internal fun slotState(chat: Chat): String? {
         chat.status == "running" && chat.exclusiveSuspended -> "Suspendue"
         isQuotaWait(chat.status, chat.accountWaitReason, account) -> "En attente de quota"
         chat.status == "running" -> null
+        chat.status == "succeeded" && continuesGoal(chat.wakeup) -> GOAL_CONTINUES
         chat.status == "succeeded" && chat.wakeup != null -> "Reprise prévue"
         else -> statusLabel(chat.status)
     }

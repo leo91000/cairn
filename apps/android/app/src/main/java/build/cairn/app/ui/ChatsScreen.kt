@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.maxLength
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -90,6 +91,7 @@ import build.cairn.contracts.ResumeChatInput
 import build.cairn.contracts.ResumeChatWaitInput
 import build.cairn.contracts.ResumeExecutionSelection
 import build.cairn.contracts.SetChatPausedInput
+import build.cairn.contracts.UpdateChatGoalInput
 import build.cairn.contracts.compactChat
 import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
@@ -102,6 +104,7 @@ import build.cairn.contracts.resumeChat
 import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
+import build.cairn.contracts.updateChatGoal
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
@@ -778,8 +781,37 @@ internal fun ChatPage(
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.clear(vm.files)
     }
-    fun send(mode: String, plan: Boolean = planRequested, planApproval: PlanApproval? = null) {
+    fun updateGoal(action: String, command: String? = null) {
+        val chatId = id ?: return
+        vm.perform {
+            api.updateChatGoal(UpdateChatGoalInput(action = action, chatId = chatId))
+            Analytics.track("conversation_goal_updated", mapOf("action" to action))
+            if (command != null && composer.text == command) composer.field.clearText()
+        }
+    }
+    fun send(
+        requestedMode: String,
+        plan: Boolean = planRequested,
+        planApproval: PlanApproval? = null,
+    ) {
         if (readOnly || noAgent) return
+        // Editing a queued message keeps what it is: only a new message sets or changes the goal.
+        val command =
+            if (planApproval != null || composer.editing != null) null
+            else goalCommand(composer.text)
+        command
+            ?.let { goalProblem(it, chat?.goal != null, plan) }
+            ?.let {
+                vm.report(IllegalStateException(it))
+                return
+            }
+        if (command is GoalCommand.Update) {
+            updateGoal(command.action, composer.text)
+            return
+        }
+        val objective = (command as? GoalCommand.Set)?.objective
+        // A goal starts with its own turn.
+        val mode = if (objective != null) "queue" else requestedMode
         val context =
             SendContext(
                 chatId = id,
@@ -797,7 +829,7 @@ internal fun ChatPage(
                 sent = { setResumeReasoningIntent(ResumeReasoningIntent.Untouched) },
                 openChat = openChat,
             )
-        composer.send(vm, context, mode, plan, planApproval)
+        composer.send(vm, context, mode, plan, planApproval, objective)
     }
     fun edit(message: ChatMessage) {
         if (!composer.isEmpty) {
@@ -828,7 +860,7 @@ internal fun ChatPage(
             .find { it.id == composer.editing }
             ?.let { edited ->
                 restored += edited.id
-                composer.editing = null
+                composer.keepReturnedEdit(edited, current.goal)
                 withContext(kotlinx.coroutines.NonCancellable) {
                     try {
                         vm.api.deleteChatMessage(
@@ -844,7 +876,7 @@ internal fun ChatPage(
             }
         if (composer.editing != null) return@LaunchedEffect
         returned.forEach { restored += it.id }
-        composer.restore(returned, currentProvider)
+        composer.restore(returned, currentProvider, current.goal)
         // Restoring recomposes this screen and restarts the effect: the withdrawal must finish.
         withContext(kotlinx.coroutines.NonCancellable) {
             try {
@@ -2139,6 +2171,10 @@ internal fun ChatPage(
                             }
                             SideQuestionAnnouncement(sideStatus)
                         }
+                        val goal = chat?.goal
+                        val goalState = chat?.let(::goalState)
+                        if (goal != null && goalState != null)
+                            GoalBar(goal, goalState, state.busy, !readOnly) { updateGoal(it) }
                         requestPlan?.let { PlanBar(it) }
                         openedSubagent?.let { selected ->
                             SubagentSheet(
@@ -2282,6 +2318,16 @@ internal fun ChatPage(
                                             Modifier.weight(1f),
                                         )
                                         TextButton(onClick = ::clearDraft) { Text("Annuler") }
+                                    }
+                                if (composer.editing == null)
+                                    goalHint(composer.text, chat?.goal != null)?.let {
+                                        Text(
+                                            it,
+                                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                .testTag("goal-hint"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 if (showSkills)
                                     SkillSuggestions(

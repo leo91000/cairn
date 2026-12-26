@@ -372,6 +372,9 @@ fn gate(
         ("POST", ["chats", id, "pause"]) if body["paused"] != true => {
             require_chat(db, identity, id)
         }
+        ("POST", ["chats", id, "goal"]) if body["action"] == "resume" => {
+            require_chat(db, identity, id)
+        }
         _ => Ok(Admission::Unrestricted),
     }
 }

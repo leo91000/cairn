@@ -1712,6 +1712,7 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 (false, Some("wakeup"), true, false),
                 (false, Some("wakeup"), true, true),
                 (false, Some("other-wakeup"), true, false),
+                (false, Some("goal:next"), true, true),
             ] {
                 let id = crate::config::id();
                 let chat = json!({"id": id, "agentId": "agent"});
@@ -1728,8 +1729,9 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 saved.runner_id = Some(Some("attempt".into()));
                 saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
                 if retired {
+                    let goal = wakeup.filter(|id| crate::chats::goals::owns(id));
                     saved.retired_native_wake = Some(RetiredNativeWake {
-                        id: "wakeup".into(),
+                        id: goal.unwrap_or("wakeup").into(),
                         deadline: (!fresh_budget).then_some(deadline),
                     });
                 } else {
@@ -1761,7 +1763,7 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                     saved.native_resume_quota_required,
                     (guarded && wakeup.is_some()).then_some(true)
                 );
-                if fresh_budget {
+                if fresh_budget && guarded {
                     assert!(matches!(saved.native_resume, Some(NativeResume::Preparing { deadline: fresh }) if fresh > deadline));
                 } else {
                     assert_eq!(saved.native_resume, guarded.then_some(NativeResume::Preparing { deadline }));

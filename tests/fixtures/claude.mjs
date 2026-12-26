@@ -1179,6 +1179,26 @@ else {
       return
     }
 
+    const goalTurn = /automatic turn (\d+)/.exec(prompt)?.[1]
+    if (goalTurn && prompt.includes('fixture:goal-account-limit')) {
+      const turns = path.join(process.cwd(), 'fixture-goal-turns')
+      const limited = !existsSync(turns)
+      appendFileSync(turns, `${goalTurn}\n`)
+      out(value)
+      if (limited) {
+        out({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)',
+        })
+        return
+      }
+
+      complete('The goal turn continued')
+      return
+    }
+
     if (prompt.includes('fixture:spend-limit') || prompt.includes('Corrige le dialogue de révocation.')) {
       if (prompt.includes('fixture:spend-limit-in-wait')) {
         const effects = path.join(process.cwd(), 'fixture-wait-effects')

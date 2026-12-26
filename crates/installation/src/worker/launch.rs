@@ -1686,7 +1686,12 @@ impl Execution<'_> {
                     .run(&id)?
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 let owner = crate::waits::Owner::for_run(db, &record)?;
-                if owner.resumable(&record)
+                // A goal's next turn starts like one for a new message.
+                let pursuing = db
+                    .wakeup(&id)?
+                    .is_some_and(|wakeup| crate::chats::goals::owns(&wakeup.id));
+                if !pursuing
+                    && owner.resumable(&record)
                     && crate::waits::observation(db, &id, &record, now())?.is_some()
                 {
                     // Completion can become visible before the scheduler queues

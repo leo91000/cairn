@@ -4,7 +4,7 @@ import { providers } from '../../../packages/contracts/accounts'
 import { freeSlots } from '../../../packages/contracts/nodes'
 import { isQuotaWait } from './chat-quota'
 import { waitTarget } from './chat-wait'
-
+import { continuesGoal } from './goal'
 import { exclusiveSuspensionLabel, isExclusivelySuspended } from './run-status'
 import { chatPath } from './workspace-links'
 
@@ -56,6 +56,8 @@ export function slotState(chat: ChatView) {
     return 'Waiting for quota'
   if (chat.status === 'running')
     return ''
+  if (chat.status === 'succeeded' && continuesGoal(chat.wakeup))
+    return 'Continuing toward the goal'
   if (chat.status === 'succeeded' && chat.wakeup)
     return chat.wakeup.condition ? `Waiting · ${waitTarget(chat.wakeup).short}` : waitTarget(chat.wakeup).short
 

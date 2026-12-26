@@ -766,7 +766,9 @@ pub(super) fn continue_run(
     let retired_wake = checkpoint
         .retired_native_wake
         .take()
-        .filter(|wake| Some(wake.id.as_str()) == wakeup_id);
+        .filter(|wake| Some(wake.id.as_str()) == wakeup_id)
+        // Only a wait continues the environment it was scheduled in.
+        .filter(|wake| !goals::owns(&wake.id));
     let native_continuation = keeps_session
         && run["status"] == RunStatus::Succeeded
         && run["sessionId"].is_string()
@@ -1035,10 +1037,19 @@ pub(super) fn launch_turn(
     if !waking
         && let Some(previous) = &current
         && let Some(wakeup) = &chat.wakeup
+        && !goals::owns(&wakeup.id)
         && continuation::person_replaces_wait(db, &chat, previous)?
     {
         model_input.push_str("\n\n");
         model_input.push_str(&continuation::superseded_wait_note(&wakeup.reason));
+    }
+    if !waking
+        && message["plan"] != true
+        && let Some(note) = goals::reminder(db, chat_id, message_id)?
+    {
+        model_input.push_str("\n\n");
+        model_input.push_str(&note);
+        goals::pursue(db, chat_id, message_id)?;
     }
     let execution = ChatExecution {
         message_id: message_id.to_owned(),
@@ -1125,10 +1136,18 @@ pub(super) fn launch_turn(
     }
     db.delete(&format!("chat-error:{}", chat.id))?;
     if let Some(observed_wakeup) = observed_wakeup {
+        let continues_goal = goals::owns(text(&message["wakeup"], "id"));
+        if continues_goal {
+            goals::count_turn(db, &chat.id)?;
+        }
         db.event(
             &chat.id,
             &EventKind::ChatWakeup,
-            "Resuming after scheduled wait",
+            if continues_goal {
+                "Continuing toward the goal"
+            } else {
+                "Resuming after scheduled wait"
+            },
             Some(&observed_wakeup),
         )?;
         if resumes_takeover {

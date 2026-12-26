@@ -1054,6 +1054,8 @@ fn cancel(
         // the conversation stays open to later steering.
         crate::worker::control::cancel_automatic_continuation(db, &chat.id)?;
         crate::chats::continuation::cancel_for_run(db, &chat.id)?;
+        // An active goal would schedule its next turn again.
+        crate::chats::goals::pause(db, &chat.id)?;
         return Ok(json!({ "conversationId": chat.id, "cancelled": false }));
     }
     record_stop(&chat.id)?;

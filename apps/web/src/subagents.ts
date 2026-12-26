@@ -2,6 +2,7 @@ import type { ComputedRef, InjectionKey } from 'vue'
 import type { ChatView } from '../../../packages/contracts/chats'
 import type { ActivityArtifact, ActivityEntry, ActivitySubagent } from './activity'
 import { teamEntries } from './activity'
+import { continuesGoal } from './goal'
 import { useLiveChanges } from './live-changes'
 import { identityColor } from './signal'
 import { loadedSteps } from './subagent-steps'
@@ -83,7 +84,7 @@ function delegatedSummary(chat: ChatView | undefined) {
   if (state === 'running' && chat.pendingQuestions > 0)
     return chat.pendingQuestions > 1 ? `${chat.pendingQuestions} questions need an answer` : 'Asks a question'
   if (state === 'running')
-    return chat.status === 'queued' || chat.status === 'idle' ? 'Waiting for a runner' : chat.wakeup ? 'Waiting' : 'Working'
+    return chat.status === 'queued' || chat.status === 'idle' ? 'Waiting for a runner' : chat.wakeup && !continuesGoal(chat.wakeup) ? 'Waiting' : 'Working'
   if (state === 'failed')
     return 'Failed'
   if (state === 'stopped')

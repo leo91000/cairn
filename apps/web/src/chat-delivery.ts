@@ -2,6 +2,7 @@ import type { ChatDetail, ChatMessage } from '../../../packages/contracts/chats'
 import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { providers } from '../../../packages/contracts/accounts'
+import { commandText, continuesGoal, goalCommand } from './goal'
 
 export interface SendingMessage {
   message: ChatMessage
@@ -13,7 +14,7 @@ export interface SendingMessage {
 
 /** The wait a finished turn scheduled; the header counts it down, as `waitStatus` words it. */
 export function scheduledWakeup(chat: ChatDetail | null | undefined) {
-  if (chat?.paused || (chat?.lifecycle && chat.lifecycle !== 'active') || chat?.execution?.status !== 'succeeded' || !chat.wakeup)
+  if (chat?.paused || (chat?.lifecycle && chat.lifecycle !== 'active') || chat?.execution?.status !== 'succeeded' || !chat.wakeup || continuesGoal(chat.wakeup))
     return null
   return chat.wakeup
 }
@@ -131,13 +132,16 @@ export function returnedMessages(chat: ChatDetail | null | undefined, account: s
 
 /**
  * The composer state a set of returned messages restores: their text ahead of the draft, and the
- * choices of the oldest one. A plan request stays one, so a returned plan never changes files.
+ * choices of the oldest one. A plan request stays one, so a returned plan never changes files, and
+ * a returned goal stays a command, which must come first.
  */
-export function restoredComposer(returned: ChatMessage[], draft: string) {
+export function restoredComposer(returned: ChatMessage[], draft: string, goal?: ChatDetail['goal']) {
   const first = returned[0]
   // A restore repeated after a reload does not add a block the draft already holds whole.
   const blocks = new Set(draft.split('\n\n').map(block => block.trim()))
-  const texts = returned.map(message => message.text.trim()).filter(text => text && !blocks.has(text))
+  const texts = returned.map(message => commandText(message.text, goal))
+    .filter(text => text && !blocks.has(text))
+    .sort((a, b) => Number(goalCommand(b) !== null) - Number(goalCommand(a) !== null))
   return {
     text: [...texts, draft.trim()].filter(Boolean).join('\n\n'),
     attachments: returned.flatMap(message => message.attachments ?? []),

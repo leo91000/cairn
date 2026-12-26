@@ -1573,6 +1573,7 @@ defineExpose({
                   <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
                   <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
                   <ConversationDivider v-else-if="entry.kind === 'compaction'" :compaction="entry" />
+                  <ConversationDivider v-else-if="entry.kind === 'goal'" goal />
                   <ConversationDivider
                     v-else-if="entry.kind === 'expiration'"
                     :current-expiration="environmentExpired && entry.time === (environmentExpiredAt ?? null)"

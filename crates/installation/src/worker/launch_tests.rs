@@ -2331,6 +2331,45 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
         execution.close_idle_environment().await.unwrap(),
         Some(HeldTurn::Close)
     ));
+
+    // A goal's due turn does not keep the environment.
+    let id = execution.id.clone();
+    service
+        .store
+        .write(move |db| {
+            let mut wakeup = serde_json::from_value::<cairn_contracts::ChatWakeup>(json!({
+                "id": "goal:next", "messageId": null, "reason": "Continue the goal",
+                "seconds": 1, "createdAt": now(), "wakeAt": now(),
+            }))?;
+            wakeup.message_id = db.run(&id)?.unwrap()["chatExecution"]["messageId"]
+                .as_str()
+                .map(str::to_owned);
+            db.save_wakeup(&id, Some(&wakeup))?;
+            // The close above left its fence pending.
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    recovery_pending: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let held = super::super::checkpoint::HeldEnvironment {
+        attempt: "attempt".into(),
+        generation: "generation".into(),
+        expires_at: now() + 60_000,
+    };
+    checkpoint
+        .update(|saved| saved.held_environment = Some(held))
+        .await
+        .unwrap();
+    assert!(matches!(
+        execution.close_idle_environment().await.unwrap(),
+        Some(HeldTurn::Close)
+    ));
 }
 
 #[tokio::test]
