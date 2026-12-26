@@ -326,7 +326,8 @@ def check_crash(node, run):
     os.kill(controller_pid(), 9)
     eventually(lambda: not any(map(growing, files)), 'A crashed node left its execution running', timeout=90)
     eventually(lambda: api('/health', method='GET')['status'] == 'ok', 'launchd did not start the node again', timeout=90)
-    finished(attempt, codes=(70, 137, 143))
+    # `CONTROLLER_INTERRUPTED`: the manager may resume this turn.
+    finished(attempt, codes=(75,))
 
 
 def check_simulator(node, run):
