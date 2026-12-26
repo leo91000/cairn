@@ -751,6 +751,42 @@ async fn an_agent_keeps_its_environment_within_the_deadline_once_per_call() {
 }
 
 #[tokio::test]
+async fn a_read_only_turn_cannot_keep_its_environment() {
+    let (_root, s, _) = fixture().await;
+    let mut reader = restricted_agent("Reader");
+    reader["access"]["sandbox"] = "read-only".into();
+    let agent = s.agent_fixture(reader, None).await.unwrap();
+    let (chat, run) = run(&s, Value::Null, text(&agent, "id")).await;
+    patch_run(&s, &run, json!({ "status": RunStatus::Running })).await;
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
+    let chat_id = text(&chat, "id").to_owned();
+    common::set_checkpoint(&s.store, &chat_id, json!({ "runnerId": "environment" })).await;
+    let token = run_token(&s, &run).await;
+    let refused = workspace_rpc(
+        &s,
+        &token,
+        "tools/call",
+        json!({
+            "name": "keep_environment",
+            "arguments": { "durationSeconds": 60, "reason": "Postgres" },
+        }),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused.to_string().contains("writable execution turn"),
+        "{refused}"
+    );
+    assert!(
+        s.store
+            .kv(&format!("environment-keep:{chat_id}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let (_root, s, _) = fixture().await;
     let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;

@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 /// A keep cannot last longer than an environment can live.
 pub(crate) const MAX_SECONDS: i64 = crate::microvm::plan::MAX_ENVIRONMENT_MS / 1_000;
 const MAX_REASON_CHARS: usize = 200;
+/// Like managed jobs, an environment takes a bounded number of keeps.
+const MAX_CALLS: usize = 64;
 /// An applied call stays answerable a while after its environment's deadline.
 const CALL_RETENTION_MS: i64 = 60 * 60 * 1_000;
 
@@ -372,6 +374,16 @@ pub(crate) fn apply(db: &Db<'_>, application: Application, at: i64) -> Result<Va
         ));
     }
     if request.seconds > 0 {
+        // A release stays possible past the limit.
+        if db
+            .keys(&format!("{}{attempt}:", calls_prefix(&chat)))?
+            .len()
+            >= MAX_CALLS
+        {
+            return Err(Error::too_many_requests(
+                "Environment keep limit reached; release the keep or let it run.",
+            ));
+        }
         // A keep that ran out during this turn is recorded before it is replaced.
         expire(db, &chat, &attempt, at)?;
     }
@@ -475,9 +487,9 @@ pub(crate) fn tool() -> Value {
             across later turns in this environment, until the keep ends: release it with durationSeconds 0 once the services are no longer needed. \
             The keep never passes the environment's fixed deadline (at most 13 hours from its start) and never extends it; \
             a longer request is shortened to it. An agent time limit, a failed or stopped turn, or a message that needs a new environment (for example after a provider switch) still closes the environment earlier. A new call replaces the previous keep, so it can shorten or extend it within that deadline; \
-            durationSeconds 0 ends it, except in plan and read-only turns, where this tool is unavailable and the keep runs on. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result. \
+            durationSeconds 0 ends it, except in plan and read-only turns, where this tool is unavailable and the keep runs on. A person can end it at any time; it then cannot be kept again before the next turn. Retrying the same call returns its original result; an environment takes at most 64 keeps, and a release is always accepted. \
             Closing the environment keeps workspace files, the managed home and Docker images, named volumes and stopped containers, \
-            but running containers and processes stop (in Native administrator mode, services started through host sudo, systemd or the rootful daemon are outside the environment and keep running); Cairn does not restart them: start them again in a later turn. \
+            but running containers and processes stop (in Native administrator mode, services started through host sudo, systemd or the rootful daemon are outside the environment and keep running); Cairn does not restart them (in a VM, Docker may start a container with a restart policy again): start them again in a later turn. \
             Containers started with --rm, and their anonymous volumes, are deleted when they stop. \
             A keep preserves containers, not commands launched from the turn's shell: those stop with the turn even with &, setsid or sudo. \
             Run a service the next message needs as a container (for example docker run -d or docker compose up -d). \
@@ -648,6 +660,27 @@ mod tests {
             let late = apply(db, call("first", 600, "Postgres", deadline), at + 5_000)?;
             assert_eq!(late, first, "every call of the environment stays answered");
             assert_eq!(view(db, CHAT, at + 5_000)?.unwrap().until, at + 124_000);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_environment_takes_a_bounded_number_of_keeps() {
+        with_store(|db| {
+            let at = now();
+            let deadline = at + 3_600_000;
+            for index in 0..MAX_CALLS {
+                apply(
+                    db,
+                    call(&format!("keep-{index}"), 60, "Postgres", deadline),
+                    at,
+                )?;
+            }
+            let refused = apply(db, call("one-more", 60, "Postgres", deadline), at);
+            assert_eq!(refused.unwrap_err().status, 429);
+            let released = apply(db, call("release", 0, "Done", deadline), at)?;
+            assert_eq!(released["kept"], false);
             Ok(())
         })
         .await;

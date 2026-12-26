@@ -136,7 +136,9 @@ with the `cairn_workspace` tool `keep_environment`:
   deadline. Zero ends it. A retried call (same tool-call identity) returns its
   first answer without changing the current keep; the same identity with other
   arguments is refused. Each applied call is remembered until an hour after
-  the environment's deadline, and deleted with the environment's keep.
+  the environment's deadline, and deleted with the environment's keep. Like
+  managed jobs, an environment takes at most 64 keeps; a release is always
+  accepted.
 - Planning and read-only turns cannot keep an environment, as they cannot
   start jobs: plan turns are not offered the tool and read-only turns are
   refused, so a keep set earlier runs on through them until it ends or the
