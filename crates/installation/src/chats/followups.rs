@@ -418,7 +418,7 @@ mod tests {
                         crate::worker::control::stop_descendants_in(
                             db,
                             &parent,
-                            &Default::default(),
+                            &std::collections::HashSet::new(),
                             |_| Ok(()),
                         )?;
                     }
