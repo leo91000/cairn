@@ -7,6 +7,7 @@ use std::{
 };
 
 /// Process CPU time in milliseconds, excluding children.
+#[cfg(unix)]
 pub(crate) fn cpu_ms() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     assert_eq!(
