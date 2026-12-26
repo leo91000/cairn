@@ -36,6 +36,8 @@ path = "tests/project_measurement.rs"
 [dependencies]
 cairn-code-mode = { workspace = true }
 cairn-contracts = { workspace = true }
+cairn-direct-peer = { workspace = true }
+cairn-installation-core = { workspace = true }
 cairn-node-transport = { workspace = true }
 cairn-protocol = { workspace = true }
 cairn-plugin-api = { workspace = true }
@@ -161,6 +163,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+cairn-installation-core = { workspace = true, features = [ "test-support" ] }
 tracing-core = "0.1"
 tokio = { workspace = true, features = [ "test-util" ] }
 

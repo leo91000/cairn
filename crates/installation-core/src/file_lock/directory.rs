@@ -14,11 +14,14 @@ use windows_sys::Win32::{
 pub struct Owner(#[expect(dead_code, reason = "closing it releases the directory")] OwnedHandle);
 
 /// Returns `None` while another owner exists, in this process or another one.
-pub(crate) fn try_own(path: &Path) -> io::Result<Option<Owner>> {
+pub(super) fn try_own(path: &Path) -> io::Result<Option<Owner>> {
     let canonical = path.canonicalize()?;
     let normalized = canonical.to_string_lossy().to_lowercase();
     let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
-    let name = super::wide(format!(r"Global\cairn-directory-{digest}").as_ref());
+    let name: Vec<u16> = format!(r"Global\cairn-directory-{digest}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     // SAFETY: the name is NUL-terminated and default attributes are allowed.
     let (handle, existed) = unsafe {
         let handle = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());

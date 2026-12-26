@@ -25,8 +25,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
+COPY crates/direct-peer/Cargo.toml ./crates/direct-peer/Cargo.toml
 COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
+COPY crates/installation-core/Cargo.toml ./crates/installation-core/Cargo.toml
 COPY crates/beacon/Cargo.toml ./crates/beacon/Cargo.toml
 COPY crates/protocol/Cargo.toml ./crates/protocol/Cargo.toml
 COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
@@ -40,9 +42,11 @@ COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 # Cargo's package lock lives outside this mount. Serialize registry writers
 # across build stages, including the independently pinned Firecracker toolchain.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/installation/tests crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/direct-peer/src crates/installation/src crates/installation/examples crates/installation/tests crates/installation-core/src crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
+    && printf '' > crates/direct-peer/src/lib.rs \
+    && printf '' > crates/installation-core/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
     && printf '' > crates/node-transport/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
@@ -65,6 +69,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn
 COPY crates/code-mode/src ./crates/code-mode/src
 COPY crates/contracts/src ./crates/contracts/src
+COPY crates/direct-peer/src ./crates/direct-peer/src
+COPY crates/installation-core/src ./crates/installation-core/src
 COPY crates/plugin-api/src ./crates/plugin-api/src
 COPY crates/plugin-host/src ./crates/plugin-host/src
 COPY crates/plugin-runtime/src ./crates/plugin-runtime/src
@@ -78,7 +84,7 @@ COPY crates/node-transport/src ./crates/node-transport/src
 COPY crates/protocol/src ./crates/protocol/src
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
+    touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/direct-peer/src/lib.rs crates/installation-core/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/node-transport/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
     cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn \
     && cargo build --locked --release --target x86_64-pc-windows-gnu --bin cairn \
@@ -99,8 +105,10 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
+COPY crates/direct-peer/Cargo.toml ./crates/direct-peer/Cargo.toml
 COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
+COPY crates/installation-core/Cargo.toml ./crates/installation-core/Cargo.toml
 COPY crates/beacon/Cargo.toml ./crates/beacon/Cargo.toml
 COPY crates/protocol/Cargo.toml ./crates/protocol/Cargo.toml
 COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
@@ -110,9 +118,11 @@ COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
 COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/installation/tests crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/direct-peer/src crates/installation/src crates/installation/examples crates/installation/tests crates/installation-core/src crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
+    && printf '' > crates/direct-peer/src/lib.rs \
+    && printf '' > crates/installation-core/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
     && printf '' > crates/node-transport/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \

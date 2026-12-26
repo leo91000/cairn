@@ -1,7 +1,9 @@
 //! Process-scoped locks release ownership even if a concurrent fork inherited the descriptor.
 use crate::error::{Error, Result};
-use crate::platform::os::unix::fs::OpenOptionsExt;
 use std::{fs::TryLockError, path::Path};
+
+#[cfg(windows)]
+mod directory;
 
 pub struct Guard(std::fs::File);
 
@@ -19,20 +21,19 @@ pub fn exclusive(path: &Path, busy: &str) -> Result<Guard> {
     acquired(file, locked, busy)
 }
 
-pub(crate) fn shared(path: &Path, busy: &str) -> Result<Guard> {
+pub fn shared(path: &Path, busy: &str) -> Result<Guard> {
     let file = open(path)?;
     let locked = file.try_lock_shared();
     acquired(file, locked, busy)
 }
 
 fn open(path: &Path) -> Result<std::fs::File> {
-    Ok(std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // Files inherit the access list of their private directory on Windows.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
 }
 
 fn acquired(
@@ -49,7 +50,7 @@ fn acquired(
 
 /// Wait only for real flock contention. Ownership and filesystem errors remain
 /// distinct, and cancellation/deadline never leave a detached lock acquirer.
-pub(crate) async fn exclusive_after_release(
+pub async fn exclusive_after_release(
     path: &Path,
     busy: &str,
     stop: &tokio_util::sync::CancellationToken,
@@ -79,7 +80,7 @@ pub(crate) async fn exclusive_after_release(
 }
 
 #[cfg(windows)]
-pub type DirectoryGuard = crate::platform::directory_lock::Owner;
+pub type DirectoryGuard = directory::Owner;
 
 #[cfg(not(windows))]
 pub type DirectoryGuard = Guard;
@@ -98,7 +99,7 @@ pub fn exclusive_directory(path: &Path, busy: &str) -> Result<DirectoryGuard> {
 
 #[cfg(windows)]
 pub fn exclusive_directory(path: &Path, busy: &str) -> Result<DirectoryGuard> {
-    crate::platform::directory_lock::try_own(path)?.ok_or_else(|| Error::conflict(busy))
+    directory::try_own(path)?.ok_or_else(|| Error::conflict(busy))
 }
 
 /// Waits for the current owner instead of failing. Use only where every owner
@@ -118,7 +119,7 @@ pub async fn exclusive_directory_after_release(path: &Path) -> Result<DirectoryG
 #[cfg(windows)]
 pub async fn exclusive_directory_after_release(path: &Path) -> Result<DirectoryGuard> {
     loop {
-        if let Some(owner) = crate::platform::directory_lock::try_own(path)? {
+        if let Some(owner) = directory::try_own(path)? {
             return Ok(owner);
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -138,4 +138,4 @@ pub(crate) mod process {
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::{directory_lock, fs, job, libc, net, os, process, service, signal};
+pub(crate) use windows::{fs, job, libc, net, os, process, service, signal};

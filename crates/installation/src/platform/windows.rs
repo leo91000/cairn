@@ -1,5 +1,4 @@
 //! Windows implementation of the services described in the parent module.
-pub(crate) mod directory_lock;
 pub(crate) mod fs;
 pub(crate) mod job;
 pub(crate) mod net;
