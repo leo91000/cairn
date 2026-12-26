@@ -772,7 +772,13 @@ private fun WorkspaceApp(
                         if (newChat) behind.value
                         else route.startsWith("chat/") || route.substringBefore('?') in behindDock
                     SideEffect { behind.value = full }
-                    WorkspaceBody(padding, chat = full, newChat = newChat) {
+                    // It is still drawn while it leaves, after the route has changed.
+                    val drawn by nav.visibleEntries.collectAsState()
+                    WorkspaceBody(
+                        padding,
+                        chat = full,
+                        newChat = newChat || drawn.any { it.newChat },
+                    ) {
                         if (pushReenrollmentRequired) PushReenrollmentNotice()
                         if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         ConnectionLostNotice(state.connectionLost)
