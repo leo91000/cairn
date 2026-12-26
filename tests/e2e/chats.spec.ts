@@ -1166,6 +1166,8 @@ test('same-provider quota resume clears default intent when returning to the sav
 
 // Each Chromium and WebKit journey starts with its own account read budget.
 test('starts project chats, steers, edits the queue and preserves a compact mobile composer', async ({ page, workspace }) => {
+  // This long journey nears 30 seconds in WebKit on a slow runner.
+  test.setTimeout(60000)
   initializeRepository(workspace.projectPath)
   await page.goto(workspacePath('/projects'))
   await authenticateWorkspace(page)
