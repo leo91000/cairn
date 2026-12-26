@@ -1,7 +1,7 @@
 //! Admission for a single owned preparation tree. Call before allocating, not
 //! after extraction: workload suspension does not stop controller writers.
 use super::{disk, workspace};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(test, not(target_os = "linux")))]
 use crate::linux_abi as libc;
 use crate::{
     error::{Error, Result},
@@ -54,6 +54,14 @@ pub(super) async fn write<T: Send + 'static, G: Send + 'static>(
     receive.await.map_err(Error::internal)?
 }
 
+/// macOS has neither directory quotas nor a capability that bypasses them. There
+/// `Admission` alone bounds what a controller writes.
+#[cfg(not(target_os = "linux"))]
+fn enforce_quota() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn enforce_quota() -> Result<()> {
     #[repr(C)]
     struct Header {
@@ -683,6 +691,14 @@ fn allocated(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_bounded_writer_returns_its_result_after_releasing_its_owner() {
+        let owner = std::sync::Arc::new(());
+        let written = write(owner.clone(), async { Ok(42) }).await.unwrap();
+        assert_eq!(written, 42);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+    }
 
     #[test]
     fn admission_observes_replacements_removal_and_invalid_limits_on_the_next_debit() {

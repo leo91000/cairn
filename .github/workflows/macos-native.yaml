@@ -63,4 +63,4 @@ jobs:
       - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
       - name: Test the modules with macOS implementations
         run: |
-          cargo test --locked -p cairn-installation --lib -- native::launchd native::quota host:: guest:: background_jobs:: --skip microvm::
+          cargo test --locked -p cairn-installation --lib -- native::launchd native::quota native::ingress::tests::a_bounded_writer host:: guest:: background_jobs:: --skip microvm::
