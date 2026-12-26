@@ -80,10 +80,18 @@ pub struct AccountResets {
     pub available: u64,
     /// Codex's own credit objects, kept verbatim.
     #[serde(default)]
-    #[schemars(with = "Vec<crate::PluginValues>")]
+    #[schemars(with = "Vec<CreditObject>")]
     #[ts(type = "Array<Record<string, unknown>>")]
     pub credits: Vec<Value>,
 }
+
+#[derive(JsonSchema)]
+#[schemars(
+    inline,
+    with = "std::collections::BTreeMap<String, Value>",
+    extend("x-cairn-json-object" = true)
+)]
+struct CreditObject;
 
 impl AccountWindow {
     fn applies(&self, model: &str) -> bool {

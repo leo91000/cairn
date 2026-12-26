@@ -257,7 +257,6 @@
           "description": "Codex's own credit objects, kept verbatim.",
           "items": {
             "additionalProperties": true,
-            "description": "Validated against the selected package's manifest, never used for Cairn policy.",
             "type": "object",
             "x-cairn-json-object": true
           },
