@@ -80,6 +80,19 @@ destination reservations while preserving retained disks and source fencing.
 This includes preparation failures after a move transferred its reservation but
 before the destination worker claimed it; cleanup still requires confirmed fencing.
 
+An environment kept for background work can refuse a continuation because storage
+protection paused its workspace, or because its quota is full. The continuation
+then waits by asking the controller whether it is ready. That query never reaches
+the workload. If it is lost, or stays unanswered for 25 seconds, the manager keeps
+the environment and asks again for up to 30 seconds after the first loss. The
+original admission deadline still ends the wait earlier, and node maintenance ends
+it once the current query is lost. An answer ends the outage; a refusal by the
+controller ends the wait at once. A lost reply to the submission itself remains
+uncertain and is never sent again. The manager logs the first lost query of a wait,
+and the HTTP status when a controller rejects a continuation request without a more
+precise code. An idle environment (ADR-0105) does not wait: the same refusal closes
+it and returns the message to the queue for an ordinary start.
+
 When investigating a failed wait, check the timeline before the final error.
 An interruption during job observation can trigger environment closure. If the
 controller then reports a finalization failure for that same attempt, recovery

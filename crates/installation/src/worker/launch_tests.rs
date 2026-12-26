@@ -762,8 +762,98 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
     server.abort();
 }
 
+#[derive(Debug)]
+enum RetainedResume {
+    StopBeforeDispatch,
+    StopAfterDispatch,
+    StopDuringNativeRequest,
+    MaintenanceBeforeNativeRequest,
+    ShutdownDuringNativeRequest,
+    MaintenanceDuringNativeRequest,
+    StopDuringNativeAntigravityRequest,
+    ResumeAfterThaw,
+    ResumeAfterQuotaGrowth,
+    SaveDuringQuotaWait,
+    TimelyStartWithLateAcknowledgement,
+    AcknowledgementLostAfterQuotaGrowth,
+    AttachmentRefused,
+    FirstAcknowledgementLost,
+    ShutdownDuringQuotaWait,
+    ShutdownDuringFreeze,
+    ShutdownDuringDispatchCommit,
+    ShutdownDuringWaitDispatchCommit,
+    WaitDispatchCommitAfterDeadline,
+    RevokeDuringPause,
+    AuthorityUnavailableDuringQuotaWait,
+    HoldReplacedDuringQuotaWait,
+    ReadinessLostThenRecovered,
+    ReadinessLostUntilExpiry,
+    ReadinessRefused,
+    ReadinessLostDuringQuotaWait,
+    ReadinessPendingAtExpiry,
+    ReadinessLostBeyondGrace,
+    ShutdownDuringReadinessOutage,
+    MaintenanceDuringReadinessOutage,
+}
+
 #[tokio::test]
 async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
+    check_retained_resume([
+        RetainedResume::StopBeforeDispatch,
+        RetainedResume::StopAfterDispatch,
+        RetainedResume::StopDuringNativeRequest,
+        RetainedResume::MaintenanceBeforeNativeRequest,
+        RetainedResume::ShutdownDuringNativeRequest,
+        RetainedResume::MaintenanceDuringNativeRequest,
+        RetainedResume::StopDuringNativeAntigravityRequest,
+        RetainedResume::ResumeAfterThaw,
+        RetainedResume::ResumeAfterQuotaGrowth,
+        RetainedResume::SaveDuringQuotaWait,
+        RetainedResume::TimelyStartWithLateAcknowledgement,
+        RetainedResume::AcknowledgementLostAfterQuotaGrowth,
+        RetainedResume::AttachmentRefused,
+        RetainedResume::FirstAcknowledgementLost,
+        RetainedResume::ShutdownDuringQuotaWait,
+        RetainedResume::ShutdownDuringFreeze,
+        RetainedResume::ShutdownDuringDispatchCommit,
+        RetainedResume::ShutdownDuringWaitDispatchCommit,
+        RetainedResume::WaitDispatchCommitAfterDeadline,
+        RetainedResume::RevokeDuringPause,
+        RetainedResume::AuthorityUnavailableDuringQuotaWait,
+        RetainedResume::HoldReplacedDuringQuotaWait,
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn retained_storage_wait_survives_a_lost_readiness_query_without_a_second_dispatch() {
+    check_retained_resume([
+        RetainedResume::ReadinessLostThenRecovered,
+        RetainedResume::ReadinessRefused,
+        RetainedResume::ReadinessLostDuringQuotaWait,
+        RetainedResume::MaintenanceDuringReadinessOutage,
+        RetainedResume::ShutdownDuringReadinessOutage,
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn retained_storage_wait_ends_with_its_environment_while_readiness_is_unknown() {
+    check_retained_resume([
+        RetainedResume::ReadinessLostUntilExpiry,
+        RetainedResume::ReadinessPendingAtExpiry,
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn retained_storage_wait_gives_up_on_an_unreachable_node_before_its_environment_expires() {
+    check_retained_resume([RetainedResume::ReadinessLostBeyondGrace]).await;
+}
+
+async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResume>) {
+    use RetainedResume as Scenario;
+
     use super::super::checkpoint::NativeResume;
     use crate::background_jobs::protocol::{
         Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_PAUSED_BY_STORAGE, Request,
@@ -777,55 +867,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[derive(Debug)]
-    enum Scenario {
-        StopBeforeDispatch,
-        StopAfterDispatch,
-        StopDuringNativeRequest,
-        MaintenanceBeforeNativeRequest,
-        ShutdownDuringNativeRequest,
-        MaintenanceDuringNativeRequest,
-        StopDuringNativeAntigravityRequest,
-        ResumeAfterThaw,
-        ResumeAfterQuotaGrowth,
-        SaveDuringQuotaWait,
-        TimelyStartWithLateAcknowledgement,
-        AcknowledgementLostAfterQuotaGrowth,
-        AttachmentRefused,
-        FirstAcknowledgementLost,
-        ShutdownDuringQuotaWait,
-        ShutdownDuringFreeze,
-        ShutdownDuringDispatchCommit,
-        ShutdownDuringWaitDispatchCommit,
-        WaitDispatchCommitAfterDeadline,
-        RevokeDuringPause,
-        AuthorityUnavailableDuringQuotaWait,
-        HoldReplacedDuringQuotaWait,
-    }
-    for scenario in [
-        Scenario::StopBeforeDispatch,
-        Scenario::StopAfterDispatch,
-        Scenario::StopDuringNativeRequest,
-        Scenario::MaintenanceBeforeNativeRequest,
-        Scenario::ShutdownDuringNativeRequest,
-        Scenario::MaintenanceDuringNativeRequest,
-        Scenario::StopDuringNativeAntigravityRequest,
-        Scenario::ResumeAfterThaw,
-        Scenario::ResumeAfterQuotaGrowth,
-        Scenario::SaveDuringQuotaWait,
-        Scenario::TimelyStartWithLateAcknowledgement,
-        Scenario::AcknowledgementLostAfterQuotaGrowth,
-        Scenario::AttachmentRefused,
-        Scenario::FirstAcknowledgementLost,
-        Scenario::ShutdownDuringQuotaWait,
-        Scenario::ShutdownDuringFreeze,
-        Scenario::ShutdownDuringDispatchCommit,
-        Scenario::ShutdownDuringWaitDispatchCommit,
-        Scenario::WaitDispatchCommitAfterDeadline,
-        Scenario::RevokeDuringPause,
-        Scenario::AuthorityUnavailableDuringQuotaWait,
-        Scenario::HoldReplacedDuringQuotaWait,
-    ] {
+    for scenario in scenarios {
         let hold_preparation = matches!(scenario, Scenario::StopBeforeDispatch);
         let stop_during_native_antigravity =
             matches!(scenario, Scenario::StopDuringNativeAntigravityRequest);
@@ -857,11 +899,30 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::RevokeDuringPause
                 | Scenario::AuthorityUnavailableDuringQuotaWait
                 | Scenario::HoldReplacedDuringQuotaWait
+                | Scenario::ReadinessLostThenRecovered
+                | Scenario::ReadinessLostUntilExpiry
+                | Scenario::ReadinessRefused
+                | Scenario::ReadinessLostDuringQuotaWait
+                | Scenario::ReadinessPendingAtExpiry
+                | Scenario::ReadinessLostBeyondGrace
+                | Scenario::ShutdownDuringReadinessOutage
+                | Scenario::MaintenanceDuringReadinessOutage
         );
         let revoke_after_refusal = matches!(scenario, Scenario::RevokeDuringPause);
         let authority_unavailable =
             matches!(scenario, Scenario::AuthorityUnavailableDuringQuotaWait);
         let hold_replaced = matches!(scenario, Scenario::HoldReplacedDuringQuotaWait);
+        let readiness_lost_in_quota_wait =
+            matches!(scenario, Scenario::ReadinessLostDuringQuotaWait);
+        let readiness_recovers = readiness_lost_in_quota_wait
+            || matches!(scenario, Scenario::ReadinessLostThenRecovered);
+        let readiness_pending = matches!(scenario, Scenario::ReadinessPendingAtExpiry);
+        let lost_beyond_grace = matches!(scenario, Scenario::ReadinessLostBeyondGrace);
+        let drain_during_outage = matches!(scenario, Scenario::MaintenanceDuringReadinessOutage);
+        let shutdown_during_outage = matches!(scenario, Scenario::ShutdownDuringReadinessOutage);
+        let interrupted_outage = drain_during_outage || shutdown_during_outage;
+        let readiness_lost = matches!(scenario, Scenario::ReadinessLostUntilExpiry);
+        let readiness_refused = matches!(scenario, Scenario::ReadinessRefused);
         let attachment_refused = matches!(scenario, Scenario::AttachmentRefused);
         let first_ack_lost = matches!(scenario, Scenario::FirstAcknowledgementLost);
         let ack_lost =
@@ -889,6 +950,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             || quota_shutdown
             || authority_unavailable
             || hold_replaced
+            || readiness_lost_in_quota_wait
             || late_ack;
         let root = tempfile::tempdir().unwrap();
         let (original, mut run) = preparation_fixture(root.path()).await;
@@ -901,6 +963,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let node_boot_ms = 25_000u64;
         let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
+        let probes = Arc::new(AtomicUsize::new(0));
         let samples = Arc::new(AtomicUsize::new(0));
         let clock_reads = samples.clone();
         let app = Router::new()
@@ -931,11 +994,45 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             )
             .route(
                 "/runs/{attempt}/resume-readiness",
-                post(|Json(request): Json<Request>| async move {
-                    let Request::ResumeTurn { request_id, .. } = request else {
-                        panic!("expected a continuation readiness query");
-                    };
-                    Json(Event::Accepted { request_id })
+                post({
+                    let probes = probes.clone();
+                    let requested = requested.clone();
+                    move |Json(request): Json<Request>| async move {
+                        let Request::ResumeTurn { request_id, .. } = request else {
+                            panic!("expected a continuation readiness query");
+                        };
+                        let first = probes.fetch_add(1, Ordering::SeqCst) == 0;
+                        if interrupted_outage {
+                            requested.cancel();
+                        }
+                        if readiness_pending
+                            || (readiness_lost && !first)
+                            || (lost_beyond_grace && first)
+                        {
+                            // The relay can also lose its answer without a trace.
+                            return std::future::pending::<Response>().await;
+                        }
+                        if readiness_refused {
+                            return StatusCode::CONFLICT.into_response();
+                        }
+                        if readiness_lost
+                            || interrupted_outage
+                            || lost_beyond_grace
+                            || (readiness_recovers && first)
+                        {
+                            // What the manager answers when the node relay
+                            // could not reach its controller in time.
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                [(
+                                    crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER,
+                                    "1",
+                                )],
+                            )
+                                .into_response();
+                        }
+                        Json(Event::Accepted { request_id }).into_response()
+                    }
                 }),
             )
             .route(
@@ -1129,6 +1226,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let hold_expires = now()
             + if wait_commit_after_deadline {
                 2_000
+            } else if readiness_lost || readiness_pending {
+                // Much shorter than one query and one outage, unlike the 60 s below.
+                5_000
             } else {
                 60_000
             };
@@ -1250,7 +1350,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 }
                 return None;
             }
-            if (native && !stop_during_native) || shutdown_during_wait_commit {
+            if (native && !stop_during_native && !interrupted_outage) || shutdown_during_wait_commit
+            {
                 return None;
             }
             let writer = if hold_preparation {
@@ -1274,9 +1375,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 requested.cancelled().await;
                 None
             };
-            if maintenance {
+            if maintenance || drain_during_outage {
                 let _pause = service.worker.pause_native_turn(&runner).await.unwrap();
-            } else if planned {
+            } else if planned || shutdown_during_outage {
                 service.shutdown.cancel();
             } else {
                 cancel.cancel();
@@ -1284,10 +1385,22 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             writer
         };
 
-        let test_budget = Duration::from_secs(if wait_commit_after_deadline { 6 } else { 3 });
+        let queries_readiness = readiness_lost
+            || readiness_recovers
+            || readiness_pending
+            || interrupted_outage
+            || lost_beyond_grace;
+        let test_budget = Duration::from_secs(if queries_readiness {
+            40
+        } else if wait_commit_after_deadline {
+            6
+        } else {
+            3
+        });
         // Keep the mock acknowledgement delay outside the budget for fixture work.
         let watchdog = test_budget + acknowledgement_delay.unwrap_or_default();
         let mut window = ResumeWindow::default();
+        let started = now();
         let (result, writer) = tokio::time::timeout(watchdog, async {
             tokio::join!(
                 execution.resume_environment(&mut workspace, json!({}), &mut launch, &mut window),
@@ -1296,6 +1409,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         })
         .await
         .unwrap_or_else(|_| panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"));
+        let ended = now();
 
         drop(writer);
         let result = if save_during_quota {
@@ -1457,6 +1571,50 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 })
                 .await
                 .unwrap();
+        } else if readiness_lost
+            || lost_beyond_grace
+            || readiness_refused
+            || readiness_pending
+            || interrupted_outage
+        {
+            let error = result.unwrap_err();
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "No second dispatch");
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+            assert!(matches!(
+                saved.native_resume,
+                Some(NativeResume::WaitingForStorage { .. })
+            ));
+            assert!(!saved.native_replay_refused());
+            if readiness_refused {
+                assert_eq!(probes.load(Ordering::SeqCst), 1);
+                assert_eq!(error.message, "Execution environment rejected the request.");
+            } else if shutdown_during_outage {
+                assert!(error.message.starts_with("Execution stopped"), "{error:?}");
+                assert!(ended < started + 10_000, "did not wait for the outage");
+            } else if readiness_pending {
+                // The wait ended first, so the node is not to blame.
+                assert!(ended < hold_expires + 4_000, "cut the pending query");
+                assert_eq!(probes.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    error.message,
+                    "The native workspace stayed paused until this environment expired."
+                );
+            } else {
+                if lost_beyond_grace {
+                    assert!(
+                        probes.load(Ordering::SeqCst) >= 2,
+                        "asked again after a silent query"
+                    );
+                    assert!(ended < hold_expires - 10_000, "ended by its own limit");
+                } else if readiness_lost {
+                    assert!(ended < hold_expires + 4_000, "cut the pending query");
+                } else {
+                    assert!(ended < started + 10_000, "did not wait for the outage");
+                }
+                assert!(error.message.contains("could not confirm with the node"));
+                assert!(error.message.contains("message was not sent"));
+            }
         } else if hold_replaced {
             assert_eq!(
                 result.unwrap_err().message,
@@ -1510,6 +1668,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             result.unwrap();
             if native {
                 assert_eq!(requests.load(Ordering::SeqCst), 2);
+            }
+            if readiness_recovers {
+                assert_eq!(
+                    probes.load(Ordering::SeqCst),
+                    2,
+                    "asked again before sending"
+                );
             }
             assert_eq!(launch.args, ["runner-client", runner.as_str()]);
             assert_eq!(
