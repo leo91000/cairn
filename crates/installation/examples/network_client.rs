@@ -30,7 +30,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("udp-probe requires a local address and two destinations".into());
             }
             let socket = UdpSocket::bind(&args[2])?;
-            socket.set_read_timeout(Some(Duration::from_millis(150)))?;
             let mut received = 0;
             let mut peers = Vec::new();
             for sequence in 0..10 {

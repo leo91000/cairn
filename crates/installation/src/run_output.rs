@@ -605,12 +605,14 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
          unavailable (including detached delegations), report the limitation.\n\n"
     };
     let skills = skill_index(&run["snapshot"]["skills"]);
+    let access = policy(&run["snapshot"]["agent"]);
+    let native = access["backend"] == "native";
     let windows = run["nativeWindows"] == true;
     let storage = if windows {
         "The managed temporary directory (TEMP) is cleared on every execution attempt. Keep SDKs \
             and build caches (including Cargo target directories) in the managed home or workspace. \
             Every conversation on this machine shares one disk budget."
-    } else if crate::native::policy::native(&run["snapshot"]["agent"]) {
+    } else if native {
         "The managed /tmp is cleared on every execution attempt. Keep SDKs and build caches \
             (including Cargo target directories) in the managed home or workspace, never in /tmp. \
             Moving a large directory across filesystems copies it before removing the source \
@@ -618,7 +620,6 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let access = policy(&run["snapshot"]["agent"]);
     let docker = if run["isolated"] == true
         && access["backend"] == "firecracker"
         && matches!(
@@ -643,11 +644,9 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             node and may affect other work and the owner's own use of the computer. An \
             administrator can read credentials present on this host and alter or escape its \
             supervisor, cooperative budgets, leases and cancellation. Do not expose credentials."
-    } else if crate::native::policy::native(&run["snapshot"]["agent"])
-        && crate::native::administrator(run)
-    {
+    } else if native && crate::native::administrator(run) {
         "Tooling: This execution uses Native administrator on the real Linux host as an ordinary user with unrestricted passwordless sudo. The owner entrusted this machine to admitted conversations. Keep the managed HOME/workspace for durable work. System changes persist on this node and may affect other work. Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Root can read credentials present on this host and alter or escape its supervisor, cooperative budgets, leases and cancellation. Do not expose credentials. Returning to protected does not clean or restore this machine."
-    } else if crate::native::policy::native(&run["snapshot"]["agent"]) {
+    } else if native {
         "Tooling: This execution runs on a native Linux node using its installed GPU driver. \
             Cairn supplies the pinned coding engines, Node.js and GitHub CLI. Other tools and \
             project SDKs depend on this node; check availability before using them. Respect \
@@ -678,10 +677,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
-    let browser = if !windows
-        && !crate::chats::planning(run)
-        && crate::service::policy(&run["snapshot"]["agent"])["browser"] == true
-    {
+    let browser = if !windows && !crate::chats::planning(run) && access["browser"] == true {
         crate::browser_profiles::INSTRUCTIONS
     } else {
         ""
@@ -733,12 +729,11 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         ) {
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
             (true, "delegated") => {
-                let tools =
-                    if crate::service::policy(&run["snapshot"]["agent"])["delegation"] == true {
-                        crate::delegation::INSTRUCTIONS
-                    } else {
-                        "You cannot use cairn_workspace.delegate_task to start another Cairn task."
-                    };
+                let tools = if access["delegation"] == true {
+                    crate::delegation::INSTRUCTIONS
+                } else {
+                    "You cannot use cairn_workspace.delegate_task to start another Cairn task."
+                };
                 format!(" {} {tools}", crate::delegation::DELEGATED_INSTRUCTIONS)
             }
             _ => String::new(),

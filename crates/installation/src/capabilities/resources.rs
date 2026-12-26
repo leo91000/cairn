@@ -68,7 +68,7 @@ impl ResourceOperation {
     }
 
     pub(crate) fn invoke<'a>(
-        &'a self,
+        &'static self,
         s: &'a Arc<Service>,
         input: Value,
         context: ResumeContext,
@@ -79,7 +79,7 @@ impl ResourceOperation {
     }
 
     async fn invoke_inner(
-        &self,
+        &'static self,
         s: &Arc<Service>,
         input: Value,
         context: ResumeContext,
@@ -121,16 +121,14 @@ impl ResourceOperation {
         if self.deferred() {
             let result_authority = authority.retain_result_authority();
             let service = s.clone();
-            let operation = resource_operation(self.name).unwrap();
             return s.plugins.operations.start_with_result_authority(
                 s.clone(),
                 audience,
                 result_authority,
                 async move {
                     let result =
-                        Box::pin(operation.execute(&service, input, authority, writer, reader))
-                            .await?;
-                    Ok(match operation.id {
+                        Box::pin(self.execute(&service, input, authority, writer, reader)).await?;
+                    Ok(match self.id {
                         ResourceOperationId::ImportProject => PluginOperationResult::Project {
                             project: Box::new(serde_json::from_value(result)?),
                         },
@@ -184,9 +182,7 @@ impl ResourceOperation {
             }
             ResourceOperationId::ListSourceProjects => {
                 let input: ListSourceProjectsInput = decode(input)?;
-                return output::<PluginProjectPage>(
-                    crate::plugins::projects::list(s, &input, authority).await?,
-                );
+                return crate::plugins::projects::list(s, &input, authority).await;
             }
             ResourceOperationId::ListSkills => {
                 let input: ListSkillsInput = decode(input)?;
@@ -313,7 +309,7 @@ impl ResourceOperation {
                         .audit("skill.saved", json!({"scope": scope, "name": name}))
                         .await?;
                 }
-                return output::<SkillImport>(result);
+                return Ok(result);
             }
             ResourceOperationId::ReadSkill => {
                 let input: ReadSkillInput = decode(input)?;
@@ -480,7 +476,7 @@ impl ResourceOperation {
                     &writer,
                 )
                 .await?;
-                let bundle = sources::update(
+                return sources::update(
                     s,
                     &input.scope,
                     &input.name,
@@ -489,9 +485,7 @@ impl ResourceOperation {
                     authority,
                     &writer,
                 )
-                .await?;
-
-                return output::<SkillBundle>(bundle);
+                .await;
             }
             ResourceOperationId::GetSkillSourceStatus
             | ResourceOperationId::ForgetSkillSource

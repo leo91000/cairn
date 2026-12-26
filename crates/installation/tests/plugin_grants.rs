@@ -16,7 +16,7 @@ use std::sync::{
 
 use crate::fixture;
 
-use fixture::{Fixture, contribution, running_conversation, support};
+use fixture::{Fixture, OperationState, contribution, running_conversation, support};
 
 #[tokio::test]
 async fn delegated_cli_help_never_calls_resource_resolvers_and_keeps_the_parent_ceiling() {
@@ -1182,40 +1182,6 @@ impl DiagnosticCase {
     fn label(self) -> &'static str {
         match self {
             Self::ResourceCeiling => "resource_ceiling",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OperationState {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-    Missing,
-    Other,
-}
-
-impl OperationState {
-    fn from_value(value: &Value) -> Self {
-        match value["state"].as_str() {
-            Some("running") => Self::Running,
-            Some("completed") => Self::Completed,
-            Some("failed") => Self::Failed,
-            Some("cancelled") => Self::Cancelled,
-            None => Self::Missing,
-            Some(_) => Self::Other,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Missing => "missing",
-            Self::Other => "other",
         }
     }
 }

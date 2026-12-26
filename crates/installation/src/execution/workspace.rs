@@ -292,52 +292,15 @@ pub(super) async fn seed(
     config: &Config,
     root: &Path,
     credentials: &RunCredentials,
+    authorization: Option<&crate::plugins::run_credentials::Authorization>,
 ) -> Result<Workspace> {
-    seed_with(
-        run,
-        project,
-        ProjectContext {
-            config,
-            seed: None,
-            authorization: None,
-            pin_archive: false,
-        },
-        root,
-        credentials,
-    )
-    .await
-}
+    let context = ProjectContext {
+        config,
+        seed: None,
+        authorization,
+        pin_archive: false,
+    };
 
-pub(super) async fn seed_authorized(
-    run: &Value,
-    project: &Value,
-    config: &Config,
-    root: &Path,
-    credentials: &RunCredentials,
-    authorization: &crate::plugins::run_credentials::Authorization,
-) -> Result<Workspace> {
-    seed_with(
-        run,
-        project,
-        ProjectContext {
-            config,
-            seed: None,
-            authorization: Some(authorization),
-            pin_archive: false,
-        },
-        root,
-        credentials,
-    )
-    .await
-}
-
-async fn seed_with(
-    run: &Value,
-    project: &Value,
-    context: ProjectContext<'_>,
-    root: &Path,
-    credentials: &RunCredentials,
-) -> Result<Workspace> {
     context.recheck().await?;
     let destination = root.join(text(project, "id"));
     let kind = if Path::new(text(project, "path")).join(".git").exists() {

@@ -66,7 +66,7 @@ pub async fn set(
 ) -> Result<Value> {
     let bearer = bearer.map(str::to_owned);
     let expected_run = run.to_owned();
-    set_authorized(s, run, artifact, value, move |db| {
+    let authorize = crate::authorization::Authorization::once(move |db| {
         if let Some(token) = bearer {
             let authorized = crate::project_workspaces::authorize_in(db, &token)?;
             if authorized["chatId"] != expected_run {
@@ -74,28 +74,8 @@ pub async fn set(
             }
         }
         Ok(())
-    })
-    .await
-}
-
-pub(crate) async fn set_authorized<F>(
-    s: &Service,
-    run: &str,
-    artifact: &str,
-    value: &str,
-    authorize: F,
-) -> Result<Value>
-where
-    F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-{
-    set_live(
-        s,
-        run,
-        artifact,
-        value,
-        crate::authorization::Authorization::once(authorize),
-    )
-    .await
+    });
+    set_live(s, run, artifact, value, authorize).await
 }
 
 pub(crate) async fn set_live(

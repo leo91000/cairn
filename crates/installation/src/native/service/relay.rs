@@ -6,15 +6,6 @@ pub(super) fn guest_data(plan: &Value, data: &Path) -> PathBuf {
         .map_or_else(|| data.to_owned(), PathBuf::from)
 }
 
-/// The chat plan fields where coding agents carry MCP server URLs.
-pub(super) const MCP_FIELDS: [&str; 5] = [
-    "codexConfig",
-    "claudeMcps",
-    "opencodeConfig",
-    "antigravityMcp",
-    "args",
-];
-
 /// A stable, controller-owned socket reconnects each request to the current
 /// turn's broker. The destination can be rebound without a stale bind inode.
 pub(super) async fn relay_unix(

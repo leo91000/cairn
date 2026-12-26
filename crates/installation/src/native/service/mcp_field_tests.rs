@@ -1,6 +1,6 @@
-use super::MCP_FIELDS;
 use crate::{
     coding_agent::mcp::{Configuration, Server},
+    microvm::mcp::MCP_FIELDS,
     provider::Provider,
 };
 

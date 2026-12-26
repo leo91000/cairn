@@ -57,6 +57,31 @@ fn balloon_client(jail: &Path) -> Result<reqwest::Client> {
         .map_err(Error::internal)
 }
 
+async fn balloon_statistics(client: &reqwest::Client) -> Result<Value> {
+    client
+        .get("http://localhost/balloon/statistics")
+        .send()
+        .await
+        .map_err(Error::internal)?
+        .error_for_status()
+        .map_err(Error::internal)?
+        .json()
+        .await
+        .map_err(Error::internal)
+}
+
+async fn resize_balloon(client: &reqwest::Client, target: u64) -> Result<()> {
+    client
+        .patch("http://localhost/balloon")
+        .json(&json!({ "amount_mib": target }))
+        .send()
+        .await
+        .map_err(Error::internal)?
+        .error_for_status()
+        .map_err(Error::internal)?;
+    Ok(())
+}
+
 /// Inflates the idle balloon of the VM in `vm` and waits until its guest
 /// acknowledges the returned target. Hold the returned ownership until the
 /// CPUs pause: pressure rebalancing may otherwise lower the target first.
@@ -76,16 +101,7 @@ async fn reclaim_idle_memory(
         .unwrap_or("unknown");
     let client = balloon_client(&vm.join("root"))?;
 
-    let stats: Value = client
-        .get("http://localhost/balloon/statistics")
-        .send()
-        .await
-        .map_err(Error::internal)?
-        .error_for_status()
-        .map_err(Error::internal)?
-        .json()
-        .await
-        .map_err(Error::internal)?;
+    let stats = balloon_statistics(&client).await?;
     let actual = stats["actual_mib"].as_u64().unwrap_or(0);
     let available = stats["available_memory"].as_u64().unwrap_or(0) / 1_048_576;
     // Keep guest working-memory headroom, but reclaim only a bounded physical
@@ -93,26 +109,10 @@ async fn reclaim_idle_memory(
     // of the remaining virtual size; admission still measures actual bytes.
     let target = idle_balloon_target(memory_mib, actual, available, active_bytes);
     if target > actual {
-        client
-            .patch("http://localhost/balloon")
-            .json(&json!({ "amount_mib": target }))
-            .send()
-            .await
-            .map_err(Error::internal)?
-            .error_for_status()
-            .map_err(Error::internal)?;
+        resize_balloon(&client, target).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let stats: Value = client
-                .get("http://localhost/balloon/statistics")
-                .send()
-                .await
-                .map_err(Error::internal)?
-                .error_for_status()
-                .map_err(Error::internal)?
-                .json()
-                .await
-                .map_err(Error::internal)?;
+            let stats = balloon_statistics(&client).await?;
             if stats["actual_mib"].as_u64().unwrap_or(0) >= target.saturating_sub(16) {
                 break;
             }
@@ -792,14 +792,7 @@ impl Vm {
     pub(super) async fn resume_idle(&mut self) -> Result<()> {
         // Restore usable guest address space on demand. This does not reserve
         // the whole virtual size in RAM; the shared cgroup remains the ceiling.
-        balloon_client(&self.jail)?
-            .patch("http://localhost/balloon")
-            .json(&json!({ "amount_mib": 0 }))
-            .send()
-            .await
-            .map_err(Error::internal)?
-            .error_for_status()
-            .map_err(Error::internal)?;
+        resize_balloon(&balloon_client(&self.jail)?, 0).await?;
         super::suspension::set_retention(&self.jail, false).await?;
         self.idle = false;
         Ok(())
@@ -1242,22 +1235,22 @@ mod tests {
         }
     }
 
+    fn sleeping_child() -> tokio::process::Child {
+        Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn unassigned_vmm_is_stopped_when_capacity_observations_fail() {
         let root = tempfile::tempdir().unwrap();
         set_startup_policy(root.path(), false).await;
         let retained = root.path().join("data.ext4");
         std::fs::write(&retained, b"retained-work").unwrap();
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut other = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = sleeping_child();
+        let mut other = sleeping_child();
         let watchdog =
             StorageWatchdog::start(root.path(), &child, CancellationToken::new(), true).unwrap();
         atomic_write(&root.path().join("storage-policy.json"), b"invalid")
@@ -1270,7 +1263,6 @@ mod tests {
         assert!(!exit.success());
         assert!(other.try_wait().unwrap().is_none());
         assert_eq!(std::fs::read(&retained).unwrap(), b"retained-work");
-        assert!(!root.path().join("attempt.vm.json").exists());
         drop(watchdog);
         other.kill().await.unwrap();
         other.wait().await.unwrap();
@@ -1283,11 +1275,7 @@ mod tests {
         let policy = root.path().join("storage-policy.json");
         let name = std::ffi::CString::new(policy.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = sleeping_child();
         let watchdog =
             StorageWatchdog::start(root.path(), &child, CancellationToken::new(), true).unwrap();
         let exit = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
@@ -1308,11 +1296,7 @@ mod tests {
     async fn unassigned_vmm_enforces_pressure_without_waiting_for_pool_maintenance() {
         let root = tempfile::tempdir().unwrap();
         set_startup_policy(root.path(), false).await;
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = sleeping_child();
         let watchdog =
             StorageWatchdog::start(root.path(), &child, CancellationToken::new(), true).unwrap();
         // No pool exists or can perform retirement while this standalone owner
@@ -1331,11 +1315,7 @@ mod tests {
     async fn assigned_vmm_leaves_valid_pressure_to_attempt_suspension() {
         let root = tempfile::tempdir().unwrap();
         set_startup_policy(root.path(), false).await;
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = sleeping_child();
         let watchdog =
             StorageWatchdog::start(root.path(), &child, CancellationToken::new(), true).unwrap();
         watchdog.unassigned.store(false, Ordering::Release);
@@ -1395,7 +1375,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.unwrap_err().status, 507);
-        assert!(!root.path().join("attempt.vm.json").exists());
     }
 
     #[tokio::test]

@@ -56,13 +56,24 @@ pub(crate) async fn live_request(
     service: &crate::service::Service,
     method: reqwest::Method,
 ) -> Result<Option<reqwest::RequestBuilder>> {
+    relay_request(service, method, "live").await
+}
+
+async fn relay_request(
+    service: &crate::service::Service,
+    method: reqwest::Method,
+    endpoint: &'static str,
+) -> Result<Option<reqwest::RequestBuilder>> {
     let Some(identity) = read_identity(&service.config.data_dir.join("installation-relay")).await?
     else {
         return Ok(None);
     };
     crate::validation::uuid(&identity.installation_id)?;
     let url = origin(&identity.origin)?
-        .join(&format!("api/relay/{}/live", identity.installation_id))
+        .join(&format!(
+            "api/relay/{}/{endpoint}",
+            identity.installation_id
+        ))
         .map_err(Error::internal)?;
     Ok(Some(
         service
@@ -115,23 +126,11 @@ pub(crate) async fn synchronize_provider_webhooks(
 ) -> Result<
     Option<std::collections::BTreeMap<String, crate::plugins::provider_webhooks::SourceStatus>>,
 > {
-    let Some(identity) = read_identity(&service.config.data_dir.join("installation-relay")).await?
+    let Some(request) = relay_request(service, reqwest::Method::PUT, "provider-webhooks").await?
     else {
         return Ok(None);
     };
-    crate::validation::uuid(&identity.installation_id)?;
-    let beacon = origin(&identity.origin)?;
-    let response = service
-        .http
-        .put(
-            beacon
-                .join(&format!(
-                    "api/relay/{}/provider-webhooks",
-                    identity.installation_id
-                ))
-                .map_err(Error::internal)?,
-        )
-        .bearer_auth(&identity.token)
+    let response = request
         .json(sources)
         .timeout(Duration::from_secs(8))
         .send()
@@ -821,32 +820,26 @@ async fn connected(
     let welcome = tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
         .map_err(|_| Error::unavailable("Relay handshake timed out."))?;
+    let protocol_mismatch = || {
+        Error::bad("Relay protocol mismatch. Update required: update Beacon and the installation.")
+    };
     let welcome = match welcome {
         Some(Ok(Message::Text(welcome))) => welcome,
         Some(Ok(Message::Close(Some(close))))
             if close.code
                 == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Protocol =>
         {
-            return Err(Error::bad(
-                "Relay protocol mismatch. Update required: update Beacon and the installation.",
-            ));
+            return Err(protocol_mismatch());
         }
         _ => return Err(Error::unavailable("Relay handshake failed.")),
     };
     let Frame::Welcome {
-        version,
+        version: PROTOCOL_VERSION,
         turn_alerts,
     } = serde_json::from_str::<Frame>(&welcome)?
     else {
-        return Err(Error::bad(
-            "Relay protocol mismatch. Update required: update Beacon and the installation.",
-        ));
+        return Err(protocol_mismatch());
     };
-    if version != PROTOCOL_VERSION {
-        return Err(Error::bad(
-            "Relay protocol mismatch. Update required: update Beacon and the installation.",
-        ));
-    }
 
     service
         .plugins

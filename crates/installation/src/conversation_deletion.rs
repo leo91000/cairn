@@ -198,9 +198,6 @@ async fn forget_revoked_disk(s: &Service, run: &str, node: &str, disk: &str) -> 
 /// Irreversible conversation deletion must also release its published data when
 /// a permanently revoked machine can never acknowledge local disk erasure.
 async fn delete_disk_for_purge(s: &Service, run: &str, destination: Option<&str>) -> Result<()> {
-    if run.is_empty() {
-        return Ok(());
-    }
     let checkpoint = crate::nodes::checkpoint(s, run).await?;
     let node = destination
         .or(checkpoint["nodeId"].as_str())
@@ -488,13 +485,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     {
         db.delete(&key)?;
     }
-    for prefix in ["push-outbox:", "turn-notice:"] {
-        for (key, value) in db.keys(prefix)? {
-            if value["runId"] == run || value["chatId"] == cid {
-                db.delete(&key)?;
-            }
-        }
-    }
+    crate::conversation_lifecycle::remove_pending_notifications(db, cid, run)?;
     db.revoke_mcp_run(run)?;
     db.0.execute(
         "DELETE FROM kv WHERE key IN (SELECT 'message-returned:'||id FROM chat_messages WHERE chat_id=?1)
@@ -631,7 +622,14 @@ mod tests {
                 db.set("message-returned:returned", &json!("alice"), None)?;
                 db.set("message-returned:elsewhere", &json!("alice"), None)?;
                 db.set("reply-notebook:elsewhere:revision", &json!(3), None)?;
+                db.set("push-outbox:chat", &json!({ "chatId": "chat" }), None)?;
+                db.set("turn-notice:run", &json!({ "runId": "run" }), None)?;
+                db.set("turn-notice:other", &json!({ "runId": "other" }), None)?;
+
                 forget(db, "chat", "run")?;
+                assert!(db.kv("push-outbox:chat")?.is_none());
+                assert!(db.kv("turn-notice:run")?.is_none());
+                assert!(db.kv("turn-notice:other")?.is_some());
                 assert_eq!(db.kv("reply-notebook:elsewhere:revision")?, Some(json!(3)));
                 for key in keys {
                     assert!(db.kv(key)?.is_none(), "{key}");

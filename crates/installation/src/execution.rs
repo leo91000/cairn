@@ -19,7 +19,6 @@ use crate::{
     skills::{atomic_write, private_dir},
     validation::text,
 };
-use home::HomeOptions;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 pub(crate) use workspace::PRIVATE_STATE;
@@ -124,7 +123,7 @@ pub async fn project_seed(
     root: &Path,
     credentials: &RunCredentials,
 ) -> Result<Value> {
-    let entry = workspace::seed(run, project, config, root, credentials).await?;
+    let entry = workspace::seed(run, project, config, root, credentials, None).await?;
     Ok(serde_json::to_value(entry)?)
 }
 
@@ -137,7 +136,7 @@ pub(crate) async fn project_seed_authorized(
     authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
     let entry =
-        workspace::seed_authorized(run, project, config, root, credentials, authorization).await?;
+        workspace::seed(run, project, config, root, credentials, Some(authorization)).await?;
     Ok(serde_json::to_value(entry)?)
 }
 
@@ -313,11 +312,7 @@ async fn prepare_execution_with(
         if !is_isolated {
             return Ok(Vec::new());
         }
-        let options = HomeOptions {
-            credentials,
-            account_home,
-        };
-        let skills = home::prepare_home(run, &home, config, &options).await?;
+        let skills = home::prepare_home(run, &home, config, credentials, account_home).await?;
         if let Some(authorization) = authorization {
             authorization.recheck().await?;
         }
@@ -440,6 +435,44 @@ mod seed_source_tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn project_seed_paths_reject_invalid_roots_and_project_ids() {
+        let directory = Path::new("/runs");
+        let root = directory.join("run");
+        let project = crate::config::id();
+
+        for project_root in [
+            PathBuf::new(),
+            PathBuf::from("workspace"),
+            root.clone(),
+            root.join("home"),
+            root.join("workspace-"),
+            root.join("workspace/../workspace-fdeab5b6"),
+            directory.join("another-run/workspace"),
+        ] {
+            assert!(
+                project_seed_path(&root, &json!({ "projectRoot": project_root }), &project)
+                    .is_err()
+            );
+        }
+        assert!(
+            project_seed_path(
+                Path::new("run"),
+                &json!({ "projectRoot": "run/workspace" }),
+                &project,
+            )
+            .is_err()
+        );
+        assert!(
+            project_seed_path(
+                &root,
+                &json!({ "projectRoot": root.join("workspace") }),
+                "../home"
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn project_seed_sources_are_scoped_to_the_current_managed_generation() {
         let directory = tempfile::tempdir().unwrap();
@@ -456,21 +489,7 @@ mod seed_source_tests {
                 source
             );
         }
-        for project_root in [
-            PathBuf::new(),
-            PathBuf::from("workspace"),
-            root.clone(),
-            root.join("home"),
-            root.join("workspace-"),
-            root.join("workspace/../workspace-fdeab5b6"),
-            directory.path().join("another-run/workspace"),
-        ] {
-            assert!(
-                project_seed_source(&root, &json!({ "projectRoot": project_root }), &project)
-                    .await
-                    .is_err()
-            );
-        }
+
         let workspace = root.join("workspace-symlink");
         crate::platform::os::unix::fs::symlink(root.join("workspace"), &workspace).unwrap();
         assert!(
@@ -490,15 +509,6 @@ mod seed_source_tests {
             project_seed_source(&root, &json!({ "projectRoot": project_root }), &project)
                 .await
                 .is_err()
-        );
-        assert!(
-            project_seed_source(
-                &root,
-                &json!({ "projectRoot": root.join("workspace") }),
-                "../home"
-            )
-            .await
-            .is_err()
         );
     }
 }

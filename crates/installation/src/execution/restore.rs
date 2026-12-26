@@ -45,7 +45,7 @@ pub(super) async fn restore(
     }
     let microvm = uses_vm(run, config);
     let native = crate::native::policy::native(&run["snapshot"]["agent"]);
-    if prepared["backend"] == "native" && !native || native && prepared["backend"] != "native" {
+    if (prepared["backend"] == "native") != native {
         return Err(Error::conflict(
             "Execution backend changed; start a new conversation.",
         ));
@@ -55,7 +55,7 @@ pub(super) async fn restore(
             "Unsupported saved execution backend; a new conversation is required.",
         ));
     }
-    if (microvm || native) && !prepared["projectRoot"].is_string() {
+    if microvm && !prepared["projectRoot"].is_string() {
         return Err(Error::bad("Missing saved execution project root."));
     }
     if prepared["projectRoot"].is_string() {
@@ -67,13 +67,12 @@ pub(super) async fn restore(
             "Execution isolation changed; this run cannot be resumed.",
         ));
     }
-    let is_isolated = prepared["isolated"] == true;
-    if is_isolated && !microvm {
+    if expected_isolation && !microvm {
         return Err(Error::unavailable("The isolated runner is not configured."));
     }
     verify_project_locations(run, &prepared, config).await?;
     verify_saved_paths(run, &prepared, config).await?;
-    if is_isolated {
+    if expected_isolation {
         if let Some(authorization) = authorization {
             authorization.recheck().await?;
         }
@@ -91,7 +90,7 @@ pub(super) async fn restore(
     // A shared workspace can refresh its local copies. An initialized VM
     // keeps the original skill tree even when credentials are reimported.
     let selected = &run["snapshot"]["skills"];
-    if !is_isolated
+    if !expected_isolation
         && selected.is_array()
         && !crate::skills::same_selection(selected, &prepared["skills"])
     {

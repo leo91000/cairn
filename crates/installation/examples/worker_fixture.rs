@@ -7,12 +7,6 @@ mod native;
 #[allow(dead_code)]
 mod relay_fixture;
 
-async fn router(
-    service: std::sync::Arc<cairn_installation::service::Service>,
-) -> cairn_installation::error::Result<axum::Router> {
-    relay_fixture::router(service).await
-}
-
 fn main() -> std::process::ExitCode {
     #[cfg(feature = "worker-fixture-hooks")]
     if std::env::args().nth(1).as_deref() == Some("--fixture-hooks-capability") {
@@ -23,5 +17,5 @@ fn main() -> std::process::ExitCode {
     if let Some(path) = std::env::var_os("CAIRN_FIXTURE_CLOCK_FILE") {
         cairn_installation::config::set_fixture_clock(path.into());
     }
-    native::main_with_router(router)
+    native::main_with_router(relay_fixture::router)
 }

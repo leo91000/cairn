@@ -42,7 +42,9 @@ fn enqueue(report: Report) -> std::result::Result<(), (Rejection, Report)> {
         Err(TryLockError::WouldBlock) => return Err((Rejection::Busy, report)),
         Err(TryLockError::Poisoned(_)) => return Err((Rejection::Unavailable, report)),
     };
-    if worker.is_none() {
+    let sender = if let Some(sender) = worker.as_ref() {
+        sender
+    } else {
         let (sender, receiver) = mpsc::sync_channel(CAPACITY);
         match std::thread::Builder::new()
             .name("cairn-diagnostics".into())
@@ -52,10 +54,7 @@ fn enqueue(report: Report) -> std::result::Result<(), (Rejection, Report)> {
             Ok(thread) => drop(thread),
             Err(_) => return Err((Rejection::Unavailable, report)),
         }
-        *worker = Some(sender);
-    }
-    let Some(sender) = worker.as_ref() else {
-        return Err((Rejection::Unavailable, report));
+        worker.insert(sender)
     };
     match sender.try_send(report) {
         Ok(()) => Ok(()),

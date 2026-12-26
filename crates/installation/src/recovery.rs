@@ -744,21 +744,7 @@ pub(crate) async fn observe_pending_native_cleanup(
     let precedes_message = precedes_queued_message(s, run_id, Some(&expected)).await?;
     let probe = async || {
         let credential = secret(&s.config.data_dir, "runner-secret").await?;
-        let status = s
-            .http
-            .get(format!("{url}/cleanup-status"))
-            .bearer_auth(&credential)
-            .timeout(crate::nodes::EXECUTION_RELAY_HEAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(Error::internal)?;
-        if status.status().is_success() {
-            let status = status.json::<Value>().await.map_err(Error::internal)?;
-            if status["attemptId"].as_str() == Some(attempt) && status["reusable"] == true {
-                return Ok(Some(status["flushed"] == true));
-            }
-        }
-        Ok::<_, Error>(None)
+        reusable_flush_status(s, &url, attempt, &credential).await
     };
     let observe = async {
         let mut flushed = probe().await?;
@@ -968,6 +954,15 @@ async fn confirm_native_retirement(
     authorize: &crate::authorization::Authorization,
 ) -> Result<bool> {
     authorize.recheck().await?;
+    Ok(reusable_flush_status(s, url, attempt, credential).await? == Some(true))
+}
+
+async fn reusable_flush_status(
+    s: &Service,
+    url: &str,
+    attempt: &str,
+    credential: &str,
+) -> Result<Option<bool>> {
     let response = s
         .http
         .get(format!("{url}/cleanup-status"))
@@ -977,12 +972,14 @@ async fn confirm_native_retirement(
         .await
         .map_err(Error::internal)?;
     if !response.status().is_success() {
-        return Ok(false);
+        return Ok(None);
     }
+
     let result = response.json::<Value>().await.map_err(Error::internal)?;
-    Ok(result["attemptId"].as_str() == Some(attempt)
-        && result["flushed"] == true
-        && result["reusable"] == true)
+    if result["attemptId"].as_str() != Some(attempt) || result["reusable"] != true {
+        return Ok(None);
+    }
+    Ok(Some(result["flushed"] == true))
 }
 
 /// An unreachable runner is only presumed stopped once its node lease has lapsed.

@@ -21,12 +21,8 @@ const OWNERSHIP_LOCK: &str = "ownership.lock";
 pub(crate) const ROOTS: [&str; 2] = ["disks", "environments"];
 
 fn identity(value: &str) -> Result<()> {
-    crate::validation::uuid(value)?;
-    if uuid::Uuid::parse_str(value)
-        .map_err(Error::internal)?
-        .to_string()
-        != value
-    {
+    let id = uuid::Uuid::parse_str(value).map_err(|_| Error::bad("Invalid UUID"))?;
+    if id.to_string() != value {
         return Err(Error::bad("Disk identities must be canonical UUIDs."));
     }
     Ok(())
@@ -294,7 +290,7 @@ pub async fn recover(state: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::MetadataExt, sync::Arc};
+    use std::os::unix::fs::MetadataExt;
 
     async fn prepared(state: &Path) -> (String, PathBuf, Guard) {
         let environment = crate::config::id();
@@ -477,14 +473,12 @@ mod tests {
             .await
             .unwrap();
         assert!(directory(state.path(), &run).is_err());
-        persist(&physical.join(OWNER), &run).await.unwrap();
         std::fs::remove_file(physical.join(OWNER)).unwrap();
         let secret = state.path().join("external-owner");
         std::fs::write(&secret, &run).unwrap();
         crate::platform::os::unix::fs::symlink(secret, physical.join(OWNER)).unwrap();
         assert!(directory(state.path(), &run).is_err());
-        let invalid = Arc::new(state.path().to_owned());
-        assert!(directory(&invalid, "../outside").is_err());
+        assert!(directory(state.path(), "../outside").is_err());
     }
 
     #[tokio::test]

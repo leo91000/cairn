@@ -170,10 +170,13 @@ mod tests {
         let acquired = waiting.await.unwrap().unwrap();
         assert!(exclusive(&path, "busy").is_err());
         stop.cancel();
-        assert!(
+        assert_eq!(
             exclusive_after_release(&path, "busy", &stop, Duration::from_secs(2))
                 .await
-                .is_err()
+                .err()
+                .unwrap()
+                .message,
+            "Storage lock acquisition stopped."
         );
         let uncancelled = tokio_util::sync::CancellationToken::new();
         assert_eq!(

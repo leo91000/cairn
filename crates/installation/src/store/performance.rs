@@ -8,7 +8,7 @@ mod cpu;
 mod wal;
 
 use cache::Cache;
-use callers::{Callers, Totals};
+use callers::{Callers, Totals, micros};
 pub(super) use cpu::CpuTime;
 use wal::Wal;
 
@@ -31,19 +31,13 @@ pub(super) struct Metrics {
     lane: &'static str,
     index: usize,
     since: Instant,
-    completed: u64,
-    errors: u64,
-    abandoned_replies: u64,
-    queue_us: u64,
-    execution_us: u64,
+    totals: Totals,
     max_queue_us: u64,
     max_execution_us: u64,
     max_queue_caller: &'static str,
     max_execution_caller: &'static str,
     cache: Option<Cache>,
     window: u64,
-    cpu_us: u64,
-    cpu_sampled_jobs: u64,
     callers: Callers,
 }
 
@@ -57,46 +51,30 @@ impl Metrics {
             lane,
             index,
             since: Instant::now(),
-            completed: 0,
-            errors: 0,
-            abandoned_replies: 0,
-            queue_us: 0,
-            execution_us: 0,
+            totals: Totals::default(),
             max_queue_us: 0,
             max_execution_us: 0,
             max_queue_caller: "none",
             max_execution_caller: "none",
             cache,
             window,
-            cpu_us: 0,
-            cpu_sampled_jobs: 0,
             callers: Callers::default(),
         }
     }
 
     pub fn record(&mut self, job: &Completed, connection: &Connection) {
-        let micros = |duration: Duration| duration.as_micros().min(u128::from(u64::MAX)) as u64;
         let queue_us = micros(job.queue);
         let execution_us = micros(job.execution);
-        if self.completed == 0 || queue_us > self.max_queue_us {
+        if self.totals.completed == 0 || queue_us > self.max_queue_us {
             self.max_queue_caller = job.caller;
         }
-        if self.completed == 0 || execution_us > self.max_execution_us {
+        if self.totals.completed == 0 || execution_us > self.max_execution_us {
             self.max_execution_caller = job.caller;
         }
-        self.completed = self.completed.saturating_add(1);
-        self.errors = self.errors.saturating_add(u64::from(job.failed));
-        self.abandoned_replies = self
-            .abandoned_replies
-            .saturating_add(u64::from(job.abandoned_reply));
-        self.queue_us = self.queue_us.saturating_add(queue_us);
-        self.execution_us = self.execution_us.saturating_add(execution_us);
         self.max_queue_us = self.max_queue_us.max(queue_us);
         self.max_execution_us = self.max_execution_us.max(execution_us);
-        if let Some(cpu) = job.cpu {
-            self.cpu_us = self.cpu_us.saturating_add(micros(cpu));
-            self.cpu_sampled_jobs = self.cpu_sampled_jobs.saturating_add(1);
-        }
+
+        self.totals.record(job);
         if crate::performance::enabled() {
             self.callers.record(job);
         }
@@ -134,11 +112,11 @@ impl Metrics {
                 diagnostic_queue_us = delivery.queue_us,
                 diagnostic_dropped_reports_total = delivery.dropped_reports_total,
                 window = report.window,
-                completed = report.completed,
-                errors = report.errors,
-                abandoned_replies = report.abandoned_replies,
-                queue_us = report.queue_us,
-                execution_us = report.execution_us,
+                completed = report.totals.completed,
+                errors = report.totals.errors,
+                abandoned_replies = report.totals.abandoned_replies,
+                queue_us = report.totals.queue_us,
+                execution_us = report.totals.execution_us,
                 max_queue_us = report.max_queue_us,
                 max_execution_us = report.max_execution_us,
                 max_queue_caller = report.max_queue_caller,
@@ -154,13 +132,13 @@ impl Metrics {
                 wal_pending_frames = wal_values.pending_frames,
                 wal_autocheckpoint_frames = wal_values.autocheckpoint_frames,
                 sqlite_synchronous = wal_values.synchronous,
-                cpu_us = report.cpu_us,
-                cpu_sampled_jobs = report.cpu_sampled_jobs,
-                cpu_available = report.cpu_sampled_jobs == report.completed,
+                cpu_us = report.totals.cpu_us,
+                cpu_sampled_jobs = report.totals.cpu_sampled_jobs,
+                cpu_available = report.totals.cpu_sampled_jobs == report.totals.completed,
                 caller_recorded_jobs = report.callers.recorded_jobs,
                 caller_untracked_jobs = report.callers.untracked_jobs,
                 tracked_callers = report.callers.len(),
-                caller_coverage_complete = report.callers.recorded_jobs == report.completed
+                caller_coverage_complete = report.callers.recorded_jobs == report.totals.completed
                     && report.callers.untracked_jobs == 0,
             );
             report.callers.emit(
@@ -168,15 +146,7 @@ impl Metrics {
                 report.index,
                 report.window,
                 interval_ms,
-                Totals {
-                    completed: report.completed,
-                    errors: report.errors,
-                    abandoned_replies: report.abandoned_replies,
-                    queue_us: report.queue_us,
-                    execution_us: report.execution_us,
-                    cpu_us: report.cpu_us,
-                    cpu_sampled_jobs: report.cpu_sampled_jobs,
-                },
+                report.totals,
             );
         });
     }

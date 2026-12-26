@@ -570,17 +570,21 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
     }
     match (input.method.as_str(), segments.as_slice()) {
         ("GET", ["nodes", "placement", run, "backend-migration"]) => {
-            let chat = crate::backend_migration::chat_id(s, run).await?;
-            crate::backend_migration::preview(s, &chat, |_| Ok(())).await
+            crate::backend_migration::preview_live(
+                s,
+                run,
+                crate::authorization::Authorization::default(),
+            )
+            .await
         }
         ("POST", ["nodes", "placement", run, "backend-migration"]) => {
-            let chat = crate::backend_migration::chat_id(s, run).await?;
             let mut args = input.body.clone();
             if !args.is_object() {
                 return Err(Error::bad("Confirm the destination backend and node."));
             }
-            args["chatId"] = chat.into();
-            s.migrate_chat_backend(args, |_| Ok(())).await
+            args["chatId"] = (*run).into();
+            s.migrate_chat_backend_live(args, crate::authorization::Authorization::default())
+                .await
         }
         ("GET", ["nodes", "alerts"]) => alerts::recent(s).await,
         ("GET", ["nodes", "settings"]) | ("PUT", ["nodes", "settings"]) => {

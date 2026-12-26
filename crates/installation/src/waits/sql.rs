@@ -476,10 +476,11 @@ mod tests {
             let done = json!({ "observation": { "state": "completed" } });
 
             db.save_conversation_boundary(&json!({ "id": "idle" }))?;
+            let mut expected_mixed: Option<super::ChatWakeup> = None;
             for (id, condition, members) in [
                 ("single", github, None),
                 ("other", other, None),
-                ("mixed", group.clone(), Some(json!([{}, {}, {}]))),
+                ("mixed", group.clone(), Some(json!([done, { "nextCheckAt": 900 }, {}]))),
                 ("partial", group.clone(), Some(json!([{}, done, {}]))),
                 ("elapsed", group.clone(), Some(json!([{}, {}, {}]))),
                 ("observed", group, Some(json!([{}, {}, {}]))),
@@ -491,6 +492,7 @@ mod tests {
                 });
                 match id {
                     "single" => wakeup["nextCheckAt"] = json!(900),
+                    "mixed" => expected_mixed = Some(serde_json::from_value(wakeup.clone())?),
                     "elapsed" => wakeup["wakeAt"] = json!(500),
                     "observed" => wakeup["observation"] = done["observation"].clone(),
                     _ => {}
@@ -507,7 +509,7 @@ mod tests {
             let hints = db.plugin_wait_owners(Some("github"), 500)?;
             let mixed = &hints[1];
             assert_eq!(mixed.conversation.requested_by.as_ref().unwrap().chat_id, "parent");
-            assert_eq!(mixed.wakeup, db.wakeup("mixed")?);
+            assert_eq!(mixed.wakeup.as_ref().unwrap(), &expected_mixed.unwrap());
             assert_eq!(ids(hints), ["single", "mixed"]);
             assert_eq!(ids(db.plugin_wait_owners(None, 500)?), ["single", "mixed", "other", "partial"]);
             assert_eq!(ids(db.group_wait_owners()?), ["elapsed", "mixed", "partial"]);

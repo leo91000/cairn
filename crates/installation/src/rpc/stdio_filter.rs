@@ -31,7 +31,7 @@ fn transport_error(error: ReadFailure) -> Error {
         ReadFailure::FrameLimit => {
             Error::bad_gateway("MCP frame exceeded the Claude stream limit.")
         }
-        error => error.into_error(),
+        error => error.into_error(true),
     }
 }
 

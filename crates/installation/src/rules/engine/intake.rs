@@ -139,12 +139,12 @@ pub(super) async fn payload_fields(s: &Service, instance: &str, hook: &str) -> R
 
 /// Copies each shared event to bounded, private admissions before acknowledging it.
 /// No resource resolver can hold the instance's transport queue here.
-pub(super) async fn intake_instance(s: &Arc<Service>, instance: String) -> Result<usize> {
+pub(super) async fn intake_instance(s: &Arc<Service>, instance: String) -> Result<()> {
     let Some(connection) = s.store.plugin_instance(&instance).await? else {
-        return Ok(0);
+        return Ok(());
     };
     let Ok(package) = crate::plugins::registry::active(s, &connection.plugin_id).await else {
-        return Ok(0);
+        return Ok(());
     };
     let (revision, digest, queue) = (
         connection.revision.clone(),
@@ -155,15 +155,13 @@ pub(super) async fn intake_instance(s: &Arc<Service>, instance: String) -> Resul
         .store
         .read(move |db| db.plugin_hooks(&queue, &revision, &digest, now()))
         .await?;
-    let mut copied = 0;
     for event in events {
         let fields = declared_fields(&package.manifest, &event.name);
-        copied += s
-            .store
+        s.store
             .transaction(move |db| admissions::fanout(db, &event, &fields))
             .await?;
     }
-    Ok(copied)
+    Ok(())
 }
 
 /// Queue discovery is read-only and never waits for a plugin resource resolver.

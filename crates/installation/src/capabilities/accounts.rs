@@ -360,19 +360,17 @@ pub(crate) async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    if let ("GET", ["providers", provider]) = (input.method.as_str(), parts.as_slice()) {
-        let provider = crate::provider::Provider::parse(provider)?;
-        return account_operation("list_coding_agent_account_providers")
-            .unwrap()
-            .invoke(
-                s,
-                json!({ "provider": provider }),
-                ResumeContext::http(input)?,
-            )
-            .await;
-    }
-    let mut body = input.body.clone();
+    let mut body = if input.body.is_null() {
+        json!({})
+    } else {
+        input.body.clone()
+    };
     let name = match (input.method.as_str(), parts.as_slice()) {
+        ("GET", ["providers", provider]) => {
+            let provider = crate::provider::Provider::parse(provider)?;
+            body = json!({ "provider": provider });
+            "list_coding_agent_account_providers"
+        }
         ("GET", []) => "list_coding_agent_accounts",
         ("GET", ["sign-in"]) => "get_coding_agent_account_sign_in",
         ("POST", []) => "connect_coding_agent_account",
@@ -382,9 +380,6 @@ pub(crate) async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
         ("DELETE", ["sign-in"]) => "cancel_coding_agent_account_sign_in",
         (method, [id, ..]) => {
             uuid(id)?;
-            if body.is_null() {
-                body = json!({});
-            }
             if body.get("accountId").is_some_and(|value| value != id) {
                 return Err(Error::bad("The path and account identifier disagree."));
             }
@@ -401,9 +396,6 @@ pub(crate) async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
         }
         _ => return Err(Error::not_found("Unknown account operation.")),
     };
-    if body.is_null() {
-        body = json!({});
-    }
     account_operation(name)
         .expect("known account operation")
         .invoke(s, body, ResumeContext::http(input)?)

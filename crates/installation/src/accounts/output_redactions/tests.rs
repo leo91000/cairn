@@ -1,4 +1,5 @@
 use super::*;
+use crate::accounts::{broker, codex};
 
 fn lease(account: &str, run: &str) -> Lease {
     Lease {
@@ -217,7 +218,6 @@ async fn uncovered_providers_never_enable_codex_prefix_aggregation() {
 
 #[tokio::test]
 async fn planned_native_drain_preserves_only_the_current_broker_scope() {
-    use crate::accounts::{broker, codex};
     let (_root, s, lease) = fixture().await;
     codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("fixture-A")))
         .await
@@ -252,22 +252,25 @@ async fn planned_native_drain_preserves_only_the_current_broker_scope() {
     assert!(!socket.exists());
 }
 
-#[tokio::test]
-async fn exact_selected_broker_response_is_observed_even_after_vault_moves_on() {
-    use crate::accounts::{broker, codex};
-    let (_root, s, lease) = fixture().await;
-    codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("selected-B")))
+struct SelectedResponse {
+    observer: Observation,
+    probe: Arc<broker::DeliveryProbe>,
+    broker: broker::Broker,
+    request: tokio::task::JoinHandle<Result<serde_json::Value>>,
+}
+
+async fn selected_response(s: &Service, lease: &Lease, history: History) -> SelectedResponse {
+    codex::replace_credentials_fixture(s, &lease.account_id, Some(&auth("selected-B")))
         .await
         .unwrap();
-    let original = History::default();
     let observer = s
         .accounts
-        .observe_output_credentials(&s, &lease, "original", original)
+        .observe_output_credentials(s, lease, "original", history)
         .await
         .unwrap()
         .unwrap();
     let probe = Arc::new(broker::DeliveryProbe::default());
-    let broker = broker::serve_observed_fixture(&s, &lease, observer.handle(), probe.clone())
+    let broker = broker::serve_observed_fixture(s, lease, observer.handle(), probe.clone())
         .await
         .unwrap();
     let socket = lease.home.join(broker::SOCKET);
@@ -280,6 +283,18 @@ async fn exact_selected_broker_response_is_observed_even_after_vault_moves_on() 
         .await
     });
     probe.selected.cancelled().await;
+    SelectedResponse {
+        observer,
+        probe,
+        broker,
+        request,
+    }
+}
+
+#[tokio::test]
+async fn exact_selected_broker_response_is_observed_even_after_vault_moves_on() {
+    let (_root, s, lease) = fixture().await;
+    let selected = selected_response(&s, &lease, History::default()).await;
     codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("current-C")))
         .await
         .unwrap();
@@ -293,54 +308,30 @@ async fn exact_selected_broker_response_is_observed_even_after_vault_moves_on() 
         .unwrap()
         .unwrap();
     assert!(!late.snapshot().contains(&"selected-B".to_owned()));
-    probe.resume.cancel();
-    let response = request.await.unwrap().unwrap();
+    selected.probe.resume.cancel();
+    let response = selected.request.await.unwrap().unwrap();
     assert!(response["accessToken"] == "selected-B");
     assert!(late.snapshot().contains(&"selected-B".to_owned()));
-    observer.revoke();
+    selected.observer.revoke();
     late_observer.revoke();
-    broker.close().await;
-    drop((observer, late_observer));
+    selected.broker.close().await;
+    drop((selected.observer, late_observer));
     assert!(locked(&s.accounts.output_credentials.0).is_empty());
     s.shutdown.cancel();
 }
 
 #[tokio::test]
 async fn revoked_scope_and_broker_close_form_a_no_late_delivery_barrier() {
-    use crate::accounts::{broker, codex};
     let (_root, s, lease) = fixture().await;
-    codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("selected-B")))
-        .await
-        .unwrap();
     let history = History::default();
-    let observer = s
-        .accounts
-        .observe_output_credentials(&s, &lease, "attempt", history.clone())
-        .await
-        .unwrap()
-        .unwrap();
-    let handle = observer.handle();
-    let weak = Arc::downgrade(&handle.scope);
-    let probe = Arc::new(broker::DeliveryProbe::default());
-    let broker = broker::serve_observed_fixture(&s, &lease, handle, probe.clone())
-        .await
-        .unwrap();
-    let socket = lease.home.join(broker::SOCKET);
-    let request = tokio::spawn(async move {
-        broker::request(
-            &socket,
-            &broker::Request::default(),
-            std::time::Duration::from_secs(9),
-        )
-        .await
-    });
-    probe.selected.cancelled().await;
-    observer.revoke();
-    broker.close().await;
-    drop(observer);
+    let selected = selected_response(&s, &lease, history.clone()).await;
+    let weak = Arc::downgrade(&selected.observer.scope);
+    selected.observer.revoke();
+    selected.broker.close().await;
+    drop(selected.observer);
     // The selected response cannot wake later and publish after close returns.
-    probe.resume.cancel();
-    assert!(request.await.unwrap().is_err());
+    selected.probe.resume.cancel();
+    assert!(selected.request.await.unwrap().is_err());
     assert!(weak.upgrade().is_none());
     assert!(locked(&s.accounts.output_credentials.0).is_empty());
     assert!(history.snapshot().contains(&"selected-B".to_owned()));

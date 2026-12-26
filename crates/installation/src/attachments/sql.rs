@@ -70,10 +70,6 @@ impl Db<'_> {
     }
 
     pub(crate) fn insert_attachment(&self, a: &ChatAttachment, storage_name: &str) -> Result<()> {
-        self.0.execute(
-            "INSERT OR IGNORE INTO attachment_quotas(chat_id) VALUES(?)",
-            [&a.chat_id],
-        )?;
         self.0
             .prepare_cached("INSERT INTO attachments(id,chat_id,name,size,media_type,kind,digest,created_at,width,height,storage_name) VALUES(?,?,?,?,?,?,?,?,?,?,?)")?
             .execute(params![

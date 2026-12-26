@@ -2594,11 +2594,7 @@ impl Controller {
             // Managed rootful Docker uses its own store and the workload cgroup.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let origin = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-            for field in MCP_FIELDS {
-                if let Some(value) = plan["chat"].get_mut(field) {
-                    crate::microvm::mcp::replace_origin(value, &origin);
-                }
-            }
+            crate::microvm::mcp::replace_chat_origin(&mut plan["chat"], &origin);
             if let Some(value) = plan.get_mut("args") {
                 crate::microvm::mcp::replace_origin(value, &origin);
             }

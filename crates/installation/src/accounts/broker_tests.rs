@@ -399,8 +399,7 @@ async fn real_codex_session_finishes_before_account_home_reuse_on_close_or_waite
             active
                 .history
                 .snapshot()
-                .iter()
-                .all(|value| !value.is_empty())
+                .contains(&"opaque-A-access".to_owned())
         );
         s.shutdown.cancel();
     }

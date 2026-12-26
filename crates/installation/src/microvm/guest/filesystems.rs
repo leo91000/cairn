@@ -19,30 +19,19 @@ async fn run(program: &str, arguments: &[&str]) -> Result<()> {
     Err(Error::unavailable("Guest filesystem operation failed."))
 }
 
+/// Flush the filesystem holding every persistent overlay. Unlike global sync(),
+/// syncfs() reports writeback errors and does not flush unrelated guest mounts.
 pub(super) async fn sync(program: &str) -> Result<()> {
-    for target in [SYSTEM] {
-        run(program, &["--file-system", target]).await?;
-    }
-    Ok(())
+    run(program, &["--file-system", SYSTEM]).await
 }
 
 pub(super) async fn freeze(freeze: bool) -> Result<bool> {
-    let targets = [SYSTEM];
-    if !freeze {
-        for target in targets.iter().rev() {
-            let _ = run("fsfreeze", &["--unfreeze", target]).await;
-        }
+    if freeze && run("fsfreeze", &["--freeze", SYSTEM]).await.is_ok() {
         return Ok(true);
     }
-    for target in &targets {
-        if run("fsfreeze", &["--freeze", target]).await.is_err() {
-            // An interrupted/failed response can still have frozen a mount.
-            // Roll back every view before reporting failure to the host.
-            for target in targets.iter().rev() {
-                let _ = run("fsfreeze", &["--unfreeze", target]).await;
-            }
-            return Ok(false);
-        }
-    }
-    Ok(true)
+
+    // A failed freeze can still leave the mount frozen. Thaw it best-effort
+    // both on rollback and on explicit thaw requests.
+    let _ = run("fsfreeze", &["--unfreeze", SYSTEM]).await;
+    Ok(!freeze)
 }

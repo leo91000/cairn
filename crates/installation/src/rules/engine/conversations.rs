@@ -9,9 +9,7 @@
 //! conversation a rule started records its creator and the external origin; agents
 //! never write rules there.
 use super::*;
-use crate::{
-    chats::Conversation, native::policy::Origin, rules::validation::Creator, validation::text,
-};
+use crate::{chats::Conversation, native::policy::Origin, rules::creator, validation::text};
 use cairn_contracts::{AgentId, QuestionAnswer, QuestionAnswerInput, QuestionStatus};
 use std::collections::BTreeMap;
 
@@ -302,10 +300,7 @@ pub(crate) fn record_input_at_depth(
 }
 
 /// The source's depth for a conversation execution or delegated task.
-pub(super) fn source_depth(db: &Db<'_>, chat_id: Option<&str>) -> Result<u32> {
-    let Some(chat) = chat_id else {
-        return Ok(0);
-    };
+pub(super) fn source_depth(db: &Db<'_>, chat: &str) -> Result<u32> {
     Ok(db.0.query_row(
         "SELECT coalesce( \
            (SELECT active_depth FROM hook_rule_chain_depths WHERE chat_id=?1), \
@@ -319,7 +314,7 @@ pub(super) fn source_depth(db: &Db<'_>, chat_id: Option<&str>) -> Result<u32> {
 
 pub(crate) fn origin_depth(db: &Db<'_>, origin: &Origin) -> Result<u32> {
     match origin {
-        Origin::Run(run) | Origin::DelegatedTask(run) => source_depth(db, Some(run)),
+        Origin::Run(run) | Origin::DelegatedTask(run) => source_depth(db, run),
         _ => Ok(0),
     }
 }
@@ -497,7 +492,7 @@ pub(crate) fn resume_context(
         // Retrying context maintenance is still not a conversation turn.
         return Ok(None);
     }
-    let depth = source_depth(db, Some(chat_id))?;
+    let depth = source_depth(db, chat_id)?;
     Ok(Some(json!({
         "hookRuleTurn": {
             "origin": { "kind": "resume" },
@@ -602,17 +597,10 @@ pub(crate) fn keyed_agents(db: &Db<'_>, creator: &str) -> Result<Vec<String>> {
 
 /// The values rules remembered on a conversation.
 pub(super) fn values(db: &Db<'_>, chat: &str) -> Result<Map<String, Json>> {
-    let mut values = Map::new();
     let mut statement = db.0.prepare_cached(
         "SELECT name,value FROM hook_rule_conversation_values WHERE chat_id=? ORDER BY name",
     )?;
-    for row in statement.query_map([chat], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (name, value) = row?;
-        values.insert(name, serde_json::from_str(&value)?);
-    }
-    Ok(values)
+    storage::json_map(statement.query([chat])?)
 }
 
 /// The native authority a rule's action carries: the authority saved with its version,
@@ -696,11 +684,7 @@ struct Reached {
 fn reach(db: &Db<'_>, row: &RuleRow, version: &VersionRow, key: &str) -> Result<Reached> {
     let bound = bound(db, &row.creator_account_id, key)?
         .ok_or_else(|| Error::not_found(format!("No conversation is bound to the key {key}.")))?;
-    let creator = Creator {
-        account: row.creator_account_id.clone(),
-        owner: row.creator_owner,
-    };
-    if !creator.uses_agent(db, &bound.agent)? {
+    if !creator(row).uses_agent(db, &bound.agent)? {
         return Err(Error::forbidden(
             "Its creator no longer has access to the agent of this conversation.",
         ));
@@ -787,11 +771,7 @@ fn start(
         return Ok(sent);
     }
     let agent = agent.to_string();
-    let creator = Creator {
-        account: row.creator_account_id.clone(),
-        owner: row.creator_owner,
-    };
-    if !creator.uses_agent(db, &agent)? {
+    if !creator(row).uses_agent(db, &agent)? {
         return Err(Error::forbidden(
             "Its creator no longer has access to the agent this action starts.",
         ));
@@ -921,11 +901,7 @@ fn quietly_reachable(
     depth: u32,
     bound: &Bound,
 ) -> Result<Option<Conversation>> {
-    let creator = Creator {
-        account: row.creator_account_id.clone(),
-        owner: row.creator_owner,
-    };
-    if depth > MAX_CHAIN_DEPTH || !creator.uses_agent(db, &bound.agent)? {
+    if depth > MAX_CHAIN_DEPTH || !creator(row).uses_agent(db, &bound.agent)? {
         return Ok(None);
     }
     let chat = crate::chats::conversation(db, &bound.chat)?;
@@ -1011,15 +987,10 @@ fn last_turn_failed(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
 /// turn, as for a person who writes again. Only a person can resume a paused conversation.
 fn steer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     require_depth(acting.depth)?;
-    let key = text_input(input, "key", "conversation key")?;
+    let key = key(&input["key"]).map_err(Error::bad)?;
     let message = text_input(input, "message", "message")?;
-    send(db, acting, &key, &message)
-}
-
-/// Queues a message for the conversation of a key, with every check of steering.
-fn send(db: &Db<'_>, acting: &Acting<'_>, key: &str, message: &str) -> Result<Json> {
-    let reached = reach(db, acting.row, acting.version, key)?;
-    deliver(db, acting, reached, message)
+    let reached = reach(db, acting.row, acting.version, &key)?;
+    deliver(db, acting, reached, &message)
 }
 
 /// Queues a message for a reached conversation, unless it waits for a person.
@@ -1046,7 +1017,7 @@ fn cancel(
     stopped: &mut Vec<String>,
 ) -> Result<Json> {
     require_depth(acting.depth)?;
-    let key = text_input(input, "key", "conversation key")?;
+    let key = key(&input["key"]).map_err(Error::bad)?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
     let state = db.run_state(&chat.id)?;
     let held = crate::worker::control::executing_background_work(
@@ -1149,7 +1120,7 @@ fn pending_answer(
 /// Answers the oldest pending question of the conversation of a key.
 fn answer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     require_depth(acting.depth)?;
-    let key = text_input(input, "key", "conversation key")?;
+    let key = key(&input["key"]).map_err(Error::bad)?;
     let Reached { chat, origin, .. } = reach(db, acting.row, acting.version, &key)?;
     if chat.paused {
         return Err(Error::conflict(
@@ -1206,7 +1177,7 @@ fn storable(
 
 /// Remembers a value on the conversation of a key, shared by the rules that reach it.
 fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<Json> {
-    let key = text_input(input, "key", "conversation key")?;
+    let key = key(&input["key"]).map_err(Error::bad)?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
     let value = input["value"].clone();
     let encoded = storable(db, &chat.id, name, &value, &BTreeMap::new())?;

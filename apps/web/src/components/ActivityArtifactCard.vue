@@ -101,18 +101,26 @@ const diff = computed(() => {
   let added = 0
   let removed = 0
   for (const block of diffs) {
-    let inHunk = false
+    let remaining = 0
     for (const line of block.code.split('\n')) {
-      if (line.startsWith('diff '))
-        inHunk = false
-      if (line.startsWith('@@'))
-        inHunk = true
-      if (!inHunk && /^(?:\+\+\+|---)[ \t]/.test(line))
+      if (line.startsWith('@@')) {
+        const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line)
+        remaining = hunk ? Number(hunk[1] ?? 1) + Number(hunk[2] ?? 1) : 0
+      }
+      else if (line.startsWith(' ')) {
+        remaining -= 2
+      }
+      else if (remaining <= 0 && /^(?:\+\+\+|---)[ \t]/.test(line)) {
         continue
-      if (line.startsWith('+'))
+      }
+      else if (line.startsWith('+')) {
         added++
-      if (line.startsWith('-'))
+        remaining--
+      }
+      else if (line.startsWith('-')) {
         removed++
+        remaining--
+      }
     }
   }
 

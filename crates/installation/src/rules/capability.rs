@@ -1,5 +1,5 @@
 use super::*;
-use crate::capabilities::ResumeContext;
+use crate::capabilities::{ResumeContext, decode};
 use serde_json::Value;
 
 crate::capabilities::operations! {
@@ -44,10 +44,6 @@ crate::capabilities::operations! {
         "Install a plugin's rule template from one of its instances: check the parameters, then create its rules, all or none, as ordinary rules owned by the installer, with no link to the template. creationId makes retries return the same rules. Each rule carries its warnings. Installation agents follow the limits of create_hook_rule.";
     DeleteHookRule = "delete_hook_rule", "manage" [outside], HookRuleInput => DeleteHookRuleOutput,
         "Delete a rule and stop its triggerings in progress. Its creator or the installation owner does.";
-}
-
-fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
-    serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))
 }
 
 impl RuleOperation {

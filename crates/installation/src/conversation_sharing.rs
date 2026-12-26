@@ -195,11 +195,9 @@ pub(crate) async fn http(
         .transpose()
         .map_err(|_| Error::bad("Invalid message offset."))?
         .unwrap_or(0);
-    let (html, file) = s.store.read(move |db| {
-        let tx = rusqlite::Transaction::new_unchecked(db.0, rusqlite::TransactionBehavior::Deferred)?;
-        let db = Db(&tx);
+    let (html, file) = s.store.read_snapshot(move |db| {
         let chat = required(db.kv_as::<String>(&format!("conversation-link:{token}"))?, MISSING)?;
-        let conversation = active(&db, &chat)?;
+        let conversation = active(db, &chat)?;
         let share = required(db.kv_as::<ChatShare>(&format!("conversation-share:{chat}"))?, MISSING)?;
         if share.token.as_deref() != Some(&token) { return Err(Error::not_found(MISSING)); }
         let run = conversation.id.as_str();
@@ -208,12 +206,12 @@ pub(crate) async fn http(
         }
         let mut html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow,noarchive\"><meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><style>body{{font:16px system-ui;margin:0;background:#f6f7f8;color:#20252b}}main{{max-width:850px;margin:auto;padding:24px}}article,aside{{background:white;border:1px solid #ddd;border-radius:12px;padding:20px;margin:16px 0}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}}a{{color:#276258}}small{{color:#58636e}}li{{margin:12px 0}}</style></head><body><main><small>Cairn · Shared conversation · Read only</small><h1>{}</h1><p>This link expires {} UTC. Messages and published files may update until then.</p>", escape(&conversation.title), escape(&conversation.title), chrono::DateTime::from_timestamp_millis(share.expires_at.unwrap_or_default()).map(|time| time.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default());
         if let Some(message) = message {
-            let entry = required(crate::timeline::entry(&db, run, &message)?, MISSING)?;
+            let entry = required(crate::timeline::entry(db, run, &message)?, MISSING)?;
             if message_text(&entry).is_none() { return Err(Error::not_found(MISSING)); }
             html.push_str("<nav><a href=\"?\">Back to conversation</a></nav>");
             render_message(&mut html, &entry, offset)?;
         } else {
-            let (cards, more) = crate::timeline::page(&db, run, before, 100)?;
+            let (cards, more) = crate::timeline::page(db, run, before, 100)?;
             if more && let Some(first) = cards.first() {
                 html.push_str(&format!("<a href=\"?before={}\">Earlier messages</a>", first.position));
             }

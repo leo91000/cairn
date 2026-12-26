@@ -74,8 +74,9 @@ impl From<Receipt> for ProcessReceipt {
     }
 }
 
+/// Monotonic deadline clock shared with the environment entrypoint.
 #[cfg(unix)]
-pub(super) fn boot_ms() -> io::Result<u64> {
+pub fn boot_ms() -> io::Result<u64> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -91,7 +92,7 @@ pub(super) fn boot_ms() -> io::Result<u64> {
 /// Milliseconds since startup, including the time asleep.
 #[cfg(windows)]
 #[expect(clippy::unnecessary_wraps, reason = "Linux reports a clock failure")]
-pub(super) fn boot_ms() -> io::Result<u64> {
+pub fn boot_ms() -> io::Result<u64> {
     // SAFETY: the call has no preconditions.
     Ok(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() })
 }

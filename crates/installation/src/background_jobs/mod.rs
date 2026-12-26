@@ -19,11 +19,6 @@ mod windows;
 #[cfg(unix)]
 pub use process::helper;
 pub use registry::{DiskRecovery, Outcome, Registry};
-pub use request::{Receipt, Request};
+pub use request::{Receipt, Request, boot_ms};
 #[cfg(windows)]
 pub(crate) use windows::SHELL_ENV;
-
-/// Monotonic deadline clock shared with the environment entrypoint.
-pub fn boot_ms() -> std::io::Result<u64> {
-    request::boot_ms()
-}

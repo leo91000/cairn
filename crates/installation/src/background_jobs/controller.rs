@@ -667,7 +667,7 @@ impl Control {
                     if let Some(origin) =
                         canonical["mcpEnv"][crate::plugins::cli::ORIGIN_ENV].as_str()
                     {
-                        crate::microvm::mcp::replace_origin(&mut updated["chat"], origin);
+                        crate::microvm::mcp::replace_chat_origin(&mut updated["chat"], origin);
                         updated["mcpEnv"][crate::plugins::cli::ORIGIN_ENV] = origin.into();
                     }
                     *plan = updated;
@@ -1038,16 +1038,23 @@ impl Control {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::{microvm::wire, platform::net::UnixStream};
+    use tokio::io::BufReader;
 
     #[tokio::test]
-    async fn retained_administrator_turn_can_stop_sharing_the_cache() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
+    async fn retained_administrator_turn_updates_cache_consent_and_only_rewrites_mcp_fields() {
+        use crate::{microvm::mcp::ORIGIN, plugins::cli::ORIGIN_ENV};
 
+        let relay = "http://127.0.0.1:39123";
         let mut plan = serde_json::json!({
-            "id": "attempt", "runId": "run", "turnId": "initial",
-            "backend": "native", "nativeMode": {"mode": "administrator"},
-            "chat": {}, "buildCache": {"localGiB": 100}
+            "id": "attempt",
+            "runId": "run",
+            "turnId": "initial",
+            "backend": "native",
+            "nativeMode": { "mode": "administrator" },
+            "chat": {},
+            "mcpEnv": { (ORIGIN_ENV): relay },
+            "buildCache": { "localGiB": 100 }
         });
         let control = Control::for_plan(plan.clone());
         let (manager, peer) = UnixStream::pair().unwrap();
@@ -1058,6 +1065,15 @@ mod tests {
             .await
             .unwrap();
         control.finished("attempt", "initial", 0, 1).await.unwrap();
+
+        let text = format!("Compare {ORIGIN} with {ORIGIN}1");
+        plan["chat"] = serde_json::json!({
+            "execution": { "text": text },
+            "claudeMcps": {
+                "mcpServers": { "workspace": { "url": format!("{ORIGIN}/mcp") } }
+            }
+        });
+        plan["mcpEnv"][ORIGIN_ENV] = ORIGIN.into();
         plan["buildCache"] = serde_json::Value::Null;
         let request = Request::ResumeTurn {
             request_id: "resume".into(),
@@ -1070,7 +1086,14 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(frame["plan"]["buildCache"].is_null());
+            let plan = &frame["plan"];
+            assert!(plan["buildCache"].is_null());
+            assert_eq!(plan["chat"]["execution"]["text"], text);
+            assert_eq!(
+                plan["chat"]["claudeMcps"]["mcpServers"]["workspace"]["url"],
+                format!("{relay}/mcp")
+            );
+            assert_eq!(plan["mcpEnv"][ORIGIN_ENV], relay);
             wire::write(
                 &mut write,
                 &Event::Accepted {
@@ -1086,9 +1109,6 @@ mod tests {
 
     #[tokio::test]
     async fn initial_native_dispatch_waits_for_the_provider_without_relaxing_other_requests() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let plan = serde_json::json!({
             "id": "attempt",
             "runId": "run",
@@ -1140,7 +1160,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cursor_wait_wakes_on_publication_during_the_stop_drain() {
         let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
-        let (manager, _peer) = crate::platform::net::UnixStream::pair().unwrap();
+        let (manager, _peer) = UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         assert_eq!(
@@ -1168,7 +1188,7 @@ mod tests {
         tokio::pin!(poll);
         assert!(futures_util::poll!(&mut poll).is_pending());
 
-        let (manager, _peer) = crate::platform::net::UnixStream::pair().unwrap();
+        let (manager, _peer) = UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         assert_eq!(poll.await.unwrap(), (None, Some(Duration::ZERO)));
@@ -1194,9 +1214,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn initial_native_dispatch_cannot_restart_the_authenticated_clock() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
         let control = Control::for_plan(plan.clone());
         let (manager, peer) = UnixStream::pair().unwrap();
@@ -1224,9 +1241,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn initial_native_dispatch_seals_expiry_before_sending_the_first_frame() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
         let control = Control::for_plan(plan.clone());
         let (manager, peer) = UnixStream::pair().unwrap();
@@ -1253,9 +1267,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_bootstrap_stop_confirms_only_an_antigravity_turn_that_was_never_dispatched() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         for dispatch_started in [false, true] {
             let plan = serde_json::json!({
                 "id": "attempt", "runId": "run", "turnId": "turn",
@@ -1324,9 +1335,6 @@ mod tests {
 
     #[tokio::test]
     async fn planned_native_pause_waits_for_the_matching_admission() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let control = Control::for_plan(serde_json::json!({ "backend": "native" }));
         let (manager, peer) = UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
@@ -1372,9 +1380,6 @@ mod tests {
 
     #[tokio::test]
     async fn antigravity_stop_drains_a_turn_seen_before_its_admission_acknowledgement() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let plan = serde_json::json!({
             "id": "attempt", "runId": "run", "turnId": "turn",
             "chat": { "provider": "antigravity" },
@@ -1430,23 +1435,44 @@ mod tests {
         let _ = admission.await;
     }
 
-    #[tokio::test]
-    async fn stop_seals_the_exact_retained_turn_before_its_request_arrives() {
-        use crate::platform::net::UnixStream;
-
-        let plan = serde_json::json!({
-            "id": "attempt", "runId": "run", "turnId": "previous-turn",
+    fn antigravity_plan() -> serde_json::Value {
+        serde_json::json!({
+            "id": "attempt",
+            "runId": "run",
+            "turnId": "previous-turn",
             "chat": { "provider": "antigravity" },
-        });
+        })
+    }
+
+    async fn previous_turn(
+        plan: &serde_json::Value,
+    ) -> (Control, UnixStream, tokio::sync::mpsc::Receiver<Event>) {
         let control = Control::for_plan(plan.clone());
-        let (manager, _peer) = UnixStream::pair().unwrap();
-        let (channel, _events) = Channel::attach(manager);
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, events) = Channel::attach(manager);
         control.attach(channel, "generation".into()).await.unwrap();
         control.begin("previous-turn", 0).await.unwrap();
         control
             .finished("attempt", "previous-turn", 0, 64)
             .await
             .unwrap();
+        (control, peer, events)
+    }
+
+    async fn wait_for_preparing_turn(control: &Control) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_seals_the_exact_retained_turn_before_its_request_arrives() {
+        let plan = antigravity_plan();
+        let (control, _peer, _events) = previous_turn(&plan).await;
 
         let stopped = control.drain_antigravity_stop(Some("next-turn")).await;
         assert!(matches!(stopped, Some(StoppedTurn::Unstarted(turn)) if turn == "next-turn"));
@@ -1463,21 +1489,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_seals_a_retained_turn_that_is_still_refreshing_its_files() {
-        use crate::platform::net::UnixStream;
-
-        let plan = serde_json::json!({
-            "id": "attempt", "runId": "run", "turnId": "previous-turn",
-            "chat": { "provider": "antigravity" },
-        });
-        let control = Control::for_plan(plan.clone());
-        let (manager, _peer) = UnixStream::pair().unwrap();
-        let (channel, _events) = Channel::attach(manager);
-        control.attach(channel, "generation".into()).await.unwrap();
-        control.begin("previous-turn", 0).await.unwrap();
-        control
-            .finished("attempt", "previous-turn", 0, 64)
-            .await
-            .unwrap();
+        let plan = antigravity_plan();
+        let (control, _peer, _events) = previous_turn(&plan).await;
         let refresh = control.file_refresh.lock().await;
         let launching = control.clone();
         let admission = tokio::spawn(async move {
@@ -1489,13 +1502,7 @@ mod tests {
                 })
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_preparing_turn(&control).await;
 
         assert!(
             matches!(control.drain_antigravity_stop(None).await, Some(StoppedTurn::Unstarted(turn)) if turn == "next-turn")
@@ -1515,20 +1522,11 @@ mod tests {
 
     #[tokio::test]
     async fn storage_pressure_or_stop_during_file_refresh_refuses_before_dispatch() {
-        use crate::platform::net::UnixStream;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         for (quota, stop) in [(false, false), (true, false), (false, true)] {
             let plan = serde_json::json!({"id":"attempt","runId":"run","turnId":"previous-turn"});
-            let control = Control::for_plan(plan.clone());
-            let (manager, _peer) = UnixStream::pair().unwrap();
-            let (channel, _events) = Channel::attach(manager);
-            control.attach(channel, "generation".into()).await.unwrap();
-            control.begin("previous-turn", 0).await.unwrap();
-            control
-                .finished("attempt", "previous-turn", 0, 64)
-                .await
-                .unwrap();
+            let (control, _peer, _events) = previous_turn(&plan).await;
             let refresh = control.file_refresh.lock().await;
             let paused = Arc::new(AtomicBool::new(false));
             let launching = control.clone();
@@ -1551,13 +1549,7 @@ mod tests {
                     )
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_preparing_turn(&control).await;
             if stop {
                 assert!(control.seal_native_admission(Some("next-turn")).await);
                 assert!(!control.seal_native_admission(Some("previous-turn")).await);
@@ -1590,9 +1582,6 @@ mod tests {
 
     #[tokio::test]
     async fn antigravity_stop_waits_for_the_controller_to_seal_the_turn_log() {
-        use crate::microvm::wire;
-        use tokio::{io::BufReader, net::UnixStream};
-
         let control = Control::default();
         let (manager, peer) = UnixStream::pair().unwrap();
         let (channel, _events) = Channel::attach(manager);
@@ -1832,12 +1821,21 @@ mod tests {
             .attach_guest("unused.sock".into(), "generation".into())
             .await
             .unwrap();
+        control.begin("turn", 0).await.unwrap();
         let mut waiting = Vec::new();
         for _ in 0..64 {
             let control = control.clone();
-            waiting.push(tokio::spawn(async move { control.wait("turn").await }));
+            let (ready, pending) = tokio::sync::oneshot::channel();
+            waiting.push(tokio::spawn(async move {
+                let receipt = control.wait("turn");
+                tokio::pin!(receipt);
+                assert!(futures_util::poll!(&mut receipt).is_pending());
+                ready.send(()).unwrap();
+                receipt.await
+            }));
+            pending.await.unwrap();
         }
-        control.begin("turn", 0).await.unwrap();
+
         control.finished("attempt", "turn", 0, 0).await.unwrap();
         for waiting in waiting {
             tokio::time::timeout(std::time::Duration::from_secs(1), waiting)

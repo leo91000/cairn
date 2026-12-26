@@ -21,6 +21,24 @@ pub const SOCKET: &str = "cairn-mcp.sock";
 /// attempt, so connections are bounded in number rather than in duration.
 pub(crate) const CONNECTIONS: usize = 32;
 
+/// The chat plan fields where coding agents carry MCP server URLs.
+pub(crate) const MCP_FIELDS: [&str; 5] = [
+    "codexConfig",
+    "claudeMcps",
+    "opencodeConfig",
+    "antigravityMcp",
+    "args",
+];
+
+/// Rewrite only the MCP configuration. Other chat fields can contain user text.
+pub(crate) fn replace_chat_origin(chat: &mut serde_json::Value, origin: &str) {
+    for field in MCP_FIELDS {
+        if let Some(value) = chat.get_mut(field) {
+            replace_origin(value, origin);
+        }
+    }
+}
+
 /// Point every MCP URL in a plan value at another origin.
 pub(crate) fn replace_origin(value: &mut serde_json::Value, origin: &str) {
     match value {

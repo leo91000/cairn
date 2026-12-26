@@ -117,6 +117,7 @@ pub async fn enqueue(s: &Service, chat_id: &str) -> Result<()> {
 // Read only completed visible messages; never tool output, reasoning or secret answers.
 // Keep the entire chronological history. Model input is bounded later by summarizing
 // every segment, never by dropping older messages or truncating their bodies.
+// Native item IDs identify snapshots only up to the next turn or attempt boundary.
 fn context(db: &Db<'_>, chat_id: &str) -> Result<Vec<Message>> {
     let mut statement = db.0.prepare_cached(
         "SELECT type, body FROM (
@@ -129,6 +130,12 @@ fn context(db: &Db<'_>, chat_id: &str) -> Result<Vec<Message>> {
               AND json_extract(e.payload,'$.item.type')='agent_message'
               AND COALESCE(json_extract(e.payload,'$.item.phase'),'')!='commentary'
               AND NOT EXISTS (SELECT 1 FROM events n WHERE n.chat_id=e.chat_id AND n.id>e.id
+                AND n.id<COALESCE((
+                  SELECT t.id FROM events t WHERE t.chat_id=e.chat_id AND t.id>e.id
+                    AND (t.type IN ('turn.started','turn.completed','turn.failed')
+                      OR (t.type='status' AND json_type(t.payload,'$.attempt')='true'))
+                  ORDER BY t.id LIMIT 1
+                ),9223372036854775807)
                 AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='agent_message'
                 AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id'))
         ) ORDER BY id ASC",
@@ -373,7 +380,7 @@ fn apply(db: &Db<'_>, chat: &Value, pending: &Value, title: &str) -> Result<bool
     if db.kv(&key)?.as_ref() != Some(pending) {
         return Ok(false);
     }
-    let Some(mut current) = db.conversation_boundary(text(chat, "id"))? else {
+    let Some(current) = db.conversation_boundary(text(chat, "id"))? else {
         db.delete(&key)?;
         return Ok(false);
     };
@@ -390,26 +397,9 @@ fn apply(db: &Db<'_>, chat: &Value, pending: &Value, title: &str) -> Result<bool
     if !fresh || current["title"] == title {
         return Ok(false);
     }
-    current["title"] = title.into();
     // Renaming alone must not move the conversation in the recent list.
     db.rename_conversation_title(chat_id, title)?;
     Ok(true)
-}
-
-/// Whether the chat's title request still applies. Stale requests are dropped.
-async fn still_pending(
-    s: &Service,
-    key: &str,
-    chat: Option<&Value>,
-    pending: &Value,
-) -> Result<bool> {
-    let current = chat.is_some_and(|chat| {
-        crate::conversation_lifecycle::state(chat) == "active" && chat["id"] == pending["runId"]
-    });
-    if !current {
-        s.store.delete(key).await?;
-    }
-    Ok(current)
 }
 
 /// Whether the chat's execution is settled and its title was not checked recently.
@@ -439,10 +429,10 @@ pub async fn tick(s: &Service) -> Result<()> {
     for (key, pending) in s.store.keys(PREFIX).await? {
         let chat_id = key.trim_start_matches(PREFIX);
         let chat = s.store.conversation_boundary(chat_id).await?;
-        if !still_pending(s, &key, chat.as_ref(), &pending).await? {
-            continue;
-        }
-        let Some(chat) = chat else {
+        let Some(chat) = chat.filter(|chat| {
+            crate::conversation_lifecycle::state(chat) == "active" && chat["id"] == pending["runId"]
+        }) else {
+            s.store.delete(&key).await?;
             continue;
         };
         if !due(s, chat_id).await? {
@@ -494,36 +484,25 @@ mod tests {
     use super::*;
     use crate::provider::Provider;
 
+    const ORIGINAL_TITLE: &str = "Configurer GitHub";
+
     async fn service(root: &tempfile::TempDir, identity: &str) -> Arc<Service> {
         let config = crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/title-codex.mjs")
                 .to_string_lossy()
                 .into_owned(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         };
         let s = Service::new(config).await.unwrap();
         s.accounts.initialize(&s).await.unwrap();
-        let account = serde_json::to_value(
-            s.accounts
-                .create(&s, Provider::Codex, "Title fixture")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let account = s
+            .accounts
+            .create(&s, Provider::Codex, "Title fixture")
+            .await
+            .unwrap();
         let tokens = json!({
             "tokens": {
                 "access_token": "synthetic",
@@ -532,15 +511,15 @@ mod tests {
             },
         });
         s.vault
-            .set(&format!("codex-account:{}", text(&account, "id")), &tokens)
+            .set(&format!("codex-account:{}", account.id), &tokens)
             .await
             .unwrap();
-        s.accounts.refresh(&s, text(&account, "id")).await.unwrap();
+        s.accounts.refresh(&s, &account.id).await.unwrap();
         s.store
             .transaction(|db| {
                 let chat = json!({
                     "id": "chat",
-                    "title": "Configurer GitHub",
+                    "title": ORIGINAL_TITLE,
                     "updatedAt": 1,
                 });
                 let run = json!({
@@ -572,8 +551,38 @@ mod tests {
         s
     }
 
+    async fn pending_title(s: &Service) -> Option<Value> {
+        s.store.kv("chat-title-pending:chat").await.unwrap()
+    }
+
+    async fn assert_no_active_leases(s: &Service) {
+        for account in s.accounts.list(s).await.unwrap() {
+            assert!(s.accounts.active(s, &account.id).await.unwrap().is_empty());
+        }
+    }
+
+    async fn assert_original_title(s: &Service) {
+        assert_eq!(
+            s.conversation_boundary("chat").await.unwrap()["title"],
+            ORIGINAL_TITLE
+        );
+    }
+
     #[tokio::test]
     async fn titles_update_live_preserve_order_and_coalesce_during_cooldown() {
+        async fn persisted_at(s: &Service) -> i64 {
+            s.store
+                .read(|db| {
+                    Ok(db.0.query_row(
+                        "SELECT persisted_at FROM conversations WHERE id='chat'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
         let root = tempfile::TempDir::new().unwrap();
         let s = service(&root, "ready").await;
         s.store
@@ -585,17 +594,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let before: i64 = s
-            .store
-            .read(|db| {
-                Ok(db.0.query_row(
-                    "SELECT persisted_at FROM conversations WHERE id='chat'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
+
+        let before = persisted_at(&s).await;
         let mut changes = s.store.subscribe();
         tick(&s).await.unwrap();
         assert!(changes.has_changed().unwrap());
@@ -603,41 +603,16 @@ mod tests {
         let chat = s.conversation_boundary("chat").await.unwrap();
         assert_eq!(chat["title"], "Mises à jour Android");
         assert_eq!(chat["updatedAt"], 1);
-        let after: i64 = s
-            .store
-            .read(|db| {
-                Ok(db.0.query_row(
-                    "SELECT persisted_at FROM conversations WHERE id='chat'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
+        let after = persisted_at(&s).await;
         assert_eq!(before, after);
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        for account in crate::account_fixture::account_values(s.accounts.list(&s).await.unwrap()) {
-            assert!(
-                s.accounts
-                    .active(&s, text(&account, "id"))
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        assert!(pending_title(&s).await.is_none());
+        assert_no_active_leases(&s).await;
+
         enqueue(&s, "chat").await.unwrap();
-        let pending = s.store.kv("chat-title-pending:chat").await.unwrap();
+        let pending = pending_title(&s).await;
         tick(&s).await.unwrap();
-        assert_eq!(
-            pending,
-            s.store.kv("chat-title-pending:chat").await.unwrap()
-        );
+        assert_eq!(pending, pending_title(&s).await);
+
         s.store
             .set(
                 "chat-title-checked:chat",
@@ -651,13 +626,7 @@ mod tests {
             s.conversation_boundary("chat").await.unwrap()["title"],
             chat["title"]
         );
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_title(&s).await.is_none());
         s.shutdown.cancel();
     }
 
@@ -667,28 +636,9 @@ mod tests {
             let root = tempfile::TempDir::new().unwrap();
             let s = service(&root, identity).await;
             tick(&s).await.unwrap();
-            assert_eq!(
-                s.conversation_boundary("chat").await.unwrap()["title"],
-                "Configurer GitHub"
-            );
-            assert!(
-                s.store
-                    .kv("chat-title-pending:chat")
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            for account in
-                crate::account_fixture::account_values(s.accounts.list(&s).await.unwrap())
-            {
-                assert!(
-                    s.accounts
-                        .active(&s, text(&account, "id"))
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }
+            assert_original_title(&s).await;
+            assert!(pending_title(&s).await.is_some());
+            assert_no_active_leases(&s).await;
             s.shutdown.cancel();
         }
     }
@@ -737,17 +687,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            s.conversation_boundary("chat").await.unwrap()["title"],
-            "Configurer GitHub"
-        );
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert_original_title(&s).await;
+        assert!(pending_title(&s).await.is_some());
         s.shutdown.cancel();
     }
 
@@ -797,12 +738,7 @@ mod tests {
     async fn a_manual_title_ends_automatic_titles_for_good() {
         let root = tempfile::TempDir::new().unwrap();
         let s = service(&root, "ready").await;
-        let pending = s
-            .store
-            .kv("chat-title-pending:chat")
-            .await
-            .unwrap()
-            .unwrap();
+        let pending = pending_title(&s).await.unwrap();
         let chat = s
             .store
             .conversation_boundary("chat")
@@ -814,21 +750,9 @@ mod tests {
             .await
             .unwrap();
         // Renaming drops queued work, and later turns queue none.
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_title(&s).await.is_none());
         enqueue(&s, "chat").await.unwrap();
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_title(&s).await.is_none());
         // A result already in flight cannot replace the person's title either.
         s.store
             .transaction(move |db| {
@@ -892,15 +816,53 @@ mod tests {
             restarted.conversation_boundary("chat").await.unwrap()["title"],
             "Mises à jour Android"
         );
-        assert!(
-            restarted
-                .store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_title(&restarted).await.is_none());
         restarted.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn context_deduplicates_reply_snapshots_only_within_a_turn_and_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(&json!({
+                    "chatId": "chat",
+                    "status": "running",
+                    "createdAt": 1,
+                }))?;
+                let reply = |body: &str, phase: &str| {
+                    let payload = json!({
+                        "item": {
+                            "id": "reused",
+                            "type": "agent_message",
+                            "text": body,
+                            "phase": phase,
+                        },
+                    });
+                    db.event("chat", &EventKind::ItemCompleted, "", Some(&payload))
+                };
+
+                reply("Draft", "final_answer")?;
+                reply("First reply", "final_answer")?;
+                db.event("chat", &EventKind::TurnCompleted, "", None)?;
+                reply("Second reply", "final_answer")?;
+                db.event(
+                    "chat",
+                    &EventKind::Status,
+                    "",
+                    Some(&json!({ "attempt": true })),
+                )?;
+                reply("Progress", "commentary")?;
+
+                let messages = context(db, "chat")?;
+                assert_eq!(messages.len(), 2);
+                assert_eq!(messages[0].text, "First reply");
+                assert_eq!(messages[1].text, "Second reply");
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1021,13 +983,7 @@ mod tests {
             s.conversation_boundary("chat").await.unwrap()["title"],
             "Historique complet Android"
         );
-        assert!(
-            s.store
-                .kv("chat-title-pending:chat")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(pending_title(&s).await.is_none());
         s.shutdown.cancel();
     }
 
@@ -1050,28 +1006,9 @@ mod tests {
                 .await
                 .unwrap();
             tick(&s).await.unwrap();
-            assert_eq!(
-                s.conversation_boundary("chat").await.unwrap()["title"],
-                "Configurer GitHub"
-            );
-            assert!(
-                s.store
-                    .kv("chat-title-pending:chat")
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-            for account in
-                crate::account_fixture::account_values(s.accounts.list(&s).await.unwrap())
-            {
-                assert!(
-                    s.accounts
-                        .active(&s, text(&account, "id"))
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }
+            assert_original_title(&s).await;
+            assert!(pending_title(&s).await.is_some());
+            assert_no_active_leases(&s).await;
             s.shutdown.cancel();
         }
     }

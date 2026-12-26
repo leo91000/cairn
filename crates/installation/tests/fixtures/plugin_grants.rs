@@ -23,6 +23,40 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[derive(Clone, Copy)]
+pub(crate) enum OperationState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Missing,
+    Other,
+}
+
+impl OperationState {
+    pub(crate) fn from_value(value: &Value) -> Self {
+        match value["state"].as_str() {
+            Some("running") => Self::Running,
+            Some("completed") => Self::Completed,
+            Some("failed") => Self::Failed,
+            Some("cancelled") => Self::Cancelled,
+            None => Self::Missing,
+            Some(_) => Self::Other,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Missing => "missing",
+            Self::Other => "other",
+        }
+    }
+}
+
 pub(crate) struct Fixture {
     pub(crate) _root: TempDir,
     pub(crate) s: Arc<Service>,
@@ -46,6 +80,11 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) async fn delegated_manager() -> (Self, String) {
+        let (f, _, bearer) = Self::delegated_manager_with_chat().await;
+        (f, bearer)
+    }
+
+    pub(crate) async fn delegated_manager_with_chat() -> (Self, String, String) {
         let f = Self::new().await;
         f.marker("live-parent").await;
         f.set(json!([contribution("tool", "grant_probe_post", support())]))
@@ -70,8 +109,8 @@ impl Fixture {
             )]),
         )
         .await;
-        let (_, bearer) = f.delegated(MAIN_AGENT_ID, child_id).await;
-        (f, bearer)
+        let (chat, bearer) = f.delegated(MAIN_AGENT_ID, child_id).await;
+        (f, chat, bearer)
     }
 
     pub(crate) async fn new() -> Self {

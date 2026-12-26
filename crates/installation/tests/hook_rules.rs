@@ -3195,6 +3195,13 @@ async fn start_or_steer_settings_reach_every_surface_with_the_same_checks() {
             with(Some(key.clone()), json!({ "type": "literal", "value": "" })),
             vec!["/steps/0/action/deduplicationKey"],
         ),
+        (
+            with(
+                Some(json!({ "type": "literal", "value": "chat:\nroom" })),
+                pair.clone(),
+            ),
+            vec!["/steps/0/action/key"],
+        ),
         (with(Some(key.clone()), pair.clone()), vec![]),
     ];
     let reader = common::relay_fixture::grant(&f.s, &["read"]).await;

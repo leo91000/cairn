@@ -203,19 +203,18 @@ impl Service {
             .transaction(move |db| {
                 authorize.authorize(db)?;
                 if let Some(creation_id) = input.creation_id {
-                    if let Some(project) = db.project(&creation_id.to_string())? {
+                    let id = creation_id.to_string();
+                    if let Some(project) = db.project(&id)? {
                         return Ok(project);
                     }
-                    if db.agent(&creation_id.to_string())?.is_some() {
-                        return Err(Error::conflict(
-                            "This creation identity belongs to a different resource.",
-                        ));
-                    }
-                    if db.0.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM records WHERE id=?)",
-                        [creation_id.to_string()],
-                        |row| row.get::<_, bool>(0),
-                    )? {
+
+                    if db.agent(&id)?.is_some()
+                        || db.0.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM records WHERE id=?)",
+                            [id],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                    {
                         return Err(Error::conflict(
                             "This creation identity belongs to a different resource.",
                         ));

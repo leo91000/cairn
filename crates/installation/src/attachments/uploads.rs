@@ -40,28 +40,6 @@ impl Attachments {
         state
     }
 
-    #[cfg(test)]
-    pub(crate) async fn upload<F>(
-        self: &Arc<Self>,
-        store: Store,
-        root: PathBuf,
-        attachment: ChatAttachment,
-        bytes: Vec<u8>,
-        authorize: F,
-    ) -> Result<ChatAttachment>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Send + Sync + 'static,
-    {
-        self.upload_live(
-            store,
-            root,
-            attachment,
-            bytes,
-            crate::authorization::Authorization::local(authorize),
-        )
-        .await
-    }
-
     pub(crate) async fn upload_live(
         self: &Arc<Self>,
         store: Store,
@@ -173,8 +151,6 @@ impl Attachments {
         let id = chat.to_owned();
         store
             .transaction(move |db| {
-                db.0.execute("DELETE FROM attachment_reservations WHERE chat_id=?", [&id])?;
-                db.0.execute("DELETE FROM attachments WHERE chat_id=?", [&id])?;
                 db.0.execute("DELETE FROM attachment_quotas WHERE chat_id=?", [&id])?;
                 Ok(())
             })

@@ -128,12 +128,7 @@ impl Authorization {
                 local(db)?;
                 (guard.lock().unwrap())(db)
             }),
-            admission: self.admission,
-            publication: self.publication,
-            service: self.service,
-            live: self.live,
-            job: self.job,
-            job_bearer: self.job_bearer,
+            ..self
         }
     }
 
@@ -256,13 +251,9 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
-    async fn delegated() -> (Fixture, String) {
-        Fixture::delegated_manager().await
-    }
-
     #[tokio::test]
     async fn cancellation_rechecks_delegation_after_the_worker_lock() {
-        let (f, bearer) = delegated().await;
+        let (f, bearer) = Fixture::delegated_manager().await;
         let checked = Arc::new(tokio::sync::Notify::new());
         let signal = checked.clone();
         let (_, authority) = crate::installation_mcp::authorize_with_authority(&f.s, &bearer)
@@ -323,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn plugin_lifecycle_mutations_recheck_live_delegation_before_publication() {
         for kind in ["enabled", "delete"] {
-            let (f, bearer) = delegated().await;
+            let (f, bearer) = Fixture::delegated_manager().await;
             let connection = oauth_instance(&f).await;
             let before = serde_json::to_value(&connection).unwrap();
             let (_, authority) = crate::installation_mcp::authorize_with_authority(&f.s, &bearer)
@@ -373,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_disconnect_rechecks_live_delegation_after_the_instance_lock() {
-        let (f, bearer) = delegated().await;
+        let (f, bearer) = Fixture::delegated_manager().await;
         let connection = oauth_instance(&f).await;
         let before = serde_json::to_value(&connection).unwrap();
         let checked = Arc::new(tokio::sync::Notify::new());
@@ -426,9 +417,27 @@ mod tests {
         f.s.shutdown.cancel();
     }
 
+    async fn assert_disconnected(f: &Fixture, instance_id: &str) {
+        assert!(
+            !f.s.store
+                .plugin_instance(instance_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            f.s.vault
+                .get(&crate::plugins::connections::credential_key(instance_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn oauth_disconnect_keeps_the_instance_mutex_free_during_live_checks() {
-        let (f, bearer) = delegated().await;
+        let (f, bearer) = Fixture::delegated_manager().await;
         let connection = oauth_instance(&f).await;
         let (_, authority) = crate::installation_mcp::authorize_with_authority(&f.s, &bearer)
             .await
@@ -455,21 +464,7 @@ mod tests {
         .await
         .expect("live resource checks deadlocked on the OAuth mutex")
         .unwrap();
-        assert!(
-            !f.s.store
-                .plugin_instance(&connection.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            f.s.vault
-                .get(&crate::plugins::connections::credential_key(&connection.id))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_disconnected(&f, &connection.id).await;
         f.s.shutdown.cancel();
     }
 
@@ -481,7 +476,7 @@ mod tests {
             routing::{get, post},
         };
         use std::sync::atomic::AtomicUsize;
-        let (f, bearer) = delegated().await;
+        let (f, bearer) = Fixture::delegated_manager().await;
         let connection = oauth_instance(&f).await;
         let run = crate::installation_mcp::authorize(&f.s, &bearer)
             .await
@@ -548,21 +543,7 @@ mod tests {
                 .unwrap();
         assert_eq!(serde_json::to_value(result).unwrap()["revoked"], true);
         assert_eq!(revocations.load(Ordering::SeqCst), 1);
-        assert!(
-            !f.s.store
-                .plugin_instance(&connection.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            f.s.vault
-                .get(&crate::plugins::connections::credential_key(&connection.id))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_disconnected(&f, &connection.id).await;
         server.abort();
         f.s.shutdown.cancel();
     }

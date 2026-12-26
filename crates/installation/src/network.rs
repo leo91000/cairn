@@ -94,8 +94,10 @@ fn metadata(address: IpAddr) -> bool {
 
 pub fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
     headers
-        .get("content-type")
-        .is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/event-stream"))
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 pub struct Response {
@@ -292,4 +294,25 @@ pub(crate) async fn fetch_with_response_limit(
     })
     .await
     .map_err(|_| Error::gateway_timeout("MCP endpoint timed out."))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+
+    #[test]
+    fn event_stream_requires_the_exact_case_insensitive_media_type() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_event_stream(&headers));
+        for (value, expected) in [
+            ("text/event-stream", true),
+            ("Text/Event-Stream ; charset=utf-8", true),
+            ("text/event-stream-other", false),
+            ("application/json; type=text/event-stream", false),
+        ] {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(value));
+            assert_eq!(is_event_stream(&headers), expected, "{value}");
+        }
+    }
 }

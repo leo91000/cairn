@@ -171,6 +171,12 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
     })
 }
 
+fn invalid_input() -> Error {
+    Error::bad(
+        "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
+    )
+}
+
 /// Check native inputs or validate against the granted plugin's condition schema.
 /// Returns the stored request: one `condition`, a group of external ones in one
 /// `{ type: "group", mode, conditions }` condition, the timeout and the reason.
@@ -190,13 +196,8 @@ async fn normalize_input(s: &Service, bearer: &str, input: &Value) -> Result<Val
         "required": ["conditions", "reason"],
         "additionalProperties": false,
     });
-    let invalid = || {
-        Error::bad(
-            "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
-        )
-    };
     if !jsonschema::is_valid(&base, input) || text(input, "reason").trim().is_empty() {
-        return Err(invalid());
+        return Err(invalid_input());
     }
     let input = crate::run_output::payload(input, &[]);
     let run = crate::project_workspaces::authorize(s, bearer).await?;
@@ -207,13 +208,13 @@ async fn normalize_input(s: &Service, bearer: &str, input: &Value) -> Result<Val
     if let [condition] = conditions.as_slice() {
         if temporal(condition) {
             if input.get("timeoutSeconds").is_some() {
-                return Err(invalid());
+                return Err(invalid_input());
             }
-            request["condition"] = time_condition(condition).ok_or_else(invalid)??;
+            request["condition"] = time_condition(condition).ok_or_else(invalid_input)??;
             return Ok(request);
         }
         let Some(timeout) = input["timeoutSeconds"].as_f64() else {
-            return Err(invalid());
+            return Err(invalid_input());
         };
         request["condition"] = external(s, agent_id, condition).await?;
         request["timeoutSeconds"] = (timeout as i64).into();
@@ -226,7 +227,7 @@ async fn normalize_input(s: &Service, bearer: &str, input: &Value) -> Result<Val
         ));
     };
     let Some(timeout) = input["timeoutSeconds"].as_f64() else {
-        return Err(invalid());
+        return Err(invalid_input());
     };
     let mut members: Vec<Value> = Vec::with_capacity(conditions.len());
     let mut seen = HashSet::with_capacity(conditions.len());
@@ -235,7 +236,7 @@ async fn normalize_input(s: &Service, bearer: &str, input: &Value) -> Result<Val
             if mode != "any" {
                 return Err(Error::bad("Time conditions in a group require mode any."));
             }
-            time_condition(condition).ok_or_else(invalid)??
+            time_condition(condition).ok_or_else(invalid_input)??
         } else {
             external(s, agent_id, condition).await?
         };
@@ -290,14 +291,10 @@ async fn external(s: &Service, agent_id: &str, condition: &Value) -> Result<Valu
     } else if condition["type"] == "task_finished" {
         (task_finished(), "chatId")
     } else {
-        return Err(Error::bad(
-            "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
-        ));
+        return Err(invalid_input());
     };
     if !jsonschema::is_valid(&schema, condition) {
-        return Err(Error::bad(
-            "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
-        ));
+        return Err(invalid_input());
     }
     uuid(text(condition, key))?;
     Ok(condition.clone())
@@ -371,9 +368,6 @@ pub(crate) fn condition_wire(condition: &WaitCondition) -> Value {
             }
             value
         }
-        WaitCondition::Group { mode, conditions } => {
-            json!({"type":"group","mode":mode,"conditions":conditions.iter().map(condition_wire).collect::<Vec<_>>()})
-        }
         _ => serde_json::to_value(condition).expect("condition"),
     }
 }
@@ -385,6 +379,7 @@ fn sources(condition: &WaitCondition) -> Vec<&WaitCondition> {
     }
 }
 
+#[derive(Clone)]
 struct Request {
     reason: String,
     seconds: Option<i64>,
@@ -471,22 +466,7 @@ pub(crate) fn observed_from_wire(value: &Value) -> Result<WaitObservation> {
             ..Default::default()
         });
     }
-    let mut raw = value.clone();
-    if let Some(condition) = raw.get_mut("condition") {
-        *condition = serde_json::to_value(condition_from_wire(condition)?)?;
-    }
-    if raw["type"] == "group" {
-        for member in raw["members"]
-            .as_array_mut()
-            .ok_or_else(|| Error::bad("Invalid group observation."))?
-        {
-            member["condition"] = serde_json::to_value(condition_from_wire(&member["condition"])?)?;
-            if !member["result"].is_null() {
-                member["result"] = serde_json::to_value(observed_from_wire(&member["result"])?)?;
-            }
-        }
-    }
-    Ok(serde_json::from_value(raw)?)
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 fn input_revision(
@@ -647,10 +627,6 @@ pub(crate) fn mark_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn mark_run_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
-    mark_dependency_changed(db, chat_id)
-}
-
 pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
     let changed =
         db.0.prepare_cached("DELETE FROM wait_dependency_changes RETURNING chat_id")?
@@ -664,14 +640,7 @@ pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
         if chat.requested_by.is_some()
             && let Some(result) = crate::delegation::wait_result(db, &chat.id)?
         {
-            record_dependency_result(
-                db,
-                &WaitCondition::TaskFinished {
-                    chat_id: chat.id.clone(),
-                },
-                &result,
-                time,
-            )?;
+            record_dependency_result(db, chat.id, &result, time)?;
         }
     }
     Ok(())
@@ -679,13 +648,10 @@ pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
 
 fn record_dependency_result(
     db: &Db<'_>,
-    condition: &WaitCondition,
+    target_id: String,
     result: &WaitObservation,
     time: i64,
 ) -> Result<()> {
-    let WaitCondition::TaskFinished { chat_id: target_id } = condition else {
-        return Ok(());
-    };
     let sql = "SELECT w.key,c.position,w.group_mode IS NOT NULL,w.message_id,owner.id
          FROM wait_conditions c JOIN durable_wakeups w ON w.key=c.wakeup_key
          JOIN conversations owner ON owner.id=w.chat_id
@@ -704,6 +670,7 @@ fn record_dependency_result(
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+    let condition = WaitCondition::TaskFinished { chat_id: target_id };
     let encoded = serde_json::to_string(result)?;
     for (key, position, grouped, message_id, chat_id) in waiting {
         let Some(run) = db.run(&chat_id)? else {
@@ -711,7 +678,7 @@ fn record_dependency_result(
         };
         if execution_id(&run).as_str() != message_id.as_deref()
             || crate::delegation::authorize_run(db, &run).is_err()
-            || access_typed(db, &run, condition).is_err()
+            || access_typed(db, &run, &condition).is_err()
         {
             continue;
         }
@@ -796,12 +763,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let live_run = crate::project_workspaces::authorize(s, bearer).await?;
     crate::worker::jobs::refresh(s, &live_run).await?;
     let token = bearer.to_owned();
-    let prepared = Request {
-        reason: request.reason.clone(),
-        seconds: request.seconds,
-        time: request.time.clone(),
-        condition: request.condition.clone(),
-    };
+    let prepared = request.clone();
     let (run, existing, revision) = s
         .store
         .transaction(move |db| {
@@ -825,11 +787,12 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let grouped = matches!(request.condition, Some(WaitCondition::Group { .. }));
     let members = request.condition.as_ref().map(sources).unwrap_or_default();
     let count = members.len();
-    let mut job_displays = std::collections::HashMap::new();
-    if members
+    let includes_job = members
         .iter()
-        .any(|c| matches!(c, WaitCondition::JobFinished { .. }))
-    {
+        .any(|c| matches!(c, WaitCondition::JobFinished { .. }));
+
+    let mut job_displays = std::collections::HashMap::new();
+    if includes_job {
         let contexts = s.worker.job_contexts.lock().await;
         if let Some(context) = contexts.get(text(&run, "chatId")) {
             for member in &members {
@@ -874,11 +837,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         checked[index] = Some(value);
     }
     let token = bearer.to_owned();
-    let _receipt = if request
-        .condition
-        .as_ref()
-        .is_some_and(condition_includes_job)
-    {
+    let _receipt = if includes_job {
         Some(s.worker.lock_job_receipts(text(&run, "chatId")).await.0)
     } else {
         None

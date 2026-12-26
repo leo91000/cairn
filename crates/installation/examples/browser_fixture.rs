@@ -52,36 +52,21 @@ async fn main() -> Result<()> {
     let string = |index: usize| args.get(index).and_then(Value::as_str).unwrap_or("");
     let result = match operation {
         "agent" | "project" | "skill" | "detail" | "queueChat" => {
-            let service = open_service(config).await?;
-            let existing = args.get(1).and_then(Value::as_str);
+            let service = initialize(async || Service::new(config.clone()).await).await?;
             match operation {
-                "agent" => service.agent_fixture(arg(0), existing).await?,
+                "agent" => service.agent_fixture(arg(0), None).await?,
                 "project" => {
                     let settings = serde_json::from_value(arg(0))?;
-                    let project = if let Some(id) = existing {
-                        let current = service.get_project(id).await?;
-                        service
-                            .replace_project(
-                                cairn_contracts::ReplaceProjectInput {
-                                    project_id: current.id,
-                                    revision: current.revision,
-                                    settings,
-                                },
-                                |_| Ok(()),
-                            )
-                            .await?
-                    } else {
-                        service
-                            .create_project(
-                                cairn_contracts::CreateProjectInput {
-                                    creation_id: None,
-                                    settings,
-                                },
-                                None,
-                                |_| Ok(()),
-                            )
-                            .await?
-                    };
+                    let project = service
+                        .create_project(
+                            cairn_contracts::CreateProjectInput {
+                                creation_id: None,
+                                settings,
+                            },
+                            None,
+                            |_| Ok(()),
+                        )
+                        .await?;
                     serde_json::to_value(project)?
                 }
                 "queueChat" => {
@@ -105,7 +90,7 @@ async fn main() -> Result<()> {
             }
         }
         "vault" => {
-            let store = open_store(&config.data_dir).await?;
+            let store = initialize(async || Store::open(&config.data_dir)).await?;
             Vault::new(store, &config.data_dir)?
                 .set(string(0), &arg(1))
                 .await?;
@@ -129,8 +114,6 @@ async fn main() -> Result<()> {
             };
             let transaction = connection.transaction_with_behavior(behavior)?;
             let db = Db(&transaction);
-            let string = |index: usize| args.get(index).and_then(Value::as_str).unwrap_or("");
-            let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
             let result = match operation {
                 "emitHook" => {
                     let instance = db
@@ -435,30 +418,16 @@ async fn main() -> Result<()> {
 
 // Startup's schema transaction can lose its WAL read snapshot to the real worker.
 // Retry only initialization, never an action that could already have committed.
-async fn open_service(config: Config) -> Result<std::sync::Arc<Service>> {
-    for attempt in 0..20 {
-        match Service::new(config.clone()).await {
-            Ok(service) => return Ok(service),
-            Err(error) if error.status == 500 && attempt < 19 => {
+async fn initialize<T>(open: impl AsyncFn() -> Result<T>) -> Result<T> {
+    for _ in 1..20 {
+        match open().await {
+            Err(error) if error.status == 500 => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            Err(error) => return Err(error),
+            result => return result,
         }
     }
-    unreachable!()
-}
-
-async fn open_store(directory: &std::path::Path) -> Result<Store> {
-    for attempt in 0..20 {
-        match Store::open(directory) {
-            Ok(store) => return Ok(store),
-            Err(error) if error.status == 500 && attempt < 19 => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!()
+    open().await
 }
 
 #[path = "../tests/common/run_fixture.rs"]

@@ -6,7 +6,6 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
-    sync::{Mutex, mpsc},
+    sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -241,7 +240,6 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
     jobs.allow_sudo = allow_sudo;
     let poisoned = jobs.poisoned();
     let executable = jobs.executable().to_owned();
-    let jobs = Arc::new(Mutex::new(jobs));
     let lifetime = stop.child_token();
     let _lifetime_guard = lifetime.clone().drop_guard();
     let deadline_stop = lifetime.clone();
@@ -319,7 +317,6 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                                 controller.send(&Event::Refused { request_id, message: "Background jobs require a writable non-planning provider turn.".into() }).await?;
                                 continue;
                             }
-                            let mut jobs = jobs.lock().await;
                             match jobs.start(&request_id, &name, &command).await {
                                 Ok(job_id) => {
                                     if watched_jobs.insert(job_id.clone()) {
@@ -344,10 +341,10 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                             }
                         }
                         Ok(Request::LookupJob { request_id, call_id }) => {
-                            Event::JobLookup { request_id, job_id: jobs.lock().await.lookup(&call_id) }
+                            Event::JobLookup { request_id, job_id: jobs.lookup(&call_id) }
                         }
                         Ok(Request::Activity { request_id }) => {
-                            let active = jobs.lock().await.active();
+                            let active = jobs.active();
                             let probe = activity(initial["backend"] == "firecracker");
                             let Some(containers) = poisoned.stop.run_until_cancelled(probe).await else {
                                 continue;
@@ -369,7 +366,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                             }
                         }
                         Ok(Request::JobStatus { request_id, job_id }) => {
-                            match jobs.lock().await.status(&job_id) {
+                            match jobs.status(&job_id) {
                                 Ok(outcome) => Event::JobStatus { request_id, job_id, outcome },
                                 Err(error) => Event::Refused { request_id, message: error.message },
                             }
@@ -438,7 +435,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                                         };
                                         let helper = spawn_turn((command, credentials), (&executable, allow_sudo), (deadline, start_before_boot_ms, startup_project, startup_space), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
-                                        jobs.lock().await.configure_build_cache(&plan);
+                                        jobs.configure_build_cache(&plan);
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
                                         Event::Accepted { request_id }
@@ -492,7 +489,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
     reader.abort();
     turn_stop.cancel.cancel();
     controller.report_failure(&poisoned).await;
-    let jobs_closed = jobs.lock().await.close().await;
+    let jobs_closed = jobs.close().await;
     controller.report_failure(&poisoned).await;
     let provider_closed = if let Some((_, turn)) = turn {
         match tokio::time::timeout(Duration::from_secs(4), turn).await {
@@ -613,10 +610,7 @@ fn spawn_turn(
     let (launch, credentials) = prepared;
     let (deadline_boot_ms, start_before_boot_ms, startup_project, native_startup_space) = admission;
     let args = [vec![launch.program], launch.args].concat();
-    let (parent, child_control) = crate::platform::os::unix::net::UnixStream::pair()?;
-    parent.set_nonblocking(true)?;
-    let control = UnixStream::from_std(parent)?;
-    let fd = child_control.as_raw_fd();
+    let (control, child_control) = super::process::control_socket()?;
     let mut helper = tokio::process::Command::new(executable);
     helper.arg("background-job-helper");
     helper
@@ -627,14 +621,6 @@ fn spawn_turn(
         helper.env(super::request::SUDO_FALLBACK, "1");
     }
     helper.current_dir(launch.cwd);
-    unsafe {
-        helper.pre_exec(move || {
-            if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let request = super::Request {
         command: String::new(),
         environment: launch.environment,
@@ -656,8 +642,7 @@ fn spawn_turn(
             "Provider launch request exceeds its limit.",
         ));
     }
-    let mut child = helper.spawn()?;
-    drop(child_control);
+    let mut child = super::process::spawn_helper(helper, child_control)?;
     let mut input = child.stdin.take().unwrap();
     let stdin = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
@@ -896,6 +881,7 @@ async fn forward(
 #[cfg(all(test, unix))]
 mod credential_tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn backpressure_preserves_the_partial_frame_before_the_uid_diagnostic() {

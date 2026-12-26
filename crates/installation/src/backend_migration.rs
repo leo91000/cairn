@@ -43,20 +43,12 @@ pub(crate) fn require_lineage(db: &Db<'_>, run: &Value) -> Result<()> {
 }
 
 fn subject(db: &Db<'_>, key: &str) -> Result<Value> {
-    if let Some(chat) = db.conversation_boundary(key)? {
-        return Ok(chat);
-    }
-    Err(Error::not_found("Conversation not found"))
+    required(db.conversation_boundary(key)?, "Conversation not found")
 }
 
 async fn load_subject(s: &Service, key: &str) -> Result<Value> {
     let key = key.to_owned();
     s.store.read(move |db| subject(db, &key)).await
-}
-
-fn save_subject(db: &Db<'_>, chat: &Value) -> Result<()> {
-    db.save_conversation_boundary(chat)?;
-    Ok(())
 }
 
 fn chat_run(db: &Db<'_>, chat_id: &str) -> Result<(Value, Value, Value, bool)> {
@@ -266,27 +258,33 @@ fn change_expired_backend(
     )?;
 
     policy::apply(&mut chat, proposed);
-    save_subject(db, &chat)?;
+    db.save_conversation_boundary(&chat)?;
 
-    for action in [
-        "chat.backend-migration.requested",
-        "chat.backend-migration.completed",
-    ] {
-        db.audit(
-            action,
-            &json!({
-                "chatId": chat["id"],
-                "backend": proposed["snapshot"]["agent"]["access"]["backend"],
-                "nodeId": node["id"],
-                "environmentExpired": true,
-            }),
-        )?;
-    }
-    Ok(())
+    audit_migration(
+        db,
+        &chat,
+        node,
+        &proposed["snapshot"]["agent"]["access"]["backend"],
+        true,
+    )
 }
 
-pub(crate) async fn chat_id(_s: &Service, chat: &str) -> Result<String> {
-    Ok(chat.to_owned())
+fn audit_migration(
+    db: &Db<'_>,
+    chat: &Value,
+    node: &Value,
+    backend: impl serde::Serialize,
+    expired: bool,
+) -> Result<()> {
+    let detail = json!({
+        "chatId": chat["id"],
+        "backend": backend,
+        "nodeId": node["id"],
+        "environmentExpired": expired,
+    });
+
+    db.audit("chat.backend-migration.requested", &detail)?;
+    db.audit("chat.backend-migration.completed", &detail)
 }
 
 async fn refresh_authority(s: &Service, chat: &Value) -> Result<()> {
@@ -296,19 +294,6 @@ async fn refresh_authority(s: &Service, chat: &Value) -> Result<()> {
         policy::refresh(s).await?;
     }
     Ok(())
-}
-
-pub(crate) async fn preview(
-    s: &Service,
-    chat_id: &str,
-    authorize: impl Fn(&Db<'_>) -> Result<()> + Clone + Send + 'static,
-) -> Result<Value> {
-    preview_live(
-        s,
-        chat_id,
-        crate::authorization::Authorization::local(authorize),
-    )
-    .await
 }
 
 pub(crate) async fn preview_live(
@@ -363,14 +348,6 @@ pub(crate) async fn preview_live(
 }
 
 impl Service {
-    pub(crate) async fn migrate_chat_backend<F>(&self, input: Value, authorize: F) -> Result<Value>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
-    {
-        self.migrate_chat_backend_live(input, crate::authorization::Authorization::local(authorize))
-            .await
-    }
-
     pub(crate) async fn migrate_chat_backend_live(
         &self,
         input: Value,
@@ -500,7 +477,7 @@ fn change_backend(
         },
     )?;
     policy::apply(&mut chat, proposed);
-    save_subject(db, &chat)?;
+    db.save_conversation_boundary(&chat)?;
     let name = node["name"].as_str().unwrap_or("another node");
     let label = if to == "native" {
         "native execution"
@@ -513,21 +490,8 @@ fn change_backend(
         &format!("Changing this conversation to {label} on {name}."),
         None,
     )?;
-    for action in [
-        "chat.backend-migration.requested",
-        "chat.backend-migration.completed",
-    ] {
-        db.audit(
-            action,
-            &json!({
-                "chatId": chat["id"],
-                "backend": to,
-                "nodeId": node["id"],
-                "environmentExpired": false,
-            }),
-        )?;
-    }
-    Ok(())
+
+    audit_migration(db, &chat, node, to, false)
 }
 
 #[cfg(test)]

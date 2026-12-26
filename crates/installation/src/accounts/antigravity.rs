@@ -146,7 +146,7 @@ async fn renew(s: &Service, id: &str) -> Result<Value> {
     let (vault, id, saved) = (s.vault.clone(), id.to_owned(), credential.clone());
     s.store
         .transaction(move |db| {
-            if !super::stored(db)?.iter().any(|account| account.id == id) {
+            if !db.coding_accounts()?.iter().any(|account| account.id == id) {
                 return Err(Error::not_found("This Antigravity account was removed."));
             }
             vault.set_in(db, &secret_id(&id), &saved)
@@ -181,12 +181,12 @@ async fn credentials_with_status(s: &Service, id: &str) -> Result<Value> {
     let result = credentials(s, id).await;
     if let Err(error) = &result
         && error.code.as_deref() == Some(RECONNECT_REQUIRED)
-        && let Some(mut account) = s.accounts.find(s, id).await?
+        && let Some(mut account) = s.store.coding_account(id).await?
         && (account.state != AccountState::Error || account.error != error.message)
     {
         account.state = AccountState::Error;
         account.error.clone_from(&error.message);
-        super::save(s, &account).await?;
+        s.store.save_coding_account(&account).await?;
     }
     result
 }
@@ -448,7 +448,7 @@ async fn refresh_quota(s: &Service, id: &str) -> Result<()> {
 }
 
 async fn can_read_quota(s: &Service, id: &str) -> Result<bool> {
-    let Some(account) = s.accounts.find(s, id).await? else {
+    let Some(account) = s.store.coding_account(id).await? else {
         return Ok(false);
     };
     Ok(account.is_active()
@@ -486,8 +486,8 @@ fn clear_quota(s: &Service, id: &str) {
 pub(crate) async fn catalog_credentials(s: &Service, id: &str) -> Result<Option<Value>> {
     let _guard = s.accounts.lock(id).await;
     if !s
-        .accounts
-        .find(s, id)
+        .store
+        .coding_account(id)
         .await?
         .is_some_and(|account| account.is_active())
     {
@@ -695,32 +695,15 @@ impl Driver for Antigravity {
             }
             .into(),
         );
-        account.usage = None;
-        account.exhausted = None;
-        account.mark_ready();
-        let vault = s.vault.clone();
-        s.store
-            .transaction(move |db| {
-                if super::stored(db)?.iter().any(|a| {
-                    a.id != account.id
-                        && a.provider == Provider::Antigravity
-                        && a.identity == account.identity
-                }) {
-                    return Err(Error::conflict(
-                        "These credentials are already connected. Edit the existing account instead.",
-                    ));
-                }
-                vault.set_in(db, &secret_id(&account.id), &credential)?;
-                db.save_coding_account(&account)?;
-                db.audit(
-                    "account.api-key-saved",
-                    &json!({
-                        "id": account.id,
-                        "provider": account.provider,
-                    }),
-                )
-            })
-            .await
+        super::save_api_key(
+            s,
+            account,
+            Provider::Antigravity,
+            secret_id,
+            credential,
+            "These credentials are already connected. Edit the existing account instead.",
+        )
+        .await
     }
 
     /// Removes credential copies an interrupted catalog listing or renewal left behind.
@@ -797,7 +780,7 @@ impl Driver for Antigravity {
         credentials(s, id).await?;
         let mut account = s.accounts.account(s, id).await?;
         account.mark_ready();
-        super::save(s, &account).await
+        s.store.save_coding_account(&account).await
     }
 
     /// A Google account is also checked periodically: renewing its token is how a revoked
@@ -960,14 +943,10 @@ mod tests {
     fn gemini_keys_are_single_tokens() {
         let (stored, identity) = credential(GEMINI, " synthetic-key ").unwrap();
         assert_eq!(stored, json!({ "kind": "gemini", "key": "synthetic-key" }));
-        assert_eq!(identity, credential_identity(GEMINI, "synthetic-key"));
+        assert_eq!(identity, hex_digest("gemini:synthetic-key"));
         assert!(credential(GEMINI, "").is_err());
         assert!(credential(GEMINI, "two words").is_err());
         assert!(credential("openai", "key").is_err());
-    }
-
-    fn credential_identity(kind: &str, secret: &str) -> String {
-        hex_digest(&format!("{kind}:{secret}"))
     }
 
     #[test]

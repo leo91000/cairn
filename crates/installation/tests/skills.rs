@@ -728,6 +728,8 @@ async fn batches_save_every_file_at_once_with_modes_and_revisions() {
         json!([{ "op": "delete", "path": "SKILL.md" }]),
         json!([{ "op": "write", "path": "../escape.md", "content": "x" }]),
         json!([{ "op": "write", "path": ".env", "content": "x" }]),
+        json!([{ "op": "write", "path": "__MACOSX/notes.md", "content": "x" }]),
+        json!([{ "op": "move", "from": "docs/notes.md", "to": "__MACOSX/notes.md" }]),
         json!([{ "op": "write", "path": "docs/notes.md/inner.md", "content": "x" }]),
         json!([{ "op": "move", "from": "docs/notes.md", "to": "SKILL.md" }]),
         json!([{ "op": "delete", "path": "missing.md" }]),
@@ -1763,6 +1765,51 @@ async fn source_discovery_limits_only_selected_skill_relative_paths() {
         assert_eq!(code, StatusCode::BAD_REQUEST, "{error}");
         assert!(error.to_string().contains("at most 8 parts"), "{error}");
         assert_eq!(downloads(), before);
+    }
+}
+
+#[tokio::test]
+async fn source_preview_requires_complete_listings_for_both_versions() {
+    let (api, github) = with_github().await;
+    blob(&github, &sha('a'), SKILL);
+    let serve = |version: char, tree: char, truncated: bool| {
+        let commit = json!({ "sha": sha(version), "commit": { "tree": { "sha": sha(tree) } } });
+        github.respond("repos/fixture/skills/commits/main", &commit);
+        github.respond(
+            &format!("repos/fixture/skills/commits/{}", sha(version)),
+            &commit,
+        );
+        let files = if truncated {
+            json!([])
+        } else {
+            json!([{
+                "path": "SKILL.md",
+                "type": "blob",
+                "mode": "100644",
+                "sha": sha('a'),
+                "size": SKILL.len(),
+            }])
+        };
+        github.respond(
+            &format!("repos/fixture/skills/git/trees/{}?recursive=1", sha(tree)),
+            &json!({ "tree": files, "truncated": truncated }),
+        );
+    };
+    serve('1', '3', false);
+    let location = json!({ "repository": "fixture/skills", "ref": "main" });
+    api.ok(
+        "POST",
+        "/skills/global/import",
+        Some(import(&location, None)),
+    )
+    .await;
+
+    for old_truncated in [true, false] {
+        serve('1', '3', old_truncated);
+        serve('2', '4', !old_truncated);
+        let (code, error) = api.call("GET", "/skills/global/review/source", None).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("cannot be compared"), "{error}");
     }
 }
 

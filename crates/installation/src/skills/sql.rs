@@ -28,13 +28,12 @@ pub struct SourceRecord {
 }
 
 fn source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecord> {
-    let location: String = row.get(4)?;
     Ok(SourceRecord {
         plugin_id: row.get(0)?,
         source: row.get(1)?,
         instance: row.get(2)?,
         folder: row.get(3)?,
-        location: columns::decode(4, &location)?,
+        location: columns::json(row, 4)?,
         version: row.get(5)?,
         label: row.get(6)?,
         url: row.get(7)?,

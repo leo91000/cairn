@@ -140,17 +140,14 @@ fn source_key(source: HookRuleSource) -> &'static str {
 }
 
 fn version(row: &rusqlite::Row<'_>) -> rusqlite::Result<VersionRow> {
-    let definition: String = row.get(2)?;
-    let source: String = row.get(4)?;
-    let native: String = row.get(6)?;
     Ok(VersionRow {
         rule_id: row.get(0)?,
         version: row.get(1)?,
-        definition: columns::decode(2, &definition)?,
+        definition: columns::json(row, 2)?,
         saved_by: row.get(3)?,
-        source: columns::decode_tag(4, source)?,
+        source: columns::tag(row, 4)?,
         conversation_id: row.get(5)?,
-        native_grant: columns::decode(6, &native)?,
+        native_grant: columns::json(row, 6)?,
         saved_at: row.get(7)?,
     })
 }

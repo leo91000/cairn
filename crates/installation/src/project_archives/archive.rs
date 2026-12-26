@@ -959,6 +959,16 @@ mod tests {
                 "Project archive escapes its root.",
             ),
             (
+                archive_of(&[("file", vec![1]), ("file/", Vec::new())]),
+                4096,
+                "Invalid or duplicate project archive path.",
+            ),
+            (
+                archive_of(&[("file", vec![1; 7])]),
+                1,
+                "Project archive exceeds disk budget.",
+            ),
+            (
                 archive_of(&[("first", vec![1; 64]), ("second", vec![1; 64])]),
                 100,
                 "Project archive exceeds disk budget.",
@@ -1140,20 +1150,16 @@ mod tests {
         std::fs::write(source.join(".codex/auth.json"), "secret").unwrap();
         std::fs::write(source.join(".agents/skills/private/SKILL.md"), "private").unwrap();
         std::fs::write(source.join("script"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(
-            source.join("script"),
-            std::fs::Permissions::from_mode(0o751),
-        )
-        .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(&source.join("script"), 0o751);
         symlink("script", source.join("link")).unwrap();
         // A directory without write permission still receives its file.
         let sealed = |root: &Path| root.join("outer/sealed");
         std::fs::create_dir_all(sealed(&source)).unwrap();
         std::fs::write(sealed(&source).join("file"), "data").unwrap();
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let set_mode = |path: &Path, mode| {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        };
         set_mode(&sealed(&source), 0o555);
         set_mode(&source.join("outer"), 0o710);
 
@@ -1166,14 +1172,7 @@ mod tests {
             std::fs::read_link(target.join("link")).unwrap(),
             Path::new("script")
         );
-        assert_eq!(
-            std::fs::metadata(target.join("script"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o751
-        );
+        assert_eq!(mode(&target.join("script")), 0o751);
         assert!(!target.join(".codex").exists());
         assert!(!target.join(".agents/skills").exists());
         assert_eq!(mode(&target.join("outer")), 0o710);
@@ -1184,39 +1183,6 @@ mod tests {
         );
         for root in [&source, &target] {
             set_mode(&sealed(root), 0o755); // Let the fixture be removed.
-        }
-    }
-
-    #[test]
-    fn traversal_symlink_parents_duplicates_and_budget_are_rejected() {
-        for scenario in ["../escape", "link/escape", "duplicate", "budget"] {
-            let root = tempfile::tempdir().unwrap();
-            let file = tempfile::tempfile().unwrap();
-            let mut writer = ZipWriter::new(file.try_clone().unwrap());
-            let options = SimpleFileOptions::default().unix_permissions(0o644);
-            if scenario == "link/escape" {
-                writer
-                    .add_symlink("link", root.path().to_str().unwrap(), options)
-                    .unwrap();
-            }
-            let name = if scenario == "duplicate" || scenario == "budget" {
-                "file"
-            } else {
-                scenario
-            };
-            writer.start_file(name, options).unwrap();
-            writer.write_all(b"payload").unwrap();
-            if scenario == "duplicate" {
-                // A file and a directory with the same normalized path.
-                writer.add_directory("file/", options).unwrap();
-            }
-            writer.finish().unwrap();
-            let budget = if scenario == "budget" { 1 } else { 100 };
-            assert!(
-                extract(&file, &root.path().join("target"), budget).is_err(),
-                "{scenario}"
-            );
-            assert!(!root.path().join("escape").exists());
         }
     }
 }

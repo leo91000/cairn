@@ -700,8 +700,9 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
     )
     .await;
     let id = rule.clone();
+    let at = cairn_installation::config::now();
+    let cutoff = at - 950;
     f.s.store.transaction(move |db| {
-        let at = cairn_installation::config::now();
         // One that still waits outlives the finished ones around it.
         db.0.execute(
             "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,counted_at,verify,next_at,created_at,updated_at) \
@@ -710,10 +711,15 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
         )?;
         for index in 0..250 {
             let event = format!("failed-{index}");
+            // Of the two runs tied at the cutoff, only one survives beside the 199 newer runs.
+            let created_at = match index {
+                49 | 50 => cutoff,
+                _ => at - 1000 + index,
+            };
             db.0.execute(
                 "INSERT INTO hook_rule_triggerings(id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,counted_at,verify,created_at,updated_at,finished_at) \
                  VALUES(?1,?2,1,?3,'{}','failed','{\"frames\":[],\"steps\":{},\"count\":1}',0,1,1,?4,0,?5,?4,?4)",
-                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, event, at, at - 1000 + index],
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), id, event, at, created_at],
             )?;
             db.0.execute("INSERT INTO hook_rule_receipts VALUES(?1,?2,?3)", rusqlite::params![id, event, at])?;
         }
@@ -745,6 +751,8 @@ async fn all_terminal_paths_are_pruned_without_losing_the_hourly_accounting() {
     let today = cairn_installation::config::now() - DAY / 2;
     for (from, kept, truncated) in [
         (today, 200, true),
+        (cutoff, 200, true),
+        (cutoff + 1, 199, false),
         (today + DAY, 0, false),
         (today - 5 * DAY, 0, true),
         (today - 20 * DAY, 0, false),

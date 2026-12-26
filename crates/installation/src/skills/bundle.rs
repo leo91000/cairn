@@ -37,10 +37,9 @@ pub fn limits() -> Value {
 /// A path Cairn may write inside a skill.
 pub fn path(value: &str) -> Result<()> {
     relative(value)?;
-    let segments = value.split('/').collect::<Vec<_>>();
     if value.len() > PATH_BYTES
-        || segments.len() > SEGMENTS
-        || segments.iter().any(|segment| segment.starts_with('.'))
+        || value.split('/').count() > SEGMENTS
+        || !super::visible(value)
         || value.contains('\\')
         || value.chars().any(char::is_control)
     {
@@ -362,10 +361,10 @@ struct Size {
 }
 
 impl Size {
-    fn of(entries: &[Entry]) -> Self {
+    fn of<'a>(entries: impl ExactSizeIterator<Item = &'a Entry>) -> Self {
         Self {
             files: entries.len(),
-            bytes: entries.iter().map(|entry| entry.size).sum(),
+            bytes: entries.map(|entry| entry.size).sum(),
         }
     }
 }
@@ -376,7 +375,7 @@ impl Size {
 /// further beyond it.
 async fn validate(directory: &Path, skill: &str, before: Size) -> Result<()> {
     let entries = scan(directory).await?;
-    let after = Size::of(&entries);
+    let after = Size::of(entries.iter());
     if after.files > FILES.max(before.files) {
         return Err(Error::too_large(format!(
             "A skill can contain at most {FILES} files."
@@ -581,12 +580,13 @@ pub(crate) async fn save_authorized(
             return Err(Error::not_found("Skill not found."));
         }
         (Base::Edit(revision) | Base::Replace(revision), true) => {
-            if describe_locked(&directory).await?.revision != *revision {
+            let (current, files) = read_all_locked(&directory).await?;
+            if current != *revision {
                 return Err(Error::conflict(
                     "This skill changed since you opened it. Reload it and try again.",
                 ));
             }
-            before = Size::of(&scan(&directory).await?);
+            before = Size::of(files.iter().map(|(entry, _)| entry));
         }
         (Base::Create, false) => {}
     }

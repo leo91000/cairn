@@ -29,7 +29,7 @@ it('renders a collapsed summary without computing individual step previews', asy
 
 it('previews a file named Command and counts increment and decrement lines inside a diff hunk', async () => {
   const card = (await server.ssrLoadModule('/apps/web/src/components/ActivityArtifactCard.vue')).default
-  const diff = '--- a/Command\n+++ b/Command\n@@ -1 +1,2 @@\n---i\n+++i\n+++ j'
+  const diff = '--- a/Command\n+++ b/Command\n@@ -1 +1,2 @@\n---i\n+++i\n+++ j\n---\ta/next\n+++\tb/next'
   const [artifact] = stepArtifacts([{
     id: 1,
     chatId: 'chat',

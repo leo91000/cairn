@@ -173,7 +173,7 @@ crate::capabilities::operations! {
         "Delete an unused project; assigned projects, tasks and active work prevent deletion.";
 }
 
-fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
     serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))
 }
 

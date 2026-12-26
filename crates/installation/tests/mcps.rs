@@ -476,13 +476,19 @@ async fn run_history_pages_fit_the_mcp_transport_without_losing_events() {
     let mut digest = Value::Null;
     let mut contents = String::new();
     loop {
-        let mut input = json!({"chatId": run_id, "entryId": entry_id, "timelineSnapshot": snapshot, "offset": offset});
+        let mut input = json!({
+            "chatId": run_id,
+            "timelineSnapshot": snapshot,
+            "offset": offset,
+        });
         if !digest.is_null() {
+            input["entryId"] = entry_id.into();
             input["sha256"] = digest.clone();
         }
         let response = mcp.bounded("read_chat_content", input).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
         let chunk = result(&response);
+        assert_eq!(chunk["entryId"], entry_id);
         digest = chunk["sha256"].clone();
         contents.push_str(chunk["data"].as_str().unwrap());
         if chunk["nextOffset"].is_null() {

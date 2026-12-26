@@ -312,6 +312,16 @@ impl Inventory {
         budget.accepts(kept.with(bytes), Some(bytes))
     }
 
+    fn eviction_candidates(&self, may: impl Fn(&Entry) -> bool) -> Vec<&Entry> {
+        let mut candidates = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.pinned && may(entry))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
+        candidates
+    }
+
     /// Entries to remove so that `load`, which includes `incoming`, fits. Least
     /// recently used first, with whether that is enough. None goes in vain: large
     /// archives do not push out the small ones within their share, and the most
@@ -323,15 +333,8 @@ impl Inventory {
         budget: Budget,
         may: impl Fn(&Entry) -> bool,
     ) -> (Vec<&Entry>, bool) {
-        let mut candidates = self
-            .entries
-            .iter()
-            .filter(|entry| !entry.pinned && may(entry))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
-
         let mut selected = Vec::new();
-        for entry in candidates {
+        for entry in self.eviction_candidates(may) {
             if budget.accepts(load, incoming) {
                 break;
             }
@@ -457,12 +460,7 @@ impl Inventory {
     }
 
     async fn reclaim_from(&self, needed: u64, may: impl Fn(&Entry) -> bool) -> Result<u64> {
-        let mut candidates = self
-            .entries
-            .iter()
-            .filter(|entry| !entry.pinned && may(entry))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|entry| (!entry.superseded, entry.used));
+        let mut candidates = self.eviction_candidates(may);
         let mut freed = 0u64;
         candidates.retain(|entry| {
             let take = freed < needed;

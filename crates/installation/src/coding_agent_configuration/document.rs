@@ -76,7 +76,7 @@ pub(super) fn rewrite(provider: Provider, source: &str, after: &Value) -> Result
     Ok(edited)
 }
 
-fn keys(path: &str) -> Vec<String> {
+pub(super) fn keys(path: &str) -> Vec<String> {
     path[1..]
         .split('/')
         .map(|key| key.replace("~1", "/").replace("~0", "~"))
@@ -120,9 +120,6 @@ fn toml_set(
         } else {
             table.remove(key);
         }
-        return Ok(());
-    }
-    if replacement.is_none() && table.get(key).is_none() {
         return Ok(());
     }
     if !table.get(key).is_some_and(toml_edit::Item::is_table_like) {

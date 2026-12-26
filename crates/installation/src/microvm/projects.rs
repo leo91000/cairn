@@ -84,12 +84,8 @@ async fn sync_records() -> Result<()> {
     Ok(())
 }
 
-async fn write_record(record: &Record) -> Result<()> {
-    atomic_write(&record_file(&record.path), &serde_json::to_vec(record)?).await
-}
-
 async fn save(record: &Record) -> Result<()> {
-    write_record(record).await?;
+    atomic_write(&record_file(&record.path), &serde_json::to_vec(record)?).await?;
     sync_records().await
 }
 

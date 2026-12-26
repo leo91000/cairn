@@ -351,6 +351,40 @@ async fn messages_start_one_keyed_conversation_per_author_and_then_steer_it() {
 }
 
 #[tokio::test]
+async fn explicit_actions_reach_the_exact_whitespace_key_bound_by_start() {
+    let f = granted().await;
+    let key = json!({ "type": "literal", "value": " " });
+    let mut launch = start("start");
+    launch["action"]["key"] = key.clone();
+    let steps = json!([
+        launch,
+        steer(
+            "steer",
+            &key,
+            &json!({ "type": "literal", "value": "again" })
+        ),
+        action(
+            "note",
+            &json!({
+                "type": "storeValue", "scope": "conversation", "key": key, "name": "seen",
+                "value": { "type": "literal", "value": true },
+            })
+        ),
+    ]);
+    let rule = rule_on(&f, OWNER, plugin(&f), steps, limits()).await;
+
+    emit(&f, "first", message("alice", "hello")).await;
+    engine::tick(&f.s).await.unwrap();
+
+    let chat = bound(&f, OWNER, " ").await.unwrap();
+    let runs = triggerings(&f, &rule).await;
+    assert_eq!(runs[0]["status"], "completed", "{runs:?}");
+    let steps = runs[0]["steps"].as_array().unwrap();
+    assert_eq!(result(steps, "steer")["conversationId"], chat);
+    assert_eq!(result(steps, "note"), &json!(true));
+}
+
+#[tokio::test]
 async fn starting_an_agent_with_a_bound_key_fails_and_keys_belong_to_their_creator() {
     let f = granted().await;
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;

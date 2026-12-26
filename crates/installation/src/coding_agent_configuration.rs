@@ -117,11 +117,7 @@ fn set(value: &mut Value, path: &str, replacement: Option<Value>) -> Result<()> 
     if !path.starts_with('/') {
         return Err(Error::bad("Choose a valid setting path."));
     }
-    let keys: Vec<_> = path[1..]
-        .split('/')
-        .map(|key| key.replace("~1", "/").replace("~0", "~"))
-        .collect();
-    set_keys(value, &keys, replacement);
+    set_keys(value, &document::keys(path), replacement);
     Ok(())
 }
 
@@ -164,22 +160,12 @@ fn record(db: &Db<'_>, provider: Provider, agent: Option<AgentId>) -> Result<Rec
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;
     let (document, removed, revision, presentation) = row.unwrap_or_else(|| {
-        (
-            if provider == Provider::Codex {
-                ""
-            } else {
-                "{}\n"
-            }
-            .into(),
-            "[]".into(),
-            "initial".into(),
-            if provider == Provider::Codex {
-                ""
-            } else {
-                "{}\n"
-            }
-            .into(),
-        )
+        let empty = if provider == Provider::Codex {
+            ""
+        } else {
+            "{}\n"
+        };
+        (empty.into(), "[]".into(), "initial".into(), empty.into())
     });
     Ok(Record {
         value: parse(provider, &document)?,
@@ -684,13 +670,11 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
         "exclusiveNodes": [],
         "plugins": [],
     });
-    for (path, _) in mappings(provider) {
-        if value.pointer(path).is_some_and(|value| !value.is_string()) {
-            return Err(Error::bad(format!("{path} must be text.")));
-        }
-    }
     for (path, field) in mappings(provider) {
         if let Some(value) = value.pointer(path) {
+            if !value.is_string() {
+                return Err(Error::bad(format!("{path} must be text.")));
+            }
             profile[*field] = if *field == "speed" && value == crate::models::CODEX_STANDARD_TIER {
                 json!(crate::models::STANDARD_SPEED)
             } else {
@@ -773,14 +757,6 @@ pub(crate) fn validate(provider: Provider, value: &Value) -> Result<()> {
             "/otelHeadersHelper",
             "/disableAllHooks",
             "/attribution/commit",
-            "/env/HOME",
-            "/env/USERPROFILE",
-            "/env/CLAUDE_CONFIG_DIR",
-            "/env/XDG_CONFIG_HOME",
-            "/env/XDG_DATA_HOME",
-            "/env/XDG_STATE_HOME",
-            "/env/XDG_CACHE_HOME",
-            "/env/PATH",
         ],
         Provider::Opencode => &[
             "/provider",
@@ -1450,7 +1426,14 @@ pub(crate) fn edit_by(
     let native_before = instruction_document(&record(db, provider, input.agent_id)?)?;
     let scope = input.agent_id.map(|id| id.to_string());
     if mapped_profile {
-        for (path, _) in mappings(provider) {
+        for (path, field) in mappings(provider) {
+            // Empty profile instructions mean inheritance. Keep an explicit
+            // empty override in the native document so it masks the default.
+            if *field == "instructions"
+                && overrides.pointer(path).and_then(Value::as_str) == Some("")
+            {
+                continue;
+            }
             set(&mut overrides, path, None)?;
         }
     }
@@ -1625,11 +1608,6 @@ pub(crate) fn codex_arguments(plan: &Value) -> Result<Vec<String>> {
     };
     validate(Provider::Codex, &plan["nativeSettings"])?;
     for (key, value) in native {
-        if !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-            return Err(Error::bad(
-                "Native Codex configuration keys must use letters, digits and underscores.",
-            ));
-        }
         let value = toml::Value::try_from(value)
             .map_err(|_| Error::bad("Unsupported native Codex value."))?;
         args.extend(["-c".into(), format!("{key}={value}")]);

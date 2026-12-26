@@ -201,6 +201,13 @@ mod tests {
 mod configuration_tests {
     use super::*;
 
+    async fn read_strict_policy(state: &Path) -> Policy {
+        let bytes = tokio::fs::read(state.join("storage-policy.json"))
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn restarted_control_relaxes_only_a_compatible_persisted_policy() {
         let root = tempfile::TempDir::new().unwrap();
@@ -305,13 +312,7 @@ mod configuration_tests {
         };
         assert!(!control.apply_relief(root.path(), &increase).await.unwrap());
         assert_eq!(control.current().await, Some(latest.clone()));
-        let saved: Policy = serde_json::from_slice(
-            &tokio::fs::read(root.path().join("storage-policy.json"))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved, latest.policy);
+        assert_eq!(read_strict_policy(root.path()).await, latest.policy);
     }
 
     #[tokio::test]
@@ -335,13 +336,7 @@ mod configuration_tests {
         control.apply(root.path(), second.clone()).await.unwrap();
         control.apply(root.path(), first).await.unwrap();
         assert_eq!(control.current().await, Some(second.clone()));
-        let saved: Policy = serde_json::from_slice(
-            &tokio::fs::read(root.path().join("storage-policy.json"))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved, second.policy);
+        assert_eq!(read_strict_policy(root.path()).await, second.policy);
         let equivocation = Configuration {
             generation: second.generation,
             policy: Policy {
