@@ -771,8 +771,8 @@ describe('parallel CI coverage', () => {
   it('retains complete browser shard coverage and unique evidence names', () => {
     const groups = quality.jobs.browser.strategy.matrix.include
     expect(new Set(groups.map(group => group.group)).size).toBe(groups.length)
-    for (const projects of ['journeys*', 'layout-webkit-*'])
-      expect(groups.filter(group => group.projects === projects).map(group => group.shard).sort()).toEqual(['1/6', '2/6', '3/6', '4/6', '5/6', '6/6'])
+    expect(groups.filter(group => group.projects === 'journeys*').map(group => group.shard).sort()).toEqual(['1/6', '2/6', '3/6', '4/6', '5/6', '6/6'])
+    expect(groups.filter(group => group.projects === 'layout-webkit-*').map(group => group.shard).sort()).toEqual(['1/2', '2/2'])
     expect(groups.filter(group => group.projects === 'layout-chromium-*')).toHaveLength(1)
   })
 
@@ -846,11 +846,76 @@ describe('parallel CI coverage', () => {
 
   it('keeps Android unit tests, lint and all device shards as publication prerequisites', () => {
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
-    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4, 5, 6, 7, 8]')
+    expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4]')
+    const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
+    expect(emulator.with.script).toContain('--not-annotation build.cairn.app.ui.RobolectricTwin')
     for (const job of ['check', 'device', 'device-report', 'release']) {
       expect(android.jobs.publish.needs).toContain(job)
       expect(android.jobs.publish.if).toContain(`needs.${job}.result == 'success'`)
     }
+
+    // Every @RobolectricTwin class must be backed by a Robolectric test in src/test/
+    // with no device-only @Test methods, and must not suppress any required CI capture.
+    const kotlinFiles = (root) => {
+      const files = []
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const next = new URL(entry.isDirectory() ? `${entry.name}/` : entry.name, root)
+        if (entry.isDirectory())
+          files.push(...kotlinFiles(next))
+        else if (entry.name.endsWith('.kt'))
+          files.push(next)
+      }
+
+      return files
+    }
+
+    const androidTestDir = new URL('../../apps/android/app/src/androidTest/java/', import.meta.url)
+    const scrollTestDir = new URL('../../apps/android/app/src/scrollTest/java/', import.meta.url)
+    const robolectricDir = new URL('../../apps/android/app/src/test/java/', import.meta.url)
+    const robolectricBases = new Set()
+    for (const file of kotlinFiles(robolectricDir)) {
+      const source = readFileSync(file, 'utf8')
+      if (!/@RunWith\((?:Parameterized)?RobolectricTestRunner::class\)/.test(source) || /@Ignore\b/.test(source))
+        continue
+      for (const match of source.matchAll(/class\s+\w+(?:\([^)]*\))?\s*:\s*(\w+)/g))
+        robolectricBases.add(match[1])
+    }
+
+    const scrollCases = new Map()
+    for (const file of kotlinFiles(scrollTestDir)) {
+      const name = file.pathname.split('/').at(-1).replace(/\.kt$/, '')
+      scrollCases.set(name, readFileSync(file, 'utf8'))
+    }
+
+    const reportStep = android.jobs['device-report'].steps.find(step => step.env?.CAPTURES)
+    const requiredCaptures = reportStep.env.CAPTURES.split(',')
+    const producedCaptures = new Set()
+    for (const file of kotlinFiles(androidTestDir)) {
+      if (file.pathname.endsWith('/RobolectricTwin.kt'))
+        continue
+      const source = readFileSync(file, 'utf8')
+      const baseMatch = /class\s+\w+\s*:\s*(\w+)/.exec(source)
+      const isTwin = /^\s*@RobolectricTwin\b/m.test(source)
+      if (isTwin) {
+        expect(baseMatch, `${file.pathname} must extend a shared *Cases class`).not.toBeNull()
+        expect(robolectricBases.has(baseMatch[1]), `${file.pathname} base ${baseMatch[1]} must run under Robolectric`).toBe(true)
+        expect(source, `${file.pathname} must not define device-only @Test methods`).not.toMatch(/^\s*@Test\b/m)
+      }
+      else {
+        const baseSource = baseMatch ? (scrollCases.get(baseMatch[1]) ?? '') : ''
+        const combined = `${source}\n${baseSource}`
+        for (const capturePath of requiredCaptures) {
+          const [dir, fileName] = capturePath.split('/')
+          const stem = fileName.replace(/\.png$/, '')
+          const writesDir = combined.includes(`filesDir, "${dir}`)
+          const writesFile = combined.includes(`"${fileName}"`) || combined.includes(`capture("${stem}")`)
+          if (writesDir && writesFile)
+            producedCaptures.add(capturePath)
+        }
+      }
+    }
+
+    expect([...producedCaptures].sort()).toEqual([...requiredCaptures].sort())
   })
 
   it('uses Lavapipe for the Android device suites on headless runners', () => {
