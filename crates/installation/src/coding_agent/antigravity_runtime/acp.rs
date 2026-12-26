@@ -1,4 +1,5 @@
 use super::{GEMINI, GOOGLE_CLOUD, failure, hook::Mode, turn};
+use crate::platform::libc;
 use crate::{
     attachments,
     coding_agent::acp::{Client, Message, PreparedRequest, RequestResult, SESSION_ID_MISMATCH},
@@ -1881,7 +1882,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let target = root.path().join("elsewhere");
         std::fs::write(&target, bytes).unwrap();
-        std::os::unix::fs::symlink(target, path).unwrap();
+        crate::platform::os::unix::fs::symlink(target, path).unwrap();
         assert!(read(size, &caps).await.is_none());
     }
 

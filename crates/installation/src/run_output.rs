@@ -605,7 +605,12 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
          unavailable (including detached delegations), report the limitation.\n\n"
     };
     let skills = skill_index(&run["snapshot"]["skills"]);
-    let storage = if crate::native::policy::native(&run["snapshot"]["agent"]) {
+    let windows = run["nativeWindows"] == true;
+    let storage = if windows {
+        "The managed temporary directory (TEMP) is cleared on every execution attempt. Keep SDKs \
+            and build caches (including Cargo target directories) in the managed home or workspace. \
+            Every conversation on this machine shares one disk budget."
+    } else if crate::native::policy::native(&run["snapshot"]["agent"]) {
         "The managed /tmp is cleared on every execution attempt. Keep SDKs and build caches \
             (including Cargo target directories) in the managed home or workspace, never in /tmp. \
             Moving a large directory across filesystems copies it before removing the source \
@@ -624,7 +629,21 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let tooling = if crate::native::policy::native(&run["snapshot"]["agent"])
+    let tooling = if windows {
+        "Tooling: This execution uses Native administrator directly on a real Windows computer, \
+            without WSL, a container or a desktop session. The owner entrusted this machine to \
+            admitted conversations. Cairn supplies the pinned coding engines, Node.js, Git for \
+            Windows with Bash, and GitHub CLI. Claude Code, OpenCode and background jobs run shell \
+            commands in Git Bash; start powershell.exe for Windows administration. Codex runs them \
+            in PowerShell; start Git Bash from the path in $env:CAIRN_NODE_SHELL. Write paths with forward slashes (C:/work/file). Linux \
+            packages, sudo and Cairn's managed browser are unavailable. Other tools and project \
+            SDKs depend on this machine; check availability before using them, respect the \
+            repository's pins and install user tools under HOME when authorized. Where an \
+            instruction names /tmp, use the directory in TEMP. System changes persist on this \
+            node and may affect other work and the owner's own use of the computer. An \
+            administrator can read credentials present on this host and alter or escape its \
+            supervisor, cooperative budgets, leases and cancellation. Do not expose credentials."
+    } else if crate::native::policy::native(&run["snapshot"]["agent"])
         && crate::native::administrator(run)
     {
         "Tooling: This execution uses Native administrator on the real Linux host as an ordinary user with unrestricted passwordless sudo. The owner entrusted this machine to admitted conversations. Keep the managed HOME/workspace for durable work. System changes persist on this node and may affect other work. Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Root can read credentials present on this host and alter or escape its supervisor, cooperative budgets, leases and cancellation. Do not expose credentials. Returning to protected does not clean or restore this machine."
@@ -659,7 +678,8 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
-    let browser = if !crate::chats::planning(run)
+    let browser = if !windows
+        && !crate::chats::planning(run)
         && crate::service::policy(&run["snapshot"]["agent"])["browser"] == true
     {
         crate::browser_profiles::INSTRUCTIONS
@@ -909,17 +929,11 @@ fn skill_index(skills: &Value) -> String {
 
 /// Chat runners consume their chat payload instead of RunnerPlan.prompt. Both
 /// fresh instructions and the actual turn carry the confirmed mode on resumption.
-pub(crate) fn native_chat_privileges(
-    chat: &mut Value,
-    run: &Value,
-    mode: &Value,
-    prepared: &Value,
-) {
+pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, prepared: &Value) {
     let mut context = run.clone();
     context["snapshot"]["skills"] = prepared_skills(run, prepared);
-    context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
-    let notice = native_privileges(mode);
+    let notice = native_privileges(run);
     if chat["reconcileNativeInput"] == true {
         let plan_boundary = if chat["planning"] == true {
             format!("{}\n\n", crate::chats::PLAN_TURN)
@@ -935,8 +949,10 @@ pub(crate) fn native_chat_privileges(
 }
 
 /// Always delivered on a native attempt, including an engine session resumed after a switch.
-pub(crate) fn native_privileges(mode: &Value) -> &'static str {
-    if mode["mode"] == "administrator" {
+pub(crate) fn native_privileges(run: &Value) -> &'static str {
+    if run["nativeWindows"] == true {
+        "Effective node mode: Native administrator. You run as a service account with administrator rights on the real Windows computer. The owner confirmed this access. An administrator can alter the supervisor and local credentials; budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
+    } else if run["nativeMode"]["mode"] == "administrator" {
         "Effective node mode: Native administrator. You run as an ordinary user with unrestricted passwordless sudo on the real host. The owner confirmed this access. Root can alter the supervisor and local credentials; budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
     } else {
         "Effective node mode: Native protected. Host sudo and personal host paths are unavailable. Use the managed HOME/workspace. Previous administrator changes, if any, persist: this mode change did not clean or restore the machine."
@@ -1022,18 +1038,18 @@ mod tests {
     #[test]
     fn native_chat_turns_and_resumed_instructions_use_the_confirmed_mode() {
         for provider in ["codex", "claude", "opencode"] {
-            let run = serde_json::json!({
+            let mut run = serde_json::json!({
                 "id": "chat", "isolated": true,
                 "nativeMode": { "mode": "administrator" },
                 "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } }, "task": {} },
             });
             for mode in ["protected", "administrator"] {
+                run["nativeMode"]["mode"] = mode.into();
                 let mut chat = serde_json::json!({ "instructions": "stale mode instructions", "execution": { "text": "continue the task", "recovery": true } });
                 chat["reconcileNativeInput"] = true.into();
                 super::native_chat_privileges(
                     &mut chat,
                     &run,
-                    &serde_json::json!({ "mode": mode }),
                     &serde_json::json!({
                         "skills": [{
                             "name": "review",
@@ -1229,11 +1245,32 @@ mod tests {
         crate::skills::retain_matching(&mut selected, &prepared["skills"]);
         assert_eq!(selected, json!([{ "name": "review", "bundle": "pinned" }]));
         let mut chat = json!({ "execution": { "text": "continue" } });
-        native_chat_privileges(&mut chat, &run, &json!({ "mode": "protected" }), &prepared);
+        native_chat_privileges(&mut chat, &run, &prepared);
         let instructions = text(&chat, "instructions");
         assert!(instructions.contains("/installed/review"));
         assert!(!instructions.contains("/removed"));
         assert!(!instructions.contains("/changed"));
+    }
+
+    #[test]
+    fn windows_conversations_describe_windows_only() {
+        let run = json!({
+            "isolated": true,
+            "nativeWindows": true,
+            "nativeMode": { "mode": "administrator" },
+            "snapshot": {
+                "agent": { "access": { "backend": "native", "browser": true } },
+                "task": { "prompt": "Check." },
+            },
+        });
+        let mut chat = json!({ "execution": { "text": "Check." } });
+        native_chat_privileges(&mut chat, &run, &json!({}));
+
+        let instructions = text(&chat, "instructions");
+        assert!(instructions.contains("real Windows computer"));
+        assert!(instructions.contains("Git Bash"));
+        assert!(!instructions.contains("real Linux host"));
+        assert!(!instructions.contains(crate::browser_profiles::INSTRUCTIONS));
     }
 
     #[test]
@@ -1249,11 +1286,10 @@ mod tests {
                     "task": { "prompt": "Check the deployment." },
                 },
             });
-            let mode = json!({ "mode": "protected" });
             let mut chat = json!({
                 "execution": { "text": "Task brief:\nCheck the deployment." },
             });
-            native_chat_privileges(&mut chat, &run, &mode, &json!({}));
+            native_chat_privileges(&mut chat, &run, &json!({}));
             let instructions = text(&chat, "instructions");
             assert!(instructions.contains("Mail: never print credentials."));
             assert!(

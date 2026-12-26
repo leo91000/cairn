@@ -12,15 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const CAPACITY_REFUSAL: &str = "native_ingress_capacity";
-
-pub(crate) fn capacity_refusal() -> Error {
-    Error::coded(
-        507,
-        CAPACITY_REFUSAL,
-        "Native ingress exceeds the available physical space or shared allocated budget.",
-    )
-}
+pub(crate) use super::storage::{CAPACITY_REFUSAL, capacity_refusal};
 
 /// An isolated runtime makes its blocking filesystem workers inherit the same
 /// quota boundary. Never drop capabilities on a reusable controller thread.

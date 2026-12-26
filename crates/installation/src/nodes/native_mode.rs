@@ -20,6 +20,8 @@ pub fn owner() -> Option<String> {
 
 pub const WARNING: &str = "Native administrator gives every admitted conversation passwordless unrestricted sudo on the real host. Root can read local files and credentials, alter Cairn, services and processes, and escape cooperative budgets, leases and cancellation. Existing remote Cairn permissions do not expand. Returning to protected stops managed executions and restricts new ones; it does not undo changes, clean the host or establish a new trust boundary. Root can defeat its own supervisor: stop confirmation is cooperative, not tamper-proof revocation.";
 
+const WINDOWS_WARNING: &str = "Native administrator runs every admitted conversation with administrator rights on the real Windows computer. An administrator can read local files and credentials, alter Cairn, services and processes, and escape cooperative budgets, leases and cancellation. Existing remote Cairn permissions do not expand. Windows machines have no protected mode: disable native execution to stop new conversations. That does not undo changes or clean the computer. An administrator can defeat Cairn's supervisor: stop confirmation is cooperative, not tamper-proof revocation.";
+
 pub use cairn_contracts::NativeMode as Mode;
 
 pub fn requested(node: &Value) -> Value {
@@ -147,7 +149,7 @@ pub(crate) fn review_agent(
                 reviewed.push(text(agent, "id").to_owned());
             } else if explicit && !was_explicit {
                 return Err(Error::forbidden(
-                    "Review and explicitly confirm passwordless host sudo for each new administrative node access.",
+                    "Review and explicitly confirm administrator access to the host for each new administrative node access.",
                 ));
             }
         }
@@ -327,7 +329,11 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
         agents,
         conversations,
         tasks,
-        warning: WARNING,
+        warning: if node.capabilities.windows() {
+            WINDOWS_WARNING
+        } else {
+            WARNING
+        },
         interruptions: "All managed executions on this node and their process descendants stop before restart. Files and conversation history remain. Queued work, schedules, retries and pinned/preferred conversations use the node's confirmed mode under current admission. New placements wait throughout a transition or an unconfirmed failure.",
     })
 }
@@ -365,6 +371,10 @@ pub(crate) async fn change_live(
         if node.revoked || node.capabilities.backend != cairn_contracts::NodeBackend::Native {
             return Err(Error::conflict("Choose an enrolled native node."));
         }
+        if change.mode == Mode::Protected && node.capabilities.windows() {
+            return Err(Error::conflict("Windows machines have no protected mode. Disable native execution on this machine instead."));
+        }
+
         let view = snapshot(db, &node, change.mode)?;
         let wire_view = serde_json::to_value(&view)?;
         if !change.confirm {

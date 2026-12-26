@@ -1,4 +1,8 @@
 //! Streaming private workspace transfer. Never follows symlinks on either host.
+use crate::platform::libc;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
+use crate::platform::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use crate::{
     error::{Error, Result},
     microvm::wire,
@@ -10,7 +14,6 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 use tokio::io::{AsyncBufRead, AsyncWriteExt};
@@ -36,7 +39,7 @@ fn seed_path(relative: &Path) -> Result<Option<&str>> {
 }
 
 fn seed_link(target: PathBuf) -> Result<String> {
-    target
+    crate::platform::fs::portable_target(target)
         .into_os_string()
         .into_string()
         .map_err(|_| Error::bad("Workspace link target is not UTF-8."))
@@ -423,8 +426,12 @@ where
     let mut entries = 0u64;
     // Directory modes apply last so a read-only directory can still receive its entries.
     let mut modes = Vec::new();
+    let mut links = Vec::new();
     while let Some(entry) = wire::read(reader).await? {
         if entry["complete"] == true {
+            tokio::task::spawn_blocking(move || crate::platform::fs::settle_links(links))
+                .await
+                .map_err(Error::internal)??;
             for (path, mode) in modes.into_iter().rev() {
                 tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
             }
@@ -442,7 +449,8 @@ where
                 modes.push((target, mode));
             }
             "link" => {
-                tokio::fs::symlink(text(&entry, "target"), target).await?;
+                crate::platform::fs::symlink_async(text(&entry, "target"), &target).await?;
+                links.push(target);
             }
             "file" => {
                 let size = entry["size"]
@@ -564,7 +572,7 @@ mod tests {
             // A pipe cannot be fsynced. The failure must reach the caller
             // even when the last batch never fills.
             let (pipe, _) = std::io::pipe().unwrap();
-            let file = std::fs::File::from(std::os::fd::OwnedFd::from(pipe));
+            let file = std::fs::File::from(crate::platform::os::fd::OwnedFd::from(pipe));
             syncs.submit(tokio::fs::File::from_std(file)).await.unwrap();
 
             let (release, wait) = oneshot::channel();
@@ -734,7 +742,7 @@ mod tests {
 
     #[tokio::test]
     async fn staging_inventory_rejects_the_same_invalid_utf8_as_the_wire_sender() {
-        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        use crate::platform::os::unix::{ffi::OsStringExt, fs::symlink};
 
         let root = tempfile::tempdir().unwrap();
         let invalid = std::ffi::OsString::from_vec(vec![0xff]);

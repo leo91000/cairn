@@ -9,8 +9,10 @@ data class CreateNodeEnrollmentInput(
     val backend: String = "firecracker",
     val managerUrl: String? = null,
     val name: String,
+    val os: String = "linux",
 ) {
     init {
         require(Regex("^(firecracker|native)\$").containsMatchIn(backend))
+        require(Regex("^(linux|windows)\$").containsMatchIn(os))
     }
 }

@@ -1,3 +1,7 @@
+use crate::platform::libc;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
+
 pub mod bundle;
 pub mod diff;
 pub(crate) mod lifecycle;
@@ -7,6 +11,7 @@ pub mod sql;
 mod usage;
 pub mod zip;
 
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     config::Config,
     error::{Error, Result},
@@ -17,7 +22,6 @@ use bundle::{Base, Change};
 use serde_json::{Value, json};
 use std::{
     future::Future,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -218,7 +222,7 @@ pub async fn workspace(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
 }
 
 pub async fn private_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::platform::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path)
         .await
         .map_err(Error::io_at("create private directory", path))?;

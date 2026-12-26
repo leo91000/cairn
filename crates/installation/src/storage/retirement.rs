@@ -65,7 +65,7 @@ impl Retirement {
     /// No acknowledgement may escape until the receipt and its new ancestors
     /// are durable. Never prune receipts: an older detached request may still run.
     pub(crate) async fn commit(&self, disk: &Path) -> Result<()> {
-        tokio::fs::File::open(disk).await?.sync_all().await?;
+        crate::platform::fs::sync_directory_async(disk).await?;
         atomic_write(&self.receipt, self.id.as_bytes()).await?;
         self.sync().await
     }
@@ -73,9 +73,11 @@ impl Retirement {
     async fn sync(&self) -> Result<()> {
         let root = self.receipt.parent().unwrap().to_owned();
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            std::fs::File::open(&root)?.sync_all()?;
-            std::fs::File::open(root.parent().unwrap())?.sync_all()?;
-            std::fs::File::open(root.parent().unwrap().parent().unwrap())?.sync_all()
+            use crate::platform::fs::sync_directory;
+
+            sync_directory(&root)?;
+            sync_directory(root.parent().unwrap())?;
+            sync_directory(root.parent().unwrap().parent().unwrap())
         })
         .await
         .map_err(Error::internal)??;

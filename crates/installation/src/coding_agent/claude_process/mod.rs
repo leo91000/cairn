@@ -1,4 +1,5 @@
 //! Adapter for the unmodified Claude Code streaming CLI.
+use crate::platform::libc;
 use crate::{
     accounts::claude::Client,
     chat_inbox::MessageKind,
@@ -1968,6 +1969,18 @@ fn claude_structured_terminal_disk_error_works_without_result_or_stderr() {
     assert!(!native_result_reports_disk_failure(&value, false));
 }
 
+/// The running Cairn program. On Linux this names its inode, which a workload
+/// cannot replace at its path.
+fn running_program() -> Result<String> {
+    #[cfg(unix)]
+    return Ok(format!("/proc/{}/exe", std::process::id()));
+    #[cfg(windows)]
+    std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::bad("Invalid executable path."))
+}
+
 fn prepare_stdio_tool_selections(plan: &mut Value) -> Result<Vec<tempfile::NamedTempFile>> {
     let Some(selections) = plan["claudeMcpSelections"].as_object().cloned() else {
         return Ok(Vec::new());
@@ -1995,7 +2008,7 @@ fn prepare_stdio_tool_selections(plan: &mut Value) -> Result<Vec<tempfile::Named
         ];
         args.extend(original_args.iter().cloned());
         // Use the running, trusted Cairn inode in both guest and native execution.
-        server["command"] = format!("/proc/{}/exe", std::process::id()).into();
+        server["command"] = running_program()?.into();
         server["args"] = json!(args);
         files.push(file);
     }
@@ -2017,10 +2030,7 @@ fn selected_mcp_commands_use_the_running_filter_and_original_arguments() {
     let servers = &plan["claudeMcps"]["mcpServers"];
     assert_eq!(servers["open"]["command"], "public-mcp");
     let restricted = &servers["restricted"];
-    assert_eq!(
-        restricted["command"],
-        format!("/proc/{}/exe", std::process::id())
-    );
+    assert_eq!(restricted["command"], running_program().unwrap());
     assert_eq!(
         restricted["args"],
         json!([
@@ -2121,13 +2131,15 @@ pub async fn run(
     if auth.is_some() {
         cmd.env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &credentials);
     }
-    cmd.stdin(std::process::Stdio::piped()).process_group(0);
+    cmd.stdin(std::process::Stdio::piped());
+    crate::platform::process::group(&mut cmd);
     crate::performance::startup::phase("engine_start");
     let mut child = cmd.spawn().map_err(|error| {
         Error::unavailable(format!(
             "Unable to start Claude Code: {error}. Check the server installation."
         ))
     })?;
+    crate::platform::process::own(&child)?;
     let pid = child.id().unwrap();
     let stdin = Input::new(child.stdin.take().unwrap());
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -2283,16 +2295,12 @@ pub async fn run(
 
 /// Stops Claude Code's process group, forcefully after three seconds.
 async fn stop(child: &mut tokio::process::Child, pid: u32) {
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGTERM);
-    }
+    crate::platform::process::interrupt_group(pid);
     if tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await
         .is_err()
     {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+        crate::platform::process::kill_group(pid);
         let _ = child.wait().await;
     }
 }

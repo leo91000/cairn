@@ -107,6 +107,18 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   project again. There it also narrows the list of **Agents** and the conversations drawer, which has
   the same choice; the web's list of agents and its conversation switcher keep every project.
 
+## Windows machines (2026-12-26)
+
+- Adding a machine starts with its operating system, Linux or Windows, on both apps.
+  Windows hides the isolation choice: it only offers Native administrator, and the form
+  says so before a code is created.
+- A Windows machine never offers « Passer en Natif protégé » or a switch to a VM. Until
+  its access is confirmed, its mode panel offers « Autoriser l’accès administrateur ».
+- Both apps show the same PowerShell removal command, which
+  `scripts/tests/native-uninstall.test.ts` compares.
+- Warnings name administrator rights instead of `sudo` for these machines.
+- `node_token_created` carries `os` beside `backend`.
+
 ## Web redesign, fifth step: machines (2026-12-25)
 
 - The web page is named **Machines**, as on Android, and says “machine” wherever it said

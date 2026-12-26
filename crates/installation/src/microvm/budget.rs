@@ -4,10 +4,11 @@ use crate::{
     nodes::Resources,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashMap,
     io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -46,6 +47,7 @@ impl Budget {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub fn apply(&self, cgroup: &Path) -> Result<()> {
         self.validate()?;
         let memory = self.limits.memory_mi_b * 1_048_576;
@@ -96,6 +98,7 @@ impl Budget {
     }
 }
 
+#[cfg(unix)]
 fn memory_current(cgroup: &Path) -> Result<u64> {
     std::fs::read_to_string(cgroup.join("memory.current"))?
         .trim()
@@ -104,6 +107,7 @@ fn memory_current(cgroup: &Path) -> Result<u64> {
 }
 
 /// Inactive file pages are reclaimable; imported images must not consume slots.
+#[cfg(unix)]
 pub fn memory_usage(cgroup: &Path) -> Result<u64> {
     let current = memory_current(cgroup)?;
     let inactive = std::fs::read_to_string(cgroup.join("memory.stat"))?
@@ -117,6 +121,7 @@ pub fn memory_usage(cgroup: &Path) -> Result<u64> {
 }
 
 /// Mount only the controller's private cgroup namespace, never the host hierarchy.
+#[cfg(unix)]
 pub async fn cgroup() -> Result<PathBuf> {
     let namespace = std::fs::read_to_string("/proc/self/cgroup")?;
     if !matches!(namespace.trim(), "0::/" | "0::/cairn-shared")
@@ -170,6 +175,7 @@ pub async fn cgroup() -> Result<PathBuf> {
     ))
 }
 
+#[cfg(unix)]
 pub fn allocated(directory: &Path) -> io::Result<u64> {
     allocated_with(directory, &mut |_, metadata| {
         metadata.blocks().saturating_mul(512)
@@ -177,6 +183,7 @@ pub fn allocated(directory: &Path) -> io::Result<u64> {
 }
 
 /// Account each file from one metadata sample, including concurrent reclamation.
+#[cfg(unix)]
 pub(crate) fn allocated_with(
     directory: &Path,
     account: &mut impl FnMut(&Path, &std::fs::Metadata) -> u64,
@@ -237,6 +244,8 @@ fn sampled_disk_bytes(state: &Path) -> io::Result<(u64, u64)> {
             crate::native::disk::usage_sync(Path::new(data), state).map_err(io::Error::other)?;
         committed = bytes;
     } else {
+        // Only Linux nodes keep VM images.
+        #[cfg(unix)]
         for root in crate::storage::environment::ROOTS
             .into_iter()
             .chain(["images"])
@@ -306,6 +315,7 @@ pub fn disk_space(path: &Path, total: u64, free: u64) -> io::Result<(u64, u64)> 
             serde_json::from_slice(&bytes).map_err(io::Error::other)?
         };
         let limit = budget.limits.disk_mi_b * 1_048_576;
+        #[cfg(unix)]
         let limit = limit.min(crate::storage::reservation::epoch_capacity(state)?);
         let remaining = limit.saturating_sub(committed_disk_bytes(state)?);
         let policy: crate::storage::policy::Policy =
@@ -326,6 +336,7 @@ pub fn disk_space(path: &Path, total: u64, free: u64) -> io::Result<(u64, u64)> 
     Ok((total, free))
 }
 
+#[cfg(unix)]
 pub fn pressure(
     memory: u64,
     memory_limit: u64,
@@ -354,6 +365,7 @@ const BALLOON_STEP_MIB: u64 = 256;
 
 /// The pressure balloon size a guest should move to, if any. Between the two
 /// thresholds the balloon holds its size so guests do not oscillate.
+#[cfg(unix)]
 pub fn balloon_target(
     used_mib: u64,
     limit_mib: u64,
@@ -375,6 +387,7 @@ pub fn balloon_target(
 /// Reclaims guest memory while the shared host budget is tight, and returns it
 /// once the pressure is gone. Ballooning is cooperative; the cgroup remains
 /// the hard host limit.
+#[cfg(unix)]
 pub async fn rebalance(state: &Path, used_mib: u64, limit_mib: u64) -> Result<()> {
     let jails = state.join("jails/firecracker");
     let Ok(mut entries) = tokio::fs::read_dir(jails).await else {

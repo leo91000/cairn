@@ -13,17 +13,27 @@ import kotlinx.serialization.json.put
 internal const val NATIVE_ADMIN_WARNING =
     "Natif administrateur donne à toutes les conversations admises sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier Cairn, les services et processus, et contourner les budgets, baux et annulations coopératifs. Les droits Cairn distants restent inchangés. Le retour en protégé arrête les exécutions gérées et restreint les nouvelles ; il ne nettoie ni ne restaure la machine et ne crée pas une nouvelle frontière de confiance. Root peut déjouer son superviseur : l’arrêt confirmé reste coopératif."
 
+internal const val WINDOWS_ADMIN_WARNING =
+    "Natif administrateur exécute toutes les conversations admises avec les droits administrateur sur l’ordinateur Windows réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier Cairn, les services et processus, et contourner les budgets, baux et annulations coopératifs. Les droits Cairn distants restent inchangés. Windows n’a pas de mode protégé : désactivez l’exécution native pour arrêter les nouvelles conversations. Cela ne nettoie ni ne restaure l’ordinateur. Un administrateur peut déjouer le superviseur de Cairn : l’arrêt confirmé reste coopératif."
+
+internal fun adminWarning(node: ExecutionNode) =
+    if (node.windows) WINDOWS_ADMIN_WARNING else NATIVE_ADMIN_WARNING
+
 @Composable
 internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: suspend () -> Unit) {
     var review by remember(node.id) { mutableStateOf<NativeModePreview?>(null) }
     var busy by remember(node.id) { mutableStateOf(false) }
     var error by remember(node.id) { mutableStateOf<String?>(null) }
+    val transitioning = node.nativeModeStatus == "pending" || node.nativeModeStatus == "failed"
+    val confirmed = !transitioning && node.nativeModeObserved?.status == "applied"
     val target =
-        node.nativeModeProposal?.mode
-            ?: if (node.nativeModeStatus == "failed" || node.nativeModeStatus == "pending")
-                node.nativeModeRequest?.mode ?: "protected"
-            else if (node.nativeModeRequest?.mode == "administrator") "protected"
-            else "administrator"
+        if (node.windows) "administrator"
+        else
+            node.nativeModeProposal?.mode
+                ?: if (node.nativeModeStatus == "failed" || node.nativeModeStatus == "pending")
+                    node.nativeModeRequest?.mode ?: "protected"
+                else if (node.nativeModeRequest?.mode == "administrator") "protected"
+                else "administrator"
     fun preview(mode: String = target) {
         busy = true
         error = null
@@ -72,17 +82,27 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
             )
         if (node.nativeModeProposal != null)
             Text("Un agent demande ${nativeModeLabel(target)}. Le propriétaire doit confirmer.")
-        TextButton(
-            onClick = { preview() },
-            enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
-        ) {
+        if (node.windows && confirmed)
             Text(
-                if (node.nativeModeProposal != null) "Examiner la demande"
-                else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
-                else "Passer en ${nativeModeLabel(target)}"
+                "Windows n’a pas de mode protégé. Désactivez l’exécution native sur cette machine pour arrêter les nouvelles conversations."
             )
-        }
-        if (node.nativeModeStatus == "failed" && node.nativeModeRequest?.mode == "administrator")
+        else
+            TextButton(
+                onClick = { preview() },
+                enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
+            ) {
+                Text(
+                    if (node.nativeModeProposal != null) "Examiner la demande"
+                    else if (node.windows) "Autoriser l’accès administrateur"
+                    else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
+                    else "Passer en ${nativeModeLabel(target)}"
+                )
+            }
+        if (
+            !node.windows &&
+                node.nativeModeStatus == "failed" &&
+                node.nativeModeRequest?.mode == "administrator"
+        )
             TextButton(onClick = { preview("protected") }, enabled = !busy) {
                 Text("Revenir en Natif protégé")
             }
@@ -93,7 +113,7 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
             "${node.name} : ${nativeModeLabel(impact.preview.mode)} ?",
             { if (!busy) review = null },
         ) {
-            Text(NATIVE_ADMIN_WARNING)
+            Text(adminWarning(node))
             Text(
                 "Toutes les exécutions gérées et leurs processus descendants seront arrêtés avant la relance. Les fichiers et l’historique restent conservés. Les messages concurrents, reprises, délégations et tâches planifiées attendent le mode confirmé et les autorisations actuelles."
             )

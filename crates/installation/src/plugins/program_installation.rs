@@ -4,6 +4,7 @@ use super::{
     capabilities,
     registry::{self, Package},
 };
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     error::{Error, Result},
     service::Service,
@@ -17,7 +18,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -109,7 +109,7 @@ fn write_lock(directory: &Path, lock: &Lock) -> Result<()> {
     temporary
         .persist(directory.join("lock.json"))
         .map_err(|error| error.error)?;
-    std::fs::File::open(directory)?.sync_all()?;
+    crate::platform::fs::sync_directory(directory)?;
     Ok(())
 }
 

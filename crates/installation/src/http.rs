@@ -92,6 +92,10 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             "/internal/nodes/native-install.sh",
             any(crate::nodes::maintenance::downloads),
         )
+        .route(
+            "/internal/nodes/native-install.ps1",
+            any(crate::nodes::maintenance::downloads),
+        )
         .route("/internal/deployment-lease", any(lease))
         .route(
             "/internal/nodes/release",
