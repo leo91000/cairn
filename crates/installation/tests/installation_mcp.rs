@@ -10,7 +10,7 @@ use common::McpFixture;
 use common::ProjectFixture;
 use common::run_fixture::{RunFixture, add_conversation_run_fixture};
 
-mod common;
+use crate::common;
 
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
@@ -461,15 +461,9 @@ async fn poll_resource_http(app: &axum::Router, id: &str) -> Value {
     .expect("HTTP resource operation did not finish")
 }
 
-#[path = "installation_mcp/accounts_and_plugins.rs"]
 mod accounts_and_plugins;
-#[path = "installation_mcp/chats_and_plugins.rs"]
 mod chats_and_plugins;
-#[path = "installation_mcp/code_mode_and_missions.rs"]
 mod code_mode_and_missions;
-#[path = "installation_mcp/nodes_and_agents.rs"]
 mod nodes_and_agents;
-#[path = "installation_mcp/repository_skills.rs"]
 mod repository_skills;
-#[path = "installation_mcp/skills_and_resources.rs"]
 mod skills_and_resources;

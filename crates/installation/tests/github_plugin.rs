@@ -8,7 +8,7 @@ use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 use common::AgentFixture;
 use common::ChatRunFixture;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{
     config::MAIN_AGENT_ID,

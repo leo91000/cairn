@@ -34,7 +34,7 @@ COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 # Cargo's package lock lives outside this mount. Serialize registry writers
 # across build stages, including the independently pinned Firecracker toolchain.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/installation/tests crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
@@ -46,8 +46,13 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf '' > crates/rules-eval/src/lib.rs \
     && printf 'fn main() {}\n' > crates/installation/src/main.rs \
     && printf 'fn main() {}\n' > crates/installation/examples/native_storage_qualifier.rs \
+    && printf '' > crates/installation/tests/integration.rs \
+    && printf '' > crates/installation/tests/cli_qualification.rs \
+    && printf '' > crates/installation/tests/worker.rs \
+    && printf '' > crates/installation/tests/project_measurement.rs \
     && printf '' > crates/installation/src/lib.rs \
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
+    && printf '' > crates/beacon/tests/integration.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && printf '' > crates/beacon/src/lib.rs && cargo build --locked --release --bin cairn
 COPY crates/code-mode/src ./crates/code-mode/src
@@ -94,7 +99,7 @@ COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
 COPY crates/node-transport/Cargo.toml ./crates/node-transport/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/installation/tests crates/beacon/src crates/beacon/tests crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/node-transport/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
@@ -107,8 +112,13 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf 'fn main() {}\n' > crates/installation/src/main.rs \
     && printf '' > crates/installation/src/lib.rs \
     && printf 'fn main() {}\n' > crates/installation/examples/native_storage_qualifier.rs \
+    && printf '' > crates/installation/tests/integration.rs \
+    && printf '' > crates/installation/tests/cli_qualification.rs \
+    && printf '' > crates/installation/tests/worker.rs \
+    && printf '' > crates/installation/tests/project_measurement.rs \
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/beacon/src/lib.rs \
+    && printf '' > crates/beacon/tests/integration.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && cargo build --locked --release --bin cairn-beacon \
     && cargo build --locked --release --target x86_64-unknown-linux-musl --bin cairn-node-gateway

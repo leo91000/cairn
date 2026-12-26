@@ -1,9 +1,8 @@
-mod common;
+use crate::common;
 
 use common::TestRequest;
 
-#[path = "common/delayed_dtls.rs"]
-mod delayed_dtls;
+use crate::delayed_dtls;
 
 use cairn_protocol::{
     Frame,

@@ -174,7 +174,7 @@ describe('application image tool versions', () => {
     expect(opencode.run).toContain('--version)" = "opencode v$1"')
     expect(opencode.shell).toBe('bash')
     expect(opencode.run).toContain('OPENCODE_V1_BIN="$previous" native native_cli_imports_v1_sessions')
-    expect(opencode.run).toContain('grep -Fxq "test $1 ... ok"')
+    expect(opencode.run).toContain('grep -Fxq "test opencode::$1 ... ok"')
     expect(opencode.env).toEqual({
       OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
       SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
@@ -203,7 +203,7 @@ describe('application image tool versions', () => {
       ANTIGRAVITY_SHA512: expression('needs.resolve.outputs.antigravity-sha512'),
     })
     expect(antigravity.run).toContain('sha512sum --check -')
-    expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test antigravity -- --ignored')
+    expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test cli_qualification antigravity:: -- --ignored')
     expect(antigravity.run).toContain('ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy"')
     // Images require both the backend workload and its separate CLI qualifications.
     for (const name of ['backend', 'cli-qualification']) {

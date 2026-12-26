@@ -246,7 +246,7 @@ describe('parallel CI coverage', () => {
     expect(step).toBeDefined()
     expect(step.run).toContain('set -o pipefail')
     expect(step.run).not.toContain('moto[server]')
-    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test native_nodes transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
+    expect(step.run).toContain('pnpm test:backend -p cairn-installation --test integration native_nodes::transitions_and_resume::both_backend_change_routes_require_file_loss_confirmation_and_expire_without_conversion -- --exact')
     expect(step.run).toContain('1 passed; 0 failed; 0 ignored;')
     expect(step.run).not.toContain('${{')
     expect(step.run).not.toContain('CAIRN_TEST_REUSED_BUILD')
@@ -306,8 +306,8 @@ describe('parallel CI coverage', () => {
     }
 
     /* eslint-enable no-template-curly-in-string */
-    expect(qualifications[3].run).toContain('--test native_plan_turns -- --ignored --test-threads 1')
-    expect(qualifications[4].run).toContain('--test native_side_questions -- --ignored --test-threads 1')
+    expect(qualifications[3].run).toContain('--test cli_qualification native_plan_turns:: -- --ignored --test-threads 1')
+    expect(qualifications[4].run).toContain('--test cli_qualification native_side_questions:: -- --ignored --test-threads 1')
     expect(quality.jobs.backend.steps.find(step => step.run?.includes('--nextest --test-threads')).run).toContain('--nextest --test-threads 8 --no-fail-fast --color never --status-level all')
   })
 
@@ -919,5 +919,32 @@ describe('parallel CI coverage', () => {
     expect(finalCairnCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalDistCopy).toBeGreaterThan(bundleBrowserRun)
     expect(finalPkgCopy).toBeGreaterThan(bundleBrowserRun)
+  })
+
+  it('consolidates Rust integration test binaries and stubs every explicit test entrypoint in Dockerfile', () => {
+    const installationToml = readFileSync(new URL('../../crates/installation/Cargo.toml', import.meta.url), 'utf8')
+    const beaconToml = readFileSync(new URL('../../crates/beacon/Cargo.toml', import.meta.url), 'utf8')
+    expect(installationToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect(beaconToml).toMatch(/^\s*autotests\s*=\s*false\s*$/m)
+    expect([...installationToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+      'cli_qualification',
+      'worker',
+      'project_measurement',
+    ])
+    expect([...beaconToml.matchAll(/^\[\[test\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(m => m[1])).toEqual([
+      'integration',
+    ])
+
+    const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8')
+    for (const stub of [
+      'crates/installation/tests/integration.rs',
+      'crates/installation/tests/cli_qualification.rs',
+      'crates/installation/tests/worker.rs',
+      'crates/installation/tests/project_measurement.rs',
+      'crates/beacon/tests/integration.rs',
+    ]) {
+      expect(dockerfile.split(stub).length - 1, stub).toBe(2)
+    }
   })
 })

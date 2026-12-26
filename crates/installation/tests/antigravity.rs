@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use cairn_installation::{
     accounts::broker, antigravity, config::Config, provider::Provider, service::Service,

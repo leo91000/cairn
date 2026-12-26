@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use cairn_installation::{chat_process, config::Config, skills::atomic_write, validation::text};
 use serde_json::{Value, json};
