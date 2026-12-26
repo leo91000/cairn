@@ -147,8 +147,9 @@ async function enableEmail() {
 <template>
   <component
     :is="embedded ? 'div' : 'section'"
+    :id="embedded ? 'sign-in' : undefined"
     ref="root"
-    class="min-w-0"
+    class="min-w-0 scroll-mt-7"
     :aria-label="embedded ? undefined : 'Sign-in methods'"
     :aria-busy="busy"
   >
@@ -170,7 +171,6 @@ async function enableEmail() {
         title="Sign-in methods"
         description="Keep at least one sign-in method."
         :level="embedded ? 'h2' : 'h1'"
-        :anchor="embedded ? 'sign-in' : undefined"
       >
         <template v-if="error || externalError" #action>
           <UiAlert class="my-0! w-full">

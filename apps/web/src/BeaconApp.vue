@@ -90,7 +90,7 @@ import {
 } from './icons'
 import { useInstallationAvailability } from './installation-availability'
 import { connectionTone, installationKey } from './installation-context'
-import { focusAfterAsyncAction, restoreUnclaimedFocus } from './navigation-focus'
+import { focusAfterAsyncAction, restoreUnclaimedFocus, useBusyFocus } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
 import {
   accountDraftReturnParam,
@@ -120,6 +120,7 @@ const options = ref({ google: false, github: false, passkeys: false })
 const showMethods = ref(false)
 const showSecurity = ref(false)
 const showIdentityConfirmation = ref(false)
+const accountDevices = ref<InstanceType<typeof AccountSecurity>>()
 const accountStage = ref<InstanceType<typeof AuthStage>>()
 const accountView = computed(() => showIdentityConfirmation.value ? 'confirmation' : showSecurity.value ? 'security' : showMethods.value ? 'methods' : undefined)
 // Outside an installation each of these replaces the page: the keyboard goes to its title, and back to what opened it.
@@ -142,9 +143,15 @@ const hasAlternativeSignIn = computed(() => options.value.passkeys || options.va
 const busy = ref(false)
 const methodBusy = ref(false)
 const error = ref('')
+// The account page is long: a refused sign-out is said beside its button, at the end.
+const signOutRefused = ref(false)
+watch(error, () => signOutRefused.value = false, { flush: 'sync' })
 const claimCode = ref('')
 const claimPending = ref(false)
 const claimCodePanel = ref<InstanceType<typeof InstallationClaimCode>>()
+const installationsPage = ref<HTMLElement>()
+// Every control of the page is disabled while it acts. A request for a new command moves the keyboard itself.
+useBusyFocus(() => busy.value, undefined, () => claimPending.value ? null : installationsPage.value)
 const confirmLeave = ref(false)
 const invitationsPage = new URLSearchParams(window.location.search).has('invitations')
 const editingName = ref(false)
@@ -391,6 +398,7 @@ async function signOut() {
   }
   catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Unable to sign out. Please try again.'
+    signOutRefused.value = true
   }
   finally {
     busy.value = false
@@ -621,6 +629,7 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
   // Session readiness can arrive while drafts are transferring. Keep the
   // departing document from starting direct authorization during that wait.
   state.redirecting = true
+  error.value = ''
   try {
     const target = new URL(destination, beaconOrigin)
     if (keyboardReturn)
@@ -644,6 +653,7 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
 function identityConfirmed() {
   showIdentityConfirmation.value = false
   error.value = ''
+  accountDevices.value?.forgetRefusal()
   const destination = workspaceReturn(accountReturn, session.value?.installations || [])
   if (installationSubdomains && centralAccount && destination) {
     const target = new URL(destination)
@@ -988,6 +998,7 @@ onMounted(async () => {
         </div>
         <section aria-label="Account security" class="min-w-0">
           <AccountSecurity
+            ref="accountDevices"
             :email="session.account?.email || ''"
             :passkeys="options.passkeys"
             part="devices"
@@ -1238,7 +1249,7 @@ onMounted(async () => {
       </template>
     </App>
     <Modal v-if="showIdentityConfirmation" title="Confirm identity" @close="showIdentityConfirmation = false">
-      <div class="p-6">
+      <div class="settings-card p-6">
         <AccountSecurity
           :email="session.account?.email || ''"
           :passkeys="options.passkeys"
@@ -1307,7 +1318,7 @@ onMounted(async () => {
       @signed-out="accountSessionEnded"
       @close="showMethods = false; error = ''"
     />
-    <div v-else-if="session?.authenticated" class="grid min-w-0 grid-cols-1 gap-6">
+    <div v-else-if="session?.authenticated" ref="installationsPage" class="grid min-w-0 grid-cols-1 gap-6">
       <header>
         <h1 class="text-[25px]! leading-tight! font-bold! wrap-anywhere outline-none" tabindex="-1">
           {{ installation?.name || (session.installations.length ? 'Your installations' : 'No installations yet') }}
@@ -1316,7 +1327,7 @@ onMounted(async () => {
           You’re signed in as {{ session.account?.email }}.
         </p>
       </header>
-      <UiAlert v-if="error" class="my-0!">
+      <UiAlert v-if="error && !signOutRefused" class="my-0!">
         {{ error }}
       </UiAlert>
       <ul v-if="session.installations.length" class="settings-card rounded-[20px] border border-line bg-surface px-5 phone:px-4">
@@ -1458,6 +1469,9 @@ onMounted(async () => {
         >
           <Icon :name="LogOut" :size="15" />Sign out
         </UiButton>
+        <UiAlert v-if="error && signOutRefused" class="my-0! basis-full">
+          {{ error }}
+        </UiAlert>
       </div>
     </div>
     <EmailSignIn

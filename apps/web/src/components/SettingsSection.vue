@@ -6,7 +6,7 @@ import { useSectionFocus } from '../navigation-focus'
 withDefaults(defineProps<{
   title: string
   description?: string
-  /** Its place in the address, for the list of sections. */
+  /** Its place in the address, for the list of sections. A section that a confirmation can replace leaves it to what holds both. */
   anchor?: string
   /** Names the region when its title does not. */
   label?: string

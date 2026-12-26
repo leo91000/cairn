@@ -49,6 +49,7 @@ const audit = ref<Array<{ id: string, action: string, createdAt: string }>>([])
 const recent = 6
 const wholeHistory = ref(false)
 const loaded = ref(false)
+const historyFailed = ref(false)
 const historyShown = computed(() => wholeHistory.value ? audit.value : audit.value.slice(0, recent))
 const busy = ref(false)
 // Each part of the page says its own failures, beside what was asked.
@@ -66,7 +67,7 @@ watch(busy, (acting) => {
   }
 })
 // A confirmation that ends gives the page back to what opened it.
-useBusyFocus(() => busy.value, () => confirming && !props.confirmationOnly ? undefined : (usedSection?.isConnected ? usedSection : root.value)?.querySelector<HTMLElement>('[data-confirmation-title], [data-section-title]'))
+useBusyFocus(() => busy.value, () => confirming && !props.confirmationOnly ? undefined : (usedSection?.isConnected ? usedSection : root.value)?.querySelector<HTMLElement>('[data-confirmation-title], [data-section-title]'), () => root.value)
 const challenge = ref('')
 const code = ref('')
 const identityConfirmed = ref(false)
@@ -115,16 +116,40 @@ async function update(route?: string, current = false) {
       return
     }
 
-    const [devices, history] = await Promise.all([request('sessions'), request('audit')])
-    sessions.value = devices.sessions
-    audit.value = history.events
-    loaded.value = true
+    // What was asked is done: a device that left is gone, even when the list cannot be read again.
+    devicesRequest.value = undefined
+    if (route)
+      sessions.value = sessions.value.filter(session => route === 'sessions/revoke-others' ? session.current : revocation(session) !== route)
+
+    await Promise.all([readDevices(Boolean(route)), readHistory()])
   }
   catch (cause) {
     devicesError.value = cause instanceof Error ? cause.message : 'Unable to update account security.'
   }
   finally {
     busy.value = false
+  }
+}
+
+async function readDevices(again: boolean) {
+  try {
+    sessions.value = (await request('sessions')).sessions
+  }
+  catch (cause) {
+    devicesError.value = again
+      ? 'Signed out, but your devices could not be read again.'
+      : cause instanceof Error ? cause.message : 'Unable to update account security.'
+  }
+}
+
+async function readHistory() {
+  historyFailed.value = false
+  try {
+    audit.value = (await request('audit')).events
+    loaded.value = true
+  }
+  catch {
+    historyFailed.value = true
   }
 }
 
@@ -205,13 +230,14 @@ function revocation(session: AccountDevice) {
   return `sessions/${encodeURIComponent(session.id)}`
 }
 
-// A device that already left takes its row with it: what failed since is said under the list.
-const failedRequest = computed(() => {
-  if (!devicesError.value)
-    return undefined
+// A refusal is said beside what was asked, and a list that could not be read under it.
+const failedRequest = computed(() => devicesError.value ? devicesRequest.value ?? 'sessions' : undefined)
 
-  const row = devicesRequest.value === 'sessions/revoke-others' || sessions.value.some(session => revocation(session) === devicesRequest.value)
-  return row ? devicesRequest.value : 'sessions'
+// The identity can be confirmed in a dialog of its own: what asked for it can then be tried again.
+defineExpose({
+  forgetRefusal() {
+    devicesError.value = ''
+  },
 })
 
 /** Another device has the same short name: this one also shows its own words. */
@@ -384,8 +410,8 @@ onMounted(() => {
             {{ wholeHistory ? 'Show recent changes only' : `Show all ${audit.length} changes` }}
           </UiButton>
         </div>
-        <p v-if="!audit.length" class="py-4 text-[13px] text-muted">
-          {{ loaded ? 'No recent access changes.' : busy ? 'Loading recent access changes…' : 'Your access history could not be read.' }}
+        <p v-if="historyFailed || !audit.length" class="py-4 text-[13px] text-muted">
+          {{ historyFailed ? audit.length ? 'Newer access changes could not be read.' : 'Your access history could not be read.' : loaded ? 'No recent access changes.' : 'Loading recent access changes…' }}
         </p>
       </SettingsSection>
     </template>

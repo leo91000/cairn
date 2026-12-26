@@ -15,7 +15,7 @@ const maximum = ref<number | string>(150)
 const busy = ref(false)
 const section = ref<InstanceType<typeof SettingsSection>>()
 // Nothing is left to save after a success: the title takes over from the button.
-useBusyFocus(() => busy.value, () => section.value?.heading)
+useBusyFocus(() => busy.value, () => section.value?.heading, () => section.value?.heading?.closest('section'))
 const error = ref('')
 const number = computed(() => Number(maximum.value))
 const valid = computed(() => maximum.value !== '' && Number.isInteger(number.value) && number.value >= 32 && number.value <= 1024)

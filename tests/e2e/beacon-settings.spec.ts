@@ -1905,6 +1905,17 @@ isolatedWorkspaceTest('the settings list opens each part of a page, from the poi
   await expect(heading('Access tokens and connected apps')).toBeFocused()
   await expectOpened('Access tokens and connected apps')
 
+  // A confirmation takes the place of the section that asked for it: the list still leads there.
+  await page.getByRole('region', { name: 'People', exact: true }).getByRole('button', { name: 'Confirm identity', exact: true }).click()
+  await expect(heading('Confirm identity')).toBeFocused()
+  await sections.getByRole('link', { name: 'People', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings\/installation#people$/)
+  await expect(heading('Confirm identity')).toBeFocused()
+  await page.getByRole('button', { name: 'Back to people', exact: true }).click()
+
+  await page.goBack()
+  await expect(page).toHaveURL(/\/settings\/installation#tokens$/)
   await page.goBack()
   await expect(page).toHaveURL(/\/settings\/account\?.*#notifications$/)
   await expect(sections.locator('[aria-current]')).toHaveText('Notifications')
@@ -1946,6 +1957,18 @@ isolatedWorkspaceTest('devices of the same kind stay apart, and an unread histor
   await page.reload()
   await expect(page.getByText('Your access history could not be read.', { exact: true })).toBeVisible()
   await expect(page.getByText('No recent access changes.', { exact: true })).toHaveCount(0)
+  // The devices were read: they do not wait for the history.
+  await expect(page.getByText(chrome(141), { exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+
+  await page.route('**/api/account/sessions/device-141', route => route.fulfill({ status: 204 }))
+  await page.route('**/api/account/sessions', route => route.fulfill({ status: 503, json: { error: 'Try later.' } }))
+  await page.getByRole('button', { name: /^Sign out Chrome on Linux, signed in .*2026/ }).click()
+  await expect(page.getByRole('alert')).toHaveText('Signed out, but your devices could not be read again.')
+  await expect(page.getByRole('listitem').getByRole('alert')).toHaveCount(0)
+  await expect(page.getByText(chrome(141), { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sign out this device', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Where you are signed in' })).toBeFocused()
 })
 
 isolatedWorkspaceTest('a part whose page cannot be read leaves the keyboard on that page in the list', async ({ page }) => {
@@ -1972,6 +1995,16 @@ isolatedWorkspaceTest('a part whose page cannot be read leaves the keyboard on t
   await expect(page).toHaveURL(/\/settings\/installation$/)
 })
 
+isolatedWorkspaceTest('a new page asked for a part it cannot read opens on its title for the keyboard', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  await page.route(/\/api\/settings$/, route => route.fulfill({ status: 503, json: { error: 'The installation is restarting.' } }))
+  await page.goto(workspacePath('/settings/installation?cairn_workspace_keyboard=destination#tokens'))
+  await expect(page.getByRole('alert').filter({ hasText: 'The installation is restarting.' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /^Installation(?: “.*”)?$/, level: 2 })).toBeFocused()
+})
+
 isolatedWorkspaceTest('a control that waits for its answer gets the keyboard back when the rows after it change', async ({ page }) => {
   await useRelayForHttpMocks(page)
   let answered = Promise.resolve()
@@ -1988,6 +2021,8 @@ isolatedWorkspaceTest('a control that waits for its answer gets the keyboard bac
   await signIn(page)
 
   const people = page.getByRole('region', { name: 'People', exact: true })
+  // The first reading also disables these controls.
+  await expect(people.getByText('second@example.test', { exact: true })).toBeVisible()
   for (const name of ['Refresh people', 'Remove first@example.test']) {
     const answer = Promise.withResolvers<void>()
     answered = answer.promise

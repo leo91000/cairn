@@ -128,14 +128,15 @@ export function keepFocusOn(held: Element | null, fallback: HTMLElement | null |
 
 /**
  * Controls disabled while a dialog acts lose the keyboard: the one just used gets it back,
- * or `fallback` when it stays disabled or left.
+ * or `fallback` when it stays disabled or left. With `part`, only for controls inside it:
+ * one that loads on its own does not call the keyboard from elsewhere.
  */
-export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined) {
+export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | null | undefined = () => undefined, part?: () => Element | null | undefined) {
   let held: Element | null = null
   // Read before the page updates and drops the focus.
   watch(busy, (acting) => {
     if (acting)
-      held = document.activeElement
+      held = !part || part()?.contains(document.activeElement) ? document.activeElement : null
   })
   watch(busy, (acting) => {
     if (!acting && held !== document.body)
@@ -143,23 +144,48 @@ export function useBusyFocus(busy: () => boolean, fallback: () => HTMLElement | 
   }, { flush: 'post' })
 }
 
+interface SteadyClaim {
+  held: HTMLElement
+  next: () => HTMLElement | null | undefined
+  depth: number
+}
+
+const steadyDepth: InjectionKey<number> = Symbol('steady focus depth')
+let steadyClaims: SteadyClaim[] = []
+
+function settleSteadyClaims() {
+  const claims = steadyClaims.toSorted((a, b) => b.depth - a.depth)
+  steadyClaims = []
+  for (const { held, next } of claims)
+    keepFocusOn(held, held.isConnected ? null : next())
+}
+
 /**
  * What changes elsewhere moves, replaces or removes parts of the page, and the browser drops the focus they held.
  * A part that only moved keeps it. For one that left, `place` tells before the update where the keyboard goes after it,
- * or nothing when it does not know the part. Dialogs look after their own focus.
+ * or nothing when it does not know the part. A card and the page around it can update together: the card, which knows
+ * the part better, answers first. Dialogs look after their own focus.
  */
 export function useSteadyFocus(place: (held: HTMLElement) => (() => HTMLElement | null | undefined) | undefined) {
-  let held: HTMLElement | undefined
-  let next: (() => HTMLElement | null | undefined) | undefined
+  const depth = inject(steadyDepth, 0) + 1
+  provide(steadyDepth, depth)
   onBeforeUpdate(() => {
-    const active = document.activeElement
-    held = active instanceof HTMLElement && !active.closest('dialog') ? active : undefined
-    next = held && place(held)
+    // The page around this part may have moved it already, and the browser dropped its focus.
+    const focused = document.activeElement
+    const active = !focused || focused === document.body ? steadyClaims[0]?.held : focused
+    if (!(active instanceof HTMLElement) || active.closest('dialog'))
+      return
+
+    const next = place(active)
+    if (!next)
+      return
+
+    // An update that never finishes does not leave its claim to a later one.
+    if (!steadyClaims.length)
+      void nextTick(() => steadyClaims = [])
+    steadyClaims.push({ held: active, next, depth })
   })
-  onUpdated(() => {
-    if (held && next)
-      keepFocusOn(held, held.isConnected ? null : next())
-  })
+  onUpdated(settleSteadyClaims)
 }
 
 const sectionFocus: InjectionKey<{ before: () => void, after: () => void }> = Symbol('section focus')

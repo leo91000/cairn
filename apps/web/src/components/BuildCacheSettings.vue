@@ -15,7 +15,7 @@ const draft = ref<BuildCacheSettings>()
 const busy = ref(false)
 const section = ref<InstanceType<typeof SettingsSection>>()
 // Nothing is left to save after a success: the title takes over from the button.
-useBusyFocus(() => busy.value, () => section.value?.heading)
+useBusyFocus(() => busy.value, () => section.value?.heading, () => section.value?.heading?.closest('section'))
 const error = ref('')
 const canSave = computed(() => {
   const value = draft.value

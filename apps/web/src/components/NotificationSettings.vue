@@ -100,7 +100,7 @@ async function toggle() {
 </script>
 
 <template>
-  <div ref="root" class="min-w-0">
+  <div :id="embedded ? 'notifications' : undefined" ref="root" class="min-w-0 scroll-mt-7">
     <div v-if="confirmingIdentity" class="settings-card" :class="{ 'rounded-[20px] border border-line bg-surface p-5 phone:p-4': embedded }">
       <AccountConfirmation
         title="Confirm identity before enabling notifications"
@@ -113,7 +113,6 @@ async function toggle() {
       v-show="!confirmingIdentity"
       :title="embedded ? 'Notifications' : 'This device'"
       :label="embedded ? 'Notifications' : 'This device'"
-      :anchor="embedded ? 'notifications' : undefined"
       :bare="!embedded"
     >
       <SettingsRow :icon="BellRing">

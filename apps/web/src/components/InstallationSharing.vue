@@ -57,7 +57,7 @@ onMounted(() => update())
 </script>
 
 <template>
-  <div ref="root" class="min-w-0">
+  <div id="people" ref="root" class="min-w-0 scroll-mt-7">
     <div v-if="confirmingIdentity" class="settings-card rounded-[20px] border border-line bg-surface p-5 phone:p-4">
       <AccountConfirmation
         title="Confirm identity before inviting or removing members"
@@ -70,7 +70,6 @@ onMounted(() => update())
       v-show="!confirmingIdentity"
       title="People"
       label="People"
-      anchor="people"
       description="Members use your coding-agent accounts and secrets."
     >
       <template #action>

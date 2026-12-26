@@ -55,6 +55,7 @@ import { installationKey } from '../installation-context'
 import {
   focusAndReveal,
   focusIsUnclaimed,
+  focusNavigationDestination,
   restoreUnclaimedFocus,
   useBusyFocus,
 } from '../navigation-focus'
@@ -142,7 +143,7 @@ watch([sectionPanel, settingsSectionRequest], ([panel, request]) => {
 
   settingsSectionRequest.value = undefined
   stopRevealing?.()
-  stopRevealing = revealSettingsSection(panel, request.id, request.keyboard)
+  stopRevealing = revealSettingsSection(panel, request.id, request.keyboard, () => focusNavigationDestination(panel.closest<HTMLElement>('.page') ?? panel, route.path))
 }, { flush: 'post' })
 
 const account = computed(() => installation?.current.value?.email)

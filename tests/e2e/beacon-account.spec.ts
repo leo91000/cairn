@@ -361,6 +361,13 @@ test('email sign-in works after a third party exhausts their challenge, persists
       await secondDevice.close()
     }
 
+    await page.route('**/api/account/logout', route => route.fulfill({ status: 502, json: { error: 'Bad gateway' } }))
+    await page.getByRole('button', { name: 'Sign out' }).click()
+    await expect(page.getByRole('group', { name: 'Your account' }).getByRole('alert')).toHaveText('Unable to sign out. Please try again.')
+    await expect(page.getByRole('alert')).toHaveCount(1)
+    await expect(page.getByRole('button', { name: 'Sign out' })).toBeFocused()
+    await page.unroute('**/api/account/logout')
+
     await page.getByRole('button', { name: 'Sign out' }).click()
     await expect(page.getByRole('button', { name: 'Sign in with a passkey' })).toBeEnabled()
     await page.getByRole('button', { name: 'Sign in with a passkey' }).click()

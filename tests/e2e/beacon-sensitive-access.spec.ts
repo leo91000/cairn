@@ -239,6 +239,7 @@ test('confirming identity keeps other devices signed in until explicit revocatio
     expireProof(installation)
     await confirmIdentity(page, installation, page.getByRole('region', { name: 'Account security', exact: true }).getByRole('button', { name: 'Confirm identity', exact: true }))
     await expect(page.getByRole('heading', { name: 'Where you are signed in' })).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
     await expect(page.getByText('Lost phone browser', { exact: true })).toBeVisible()
     await other.reload()
     await expect(other).toHaveURL(/\/installations\/[^/]+\/$/)

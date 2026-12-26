@@ -1,4 +1,5 @@
-import { shallowRef } from 'vue'
+import { nextTick, shallowRef, watch } from 'vue'
+import { focusIsUnclaimed } from './navigation-focus'
 
 /** A section asked for from the list of settings, again when it is the one already open. */
 export const settingsSectionRequest = shallowRef<{ id: string, keyboard: boolean }>()
@@ -22,26 +23,43 @@ const interactions = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const
 /**
  * Brings a section to the top of its page, and the keyboard to its title when asked. What is above it may
  * still be loading: the section stays in place until the person scrolls, clicks or types.
+ * `openPage` gives the keyboard to the page itself when the installation could not say what the section holds.
  */
-export function revealSettingsSection(panel: HTMLElement, id: string, keyboard: boolean) {
+export function revealSettingsSection(panel: HTMLElement, id: string, keyboard: boolean, openPage?: () => void) {
   let focusing = keyboard
   let stopped = false
 
   function align() {
     const section = panel.querySelector<HTMLElement>(`#${CSS.escape(id)}`)
-    if (!section?.getClientRects().length)
+    if (!section?.getClientRects().length) {
+      if (focusing && installationUnread.value && focusIsUnclaimed(document)) {
+        focusing = false
+        openPage?.()
+      }
+
       return
+    }
 
     section.scrollIntoView({ block: 'start' })
     if (focusing) {
       focusing = false
-      section.querySelector<HTMLElement>('[data-section-title]')?.focus({ preventScroll: true })
+      // A confirmation can stand in for the section.
+      const titles = [...section.querySelectorAll<HTMLElement>('[data-confirmation-title], [data-section-title]')]
+      titles.find(title => title.getClientRects().length)?.focus({ preventScroll: true })
     }
   }
 
   const observer = new ResizeObserver(align)
+  // The list of settings answers first, once the page is updated: it keeps a focus it held.
+  const stopWaiting = watch(installationUnread, async (unread) => {
+    await nextTick()
+    if (unread && !stopped)
+      align()
+  }, { flush: 'post' })
 
   function stop() {
+    stopped = true
+    stopWaiting()
     observer.disconnect()
     interactions.forEach(name => window.removeEventListener(name, stop, true))
   }
@@ -54,8 +72,5 @@ export function revealSettingsSection(panel: HTMLElement, id: string, keyboard: 
   observer.observe(panel)
   align()
 
-  return () => {
-    stopped = true
-    stop()
-  }
+  return stop
 }
