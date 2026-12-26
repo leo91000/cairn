@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::platform::libc;
 use std::process::Stdio;
 use tokio::process::Command;
 
@@ -9,6 +11,8 @@ pub(crate) fn command(program: &str) -> Command {
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    // Only a manager renders previews, and no manager runs on Windows.
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             for (resource, limit) in [

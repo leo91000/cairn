@@ -10,8 +10,7 @@
 use super::{
     MigratedLimits, Ownership, Pool, Quota, current, open, pool_identity, set_limits, set_project,
 };
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     native::{atomic_write, identity, workspace},

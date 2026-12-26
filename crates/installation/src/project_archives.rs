@@ -405,6 +405,8 @@ pub(crate) async fn reclaim_for_foreground(
     keep: &[String],
 ) -> Result<u64> {
     let freed = reclaim_archives(root, needed, keep).await?;
+    // Windows nodes never build a base.
+    #[cfg(unix)]
     if crate::native::enabled() && freed < needed {
         let bases = crate::native::bases::Bases {
             data: root.to_owned(),

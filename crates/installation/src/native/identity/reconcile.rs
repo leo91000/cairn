@@ -1,9 +1,8 @@
 //! Ownership changes clear set-ID bits and file capabilities. Journal original
 //! metadata before chown, then replay it after a crash before advancing the map.
 use super::{Identity, translate};
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
 use crate::native::bootstrap::{Cost, Counter, Trace};
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     native::{atomic_write, directory},

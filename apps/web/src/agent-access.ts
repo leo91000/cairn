@@ -289,6 +289,23 @@ export function nodeBackend(node: Pick<ExecutionNode, 'capabilities'>): Exclude<
   return node.capabilities.backend === 'native' ? 'native' : 'firecracker'
 }
 
+/** Windows machines only run native environments, as administrator. */
+export function isWindowsNode(node: Pick<ExecutionNode, 'capabilities'>) {
+  return node.capabilities.os === 'windows'
+}
+
+/** Macs only run native environments, in the account that installed Cairn. */
+export function isMacNode(node: Pick<ExecutionNode, 'capabilities'>) {
+  return node.capabilities.os === 'macos'
+}
+
+/** What an agent receives on a machine in Native administrator mode. */
+export function administratorAccess(node: Pick<ExecutionNode, 'capabilities'>) {
+  if (isWindowsNode(node))
+    return 'administrator rights'
+  return isMacNode(node) ? 'the full access of the account that installed Cairn' : 'unrestricted passwordless sudo'
+}
+
 const placeholders = new WeakSet<ExecutionNode>()
 
 /** The current runner when the node list does not report it: its state is unknown. */
@@ -612,17 +629,25 @@ export function nativeReviewNodes(draft: AgentDraft, context: Context) {
 export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Context, runs = { queued: 0, running: 0 }, audience?: ReviewAudience) {
   const lines: ReviewLine[] = []
   const node = (id: string) => nodeName(context.nodes.find(item => item.id === id), id)
-  for (const id of nativeReviewNodes(draft, context))
-    lines.push({ kind: 'power', section: 'nodes', text: `Added: administrator access to ${node(id)}. Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.` })
+  for (const id of nativeReviewNodes(draft, context)) {
+    const reviewed = context.nodes.find(item => item.id === id)
+    let consequences = 'Every admitted conversation receives unrestricted passwordless sudo on the real host. Root can read local files and credentials, change services and defeat cooperative limits. Returning to protected does not clean or restore the machine.'
+    if (reviewed && isWindowsNode(reviewed))
+      consequences = 'Every admitted conversation receives administrator rights on the real computer. An administrator can read local files and credentials, change services and defeat cooperative limits. Withdrawing access does not clean or restore the machine.'
+    else if (reviewed && isMacNode(reviewed))
+      consequences = 'Every admitted conversation receives the full access of the account that installed Cairn on the real Mac. It can read that account’s files and credentials, change its programs and defeat cooperative limits. Withdrawing access does not clean or restore the Mac.'
+
+    lines.push({ kind: 'power', section: 'nodes', text: `Added: administrator access to ${node(id)}. ${consequences}` })
+  }
 
   for (const id of listChanges(saved.exclusiveNodes ?? [], draft.exclusiveNodes ?? []).added)
     lines.push({ kind: 'power', section: 'nodes', text: `Added: exclusive reservation on ${node(id)}. This agent will be able to suspend other agents’ conversations on this machine.` })
   if (backendOf(draft.access) !== 'firecracker' && backendOf(saved.access) === 'firecracker')
     lines.push({ kind: 'power', section: 'nodes', text: `Added: native execution. ${nativeHelp}` })
   if (draft.access.installation && !saved.access.installation)
-    lines.push({ kind: 'power', section: 'powers', text: 'Added: installation management. This agent will be able to create and change agents, projects, skills, MCP connections and conversations on your behalf.' })
+    lines.push({ kind: 'power', section: 'powers', text: 'Added: installation management. This agent can manage projects, skills, MCP connections and conversations. In direct owner chats it can create agents and grant its own permissions, including plugin credentials, to agents used only by the owner and their rules.' })
   if (draft.access.agentAdministration && !saved.access.agentAdministration)
-    lines.push({ kind: 'power', section: 'powers', text: 'Added: create and administer agents. In a conversation written only by you, this agent can give private agents its own rights without asking again, including installation management, plugin credentials and passwordless sudo on approved native hosts. Revoking this power leaves earlier grants in place.' })
+    lines.push({ kind: 'power', section: 'powers', text: 'Added: grant native administrator access. In a conversation written only by you, this agent can also grant passwordless sudo on approved native hosts. Revoking this power leaves earlier grants in place.' })
   if (draft.access.delegation && !saved.access.delegation)
     lines.push({ kind: 'power', section: 'powers', text: 'Added: task delegation. This agent will be able to start conversations that report back to it, on any coding agent and model, as itself or as an agent whose access it covers.' })
   if (draft.access.browser && !saved.access.browser)
@@ -654,7 +679,7 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   if (saved.access.installation && !draft.access.installation)
     removed.push('installation management')
   if (saved.access.agentAdministration && !draft.access.agentAdministration)
-    removed.push('agent administration')
+    removed.push('native administrator grants')
   if (saved.access.delegation && !draft.access.delegation)
     removed.push('task delegation')
   if (saved.access.browser && !draft.access.browser)
@@ -677,7 +702,7 @@ export function reviewLines(saved: AgentDraft, draft: AgentDraft, context: Conte
   else if (affected)
     lines.push({ kind: 'reduction', section: 'projects', text: `Changed access.${consequence}` })
   if (audience && lines.some(line => line.kind === 'power' || line.kind === 'secret'))
-    lines.push(audienceReviewLine(audience, draft.access.agentAdministration))
+    lines.push(audienceReviewLine(audience, draft.access.installation))
 
   return lines
 }
@@ -808,7 +833,7 @@ export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 
   if (access.installation)
     parts.push('Installation management')
   if (access.agentAdministration)
-    parts.push('Agent administration')
+    parts.push('Native administrator grants')
   if (access.delegation)
     parts.push('Task delegation')
   if (access.browser)

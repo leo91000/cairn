@@ -320,7 +320,8 @@ pub fn configure(plan: &Value, env: &mut Environment) {
         return;
     };
     let cache = &plan["buildCache"];
-    if plan["chat"]["planning"] == true || !cache.is_object() {
+    // The launchers of the shared cache only exist on Linux.
+    if cfg!(windows) || plan["chat"]["planning"] == true || !cache.is_object() {
         return;
     }
     // Legacy plans have no client tag and were exclusively for administrators.

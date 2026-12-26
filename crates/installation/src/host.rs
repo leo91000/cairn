@@ -1,6 +1,4 @@
 //! Facts about the machine and its processes, on each supported node system.
-use crate::error::{Error, Result};
-
 #[cfg(target_os = "macos")]
 #[path = "host/darwin.rs"]
 mod system;
@@ -26,16 +24,6 @@ pub(crate) const ARCH: &str = if cfg!(target_arch = "aarch64") {
 
 /// The operating system name used by node contracts and release metadata.
 pub(crate) const OS: &str = std::env::consts::OS;
-
-/// Refuses a machine for which no node runtime is published.
-pub(crate) fn supported() -> Result<()> {
-    if cairn_contracts::node_platform(OS, ARCH) {
-        return Ok(());
-    }
-    Err(Error::bad(
-        "Nodes require Linux x86-64 or macOS on Apple silicon.",
-    ))
-}
 
 #[cfg(test)]
 mod tests {

@@ -60,8 +60,8 @@ const powers = computed<Power[]>(() => [
     key: 'installation',
     icon: Shield,
     title: 'Manage this installation',
-    summary: 'It changes projects, skills, MCP connections and every conversation.',
-    detail: 'Manage projects, skills, MCP connections and conversations across the installation, even with restricted access. This alone allows creating empty profiles and reducing permissions.',
+    summary: 'It manages agents, projects, skills, MCP connections and conversations.',
+    detail: 'Manage projects, skills, MCP connections and conversations across the installation. In a direct conversation written only by you, this agent can create agents and grant its own permissions, including plugin credentials, to idle agents used only by you and your rules. Grants remain after you turn this off.',
     strong: true,
     disabled: !!access.value.agentAdministration,
   },
@@ -69,9 +69,9 @@ const powers = computed<Power[]>(() => [
     ? [{
         key: 'agentAdministration' as const,
         icon: Bot,
-        title: 'Create and administer agents',
-        summary: access.value.installation ? 'It gives private agents any of its own rights.' : 'Needs “Manage this installation”.',
-        detail: 'Requires installation management. In a new conversation written only by you, this agent can give private agents any of its own rights without further approval, including plugin credentials and passwordless sudo on approved native hosts. Only you can grant this power or share agents with accounts. Turning it off leaves earlier grants in place.',
+        title: 'Grant native administrator access',
+        summary: access.value.installation ? 'It can also pass on approved native administrator access.' : 'Needs “Manage this installation”.',
+        detail: 'In a direct conversation written only by you, this agent can also grant passwordless sudo on approved native hosts. This mode restricts all profile edits to agents within its own access. Only you can enable it or share agents with accounts. Earlier grants remain in place.',
         strong: true,
         disabled: !access.value.installation,
       }]

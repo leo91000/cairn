@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use axum::{extract::Request, middleware::Next, response::IntoResponse};
 use cairn_installation::{
     config::Config,
@@ -6,30 +7,16 @@ use cairn_installation::{
     validation::text,
 };
 use serde_json::{Value, json};
-use std::{
-    future::IntoFuture, io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration,
-};
+#[cfg(unix)]
+use std::future::IntoFuture;
+use std::{io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod cli_help;
-
-/// The supervisor passes its control socket as file descriptor 3.
-fn has_control_socket() -> bool {
-    let mut kind = 0_i32;
-    let mut size = std::mem::size_of::<i32>() as libc::socklen_t;
-    let status = unsafe {
-        libc::getsockopt(
-            3,
-            libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&raw mut kind).cast(),
-            &raw mut size,
-        )
-    };
-    status == 0 && kind == libc::SOCK_STREAM
-}
+#[cfg(unix)]
+mod linux_commands;
 
 fn main() -> ExitCode {
     main_with_router(cairn_installation::http::router)
@@ -61,32 +48,17 @@ where
         }
     }
 
-    if args
-        .first()
-        .is_some_and(|arg| arg == "background-job-helper")
-    {
-        return match cairn_installation::background_jobs::helper() {
+    #[cfg(unix)]
+    if let Some(result) = linux_commands::before_runtime(&args) {
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Job supervision failed: {error}");
+            Err(message) => {
+                eprintln!("{message}");
                 ExitCode::FAILURE
             }
         };
     }
 
-    if args
-        .first()
-        .is_some_and(|arg| arg == "native-administrator-daemon")
-    {
-        // Namespace changes must precede TLS/runtime/helper threads.
-        return match cairn_installation::native::docker::administrator::daemon(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{}", error.message);
-                ExitCode::FAILURE
-            }
-        };
-    }
     #[cfg(target_os = "macos")]
     if let Some(job) = args.first().and_then(|arg| match arg.as_str() {
         "native-launch" => Some(cairn_installation::native::launch_job as fn(&[String]) -> _),
@@ -133,19 +105,6 @@ where
     }
     cairn_installation::tls::install_provider();
 
-    if args.first().is_some_and(|arg| arg == "native-enclave")
-        && let Err(error) = cairn_installation::native::docker::harden_enclave()
-    {
-        eprintln!("Could not harden the native enclave: {error}");
-        return ExitCode::FAILURE;
-    }
-
-    // Validate the inherited control socket before Tokio creates any FDs.
-    if args.first().is_some_and(|a| a == "supervise") && !has_control_socket() {
-        eprintln!("Missing supervisor control socket.");
-        return ExitCode::FAILURE;
-    }
-
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -155,6 +114,16 @@ where
         // Agent stderr becomes run diagnostics; styling only helps in a terminal.
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "node-service") {
+        return match cairn_installation::native::host_service(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let threads = std::env::var("CAIRN_HTTP_THREADS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -167,9 +136,10 @@ where
         .build()
         .expect("Tokio runtime");
     let result = runtime.block_on(entry(args, router));
-    if native_controller {
+    if native_controller || cfg!(windows) {
         // Run-local owners live on retained native workers. A blocked host
         // metadata read must not make node shutdown join an unkillable thread.
+        // On Windows, neither can a thread that waits for console input.
         runtime.shutdown_timeout(Duration::from_secs(2));
     }
     match result {
@@ -182,12 +152,7 @@ where
 }
 
 async fn shutdown(stop: CancellationToken) {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("signal handler");
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
+    cairn_installation::process::stop_requested().await;
     stop.cancel();
 }
 
@@ -200,11 +165,16 @@ where
     F: FnOnce(Arc<Service>) -> Fut,
     Fut: std::future::Future<Output = Result<axum::Router>>,
 {
+    // Only a manager serves the installation, and it runs on Linux.
+    #[cfg(windows)]
+    drop(router);
+
     let mode = args.first().map_or("serve", String::as_str);
     if ["--version", "-V", "version"].contains(&mode) {
         println!("cairn {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
+    #[cfg(unix)]
     if mode == "supervise" {
         return cairn_installation::supervisor::entry(
             arg(&args, 1, "Missing supervised executable.")?,
@@ -214,6 +184,10 @@ where
     }
     let stop = CancellationToken::new();
     tokio::spawn(shutdown(stop.clone()));
+    #[cfg(unix)]
+    if let Some(result) = linux_commands::run(&args, stop.clone()).await {
+        return result;
+    }
     match mode {
         "rotate-token" => {
             let config = Config::load()?;
@@ -253,40 +227,15 @@ where
         }
         "node-daemon" => {
             let directory = arg(&args, 1, "Missing node identity directory.")?;
+            #[cfg(windows)]
+            cairn_installation::native::follow_supervisor(&stop);
             cairn_installation::nodes::daemon(Path::new(directory), stop).await?;
         }
         "node-connect" => {
             let directory = arg(&args, 1, "Missing private node directory.")?;
             cairn_installation::nodes::connector::connect(Path::new(directory), stop).await?;
         }
-        "guest" => cairn_installation::microvm::guest::serve(stop).await?,
         "native-controller" => cairn_installation::native::serve(stop).await?,
-        "native-enclave" => return cairn_installation::native::docker::enclave(stop).await,
-        "native-administrator-docker" => {
-            cairn_installation::native::docker::administrator::ensure(stop).await?;
-        }
-        "native-administrator-docker-ready" => {
-            println!(
-                "{}",
-                cairn_installation::native::docker::administrator::ready().await?
-            );
-        }
-        "native-docker-stop" => {
-            if let Err(error) = cairn_installation::native::docker::stop_current().await {
-                tracing::warn!(%error, "Docker graceful shutdown incomplete; systemd must fence the workload");
-            }
-        }
-        "native-docker" => cairn_installation::native::docker::ensure().await?,
-        "native-docker-reset" => cairn_installation::native::docker::reset().await?,
-        "native-pool-migrate" => cairn_installation::native::pool_migration(&args[1..]).await?,
-        "native-watchdog" => {
-            cairn_installation::native::watchdog(
-                Path::new(arg(&args, 1, "Missing native lease file.")?),
-                arg(&args, 2, "Missing native attempt.")?,
-                stop,
-            )
-            .await?;
-        }
         "toolkit-env" => {
             let config = Config::load()?;
             let environment =
@@ -294,7 +243,6 @@ where
                     .await?;
             println!("{}", serde_json::to_string(&environment)?);
         }
-        "runner-broker" => cairn_installation::runner::serve(stop).await?,
         "mcp-stdio-allowlist" => {
             return cairn_installation::rpc::serve_filtered_mcp(
                 Path::new(arg(&args, 1, "Missing MCP tool selection.")?),
@@ -330,6 +278,13 @@ where
             .await?;
         }
         "environment-entry" => return environment_entry(stop).await,
+        #[cfg(windows)]
+        "serve" => {
+            return Err(Error::bad(
+                "The installation manager needs Linux. Windows computers run as execution nodes.",
+            ));
+        }
+        #[cfg(unix)]
         "serve" => serve(stop, router).await?,
         _ => {
             return Err(Error::bad(
@@ -356,29 +311,11 @@ async fn chat_command(binary: Option<&String>, stop: CancellationToken) -> Resul
 }
 
 async fn environment_entry(stop: CancellationToken) -> Result<i32> {
-    use std::os::fd::FromRawFd;
-    // FD 3 is supplied by the guest supervisor. Native execution connects to
-    // its root-owned socket before any provider or workload job can start.
-    let stream =
-        if std::env::var("CAIRN_ENVIRONMENT_FD").as_deref() == Ok("3") && has_control_socket() {
-            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
-            stream.set_nonblocking(true)?;
-            if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(Error::internal(std::io::Error::last_os_error()));
-            }
-            tokio::net::UnixStream::from_std(stream)?
-        } else {
-            tokio::net::UnixStream::connect(
-                cairn_installation::guest::environment().join("control.sock"),
-            )
-            .await?
-        };
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return Err(Error::internal(std::io::Error::last_os_error()));
-    }
-    let plan: Value =
-        serde_json::from_slice(&tokio::fs::read(cairn_installation::guest::plan()).await?)?;
+    #[cfg(unix)]
+    let (stream, plan) = linux_commands::connect_environment().await?;
+    #[cfg(windows)]
+    let (stream, plan) = cairn_installation::native::connect_environment().await?;
+    #[cfg(unix)]
     let _docker_activation =
         if cfg!(target_os = "linux") && cairn_installation::native::administrator(&plan) {
             Some(cairn_installation::native::docker::administrator::activate_on_request()?)
@@ -434,18 +371,21 @@ async fn provider_launch(
     let started_at_ms = cairn_installation::performance::unix_ms();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let mut plan = plan.clone();
-    cairn_installation::guest::localize(&mut plan);
-    let plan = &plan;
-    let home = &cairn_installation::guest::home();
+    #[cfg(unix)]
+    let plan = &{
+        let mut plan = plan.clone();
+        cairn_installation::guest::localize(&mut plan);
+        plan
+    };
+    let home = cairn_installation::process::workload_home()?;
     let inherited = std::env::vars().collect();
     let resumes_firecracker_session =
         plan["backend"] == "firecracker" && !text(&plan["chat"], "sessionId").is_empty();
     let mut env = if resumes_firecracker_session {
-        cairn_installation::toolkit::environment_for_resume(home, inherited, environment_ready)
+        cairn_installation::toolkit::environment_for_resume(&home, inherited, environment_ready)
             .await?
     } else {
-        cairn_installation::toolkit::environment(home, inherited).await?
+        cairn_installation::toolkit::environment(&home, inherited).await?
     };
     tracing::info!(target: "cairn_performance", operation = "runner_entry", run_id, attempt_id,
         phase = "toolkit", started_at_ms, elapsed_ms = prepared.elapsed().as_millis() as u64);
@@ -513,6 +453,7 @@ async fn provider_launch(
     })
 }
 
+#[cfg(unix)]
 /// Runs a periodic maintenance job until shutdown; failures are logged and retried.
 fn spawn_periodic(
     service: &Arc<Service>,
@@ -537,11 +478,13 @@ fn spawn_periodic(
     })
 }
 
+#[cfg(unix)]
 fn restart_receipt_transport(path: &str) -> bool {
     matches!(path, "/internal/nodes/poll" | "/internal/nodes/reply")
         || (path.starts_with("/internal/execution/") && path.ends_with("/disk-receipts"))
 }
 
+#[cfg(unix)]
 /// The node still fetches the runtime seed and plan for a retained
 /// admission already in flight, and can report its final result. Each
 /// callback keeps the ordinary node and attempt authorization.
@@ -561,6 +504,7 @@ fn drain_transport(path: &str) -> bool {
             })
 }
 
+#[cfg(unix)]
 async fn serve<F, Fut>(stop: CancellationToken, make_router: F) -> Result<()>
 where
     F: FnOnce(Arc<Service>) -> Fut,
@@ -863,6 +807,7 @@ mod tests {
         assert!(instructions.contains("cairn-resource run --memory-mib N"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
         for operation in ["seed", "plan", "lease", "auth", "result"] {

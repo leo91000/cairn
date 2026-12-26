@@ -1,3 +1,7 @@
+// A Windows build contains a node, and shares its sources with the manager and
+// the Linux backends. What only those reach would otherwise need its own gate.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 pub mod accounts;
 pub(crate) mod admission_priority;
 pub(crate) mod agent_access;
@@ -52,10 +56,11 @@ pub mod execution;
 pub use cairn_installation_core::file_lock;
 
 pub mod guest;
+#[cfg(unix)]
 mod host;
 pub mod http;
 mod installation_mcp;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod linux_abi;
 pub mod live;
 mod live_sessions;
@@ -75,6 +80,7 @@ pub mod outcome;
 pub(crate) use cairn_installation_core::parallel;
 pub use cairn_installation_core::performance;
 
+pub(crate) mod platform;
 pub mod plugins;
 pub mod process;
 pub(crate) mod project_archives;

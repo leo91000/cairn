@@ -2682,7 +2682,7 @@ abstract class AgentPageCases {
             back()
             open(AgentSection.Powers)
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
-            val label = "Créer et administrer des agents"
+            val label = "Accorder les droits administrateur natifs"
             compose.onNodeWithText(label).performScrollTo().performClick()
             val previous = fixture.server.dispatcher
             val started = CountDownLatch(1)
@@ -2734,7 +2734,7 @@ abstract class AgentPageCases {
             open(AgentSection.Powers)
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .performClick()
             back()
@@ -2838,7 +2838,7 @@ abstract class AgentPageCases {
             for (label in
                 listOf(
                     "Gérer l’installation Cairn",
-                    "Créer et administrer des agents",
+                    "Accorder les droits administrateur natifs",
                     "Navigateur (Patchright)",
                 )) {
                 compose.onNodeWithText(label).performScrollTo().performClick()
@@ -2853,7 +2853,7 @@ abstract class AgentPageCases {
             if (disableAdministration) {
                 open(AgentSection.Powers)
                 compose
-                    .onNodeWithText("Créer et administrer des agents")
+                    .onNodeWithText("Accorder les droits administrateur natifs")
                     .performScrollTo()
                     .performClick()
                 back()
@@ -2926,7 +2926,7 @@ abstract class AgentPageCases {
             open(AgentSection.Powers)
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .performClick()
             back()
@@ -2950,7 +2950,7 @@ abstract class AgentPageCases {
             )
             open(AgentSection.Powers)
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .performClick()
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
@@ -2962,7 +2962,7 @@ abstract class AgentPageCases {
             waitForEnabled("Créer l’agent")
             open(AgentSection.Powers)
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .assertIsOff()
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().assertIsOff()
@@ -2985,7 +2985,7 @@ abstract class AgentPageCases {
             open(AgentSection.Powers)
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .performClick()
             back()
@@ -2996,7 +2996,7 @@ abstract class AgentPageCases {
             fixture.agents.set(fixture.agents.get().filterNot { it.name == "Gestionnaire" })
             open(AgentSection.Powers)
             compose
-                .onNodeWithText("Créer et administrer des agents")
+                .onNodeWithText("Accorder les droits administrateur natifs")
                 .performScrollTo()
                 .performClick()
             compose.onNodeWithText("Gérer l’installation Cairn").performScrollTo().performClick()

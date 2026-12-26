@@ -653,9 +653,7 @@ private fun AgentPage(
                             preview?.hookRules.orEmpty(),
                         )
                     // Plugin grant changes are access too, so the audience line follows them.
-                    lines =
-                        lines +
-                            audienceReviewLine(audience, edited.access.agentAdministration == true)
+                    lines = lines + audienceReviewLine(audience, edited.access.installation)
                 }
                 if (needsReview(lines, preview)) {
                     val suspended = preview?.suspendedDelegations().orEmpty()

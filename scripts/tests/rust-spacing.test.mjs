@@ -56,6 +56,12 @@ describe('rust declaration spacing', () => {
     expect(spaceRustDeclarations(source)).toBe(source)
   })
 
+  it('keeps an unsafe extern block in one piece', () => {
+    const source = 'struct A;\n\nunsafe extern "C" {\n    fn first();\n}\n\nstruct B;\n'
+
+    expect(spaceRustDeclarations(source)).toBe(source)
+  })
+
   it('checks without writing, fixes tracked and new files, and leaves the index untouched', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'rust-spacing-'))
     const script = fileURLToPath(new URL('../dev/rust-spacing.mjs', import.meta.url))

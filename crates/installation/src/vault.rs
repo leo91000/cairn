@@ -1,3 +1,4 @@
+use crate::platform::os::unix::fs::OpenOptionsExt;
 use crate::{
     error::{Error, Result},
     store::{Db, Store},
@@ -9,7 +10,7 @@ use aes_gcm::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::RngCore;
 use serde_json::Value;
-use std::{io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc};
+use std::{io::Write, path::Path, sync::Arc};
 
 fn key(id: &str) -> String {
     format!("mcp-secret:{id}")

@@ -6,8 +6,8 @@ provides less isolation than Firecracker. GPU memory exhaustion, desktop slowdow
 and driver bugs remain possible; no software boundary can promise a GPU job will
 never crash a driver. Review code before testing on a personal workstation.
 
-This page is about Linux. A Mac can also be a native node, with its own requirements and
-limits: see [Running agents on a Mac](MACOS-NODES.md).
+This page covers Linux. For other computers, see [Windows nodes](NATIVE-WINDOWS.md) and
+[Macs](MACOS-NODES.md).
 
 ## Requirements and enrollment
 

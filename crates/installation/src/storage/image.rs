@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const FORMAT: &str = "local-ext4-v1";
+pub(crate) use super::IMAGE_FORMAT as FORMAT;
+
 const RECORD: &str = "image.json";
 
 #[derive(Serialize, Deserialize)]
@@ -571,8 +572,7 @@ pub(crate) async fn capacity_blocked(state: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_os = "linux"))]
-    use crate::linux_abi as libc;
+    use crate::platform::libc;
     use serde_json::json;
 
     const SIZE: u64 = 128 * 1024 * 1024;

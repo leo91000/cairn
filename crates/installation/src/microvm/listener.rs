@@ -3,6 +3,34 @@ use std::{future::Future, io, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+/// Accepting works again once resources are free or the client that left is gone.
+#[cfg(unix)]
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EINTR
+                | libc::ECONNABORTED
+        )
+    )
+}
+
+#[cfg(windows)]
+fn transient(error: &io::Error) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAECONNABORTED, WSAECONNRESET, WSAEINTR, WSAEMFILE, WSAENOBUFS,
+    };
+
+    matches!(
+        error.raw_os_error(),
+        Some(WSAEMFILE | WSAENOBUFS | WSAEINTR | WSAECONNABORTED | WSAECONNRESET)
+    )
+}
+
 pub(crate) async fn serve<T, A, F, H, R>(
     mut accept: A,
     handle: H,
@@ -26,11 +54,7 @@ where
                     Ok(stream) => {
                         connections.spawn(handle(stream));
                     },
-                    Err(error) if matches!(
-                        error.raw_os_error(),
-                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS
-                            | libc::ENOMEM | libc::EINTR | libc::ECONNABORTED)
-                    ) => {
+                    Err(error) if transient(&error) => {
                         tracing::warn!(%error, "Guest connection acceptance will retry");
                         tokio::select! {
                             () = stop.cancelled() => return Ok(()),

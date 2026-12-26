@@ -239,6 +239,7 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
 
+    #[cfg(unix)]
     #[test]
     fn native_disk_errno_survives_direct_and_serialized_writes_without_raw_diagnostics() {
         for (errno, code) in [(libc::ENOSPC, "ENOSPC"), (libc::EDQUOT, "EDQUOT")] {

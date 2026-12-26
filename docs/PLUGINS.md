@@ -565,8 +565,8 @@ Public MCP and the opted-in installation tool expose `list_plugins` and
 `manage_plugin` for setup, sign-in, forms, instance lifecycle and panels. Public
 MCP with manage access may set full instance grants through `agentIds`.
 Installation agents refuse `agentIds` and normally can only reduce existing
-grants through the grant API (ADR-0075). An [authorized administrator](adr/0102-bounded-agent-administration.md)
-can also pass on its own grants and selected credential suppliers to private agents
+grants through the grant API (ADR-0075). In a [direct owner conversation](adr/0109-installation-agent-management.md), an installation agent
+can also pass on its own grants and selected credential suppliers to idle agents used only by the owner and their rules
 with `replace_agent_plugin_grants`. Both accept `data.sharedFrom`; agent callers may reuse
 shared setup only from a fully granted instance.
 An installation management agent also needs the separate enabled instance grant
@@ -1678,8 +1678,8 @@ owner approves them with the package, and changing one changes the digest.
 `GET /api/agents/{agentId}/plugin-grants` returns the agent's revision, per-instance
 `grants` and `runCredentialInstances`. `PUT` replaces this view at that revision.
 The public MCP exposes the same `get_agent_plugin_grants` (read) and
-`replace_agent_plugin_grants` (manage) operations. Installation agents can read and reduce grants. Under [ADR-0102](adr/0102-bounded-agent-administration.md),
-an administrator may also grant its own access to private agents. Switching
+`replace_agent_plugin_grants` (manage) operations. Installation agents can read and reduce grants. In a [direct owner conversation](adr/0109-installation-agent-management.md),
+an installation agent may also grant its own access to eligible agents. Switching
 credential supplier counts as an expansion and requires the caller to hold that
 exact supplier.
 Both generated web and Android clients expose these contracts. The grant editor

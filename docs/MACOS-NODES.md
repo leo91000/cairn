@@ -22,10 +22,10 @@ separate account, or a Mac kept for this purpose, and allow only people you trus
 
 ## Add the Mac
 
-1. In Cairn, open **Machines → Add a machine** and choose **Native process**.
+1. In Cairn, open **Machines → Add a machine** and choose **macOS**.
 2. Run the command that Cairn shows on the Mac, from the account that will run the agents.
 3. Enter the single-use code when asked.
-4. In Cairn, open the new machine and choose **Switch to Native administrator**. Until
+4. In Cairn, open the new machine and choose **Allow administrator access**. Until
    then, the machine reports that it cannot run conversations.
 5. In its configuration, enable native execution, then choose the trusted people and the
    agents.
@@ -66,6 +66,7 @@ because the node must start before anyone signs in.
   limit a running one.
 - **A background job that hides its processes** by leaving its session twice can continue
   until the execution environment closes.
+- **Agents with a read-only workspace never run on a Mac**, which cannot protect it.
 - **Cairn does not manage Docker.** Agents can use a Docker installed on the Mac.
 - **The browser has no window.** Agents use the installed Chrome with a separate profile.
   Some sites refuse such a browser.
@@ -108,7 +109,7 @@ sudo tail -50 /var/log/cairn-node-gateway.log
 ## Build and qualify
 
 `.github/workflows/macos-release.yaml` builds the macOS files of a release on a Mac, and
-the images include them ([ADR-0108](adr/0108-native-nodes-on-macos.md)). To qualify a
+the images include them ([ADR-0110](adr/0110-native-nodes-on-macos.md)). To qualify a
 branch on a disposable GitHub Mac, start this manual run:
 
 ```sh

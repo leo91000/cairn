@@ -1,5 +1,6 @@
 //! Run deliverables on the shared registry.
 use super::{ResumeContext, decode};
+use crate::platform::libc;
 use crate::{
     error::{Error, Result, required},
     service::Service,

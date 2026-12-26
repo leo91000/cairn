@@ -1,4 +1,5 @@
 //! Materialize new work without updating the registered source or an existing run.
+use crate::platform::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use crate::{
     config::Config,
     error::{Error, Result},
@@ -9,7 +10,6 @@ use crate::{
 use serde_json::Value;
 use std::{
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };

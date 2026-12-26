@@ -1,7 +1,6 @@
 //! Retained native directories.
 use super::{atomic_write, quota, workspace};
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     skills::private_dir,

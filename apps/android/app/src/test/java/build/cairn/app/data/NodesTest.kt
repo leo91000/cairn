@@ -573,6 +573,15 @@ class NodesTest {
         assertTrue(health.detail.contains("commande d’installation affichée par le manager"))
         assertTrue(health.detail.contains("redémarrez cairn-native-node"))
         assertTrue(health.detail.contains("machine est inactive"))
+
+        // The Windows installer restarts the service itself.
+        val windows = native.copy(capabilities = native.capabilities.copy(os = "windows"))
+        assertTrue(nodeHealth(windows).detail.endsWith("affichée par le manager."))
+        assertTrue(
+            nodeDiagnostics(windows.copy(status = "offline"), 600_000)
+                .first()
+                .contains("le service CairnNode tourne")
+        )
     }
 
     @Test

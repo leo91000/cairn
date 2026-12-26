@@ -1,7 +1,6 @@
 use super::*;
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
 use crate::native::bases_warmer::Wanted;
+use crate::platform::libc;
 
 #[tokio::test]
 async fn first_capacity_negotiation_preempts_background_storage_and_wakes_telemetry() {

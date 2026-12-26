@@ -1,6 +1,5 @@
 use super::*;
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use rand::{RngCore, SeedableRng};
 use serde_json::json;
 use std::{io::Write, time::Instant};

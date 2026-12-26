@@ -1079,7 +1079,8 @@ test('the privilege review names every account that can use the agent', async ({
 
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await expect(review).toContainText('Added: installation management.')
-  await expect(review).toContainText('These new rights apply to: Installation owner, member@example.test. Hook rules that can use this agent: none configured.')
+  await expect(review).toContainText('In direct owner chats it can create agents and grant its own permissions')
+  await expect(review).toContainText('Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: Installation owner, member@example.test. Hook rules that can use this agent: none configured.')
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
 })
 
@@ -1119,7 +1120,7 @@ for (const keepAdministration of [true, false]) {
     await page.getByLabel('Name', { exact: true }).fill('Recovered administrator')
     await openAgentSection(page, 'Elevated rights')
     await page.getByRole('switch', { name: 'Manage this installation', exact: true }).check()
-    await page.getByRole('switch', { name: 'Create and administer agents' }).check()
+    await page.getByRole('switch', { name: 'Grant native administrator access' }).check()
     await page.getByRole('switch', { name: 'Use a browser', exact: true }).check()
     let createdId = ''
     await page.route('**/api/agents', async (route) => {
@@ -1143,7 +1144,7 @@ for (const keepAdministration of [true, false]) {
     const current = await workspace.api(path)
     expect(current.access.browser).toBe(true)
     if (!keepAdministration)
-      await page.getByRole('switch', { name: 'Create and administer agents' }).uncheck()
+      await page.getByRole('switch', { name: 'Grant native administrator access' }).uncheck()
     await workspace.api(path, 'PUT', {
       ...current,
       access: { ...current.access, agentAdministration: keepAdministration, browser: false },
@@ -1181,7 +1182,7 @@ isolatedWorkspaceTest('a committed creation with a lost reply preserves the owne
   await page.getByLabel('Name', { exact: true }).fill('Revoked manager')
   await openAgentSection(page, 'Elevated rights')
   const installation = page.getByRole('switch', { name: 'Manage this installation', exact: true })
-  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  const administration = page.getByRole('switch', { name: 'Grant native administrator access' })
   let createdId = ''
   const sent: boolean[] = []
   await page.route('**/api/agents', async (route) => {
@@ -1228,7 +1229,7 @@ isolatedWorkspaceTest('a failed creation cannot replay a superseded administrati
   await page.getByLabel('Name', { exact: true }).fill('Corrected worker')
   await openAgentSection(page, 'Elevated rights')
   const installation = page.getByRole('switch', { name: 'Manage this installation', exact: true })
-  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  const administration = page.getByRole('switch', { name: 'Grant native administrator access' })
   await installation.check()
   await administration.check()
   const sent: boolean[] = []
@@ -1278,7 +1279,7 @@ isolatedWorkspaceTest('a pending model check cannot turn an unreviewed creation 
     await expect(reserve).not.toBeChecked()
     await page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: 'Access' }).click()
     await expect(page.getByRole('switch', { name: 'Manage this installation', exact: true })).toBeDisabled()
-    await expect(page.getByRole('switch', { name: 'Create and administer agents' })).toBeDisabled()
+    await expect(page.getByRole('switch', { name: 'Grant native administrator access' })).toBeDisabled()
   }
   finally {
     release.resolve()
@@ -1329,7 +1330,7 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await page.getByLabel('Name', { exact: true }).fill('Installation helper')
   await openAgentSection(page, 'Elevated rights')
   const power = page.getByRole('switch', { name: 'Manage this installation', exact: true })
-  const administration = page.getByRole('switch', { name: 'Create and administer agents' })
+  const administration = page.getByRole('switch', { name: 'Grant native administrator access' })
   await expect(power).not.toBeChecked()
   await expect(administration).toBeDisabled()
   await power.check()
@@ -1339,9 +1340,10 @@ test('installation management is a reviewed power, and the main agent keeps its 
   await page.getByRole('button', { name: 'Create agent', exact: true }).click()
   const review = page.getByRole('dialog', { name: 'Review before saving' })
   await expect(review).toContainText('Added: installation management.')
+  await expect(review).toContainText('In direct owner chats it can create agents and grant its own permissions')
   await expect(review).toContainText('Agent administration requires a direct conversation written only by the owner. Accounts with access to this agent: Installation owner. Hook rules that can use this agent: none configured.')
   await expect(review.getByText('Power', { exact: true }).first()).toBeVisible()
-  await expect(review).toContainText('Added: create and administer agents.')
+  await expect(review).toContainText('Added: grant native administrator access.')
   await expect(review).toContainText('Only the owner can ask it to administer agents.')
   await review.screenshot({ path: testInfo.outputPath('agent-rights-review-audience.png'), animations: 'disabled' })
   await review.getByRole('button', { name: 'Save', exact: true }).click()

@@ -17,7 +17,7 @@ const script = command.slice('sudo sh -c \''.length, -1)
 
 // Run the command shown to people, with every destructive operation replaced.
 // findmnt and grep failures must stop before even a simulated removal.
-const policyHeader = readFileSync(new URL('../../crates/installation/src/native/mode.rs', import.meta.url), 'utf8').match(/const SUDO_HEADER: &str = "([^"]+)";/)![1]
+const policyHeader = readFileSync(new URL('../../crates/installation/src/native/sudo.rs', import.meta.url), 'utf8').match(/const SUDO_HEADER: &str = "([^"]+)";/)![1]
 
 function uninstall(scenario: string, policies: Record<string, string> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'cairn-uninstall-policies-'))
@@ -165,4 +165,12 @@ it('shows the same removal command for a Mac on web and Android', () => {
   expect(file).toBe('/opt/cairn-native/macos-host.py')
   expect(supervisor).toContain('SUPERVISOR = Path(\'/opt/cairn-native\')')
   expect(supervisor).toContain(`['uninstall', '${options[0]}']`)
+})
+
+it('shows the same Windows command on web and Android', () => {
+  const windows = web.match(/const windowsUninstallCommand = String\.raw`([^`]+)`/)![1]
+  const literal = android.match(/private const val WINDOWS_UNINSTALL_COMMAND =\s*("(?:\\.|[^"\\])*")/)![1]
+  expect(JSON.parse(literal.replaceAll('\\$', '$'))).toBe(windows)
+  // The account must leave the group while its service can still resolve its name.
+  expect(windows.indexOf('Remove-LocalGroupMember')).toBeLessThan(windows.indexOf('sc.exe delete'))
 })

@@ -1,6 +1,5 @@
 //! Publish guest projects only after their filesystem policy is effective.
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     skills::atomic_write,

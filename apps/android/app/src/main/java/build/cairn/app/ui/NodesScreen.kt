@@ -39,11 +39,15 @@ private const val NATIVE_UNINSTALL_COMMAND =
 private const val MACOS_UNINSTALL_COMMAND =
     "sudo /usr/bin/python3 -I /opt/cairn-native/macos-host.py uninstall --delete-data"
 
-private fun ExecutionNode.isMac() = capabilities.os == "macos"
+// `rd` accepts the long paths that conversations leave behind, unlike Windows PowerShell's
+// Remove-Item.
+private const val WINDOWS_UNINSTALL_COMMAND =
+    "Stop-Service CairnNode -ErrorAction Stop; Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'NT SERVICE\\CairnNode'; sc.exe delete CairnNode; cmd /c rd /s /q \"\\\\?\\\$env:ProgramData\\Cairn\""
 
 private fun uninstallCommand(node: ExecutionNode) =
     when {
-        node.isMac() -> MACOS_UNINSTALL_COMMAND
+        node.windows -> WINDOWS_UNINSTALL_COMMAND
+        node.mac -> MACOS_UNINSTALL_COMMAND
         node.capabilities.backend == NATIVE_BACKEND -> NATIVE_UNINSTALL_COMMAND
         else -> UNINSTALL_COMMAND
     }
@@ -68,6 +72,7 @@ fun NodesScreen(
     var storage by remember { mutableStateOf<ExecutionNode?>(null) }
     var name by remember { mutableStateOf("") }
     var backend by remember { mutableStateOf("firecracker") }
+    var os by remember { mutableStateOf(LINUX) }
     // Optional: without it, Beacon introduces the machine to the manager.
     var directAddress by remember { mutableStateOf<String?>(null) }
     var nativeCallers by remember { mutableStateOf<List<NativeCaller>>(emptyList()) }
@@ -92,6 +97,7 @@ fun NodesScreen(
         replacing = null
         name = ""
         backend = VM_BACKEND
+        os = LINUX
         directAddress = null
     }
     // Previous and new node ids: once the new node's setup ends, retiring the previous is offered.
@@ -176,6 +182,11 @@ fun NodesScreen(
             { name = it },
             backend,
             { backend = it },
+            os,
+            {
+                os = it
+                if (it != LINUX) backend = NATIVE_BACKEND
+            },
             directAddress,
             { directAddress = it },
             enrollment,
@@ -190,17 +201,22 @@ fun NodesScreen(
                             buildJsonObject {
                                 put("name", requested)
                                 put("backend", backend)
+                                put("os", os)
                                 directAddress
                                     ?.trim()
                                     ?.takeIf { it.isNotEmpty() }
                                     ?.let { put("managerUrl", it) }
                             },
                         )
-                    Analytics.track("node_token_created", mapOf("backend" to created.backend))
+                    Analytics.track(
+                        "node_token_created",
+                        mapOf("backend" to created.backend, "os" to created.os),
+                    )
                     if (asked == form) {
                         // Shown beside the code, whatever was typed since.
                         name = requested
                         backend = created.backend
+                        os = created.os
                         enrollment = created
                     }
                 }
@@ -563,7 +579,7 @@ fun NodesScreen(
         }
     }
     revoking?.let { node ->
-        val native = node.capabilities.backend == NATIVE_BACKEND
+        val mounts = node.capabilities.backend == NATIVE_BACKEND && !node.administratorOnly
         val command = uninstallCommand(node)
         Confirm(
             "Révoquer ${node.name} ?",
@@ -575,7 +591,7 @@ fun NodesScreen(
                     " Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Cela concerne toutes les conversations de cette machine. Leurs environnements expirent. Le prochain message crée un environnement vide sur une machine autorisée. Les conversations fixées à cette machine attendent un changement de placement."
                 )
                 append(
-                    "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus :"
+                    "\n\nLes fichiers restent sur la machine. Pour la désinstaller, lancez dessus${if (node.windows) ", dans PowerShell ouvert en administrateur" else ""} :"
                 )
             },
             state.busy,
@@ -588,7 +604,7 @@ fun NodesScreen(
                     "Supprimer ces répertoires efface aussi les disques de conversation conservés sur la machine.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (native)
+                if (mounts)
                     Text(
                         "Si un disque de conversation est encore monté, la commande l’affiche et s’arrête avant de supprimer quoi que ce soit : démarrez cairn-native-node pour que sa reprise libère les disques dont il est propriétaire, puis relancez la commande.",
                         style = MaterialTheme.typography.bodySmall,
@@ -723,7 +739,7 @@ private fun FirstAgents(
             "Les agents choisis pourront exécuter leurs conversations sur cette machine. Un tag ou une capacité ne donne jamais d’accès à lui seul.",
             style = MaterialTheme.typography.bodyMedium,
         )
-        if (node.nativeModeRequest?.mode == "administrator") Text(NATIVE_ADMIN_WARNING)
+        if (node.nativeModeRequest?.mode == "administrator") Text(adminWarning(node))
         val granted = node.grantedAgents(state.agents)
         state.agents.forEach { agent ->
             // The server refuses an agent on a node of another execution backend.

@@ -8,7 +8,9 @@ pub mod performance;
 pub mod process;
 pub mod run_limits;
 pub mod run_retry;
+#[cfg_attr(windows, path = "supervisor_unavailable.rs")]
 pub mod supervisor;
 pub mod tls;
+#[cfg_attr(windows, path = "toolkit_unavailable.rs")]
 pub mod toolkit;
 pub mod validation;

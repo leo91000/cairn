@@ -68,6 +68,9 @@ sudo systemctl status cairn-node-gateway
 sudo journalctl -u cairn-node-gateway
 ```
 
+A Windows computer can also join, for native execution only: see
+[Windows nodes](NATIVE-WINDOWS.md).
+
 ### Direct manager address
 
 Under **Connect directly instead**, supply a **Direct manager address** reachable

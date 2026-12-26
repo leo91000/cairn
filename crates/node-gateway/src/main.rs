@@ -50,15 +50,25 @@ async fn run() -> std::io::Result<()> {
     let stop = CancellationToken::new();
     let signal = stop.clone();
     tokio::spawn(async move {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("signal handler");
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
+        stop_requested().await;
         signal.cancel();
     });
     gateway.serve(stop).await;
     Ok(())
+}
+
+#[cfg(unix)]
+async fn stop_requested() {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("signal handler");
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// The node service ends the gateway itself; this serves a manual run.
+#[cfg(windows)]
+async fn stop_requested() {
+    let _ = tokio::signal::ctrl_c().await;
 }

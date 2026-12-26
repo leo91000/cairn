@@ -12,8 +12,7 @@ use super::{
     disk,
     spares::{self, Spare, SpareUse, Withdrawn},
 };
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     microvm::budget::Budget,
@@ -984,7 +983,7 @@ impl Warmer {
             let mut room = self.room(bases, gate.limit, &policy).await?;
             if !awaited && !self.capacity.lock().await.attempts.is_empty() {
                 // Leave most of it to the conversations that run now.
-                room /= spares::ROOM_SHARE;
+                room /= super::ROOM_SHARE;
             }
             let copying = self.copying(&lead.stop, Some(&lead.urgency));
             let admission = bases

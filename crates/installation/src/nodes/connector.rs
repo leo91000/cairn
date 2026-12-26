@@ -1,8 +1,7 @@
 //! Outbound node registration and presence. Credentials never enter process arguments.
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
-
-use super::{Capabilities, disk_capacity::AllowanceReleaseAck};
+use super::disk_capacity::AllowanceReleaseAck;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -10,11 +9,7 @@ use crate::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -86,60 +81,9 @@ fn client() -> Result<reqwest::Client> {
         .map_err(Error::internal)
 }
 
-fn mi_b(blocks: u64, block_size: libc::c_ulong) -> u64 {
-    (u128::from(blocks) * u128::from(block_size) / 1_048_576).min(u128::from(u64::MAX)) as u64
-}
-
-pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| Error::bad("Invalid node directory."))?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe { stat.assume_init() })
-}
-
-fn device_opens(path: &str) -> Option<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .ok()
-}
-
-pub fn capabilities(path: &Path) -> Result<Value> {
-    crate::host::supported()?;
-    // KVM_GET_API_VERSION must report the stable API version 12.
-    let kvm = device_opens("/dev/kvm")
-        .is_some_and(|file| unsafe { libc::ioctl(file.as_raw_fd(), 0xae00) } == 12);
-    let memory = crate::host::memory_mi_b()?;
-    // Enrollment passes its identity directory, while health passes state.
-    // Native capacity always comes from the configured pool, never either
-    // caller's controller filesystem or a nonexistent derived enrollment path.
-    let native_data = crate::native::data_path(&crate::native::state_dir());
-    let stat = filesystem(if crate::native::enabled() {
-        &native_data
-    } else {
-        path
-    })?;
-    let cpu = crate::host::cpu_count()?;
-    let detected = Capabilities {
-        os: crate::host::OS.into(),
-        arch: crate::host::ARCH.into(),
-        backend: if crate::native::enabled() {
-            cairn_contracts::NodeBackend::Native
-        } else {
-            cairn_contracts::NodeBackend::Firecracker
-        },
-        kvm,
-        cpu: u32::try_from(cpu).unwrap_or(u32::MAX),
-        memory_mi_b: memory,
-        disk_mi_b: mi_b(stat.f_bavail, stat.f_frsize),
-        disk_total_mi_b: mi_b(stat.f_blocks, stat.f_frsize),
-    };
-    Ok(serde_json::to_value(detected)?)
-}
+pub use super::host::capabilities;
+#[cfg(unix)]
+pub(crate) use super::host::filesystem;
 
 pub async fn enroll(origin: &str, directory: &Path) -> Result<()> {
     let origin = master(origin)?;
@@ -171,11 +115,7 @@ async fn register(origin: &url::Url, directory: &Path, file: &mut tokio::fs::Fil
         .trim();
     let request = EnrollRequest {
         code,
-        name: if cfg!(target_os = "macos") {
-            "Mac"
-        } else {
-            "Linux node"
-        },
+        name: super::host::NAME,
         capabilities: capabilities(directory)?,
         runtime_id: super::component_runtime(),
     };
@@ -289,7 +229,7 @@ pub async fn serve_gateway(
         };
         let socket = socket.clone();
         tokio::spawn(async move {
-            if let Ok(mut gateway) = tokio::net::UnixStream::connect(&socket).await {
+            if let Ok(mut gateway) = crate::platform::net::UnixStream::connect(&socket).await {
                 let _ = tokio::io::copy_bidirectional(&mut connection, &mut gateway).await;
             }
         });

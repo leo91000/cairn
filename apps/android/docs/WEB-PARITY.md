@@ -9,6 +9,14 @@ S3 when selected and offers separate protected native and VM switches. Both
 apps explain the risk of running binaries published by isolated tasks. Both use revision checks and record only the
 settings section in analytics. Machine credentials stay outside the apps.
 
+## Agent management in owner conversations (2026-12-26)
+
+Both apps explain that installation management includes granting the caller's
+own access in direct owner conversations, including agents used by the owner's
+rules. Both label the additional owner-only switch for native administrator
+access and retain the existing confirmation and save analytics.
+See [ADR-0109](../../../docs/adr/0109-installation-agent-management.md).
+
 ## Private agent administration (2026-12-23)
 
 Both apps expose the owner-only administration switch beside installation
@@ -109,9 +117,24 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
 
 ## Macs as machines (2026-12-26)
 
-- Both apps say that a native machine can be a Mac, with its requirements, and give the
-  command that removes Cairn from it. `capabilities.os` identifies a Mac.
-- A Mac has no protected mode: both apps offer only the switch to Native administrator.
+- Adding a machine offers macOS beside Linux and Windows on both apps, with its own
+  requirements and command. It only offers Native administrator.
+- Like a Windows machine, a Mac never offers « Passer en Natif protégé » or a switch to a
+  VM, and its warnings name the access of the account that installed Cairn, not `sudo`.
+- Both apps give the command that removes Cairn from a Mac, which
+  `scripts/tests/native-uninstall.test.ts` compares.
+
+## Windows machines (2026-12-26)
+
+- Adding a machine starts with its operating system, Linux or Windows, on both apps.
+  Windows hides the isolation choice: it only offers Native administrator, and the form
+  says so before a code is created.
+- A Windows machine never offers « Passer en Natif protégé » or a switch to a VM. Until
+  its access is confirmed, its mode panel offers « Autoriser l’accès administrateur ».
+- Both apps show the same PowerShell removal command, which
+  `scripts/tests/native-uninstall.test.ts` compares.
+- Warnings name administrator rights instead of `sudo` for these machines.
+- `node_token_created` carries `os` beside `backend`.
 
 ## Web redesign, fifth step: machines (2026-12-25)
 
@@ -2230,8 +2253,10 @@ manager's text.
 ## Expiring conversation links
 
 Owners can create, inspect, replace and revoke an unlisted live conversation link from
-conversation options on web and Android. Expiration is selectable from 1 to 720 hours,
-24 hours by default. Android uses the native share sheet; web copies the link.
+conversation options on web and Android. Expiration is one of 1 hour, 1 day (the
+default), 7 days or 30 days, or any other whole number of hours from 1 to 720. Web
+offers it in a dialog and copies the link; Android offers it in a bottom sheet and uses
+the native share sheet.
 Recipients need no account. The public read-only page includes messages and every
 published artifact version, and disables indexing and caching. Expiration, revocation
 and conversation deletion deny both history and files. The same management operations

@@ -81,7 +81,7 @@ onMounted(() => run('list'))
 
 <template>
   <Modal title="Live sessions" sheet @close="$emit('close')">
-    <div class="grid gap-4 text-sm">
+    <div class="grid gap-4 px-6.5 py-6 text-sm phone:p-5">
       <p v-if="error" role="alert" class="text-danger">
         {{ error }}
       </p>

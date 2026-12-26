@@ -59,7 +59,7 @@ impl Config {
         let mut value = serde_json::json!({
             "dataDir": get("DATA_DIR", ".data"),
             "home": home,
-            "workspaceRoots": roots.split(':').collect::<Vec<_>>(),
+            "workspaceRoots": env::split_paths(&roots).collect::<Vec<_>>(),
             "publicUrl": get("PUBLIC_URL", "http://localhost:4310"),
             "host": get("HOST", "127.0.0.1"),
             "port": port,

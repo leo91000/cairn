@@ -156,7 +156,7 @@ abstract class InstallationAccessCases {
         compose.onNodeWithTag("agent-section-Powers").performScrollTo().performClick()
         compose.onNodeWithText(label).assertIsOff().performClick()
         compose.onNodeWithText(label).assertIsOn()
-        val administration = "Créer et administrer des agents"
+        val administration = "Accorder les droits administrateur natifs"
         compose.onNodeWithText(administration).performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText(administration).assertIsOn()
         compose.onNodeWithContentDescription("Retour").performClick()

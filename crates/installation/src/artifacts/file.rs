@@ -1,15 +1,21 @@
 //! File rules shared by guest export and durable delivery. No guest path is opened on the host.
 use crate::error::{Error, Result};
-use std::{
-    ffi::CString,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
-    path::{Component, Path},
-};
+use crate::platform::{libc, os::unix::ffi::OsStrExt};
+use std::path::{Component, Path};
 
 pub const MAX_FILE: u64 = 512 * 1024 * 1024;
+
+/// The file name of a path that a workload wrote on its own node.
+pub fn name(path: &str) -> &str {
+    let drive = path.as_bytes();
+    let windows = drive.len() > 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':';
+    let end = if windows {
+        path.rsplit(['/', '\\']).next()
+    } else {
+        Path::new(path).file_name().and_then(|name| name.to_str())
+    };
+    end.filter(|name| !name.is_empty()).unwrap_or("download")
+}
 
 /// Even opening an ext4 path can need a remote block from this runtime. Keep
 /// descriptor traversal and metadata checks off its network/control workers.
@@ -24,22 +30,45 @@ fn open_export_sync(path: &Path, root: &Path) -> Result<std::fs::File> {
     #[cfg(test)]
     tests::wait_for_open(path);
 
-    if !path.is_absolute() || !(path.starts_with(root) || path.starts_with("/tmp")) {
+    #[cfg(unix)]
+    let temporary = path.starts_with("/tmp");
+    // The native controller passes its temporary directory as the root.
+    #[cfg(windows)]
+    let temporary = false;
+    if !path.is_absolute() || !(path.starts_with(root) || temporary) {
         return Err(Error::bad("Publish files from the run workspace or /tmp."));
     }
+    let file = open_unlinked(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE {
+        return Err(Error::bad("Publish a regular file of at most 512 MB."));
+    }
+    Ok(file)
+}
+
+fn publishable<'a>(component: &'a Component<'a>) -> Result<&'a std::ffi::OsStr> {
+    let Component::Normal(name) = component else {
+        return Err(Error::bad("Invalid artifact path."));
+    };
+    if name.as_bytes().starts_with(b"cairn-browser-profile-") {
+        return Err(Error::forbidden(
+            "Managed browser profile files cannot be published as artifacts.",
+        ));
+    }
+    Ok(name)
+}
+
+#[cfg(unix)]
+fn open_unlinked(path: &Path) -> Result<std::fs::File> {
+    use crate::platform::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::ffi::CString;
+
     // Walk with directory descriptors: neither parent symlinks nor concurrent renames
     // can redirect this read to a different tree. Nonblocking prevents FIFO/device hangs.
     let mut fd: OwnedFd = std::fs::File::open("/")?.into();
     let components: Vec<_> = path.components().collect();
     for (index, component) in components.iter().enumerate().skip(1) {
-        let Component::Normal(name) = component else {
-            return Err(Error::bad("Invalid artifact path."));
-        };
-        if name.as_bytes().starts_with(b"cairn-browser-profile-") {
-            return Err(Error::forbidden(
-                "Managed browser profile files cannot be published as artifacts.",
-            ));
-        }
+        let name = publishable(component)?;
         let name =
             CString::new(name.as_bytes()).map_err(|_| Error::bad("Invalid artifact path."))?;
         let directory = index + 1 < components.len();
@@ -54,10 +83,27 @@ fn open_export_sync(path: &Path, root: &Path) -> Result<std::fs::File> {
         }
         fd = unsafe { OwnedFd::from_raw_fd(next) };
     }
-    let file = std::fs::File::from(fd);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE {
-        return Err(Error::bad("Publish a regular file of at most 512 MB."));
+    Ok(std::fs::File::from(fd))
+}
+
+/// Windows cannot open a name relative to a directory handle. It can tell where
+/// an open file really is, which reveals any link or rename on the way to it.
+#[cfg(windows)]
+fn open_unlinked(path: &Path) -> Result<std::fs::File> {
+    use crate::platform::os::unix::fs::OpenOptionsExt;
+
+    for component in path.components().skip(2) {
+        publishable(&component)?;
+    }
+    let refused = |_| Error::bad("Artifact is unavailable or contains a symlink.");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(refused)?;
+    let actual = crate::platform::fs::final_path(&file).map_err(refused)?;
+    if !crate::platform::fs::same_path(&actual, path) {
+        return Err(Error::bad("Artifact is unavailable or contains a symlink."));
     }
     Ok(file)
 }
@@ -94,7 +140,7 @@ async fn snapshot_to(
     maximum: u64,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<(tempfile::NamedTempFile, u64)> {
-    use std::os::unix::fs::MetadataExt;
+    use crate::platform::os::unix::fs::MetadataExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let source = open_export(path, root).await?;
     let mut source = tokio::fs::File::from_std(source);
@@ -309,6 +355,20 @@ pub(crate) mod tests {
         sync::{LazyLock, Mutex, mpsc},
         time::Duration,
     };
+
+    #[test]
+    fn a_delivery_keeps_the_file_name_of_its_own_node() {
+        for (path, expected) in [
+            ("/data/out/report.pdf", "report.pdf"),
+            ("/data/out/a\\b.pdf", "a\\b.pdf"),
+            ("C:\\cairn\\out\\report.pdf", "report.pdf"),
+            ("C:/cairn/out/report.pdf", "report.pdf"),
+            ("C:\\cairn\\", "download"),
+            ("/", "download"),
+        ] {
+            assert_eq!(name(path), expected, "{path}");
+        }
+    }
 
     #[tokio::test]
     async fn checked_snapshot_refuses_initial_and_mid_copy_admission_without_partial_files() {

@@ -9,8 +9,7 @@ use super::{
     bases::{Bases, Ready},
     directory, disk, quota, workspace,
 };
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -24,9 +23,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Spares are a convenience: together they may take this share of the room
-/// left beyond every active grant, and they are the first thing to go.
-pub(crate) const ROOM_SHARE: u64 = 4;
+use super::storage::ROOM_SHARE;
+
 const OWNER: &str = "spare-owner.lock";
 const READY: &str = "spare-ready";
 const BASE_PIN: &str = "spare-base.pin";
@@ -686,6 +684,7 @@ fn own_bytes(state: &Path, spare: &Spare) -> Result<u64> {
 
 /// The quota projects of ready spares and the bytes each shares with its base.
 /// The caller holds the storage gate, so neither can leave meanwhile.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn shared_projects(state: &Path) -> Result<HashMap<u32, u64>> {
     let mut projects = HashMap::new();
     for spare in files(state)? {

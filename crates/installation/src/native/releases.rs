@@ -13,25 +13,31 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, sync::OnceCell};
 
-const BINARY_SIZE: u64 = 256 * 1024 * 1024;
-/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
+/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py
+/// and [`super::host_release`]).
 const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 /// The supervisors' download limit for the Patchright browser bundle (ADR-0101).
 const BROWSER_SIZE: u64 = 512 * 1024 * 1024;
+const BINARY_SIZE: u64 = 256 * 1024 * 1024;
 /// The release contract between this manager and the native host supervisor
 /// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
 /// Version 4 adds the content-addressed Patchright browser bundle.
 const NATIVE_HOST_PROTOCOL: u64 = 4;
-// Nodes can still have this update error saved when the manager upgrades.
-const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
+/// The same contract with the Windows host service, which evolves separately.
+pub(crate) const WINDOWS_HOST_PROTOCOL: u64 = 1;
 
-pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+// Nodes can still have one of these update errors saved when the manager upgrades.
+const PREVIOUS_SUPERVISOR_MESSAGES: [&str; 2] = [
+    "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.",
+    "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.",
+];
+
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager. On Linux, then restart cairn-native-node when the node is idle.";
 
 pub(crate) fn supervisor_outdated(error: Option<&str>) -> bool {
-    matches!(
-        error,
-        Some(OUTDATED_SUPERVISOR | PREVIOUS_SUPERVISOR_MESSAGE)
-    )
+    error.is_some_and(|error| {
+        error == OUTDATED_SUPERVISOR || PREVIOUS_SUPERVISOR_MESSAGES.contains(&error)
+    })
 }
 
 /// Reserve 422 on release and heartbeat for this refusal. Older connectors
@@ -95,56 +101,80 @@ impl Artifact {
 struct Platform {
     os: &'static str,
     arch: &'static str,
+    /// The version of the contract with this system's supervisor.
+    protocol: u64,
     /// Ends this system's artifact endpoints.
     suffix: &'static str,
-    artifacts: [Artifact; 3],
+    artifacts: &'static [Artifact],
 }
+
+static LINUX_ARTIFACTS: [Artifact; 3] = [
+    Artifact::binary("/proc/self/exe"),
+    Artifact::tools("/opt/cairn-native-tools.zip"),
+    Artifact::browser("/opt/cairn-native-browser.zip"),
+];
 
 static LINUX: Platform = Platform {
     os: "linux",
     arch: "x86_64",
+    protocol: NATIVE_HOST_PROTOCOL,
     suffix: "",
-    artifacts: [
-        Artifact::binary("/proc/self/exe"),
-        Artifact::tools("/opt/cairn-native-tools.zip"),
-        Artifact::browser("/opt/cairn-native-browser.zip"),
-    ],
+    artifacts: &LINUX_ARTIFACTS,
 };
+
+static MACOS_ARTIFACTS: [Artifact; 3] = [
+    Artifact::binary("/opt/cairn-node/macos/cairn"),
+    Artifact::tools("/opt/cairn-node/macos/tools.zip"),
+    Artifact::browser("/opt/cairn-node/macos/browser.zip"),
+];
 
 /// Built on a Mac and copied into the image: Apple's tools do not run on Linux.
 static MACOS: Platform = Platform {
     os: "macos",
     arch: "arm64",
+    protocol: NATIVE_HOST_PROTOCOL,
     suffix: "/macos-arm64",
-    artifacts: [
-        Artifact::binary("/opt/cairn-node/macos/cairn"),
-        Artifact::tools("/opt/cairn-node/macos/tools.zip"),
-        Artifact::browser("/opt/cairn-node/macos/browser.zip"),
-    ],
+    artifacts: &MACOS_ARTIFACTS,
 };
 
+static WINDOWS_ARTIFACTS: [Artifact; 2] = [
+    Artifact::binary("/opt/cairn-windows/cairn.exe"),
+    Artifact::tools("/opt/cairn-windows/tools.zip"),
+];
+
+/// Its supervisor downloads from the same endpoints as Linux, and names its system.
+static WINDOWS: Platform = Platform {
+    os: "windows",
+    arch: "x86_64",
+    protocol: WINDOWS_HOST_PROTOCOL,
+    suffix: "",
+    artifacts: &WINDOWS_ARTIFACTS,
+};
+
+static PLATFORMS: [&Platform; 3] = [&LINUX, &MACOS, &WINDOWS];
+
 impl Platform {
-    /// Supervisors older than macOS support name no system: they run on Linux.
-    fn requested(body: &Value) -> Result<&'static Self> {
-        if body["os"].is_null() && body["arch"].is_null() {
-            return Ok(&LINUX);
+    /// Older Linux supervisors name no system, and only name it in release requests.
+    fn requested(path: &str, body: &Value) -> Result<&'static Self> {
+        if path.ends_with(MACOS.suffix) {
+            return Ok(&MACOS);
         }
-        [&LINUX, &MACOS]
+        let Some(os) = body["os"].as_str() else {
+            return Ok(&LINUX);
+        };
+        let arch = body["arch"].as_str();
+        PLATFORMS
             .into_iter()
-            .find(|platform| body["os"] == platform.os && body["arch"] == platform.arch)
+            .find(|platform| platform.os == os && arch.is_none_or(|arch| arch == platform.arch))
             .ok_or_else(|| Error::bad("Cairn has no native node release for this system."))
     }
 
     /// The artifact behind a download endpoint.
-    fn artifact(path: &str) -> Option<&'static Artifact> {
-        let path = path.strip_prefix("/internal/nodes/native-")?;
-        [&LINUX, &MACOS].into_iter().find_map(|platform| {
-            let kind = path.strip_suffix(platform.suffix)?;
-            platform
-                .artifacts
-                .iter()
-                .find(|artifact| artifact.kind == kind)
-        })
+    fn artifact(&self, path: &str) -> Option<&'static Artifact> {
+        let kind = path
+            .strip_prefix("/internal/nodes/native-")?
+            .strip_suffix(self.suffix)?;
+        self.artifacts.iter().find(|artifact| artifact.kind == kind)
     }
 
     async fn metadata(&self) -> Result<Value> {
@@ -152,15 +182,15 @@ impl Platform {
             "version": env!("CARGO_PKG_VERSION"),
             "os": self.os,
             "arch": self.arch,
-            "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
+            "nativeHostProtocol": self.protocol,
             "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         });
-        for artifact in &self.artifacts {
+        for artifact in self.artifacts {
             let (digest, size) = artifact.digest().await.map_err(|error| {
                 if self.os == LINUX.os {
                     return error;
                 }
-                Error::unavailable("This Cairn image contains no release for macOS nodes.")
+                Error::unavailable("This manager was built without the release for this system.")
             })?;
             release[artifact.fields[0]] = digest.as_str().into();
             release[artifact.fields[1]] = (*size).into();
@@ -200,7 +230,9 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
     let s = &app.service;
     let release_request = path.ends_with("native-release");
     let protocol = input.body["nativeHostProtocol"].as_u64();
-    let compatible = protocol == Some(NATIVE_HOST_PROTOCOL);
+    let platform = Platform::requested(&path, &input.body)?;
+    let required = platform.protocol;
+    let other_system = || Error::forbidden("This release is for another operating system.");
 
     if let Some(code) = input.body["code"].as_str() {
         let invitation = s
@@ -211,26 +243,33 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
         if code.len() != 43 || invitation["backend"] != "native" {
             return Err(Error::unauthorized("Invalid native enrollment code."));
         }
+        // Invitations of earlier managers name no system.
+        if invitation["os"].as_str().unwrap_or(LINUX.os) != platform.os {
+            return Err(other_system());
+        }
     } else {
         let node = crate::nodes::transport::authenticate(s, &input.headers).await?;
-        if !super::policy::node_native(&s.node_boundary(&node).await?) {
+        let record = s.node_boundary(&node).await?;
+        if !super::policy::node_native(&record) {
             return Err(Error::forbidden(
                 "This node is not enrolled for native execution.",
             ));
         }
+        if record["capabilities"]["os"] != platform.os {
+            return Err(other_system());
+        }
         if release_request {
-            record_supervisor(s, &node, protocol).await?;
+            record_supervisor(s, &node, protocol, required).await?;
         }
     }
-    if release_request && !compatible {
+    if release_request && protocol != Some(required) {
         return Err(supervisor_refusal());
     }
 
     if release_request {
-        let platform = Platform::requested(&input.body)?;
         return Ok(Json(platform.metadata().await?).into_response());
     }
-    let Some(artifact) = Platform::artifact(&path) else {
+    let Some(artifact) = platform.artifact(&path) else {
         return Err(Error::not_found("Unknown native release operation."));
     };
     let (digest, size) = artifact.digest().await?;
@@ -252,8 +291,9 @@ async fn record_supervisor(
     s: &crate::service::Service,
     node: &str,
     protocol: Option<u64>,
+    required: u64,
 ) -> Result<()> {
-    let current = protocol == Some(NATIVE_HOST_PROTOCOL);
+    let current = protocol == Some(required);
     let node = node.to_owned();
     s.store
         .transaction(move |db| {
@@ -267,7 +307,7 @@ async fn record_supervisor(
             } else if !current && error != Some(OUTDATED_SUPERVISOR) {
                 record.update_error = Some(OUTDATED_SUPERVISOR.to_owned());
                 db.save_node(&record)?;
-                tracing::warn!(%node, ?protocol, required = NATIVE_HOST_PROTOCOL, "{OUTDATED_SUPERVISOR}");
+                tracing::warn!(%node, ?protocol, required, "{OUTDATED_SUPERVISOR}");
             }
             Ok(())
         })
@@ -280,44 +320,47 @@ mod tests {
 
     #[test]
     fn each_system_downloads_its_own_files() {
-        let requested = |body: Value| Platform::requested(&body).map(|platform| platform.os);
+        let requested = |body: Value| {
+            Platform::requested("/internal/nodes/native-release", &body).map(|platform| platform.os)
+        };
         assert_eq!(requested(json!({})).unwrap(), "linux");
-        assert_eq!(
-            requested(json!({ "os": "linux", "arch": "x86_64" })).unwrap(),
-            "linux"
-        );
-        assert_eq!(
-            requested(json!({ "os": "macos", "arch": "arm64" })).unwrap(),
-            "macos"
-        );
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("macos", "arm64"),
+            ("windows", "x86_64"),
+        ] {
+            assert_eq!(requested(json!({ "os": os, "arch": arch })).unwrap(), os);
+        }
         assert!(requested(json!({ "os": "macos", "arch": "x86_64" })).is_err());
 
-        for platform in [&LINUX, &MACOS] {
-            for artifact in &platform.artifacts {
+        for platform in PLATFORMS {
+            for artifact in platform.artifacts {
                 let path = format!(
                     "/internal/nodes/native-{}{}",
                     artifact.kind, platform.suffix
                 );
-                assert_eq!(Platform::artifact(&path).unwrap().path, artifact.path);
+                assert_eq!(platform.artifact(&path).unwrap().path, artifact.path);
+                // Linux and macOS supervisors do not name their system in downloads.
+                if platform.os != WINDOWS.os {
+                    let requested = Platform::requested(&path, &json!({})).unwrap();
+                    assert_eq!(requested.os, platform.os);
+                }
             }
         }
-        assert!(Platform::artifact("/internal/nodes/native-host.py").is_none());
+        assert!(LINUX.artifact("/internal/nodes/native-host.py").is_none());
+        assert!(WINDOWS.artifact("/internal/nodes/native-browser").is_none());
     }
 
     #[tokio::test]
     async fn an_image_without_mac_files_says_so() {
+        static MISSING: [Artifact; 1] = [Artifact::binary("/nonexistent/cairn")];
+
         let platform = Platform {
-            artifacts: [
-                Artifact::binary("/nonexistent/cairn"),
-                Artifact::tools("/nonexistent/tools.zip"),
-                Artifact::browser("/nonexistent/browser.zip"),
-            ],
-            os: "macos",
-            arch: "arm64",
-            suffix: "/macos-arm64",
+            artifacts: &MISSING,
+            ..MACOS
         };
         let error = platform.metadata().await.unwrap_err();
         assert_eq!(error.status, 503);
-        assert!(error.to_string().contains("no release for macOS nodes"));
+        assert!(error.to_string().contains("without the release"));
     }
 }

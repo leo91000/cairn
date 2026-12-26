@@ -4,6 +4,7 @@ import type { AgentAccess, Backend, ChipTone } from '../agent-access'
 import { computed, ref, useId } from 'vue'
 import { formatMiB } from '../../../../packages/contracts/nodes'
 import {
+  administratorAccess,
   backendOf,
   backendOptions,
   effectiveExclusive,
@@ -93,7 +94,7 @@ function details(node: ExecutionNode) {
     return 'local'
   return [
     node.local ? 'local' : '',
-    node.nativeModeRequest?.mode === 'administrator' ? 'Native administrator · unrestricted host sudo; owner review required' : '',
+    node.nativeModeRequest?.mode === 'administrator' ? `Native administrator · ${administratorAccess(node)} on the host; owner review required` : '',
     [...node.tags, ...(node.systemTags ?? [])].join(', '),
     `${node.capabilities.cpu} CPU`,
     formatMiB(node.capabilities.memoryMiB),

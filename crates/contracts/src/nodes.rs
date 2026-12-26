@@ -22,6 +22,26 @@ pub enum NodeBackend {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "kebab-case")]
+pub enum NodeOs {
+    #[default]
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl NodeOs {
+    /// The name that a node of this system reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "kebab-case")]
 pub enum NativeMode {
     #[default]
     Protected,
@@ -92,21 +112,37 @@ pub struct NodeCapabilities {
 
 /// Systems with a published node runtime.
 pub fn node_platform(os: &str, arch: &str) -> bool {
-    matches!((os, arch), ("linux", "x86_64") | ("macos", "arm64"))
+    matches!(
+        (os, arch),
+        ("linux" | "windows", "x86_64") | ("macos", "arm64")
+    )
 }
 
 impl NodeCapabilities {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !node_platform(&self.os, &self.arch) {
-            return Err("Nodes require Linux x86-64 or macOS on Apple silicon.");
+            return Err("Nodes require Linux or Windows on x86-64, or macOS on Apple silicon.");
         }
-        if self.os == "macos" && self.backend != NodeBackend::Native {
-            return Err("macOS nodes run only the native backend.");
+        if self.administrator_only() && self.backend != NodeBackend::Native {
+            return Err("Windows and macOS nodes only run native execution.");
         }
         if self.disk_total_mi_b > 1_099_511_627_776 {
             return Err("Invalid detected disk capacity.");
         }
         self.resources().validate()
+    }
+
+    pub fn windows(&self) -> bool {
+        self.os == "windows"
+    }
+
+    pub fn macos(&self) -> bool {
+        self.os == "macos"
+    }
+
+    /// Only Linux offers the isolation that protected execution needs.
+    pub fn administrator_only(&self) -> bool {
+        self.windows() || self.macos()
     }
 
     pub const fn resources(&self) -> NodeResources {
@@ -458,6 +494,10 @@ pub struct CreateNodeEnrollmentInput {
     #[serde(default)]
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
+    /// Windows machines and Macs only offer native execution.
+    #[serde(default)]
+    #[schemars(with = "String", pattern("^(linux|windows|macos)$"))]
+    pub os: NodeOs,
     #[serde(default)]
     pub manager_url: Option<String>,
 }
@@ -468,6 +508,10 @@ pub struct NodeEnrollment {
     pub node_id: NodeId,
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
+    /// Absent from earlier managers, which only enroll Linux machines.
+    #[serde(default)]
+    #[schemars(with = "String", pattern("^(linux|windows|macos)$"))]
+    pub os: NodeOs,
     pub route: String,
     pub manager_url: Option<String>,
     pub install_command: Option<String>,

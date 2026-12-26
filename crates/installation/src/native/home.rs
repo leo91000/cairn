@@ -4,12 +4,12 @@ use crate::{
     error::{Error, Result},
     skills::private_dir,
 };
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(super) const CLAUDE_AUTH_DIRECTORY: &str = "/run/cairn-claude-auth";
-const CLAUDE_CREDENTIALS: &str = ".claude/.credentials.json";
-const FROZEN_SKILLS: &str = ".agents/skills";
+
+pub(crate) use super::layout::persists_target;
+use super::layout::{CLAUDE_CREDENTIALS, FROZEN_SKILLS};
 
 /// macOS has no bind mounts. The durable home links to the generated files there.
 const LINKED: bool = cfg!(target_os = "macos");
@@ -42,13 +42,6 @@ async fn link(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The durable home contains directories and empty bind targets. The skill
-/// bundle uses one directory target and Claude credentials have no target.
-pub(crate) fn persists_target(relative: &Path) -> bool {
-    relative != Path::new(CLAUDE_CREDENTIALS)
-        && (relative == Path::new(FROZEN_SKILLS) || !relative.starts_with(FROZEN_SKILLS))
-}
-
 /// Budget empty work-home targets while the runtime files stay in staging.
 pub(super) fn preparation_bytes(source: &Path) -> Result<u64> {
     // The controller can add the home root, .agents and the skills mount.
@@ -74,12 +67,7 @@ pub(super) fn preparation_bytes(source: &Path) -> Result<u64> {
     Ok(entries.saturating_mul(5120))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Binding {
-    pub source: PathBuf,
-    pub target: PathBuf,
-    pub read_only: bool,
-}
+pub(crate) use super::layout::Binding;
 
 /// Recovery pins persisted inodes. Finish it before refreshing any mount target
 /// in the durable home, including an otherwise disposable empty credential file.

@@ -1,3 +1,5 @@
+> [ADR-0109](0109-installation-agent-management.md) allows grants in direct owner chats with installation access, including agents used by the owner’s rules.
+
 # Owner-authorized agent administration
 
 Accepted 2026-12-23. Partially supersedes the grant restrictions in

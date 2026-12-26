@@ -1,3 +1,4 @@
+use crate::platform::libc;
 use crate::{
     auth::{InstallationIdentity, InstallationRole},
     config::now,

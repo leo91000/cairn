@@ -1,8 +1,7 @@
 //! Run tests that must own process-global controller state in a fresh process,
 //! and bound test steps that only have to finish, not finish quickly.
 
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use std::{
     process::{Command, ExitStatus},
     time::{Duration, Instant},

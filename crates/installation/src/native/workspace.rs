@@ -1,6 +1,5 @@
 //! Native workspace ownership, file copying and disk accounting.
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     nodes::files,
@@ -12,42 +11,7 @@ use std::{
 };
 use tokio::io::BufReader;
 
-pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
-    crate::validation::uuid(run)?;
-    let path = state.join("native").join(run);
-    require_real_directory(&path)?;
-    Ok(path)
-}
-
-/// The directory of all workloads. A Linux node mounts its data pool here. A
-/// Mac has no bind mounts, so this links to the path that workloads see.
-pub(super) fn data_root(state: &Path) -> PathBuf {
-    let pool = state.join("native-data");
-    if cfg!(target_os = "macos")
-        && let Ok(target) = std::fs::read_link(&pool)
-    {
-        return target;
-    }
-    pool
-}
-
-pub(super) fn workload(state: &Path, run: &str) -> Result<PathBuf> {
-    crate::validation::uuid(run)?;
-    let path = data_root(state).join(run);
-    require_real_directory(&path)?;
-    Ok(path)
-}
-
-fn require_real_directory(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => Err(Error::conflict(
-            "Native environment directory cannot be an alias.",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
+pub(super) use super::layout::{data_root, directory, workload};
 
 pub(super) fn control_for_workload(workload: &Path) -> Result<PathBuf> {
     let pool = workload
@@ -93,6 +57,7 @@ pub(super) fn workload_for_control(control: &Path) -> Result<PathBuf> {
     )
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut bytes = Vec::new();
@@ -120,6 +85,7 @@ pub(super) fn mount_path(path: &str) -> std::io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(bytes).into())
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn parse_mount_points(mounts: &str) -> std::io::Result<Vec<PathBuf>> {
     mounts
         .lines()

@@ -1,10 +1,13 @@
 use super::{catalog::Catalog, *};
+use crate::platform::libc;
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
 use crate::{
     native::disk::{Preparation, StagingSample},
     nodes::workspace::{await_preparation, check_preparing},
 };
 use futures_util::StreamExt;
-use std::{os::unix::fs::MetadataExt, time::Duration};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
@@ -153,8 +156,8 @@ async fn download_admitted(
         &mut |bytes| admit(temporary.path(), bytes),
     )
     .await?;
-    tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
-    tokio::fs::File::open(&directory).await?.sync_all().await?;
+    crate::platform::fs::rename_fresh_async(temporary.path(), &descriptor.path(root)).await?;
+    crate::platform::fs::sync_directory_async(&directory).await?;
     Ok(tokio::fs::File::open(descriptor.path(root))
         .await?
         .into_std()
@@ -558,7 +561,8 @@ async fn stage_files(
     };
     let admission =
         crate::native::ingress::Admission::archive_staging(&data, &state, staging.path(), active)?;
-    let directory_credit = archive_directory_credit(staging.path().metadata()?.blocks());
+    let directory_credit =
+        archive_directory_credit(crate::platform::fs::blocks(&staging.path().metadata()?));
     let unwritten = peak - directory_credit;
     let reserved = if peak <= sample.available_bytes && admission.reserve_staging(unwritten)? {
         // Only ordinary placements have an existing manager-side promise
@@ -643,10 +647,7 @@ async fn stage_files(
                 pins.link(&data, archive)?;
             }
         }
-        tokio::fs::File::open(data.join("project-archives"))
-            .await?
-            .sync_all()
-            .await?;
+        crate::platform::fs::sync_directory_async(data.join("project-archives")).await?;
         drop(reservation);
     } else {
         drop(staging);
@@ -1035,7 +1036,8 @@ impl Prefetch<'_> {
             staging.path(),
             true,
         )?;
-        let credit = archive_directory_credit(staging.path().metadata()?.blocks());
+        let credit =
+            archive_directory_credit(crate::platform::fs::blocks(&staging.path().metadata()?));
         if peak > room || !admission.reserve_staging(peak - credit)? {
             return Err(crate::native::ingress::capacity_refusal());
         }
@@ -1144,10 +1146,7 @@ impl Prefetch<'_> {
             _ => {}
         }
         std::fs::hard_link(&target, &published)?;
-        tokio::fs::File::open(self.root.join("project-archives"))
-            .await?
-            .sync_all()
-            .await?;
+        crate::platform::fs::sync_directory_async(self.root.join("project-archives")).await?;
         Ok(true)
     }
 }

@@ -1,6 +1,5 @@
 //! Linux process ownership lives in systemd, including when the node daemon crashes.
-#[cfg(not(target_os = "linux"))]
-use crate::linux_abi as libc;
+use crate::platform::libc;
 use crate::{
     error::{Error, Result},
     validation::text,

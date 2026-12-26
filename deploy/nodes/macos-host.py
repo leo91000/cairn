@@ -343,7 +343,8 @@ def enroll(manager):
     try:
         release = node.request_release(manager, code=code)
     except node.urllib.error.HTTPError as error:
-        reason = {401: 'The enrollment code expired or was already used. Create a new one in Cairn.',
+        reason = {403: 'This enrollment code is for another system. In Cairn, choose macOS when you add this machine.',
+                  401: 'The enrollment code expired or was already used. Create a new one in Cairn.',
                   503: 'This Cairn installation has no release for Macs. Update Cairn, then run the same command again.'}
         raise InstallError(reason.get(error.code, f'The manager refused the installation (HTTP {error.code}).')) from None
     directory = node.prepare(manager, release, code=code)

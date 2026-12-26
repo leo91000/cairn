@@ -467,8 +467,7 @@ pub(super) async fn set_retention(jail: &Path, enabled: bool) -> Result<Status> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(target_os = "linux"))]
-    use crate::linux_abi as libc;
+    use crate::platform::libc;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{UnixListener, UnixStream},

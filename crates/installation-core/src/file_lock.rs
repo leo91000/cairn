@@ -1,9 +1,9 @@
 //! Process-scoped locks release ownership even if a concurrent fork inherited the descriptor.
 use crate::error::{Error, Result};
-use std::{
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
-};
+use std::{fs::TryLockError, path::Path};
+
+#[cfg(windows)]
+mod directory;
 
 pub struct Guard(std::fs::File);
 
@@ -11,34 +11,41 @@ impl Drop for Guard {
     fn drop(&mut self) {
         // CLOEXEC closes inherited descriptors only after exec; explicit unlock
         // releases this operation even while a child is still preparing to exec.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.0.unlock();
     }
 }
 
 pub fn exclusive(path: &Path, busy: &str) -> Result<Guard> {
-    acquire(path, busy, libc::LOCK_EX)
+    let file = open(path)?;
+    let locked = file.try_lock();
+    acquired(file, locked, busy)
 }
 
 pub fn shared(path: &Path, busy: &str) -> Result<Guard> {
-    acquire(path, busy, libc::LOCK_SH)
+    let file = open(path)?;
+    let locked = file.try_lock_shared();
+    acquired(file, locked, busy)
 }
 
-fn acquire(path: &Path, busy: &str, operation: libc::c_int) -> Result<Guard> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Err(Error::conflict(busy));
-        }
-        return Err(error.into());
+fn open(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // Files inherit the access list of their private directory on Windows.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
+}
+
+fn acquired(
+    file: std::fs::File,
+    locked: std::result::Result<(), TryLockError>,
+    busy: &str,
+) -> Result<Guard> {
+    match locked {
+        Ok(()) => Ok(Guard(file)),
+        Err(TryLockError::WouldBlock) => Err(Error::conflict(busy)),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     }
-    Ok(Guard(file))
 }
 
 /// Wait only for real flock contention. Ownership and filesystem errors remain
@@ -49,13 +56,7 @@ pub async fn exclusive_after_release(
     stop: &tokio_util::sync::CancellationToken,
     maximum_wait: std::time::Duration,
 ) -> Result<Guard> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
+    let file = open(path)?;
     let deadline = tokio::time::Instant::now() + maximum_wait;
     loop {
         if stop.is_cancelled() {
@@ -64,12 +65,10 @@ pub async fn exclusive_after_release(
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::unavailable(busy));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Guard(file));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
+        match file.try_lock() {
+            Ok(()) => return Ok(Guard(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         tokio::select! {
             () = stop.cancelled() => {
@@ -80,30 +79,51 @@ pub async fn exclusive_after_release(
     }
 }
 
+#[cfg(windows)]
+pub type DirectoryGuard = directory::Owner;
+
+#[cfg(not(windows))]
+pub type DirectoryGuard = Guard;
+
 /// Locks a directory itself. No entry is created in it, so a lock attempt
 /// cannot race with removal of the directory and leave it non-empty.
-pub fn exclusive_directory(path: &Path, busy: &str) -> Result<Guard> {
+#[cfg(not(windows))]
+pub fn exclusive_directory(path: &Path, busy: &str) -> Result<DirectoryGuard> {
     let directory = std::fs::File::open(path)?;
 
-    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::conflict(busy));
+    match directory.try_lock() {
+        Ok(()) => Ok(Guard(directory)),
+        Err(_) => Err(Error::conflict(busy)),
     }
-    Ok(Guard(directory))
+}
+
+#[cfg(windows)]
+pub fn exclusive_directory(path: &Path, busy: &str) -> Result<DirectoryGuard> {
+    directory::try_own(path)?.ok_or_else(|| Error::conflict(busy))
 }
 
 /// Waits for the current owner instead of failing. Use only where every owner
 /// holds the lock for a bounded time.
-pub async fn exclusive_directory_after_release(path: &Path) -> Result<Guard> {
+#[cfg(not(windows))]
+pub async fn exclusive_directory_after_release(path: &Path) -> Result<DirectoryGuard> {
     let directory = std::fs::File::open(path)?;
 
     tokio::task::spawn_blocking(move || {
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        directory.lock()?;
         Ok(Guard(directory))
     })
     .await
     .map_err(Error::internal)?
+}
+
+#[cfg(windows)]
+pub async fn exclusive_directory_after_release(path: &Path) -> Result<DirectoryGuard> {
+    loop {
+        if let Some(owner) = directory::try_own(path)? {
+            return Ok(owner);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(test)]

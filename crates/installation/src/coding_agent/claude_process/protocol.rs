@@ -478,7 +478,7 @@ impl Submission {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => {
                 if let Some(parent) = path.parent() {
-                    tokio::fs::File::open(parent).await?.sync_all().await?;
+                    crate::platform::fs::sync_directory_async(parent).await?;
                 }
                 Ok(None)
             }

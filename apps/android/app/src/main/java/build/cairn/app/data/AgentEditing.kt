@@ -692,7 +692,7 @@ fun agentReductions(
         .filter { it !in edited.plugins }
         .forEach { id -> add(pluginGrantLabel(id, resources.catalog)) }
     if (before.agentAdministration == true && after.agentAdministration != true)
-        add("administration des agents")
+        add("octroi des droits administrateur natifs")
     if (before.installation && !after.installation) add("gestion de l’installation")
     if (before.delegation == true && after.delegation != true) add("délégation de tâches")
     if (before.browser && !after.browser) add("navigateur Patchright")
@@ -746,11 +746,17 @@ fun agentReview(
     val after = edited.access
     val nodes = agentNodeChoices(resources.nodes)
     edited.nativeReviewNodes(resources).forEach { id ->
-        val name = resources.nodes.find { it.id == id }?.name ?: id
+        val node = resources.nodes.find { it.id == id }
+        val name = node?.name ?: id
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : accès administrateur à $name. Toutes ses conversations admises auront sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne nettoie ni ne restaure la machine.",
+                if (node?.windows == true)
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront les droits administrateur sur l’ordinateur réel. Un administrateur peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Retirer l’accès ne nettoie ni ne restaure la machine."
+                else if (node?.mac == true)
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront tous les droits du compte qui a installé Cairn sur le Mac réel. Elles peuvent lire ses fichiers et identifiants, modifier ses programmes et contourner les limites coopératives. Retirer l’accès ne nettoie ni ne restaure le Mac."
+                else
+                    "Ajout : accès administrateur à $name. Toutes ses conversations admises auront sudo sans mot de passe sur l’hôte réel. Root peut lire les fichiers et identifiants locaux, modifier les services et contourner les limites coopératives. Le retour en protégé ne nettoie ni ne restaure la machine.",
             )
         )
     }
@@ -776,14 +782,14 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : gestion de l’installation. Cet agent pourra créer des profils vides, réduire des permissions et gérer les projets, skills, connexions MCP et conversations de toute l’installation.",
+                "Ajout : gestion de l’installation. Cet agent pourra gérer les projets, skills, connexions MCP et conversations. Dans vos conversations directes, il pourra créer des agents et transmettre ses propres droits, y compris les identifiants de plugins, aux agents utilisés uniquement par vous et vos règles.",
             )
         )
     if (after.agentAdministration == true && before.agentAdministration != true)
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : administration des agents. Cet agent pourra accorder ses propres droits à des agents privés sans nouvelle confirmation, y compris la gestion de l’installation, les identifiants de plugins et sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
+                "Ajout : octroi des droits administrateur natifs. Cet agent pourra aussi accorder sudo sans mot de passe sur les machines natives approuvées. Les droits accordés resteront en place après révocation.",
             )
         )
     if (after.delegation == true && before.delegation != true)
@@ -820,7 +826,7 @@ fun agentReview(
         // The server reports work the change stops even when nothing listed here is removed.
         add(ReviewLine(ReviewKind.Reduction, "Accès modifié. ${runsSentence(runs)}"))
     if (audience != null && any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access })
-        add(audienceReviewLine(audience, after.agentAdministration == true))
+        add(audienceReviewLine(audience, after.installation))
 }
 
 /** Who the new rights reach, shown after every power or access the review lists. */

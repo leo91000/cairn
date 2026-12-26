@@ -2084,7 +2084,7 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
                 .unwrap(),
         )
     };
-    let recovery = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+    let recovery = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager. On Linux, then restart cairn-native-node when the node is idle.";
 
     // A runtime mismatch alone says nothing about the supervisor.
     assert_eq!(heartbeat().await.status(), StatusCode::CONFLICT);
