@@ -183,7 +183,10 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
             && limits(&peer) == [ATTEMPT; 2]
     });
     if !fast {
-        wait_for(Duration::from_millis(500), defaults);
+        // The peer keeps its protected rate inside the unchanged slice.
+        wait_for(Duration::from_millis(500), || {
+            limits(&reader)[0] <= SLICE - ATTEMPT && limits(slice) == [SLICE; 2]
+        });
     }
     wait_for(Duration::from_secs(5), boosted);
     fixture.loads.push(load(&peer));
@@ -271,4 +274,162 @@ fn active_burst_yields_to_a_small_reader_and_survives_reload() {
     assert!(defaults());
     drop(fixture);
     assert!(!slice.exists());
+}
+
+/// Compares the peer's 4 KiB direct reads and synchronous writes beside a bulk
+/// writer, first under the fixed limits and then under the controller.
+#[test]
+#[ignore = "requires a disposable cairnlab VM with a dedicated disk or direct loop mounted at /pool"]
+fn bulk_writer_borrows_beside_a_light_reader_without_starving_it() {
+    for flags in ["oflag=direct", "conv=notrunc"] {
+        compare_beside_light_peer(flags);
+    }
+}
+
+fn compare_beside_light_peer(flags: &str) {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
+    assert!(cmdline.split_whitespace().any(|arg| arg == "cairnlab=1"));
+
+    let mount = fs::File::open("/pool").unwrap();
+    let id = device(mount.metadata().unwrap().dev());
+    let share = format!("/sys/dev/block/{id}/bdi/max_ratio_fine");
+    let ratio = fs::read_to_string(share).unwrap().trim().parse().unwrap();
+    let slice = Path::new("/sys/fs/cgroup/cairn-io-light-peer");
+    fs::create_dir(slice).unwrap();
+    let mut fixture = Fixture {
+        slice,
+        loads: Vec::new(),
+    };
+    fs::write(slice.join("cgroup.subtree_control"), "+io +memory").unwrap();
+    let service = |digit| {
+        let attempt = format!("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa{digit}");
+        let group = slice.join(format!(
+            "cairn-io-light-peer-{}.slice",
+            attempt.replace('-', "")
+        ));
+        fs::create_dir(&group).unwrap();
+        fs::write(group.join("cgroup.subtree_control"), "+io +memory").unwrap();
+        let path = group.join(format!("cairn-native-{attempt}.service"));
+        fs::create_dir(&path).unwrap();
+        set(&path, &id, [0; 2], [ATTEMPT; 2]).unwrap();
+        path
+    };
+    let writer = service('a');
+    let peer = service('b');
+    set(slice, &id, [0; 2], [SLICE; 2]).unwrap();
+
+    let mut file = tempfile::NamedTempFile::new_in("/pool").unwrap();
+    file.write_all(&vec![1; 32 * MIB as usize]).unwrap();
+    file.as_file().sync_all().unwrap();
+    let output = tempfile::NamedTempFile::new_in("/pool").unwrap();
+    fixture.loads.push(
+        Command::new("/bin/bash")
+            .args([
+                "-ec",
+                r#"echo $$ > "$1/cgroup.procs"
+                while :; do
+                    dd if=/dev/zero of="$2" "$3" bs=1M count=256 conv=notrunc status=none
+                done"#,
+                "writer",
+            ])
+            .arg(&writer)
+            .arg(output.path())
+            .arg(flags)
+            .spawn()
+            .unwrap(),
+    );
+
+    let written = || {
+        counters(&writer.join("io.stat"), &id, ["rbytes", "wbytes"])
+            .unwrap()
+            .unwrap_or_default()[1]
+    };
+    let cpu_ticks = || -> u64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+        fields
+            .skip(11)
+            .take(2)
+            .map(|v| v.parse::<u64>().unwrap())
+            .sum()
+    };
+    // Reports the median, p99 and maximum latency in microseconds, for reads
+    // and then for writes, with the CPU time of this process in 10 ms ticks.
+    let measure = || {
+        let before = written();
+        let cpu = cpu_ticks();
+        let start = Instant::now();
+        let mut reads = Command::new("python3")
+            .args([
+                "-c",
+                r#"import mmap, os, random, sys, time
+open(sys.argv[1] + "/cgroup.procs", "w").write(str(os.getpid()))
+fd = os.open(sys.argv[2], os.O_RDWR | os.O_DIRECT | os.O_DSYNC)
+page = mmap.mmap(-1, 4096)
+samples = [[], []]
+for _ in range(1000):
+    for kind, call in enumerate((os.preadv, os.pwritev)):
+        begin = time.perf_counter()
+        call(fd, [page], random.randrange(8192) * 4096)
+        samples[kind].append((time.perf_counter() - begin) * 1e6)
+        time.sleep(0.0025)
+for values in samples:
+    values.sort()
+    print(int(values[500]), int(values[990]), int(values[-1]))"#,
+            ])
+            .arg(&peer)
+            .arg(file.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Count how often the writer's limit moves, not only its average.
+        let (mut raised, mut samples, mut changes, mut last) = (0, 0, 0, None);
+        while reads.try_wait().unwrap().is_none() {
+            let limit = counters(&writer.join("io.max"), &id, BANDWIDTH)
+                .unwrap()
+                .unwrap()[1];
+            samples += 1;
+            raised += u32::from(limit > ATTEMPT);
+            changes += u32::from(last.replace(limit).is_some_and(|old| old != limit));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let lent = format!("lent {}%, {changes} changes", raised * 100 / samples);
+        let reads = reads.wait_with_output().unwrap();
+        assert!(reads.status.success(), "{reads:?}");
+        let latency: Vec<u64> = String::from_utf8(reads.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        let rate = (written() - before) as f64 / start.elapsed().as_secs_f64() / MIB as f64;
+        (
+            rate,
+            latency,
+            changes,
+            format!("{lent}, CPU {}", cpu_ticks() - cpu),
+        )
+    };
+
+    thread::sleep(Duration::from_secs(1));
+    let (fixed_rate, fixed, _, fixed_cpu) = measure();
+    let governor =
+        start_with_settings(&mount, slice.to_owned(), ratio, "/nonexistent".into()).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    let (lent_rate, lent, changes, lent_cpu) = measure();
+    eprintln!("{flags} fixed: writer {fixed_rate:.0} MiB/s, peer {fixed:?} us, {fixed_cpu}");
+    eprintln!("{flags} controller: writer {lent_rate:.0} MiB/s, peer {lent:?} us, {lent_cpu}");
+
+    drop(governor);
+    drop(fixture);
+    assert!(!slice.exists());
+
+    assert!(lent_rate > fixed_rate * 2.0, "the writer did not borrow");
+    assert!(changes <= 8, "the loan keeps toggling");
+    // Paced requests must stay interactive. Allow noise on short waits.
+    for i in [1, 4] {
+        assert!(
+            lent[i] <= (fixed[i] * 2).max(5_000),
+            "the light peer slowed down"
+        );
+    }
 }

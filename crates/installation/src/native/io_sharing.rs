@@ -1,5 +1,6 @@
 //! Lend idle bandwidth to one attempt, a qualified pair or a busy group. Otherwise
-//! split the protected slice among sustained bulk transfers.
+//! split the protected slice among sustained bulk transfers, or give one of them
+//! what its light peers leave unused.
 //! systemd retains the conservative configuration on both units. Only the
 //! running kernel cgroups change, never the loop or backing disk's queue.
 use std::{
@@ -25,6 +26,10 @@ pub(super) const SLICE: u64 = 256 * MIB;
 const MAX: u64 = 8192 * MIB;
 const SAMPLE: Duration = Duration::from_millis(100);
 const ACTIVE: Duration = Duration::from_millis(300);
+// One short flush or an unrelated burst can fill a single window. Probe again
+// soon, and take the long pause only when saturation returns or persists.
+const ISOLATED: Duration = Duration::from_secs(1);
+const RECURRENCE: Duration = Duration::from_secs(10);
 
 fn device(id: u64) -> String {
     format!("{}:{}", libc::major(id), libc::minor(id))
@@ -286,6 +291,12 @@ struct ActiveAttempt {
     sustained: [bool; 2],
 }
 
+impl ActiveAttempt {
+    fn light(&self) -> bool {
+        !self.batch && self.delta.iter().all(|&bytes| bytes < MIB)
+    }
+}
+
 #[derive(Default)]
 struct Demand {
     bytes: Pair,
@@ -366,15 +377,69 @@ struct Policy {
     attempts: HashMap<PathBuf, Demand>,
     previous: Option<([Stats; 2], Instant)>,
     retry: Option<Instant>,
+    saturated: Option<Instant>,
+    alerts: Vec<Instant>,
+    beside_peer: bool,
 }
 
 impl Policy {
     fn discard_samples(&mut self) {
-        // A disappearing service invalidates deltas, not the disk cooldown.
+        // A disappearing service invalidates deltas, not the disk cooldown
+        // or the saturation history that decides its length.
         self.group = group::Group::default();
+        self.beside_peer = false;
         self.previous = None;
         self.capacity = mixed::Capacity::default();
         self.attempts.clear();
+    }
+
+    /// Pauses loans after the short watch saw pressure. `slow` reports a late
+    /// interval that was saturated throughout, not merely observed late.
+    fn alert(&mut self, delay: Duration, qualified: bool, slow: bool, now: Instant) {
+        let delay = if self.beside_peer && !slow {
+            // A few milliseconds are weak evidence, and the light peers still
+            // have their reserved rate. Ending the loan is enough at first.
+            self.back_off(delay.min(ISOLATED), now)
+        } else {
+            if delay > ISOLATED {
+                self.saturated = Some(now);
+            }
+            if qualified {
+                delay.min(ISOLATED)
+            } else {
+                delay
+            }
+        };
+        self.retry = self.retry.max(Some(now + delay));
+        self.discard_samples();
+    }
+
+    /// Lengthens the pause once pressure has ended three loans beside light
+    /// peers in a short time, whatever the kind of pressure.
+    fn back_off(&mut self, delay: Duration, now: Instant) -> Duration {
+        self.alerts
+            .retain(|&at| now.duration_since(at) < RECURRENCE);
+        self.alerts.push(now);
+        if self.alerts.len() < 3 {
+            return delay;
+        }
+        self.alerts.clear();
+        Duration::from_secs(30)
+    }
+
+    fn confirm_saturation(&mut self, delay: Duration, late: bool, now: Instant) -> Duration {
+        // Fast small requests already use a shorter pause and say nothing
+        // about the disk's ability to sustain a bulk transfer.
+        if delay <= ISOLATED {
+            return delay;
+        }
+
+        let recurring = self
+            .saturated
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < RECURRENCE);
+        // A late observation averages several windows, so it is not isolated.
+        if recurring || late { delay } else { ISOLATED }
     }
 
     fn sample(
@@ -400,13 +465,21 @@ impl Policy {
         let previous = self.previous.replace((stats, now));
         // Disk pressure can coincide with a peer arriving, a service being
         // collected, or a shorter retry. Remember it independently of demand.
+        let beside_peer = std::mem::take(&mut self.beside_peer) && current.is_some();
         if let Some((prev, time)) = previous {
             let elapsed = now.duration_since(time);
-            for (current, old) in stats.iter().zip(prev) {
-                if let Some(delay) = current.cooldown(old, elapsed) {
-                    self.capacity = mixed::Capacity::default();
-                    self.retry = self.retry.max(Some(now + delay));
+            let cooldown = stats
+                .iter()
+                .zip(prev)
+                .filter_map(|(current, old)| current.cooldown(old, elapsed))
+                .max();
+            if let Some(delay) = cooldown {
+                let mut delay = self.confirm_saturation(delay, elapsed > SAMPLE * 2, now);
+                if beside_peer {
+                    delay = delay.max(self.back_off(delay, now));
                 }
+                self.capacity = mixed::Capacity::default();
+                self.retry = self.retry.max(Some(now + delay));
             }
         }
 
@@ -483,7 +556,11 @@ impl Policy {
         }
         let Some((pool_bytes, disk_bytes)) = quiet else {
             self.capacity = mixed::Capacity::default();
-            self.retry = Some(now + Duration::from_secs(1));
+            let mut delay = ISOLATED;
+            if beside_peer {
+                delay = self.back_off(delay, now);
+            }
+            self.retry = Some(now + delay);
             return Ok(None);
         };
         // The two block layers are sampled sequentially. Allow a few requests
@@ -562,6 +639,16 @@ impl Policy {
                 self.capacity.reset_split();
                 return Ok(Some(loans));
             }
+            // A calm disk admits the loan. Once lent, the ordinary queue check
+            // above and the short pressure watch decide when it ends. The extra
+            // traffic alone would otherwise revoke and restore it repeatedly.
+            if let Some(loans) = beside_light_peers(&busy, progress)
+                && (calm || extends(current, &loans))
+            {
+                self.beside_peer = true;
+                self.capacity.reset_split();
+                return Ok(Some(loans));
+            }
 
             // Without recent speed evidence the parent stays at its baseline.
             if SLICE / busy.len() as u64 <= ATTEMPT
@@ -627,6 +714,50 @@ impl Policy {
         });
         Ok((rates != [ATTEMPT; 2]).then_some(Loans::from([(path, rates)])))
     }
+}
+
+/// Lets one bulk transfer use the part of the slice that its light peers cannot
+/// claim. Each peer keeps its whole protected rate and the slice stays at its
+/// baseline, so this needs a calm disk and matching progress on both layers, but
+/// no earlier throughput measurement.
+fn beside_light_peers(busy: &[ActiveAttempt], progress: Pair) -> Option<Loans> {
+    let mut heavy = busy.iter().filter(|a| a.sustained.contains(&true));
+    let (Some(bulk), None) = (heavy.next(), heavy.next()) else {
+        return None;
+    };
+    let mut peers = busy.iter().filter(|a| a.path != bulk.path);
+    let confirmed = (0..2)
+        .filter(|&i| bulk.sustained[i])
+        .all(|i| progress[i] as f64 >= bulk.delta[i] as f64 * 0.64);
+    if !peers.all(ActiveAttempt::light) || !confirmed {
+        return None;
+    }
+
+    let protected = ATTEMPT * (busy.len() as u64 - 1);
+    let directions = bulk.sustained.iter().filter(|&&active| active).count() as u64;
+    let share = SLICE.saturating_sub(protected) / directions;
+    if share <= ATTEMPT {
+        return None;
+    }
+
+    // List the peers too, so that the short pressure watch covers the loan.
+    let loans = busy.iter().map(|attempt| {
+        let rates = attempt
+            .sustained
+            .map(|active| if active { share } else { ATTEMPT });
+        (attempt.path.clone(), rates)
+    });
+    Some(loans.collect())
+}
+
+/// Whether every direction raised by `next` is already raised.
+fn extends(current: Option<&Loans>, next: &Loans) -> bool {
+    current.is_some_and(|current| {
+        next.iter().all(|(path, rates)| {
+            let held = current.get(path).copied().unwrap_or([ATTEMPT; 2]);
+            (0..2).all(|i| rates[i] <= ATTEMPT || held[i] > ATTEMPT)
+        })
+    })
 }
 
 struct Governor {
@@ -893,9 +1024,17 @@ mod tests {
         let loan = sample(1, None).unwrap();
         assert_eq!(loan[&writer], [ATTEMPT, SLICE]);
         fs::write(reader.join("io.stat"), format!("{ID} rbytes=4096 wbytes=0")).unwrap();
-        assert_eq!(sample(2, Some(&loan)), None);
-        assert_eq!(sample(4, None), None);
-        assert_eq!(sample(5, None), Some(loan));
+        // The slice stays at its baseline and the peer keeps its whole share.
+        let beside_peer = Loans::from([
+            (writer.clone(), [ATTEMPT, SLICE - ATTEMPT]),
+            (reader.clone(), [ATTEMPT; 2]),
+        ]);
+        assert_eq!(sample(2, Some(&loan)), Some(beside_peer.clone()));
+        assert_eq!(pair::parent(&beside_peer), [SLICE; 2]);
+        assert_eq!(sample(3, Some(&beside_peer)), Some(beside_peer.clone()));
+        // Demand has not grown, so the peer leaving does not raise the limit.
+        let alone = Loans::from([(writer.clone(), [ATTEMPT, SLICE - ATTEMPT])]);
+        assert_eq!(sample(5, Some(&beside_peer)), Some(alone));
     }
 
     #[test]
@@ -1248,6 +1387,257 @@ mod tests {
     }
 
     #[test]
+    fn isolated_saturation_pauses_briefly_and_only_recurrence_pauses_longer() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = service(root.path(), 'a');
+        let start = Instant::now();
+        let mut policy = Policy {
+            previous: Some(([Stats::default(); 2], start)),
+            ..Policy::default()
+        };
+        let mut pool = Stats::default();
+        let mut disk = Stats::default();
+        let mut sample = |tick: u32, busy: u64| {
+            for (layer, busy) in [(&mut pool, busy), (&mut disk, busy)] {
+                layer.bytes += 13 * MIB / 2;
+                layer.operations += 300;
+                layer.millis += 100;
+                layer.busy += busy;
+            }
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} rbytes=0 wbytes={}", pool.bytes),
+            )
+            .unwrap();
+            policy
+                .decide(root.path(), ID, None, [pool, disk], start + SAMPLE * tick)
+                .unwrap()
+        };
+
+        assert_eq!(sample(1, 85), None);
+        for tick in 2..11 {
+            assert_eq!(sample(tick, 2), None, "tick {tick}");
+        }
+        let loan = sample(11, 2).expect("an isolated spike must not hold the cap");
+        assert_eq!(loan[&writer], [ATTEMPT, SLICE]);
+
+        // Saturation soon after the probe means the disk cannot keep up.
+        assert_eq!(sample(12, 85), None);
+        for tick in 13..312 {
+            assert_eq!(sample(tick, 2), None, "tick {tick}");
+        }
+        assert!(sample(312, 2).is_some());
+    }
+
+    #[test]
+    fn late_or_remembered_saturation_keeps_the_long_pause() {
+        let now = Instant::now();
+        let long = Duration::from_secs(30);
+        let mut policy = Policy::default();
+        assert_eq!(policy.confirm_saturation(ACTIVE, false, now), ACTIVE);
+        assert_eq!(policy.saturated, None);
+        assert_eq!(policy.confirm_saturation(long, false, now), ISOLATED);
+
+        // Lost samples erase deltas, not the evidence of a slow disk.
+        policy.discard_samples();
+        let soon = now + RECURRENCE - SAMPLE;
+        assert_eq!(policy.confirm_saturation(long, false, soon), long);
+        let later = soon + RECURRENCE;
+        assert_eq!(policy.confirm_saturation(long, false, later), ISOLATED);
+
+        // The policy itself must recognize a window observed too late.
+        for (delay, pause) in [(SAMPLE, ISOLATED), (SAMPLE * 3, long)] {
+            let root = tempfile::tempdir().unwrap();
+            let mut policy = Policy {
+                previous: Some(([Stats::default(); 2], now)),
+                ..Policy::default()
+            };
+            let slow = Stats {
+                bytes: MIB,
+                operations: 1,
+                busy: delay.as_millis() as u64,
+                ..Stats::default()
+            };
+            let at = now + delay;
+            assert!(
+                policy
+                    .decide(root.path(), ID, None, [slow; 2], at)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(policy.retry, Some(at + pause));
+        }
+    }
+
+    #[test]
+    fn short_alerts_back_off_beside_light_peers_and_pause_other_loans() {
+        let now = Instant::now();
+        let long = Duration::from_secs(30);
+        let pause = |policy: &mut Policy, delay, qualified, slow, seconds| {
+            let at = now + Duration::from_secs(seconds);
+            policy.retry = None;
+            policy.alert(delay, qualified, slow, at);
+            policy.retry.unwrap() - at
+        };
+        for (delay, short) in [(long, ISOLATED), (ACTIVE, ACTIVE)] {
+            let mut policy = Policy::default();
+            for (at, expected) in [(0, short), (9, short), (11, short), (12, long), (43, short)] {
+                policy.beside_peer = true;
+                assert_eq!(pause(&mut policy, delay, false, false, at), expected);
+                assert_eq!(policy.saturated, None);
+            }
+        }
+
+        // A late interval that was saturated is strong evidence at once.
+        let mut policy = Policy {
+            beside_peer: true,
+            ..Policy::default()
+        };
+        assert_eq!(pause(&mut policy, long, false, true, 0), long);
+
+        // Other loans keep the long pause, and their alert makes a following
+        // saturated window recurrent.
+        let mut policy = Policy::default();
+        assert_eq!(pause(&mut policy, ACTIVE, false, false, 0), ACTIVE);
+        assert_eq!(policy.saturated, None);
+        assert_eq!(pause(&mut policy, long, false, false, 0), long);
+        assert_eq!(pause(&mut policy, long, true, false, 0), ISOLATED);
+        assert_eq!(policy.confirm_saturation(long, false, now + SAMPLE), long);
+    }
+
+    #[test]
+    fn pressure_that_keeps_ending_a_loan_beside_a_light_peer_stops_the_probes() {
+        // End each loan with a short alert, a long queue, or a disk kept busy
+        // by fast small requests.
+        for ending in ["alert", "queue", "small"] {
+            let root = tempfile::tempdir().unwrap();
+            let writer = service(root.path(), 'a');
+            let peer = service(root.path(), 'b');
+            let mut policy = Policy::default();
+            let start = Instant::now();
+            let mut stats = Stats::default();
+            let mut current: Option<Loans> = None;
+            let mut lent = Vec::new();
+            for tick in 0..450u32 {
+                let now = start + SAMPLE * tick;
+                let loaded = current.is_some();
+                if loaded && ending == "alert" {
+                    policy.alert(ACTIVE, false, false, now);
+                    current = None;
+                }
+                stats.bytes += 7 * MIB;
+                stats.operations += 1000;
+                stats.millis += 100;
+                stats.busy += if loaded && ending == "small" { 95 } else { 20 };
+                stats.pending = if loaded && ending == "queue" { 9 } else { 0 };
+                let read = u64::from(tick + 1) * 4096;
+                let written = stats.bytes;
+                fs::write(peer.join("io.stat"), format!("{ID} rbytes={read} wbytes=0")).unwrap();
+                fs::write(
+                    writer.join("io.stat"),
+                    format!("{ID} rbytes=0 wbytes={written}"),
+                )
+                .unwrap();
+                current = policy
+                    .decide(root.path(), ID, current.as_ref(), [stats; 2], now)
+                    .unwrap();
+                if current.is_some() && !loaded {
+                    lent.push(tick);
+                }
+            }
+            // Three attempts, a 30 s pause, then three more at most.
+            assert!((4..=6).contains(&lent.len()), "{ending}: {lent:?}");
+            assert!(lent[3] - lent[2] >= 300, "{ending}: {lent:?}");
+        }
+    }
+
+    #[test]
+    fn a_loan_beside_a_light_peer_starts_calm_and_holds_until_the_disk_queues() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = service(root.path(), 'a');
+        let peer = service(root.path(), 'b');
+        let mut policy = Policy::default();
+        let start = Instant::now();
+        let mut stats = Stats::default();
+        let mut sample = |tick: u32, current: Option<&Loans>, busy, pending| {
+            stats.bytes += 7 * MIB;
+            stats.operations += 200;
+            stats.millis += 100;
+            stats.busy += busy;
+            stats.pending = pending;
+            let read = u64::from(tick + 1) * 4096;
+            fs::write(peer.join("io.stat"), format!("{ID} rbytes={read} wbytes=0")).unwrap();
+            fs::write(
+                writer.join("io.stat"),
+                format!("{ID} rbytes=0 wbytes={}", stats.bytes),
+            )
+            .unwrap();
+            policy
+                .decide(root.path(), ID, current, [stats; 2], start + SAMPLE * tick)
+                .unwrap()
+        };
+        assert_eq!(sample(0, None, 5, 0), None);
+        assert_eq!(sample(1, None, 5, 0), None);
+        // Half busy is not calm enough to start, only to continue.
+        assert_eq!(sample(2, None, 50, 0), None);
+        let loan = sample(3, None, 5, 0).unwrap();
+        assert_eq!(loan[&writer], [ATTEMPT, SLICE - ATTEMPT]);
+        assert_eq!(loan[&peer], [ATTEMPT; 2]);
+        assert_eq!(pair::parent(&loan), [SLICE; 2]);
+        assert_eq!(sample(4, Some(&loan), 50, 4), Some(loan.clone()));
+        assert_eq!(sample(5, Some(&loan), 5, 9), None);
+    }
+
+    #[test]
+    fn a_bulk_writer_leaves_each_light_peer_its_protected_share() {
+        let attempt = |digit, delta: Pair, sustained| ActiveAttempt {
+            path: PathBuf::from(format!("{digit}")),
+            delta,
+            recent: delta.map(|bytes| bytes > 0),
+            batch: false,
+            sustained,
+        };
+        let writer = attempt('a', [0, 7 * MIB], [false, true]);
+        let copy = attempt('a', [7 * MIB; 2], [true; 2]);
+        let light = |digit| attempt(digit, [4096, 0], [false; 2]);
+        let granted = |busy: &[ActiveAttempt]| {
+            beside_light_peers(busy, [7 * MIB; 2]).map(|loans| loans[Path::new("a")])
+        };
+
+        assert_eq!(
+            granted(&[writer.clone(), light('b')]),
+            Some([ATTEMPT, SLICE - ATTEMPT])
+        );
+        assert_eq!(
+            granted(&[light('b'), writer.clone(), light('c')]),
+            Some([ATTEMPT, SLICE - 2 * ATTEMPT])
+        );
+        assert_eq!(
+            granted(&[copy.clone(), light('b')]),
+            Some([(SLICE - ATTEMPT) / 2; 2])
+        );
+
+        // Completed reads cannot vouch for a write still waiting on disk.
+        let unconfirmed = [writer.clone(), light('b')];
+        assert_eq!(beside_light_peers(&unconfirmed, [7 * MIB, 0]), None);
+
+        // Nothing is left to lend, or the peer is no longer light.
+        assert_eq!(granted(&[copy, light('b'), light('c')]), None);
+        assert_eq!(
+            granted(&[writer.clone(), light('b'), light('c'), light('d')]),
+            None
+        );
+        let moderate = attempt('b', [2 * MIB, 0], [false; 2]);
+        assert_eq!(granted(&[writer.clone(), moderate]), None);
+        let mut pending = light('b');
+        pending.batch = true;
+        assert_eq!(granted(&[writer.clone(), pending]), None);
+        let second = attempt('b', [7 * MIB, 0], [true, false]);
+        assert_eq!(granted(&[writer, second]), None);
+        assert_eq!(granted(&[light('b'), light('c')]), None);
+    }
+
+    #[test]
     fn saturation_during_contention_extends_the_device_cooldown() {
         let root = tempfile::tempdir().unwrap();
         let reader = service(root.path(), 'a');
@@ -1256,6 +1646,7 @@ mod tests {
         let mut policy = Policy {
             previous: Some(([Stats::default(); 2], start)),
             retry: Some(start + Duration::from_secs(1)),
+            saturated: Some(start),
             ..Policy::default()
         };
         fs::write(
@@ -1283,8 +1674,12 @@ mod tests {
     fn slow_backing_disk_blocks_growth_even_after_a_quiet_window() {
         let root = tempfile::tempdir().unwrap();
         let child = service(root.path(), 'a');
-        let mut policy = Policy::default();
         let start = Instant::now();
+        // The disk was saturated recently, so its next window earns the long pause.
+        let mut policy = Policy {
+            saturated: Some(start),
+            ..Policy::default()
+        };
         for tick in [0u32, 1, 12, 13] {
             if tick == 12 {
                 // Model collection between read_dir and opening io.stat.
@@ -1536,7 +1931,11 @@ mod tests {
         for _ in 0..3 {
             step(200 * MIB, 0, false);
         }
-        assert!(step(6 * MIB, 4096, true).is_none());
+        // A light peer still allows only the unused part of the ordinary slice.
+        assert!(step(6 * MIB, 4096, false).is_none());
+        let unqualified = step(6 * MIB, 4096, true).unwrap();
+        assert_eq!(unqualified[&a], [SLICE - ATTEMPT, ATTEMPT]);
+        assert_eq!(pair::parent(&unqualified), [SLICE; 2]);
         for _ in 0..4 {
             step(200 * MIB, 0, true);
         }
