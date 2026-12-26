@@ -610,6 +610,10 @@ pub struct HookRuleSummary {
     pub execution_agent_id: AgentId,
     /// Agents the rule starts, besides its execution agent.
     pub started_agent_ids: Vec<AgentId>,
+    /// Projects the rule starts a conversation in, when it names them. Absent from an older installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub started_project_ids: Option<Vec<ProjectId>>,
     /// Plugin instances whose tools the rule calls.
     pub tool_instance_ids: Vec<PluginInstanceId>,
     pub blocks: Vec<HookRuleBlock>,

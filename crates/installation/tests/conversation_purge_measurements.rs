@@ -2,7 +2,7 @@
 use crate::common::run_fixture::DbRunFixture;
 use cairn_contracts::EventKind;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{config::id, service::Service, store::Store};
 use serde_json::{Value, json};

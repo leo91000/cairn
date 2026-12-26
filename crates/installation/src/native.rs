@@ -22,8 +22,6 @@ mod dedupe;
 pub(crate) mod directory;
 #[cfg(unix)]
 pub(crate) mod disk;
-#[cfg(unix)]
-mod disk_measure;
 pub(crate) mod disk_recovery;
 #[cfg(unix)]
 pub mod docker;
@@ -35,8 +33,6 @@ mod host_release;
 mod identity;
 #[cfg(unix)]
 pub(crate) mod ingress;
-#[cfg(unix)]
-mod io_sharing;
 pub(crate) mod layout;
 #[cfg(unix)]
 pub(crate) mod limits;
@@ -76,8 +72,6 @@ pub(crate) use mode::matches as mode_matches;
 pub(crate) use node_budget::native_budget;
 pub(crate) use storage::ROOM_SHARE;
 
-#[cfg(unix)]
-pub use disk_measure::command as measure_disk;
 #[cfg(unix)]
 pub use quota::migration::command as pool_migration;
 #[cfg(unix)]

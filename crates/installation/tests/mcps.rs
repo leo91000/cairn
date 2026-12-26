@@ -3,7 +3,7 @@ use common::AgentFixture;
 use common::ChatRunFixture;
 use common::McpFixture;
 
-mod common;
+use crate::common;
 
 use common::{
     mcp_oauth_fixture::{consent_callback, oauth_provider},

@@ -3,12 +3,11 @@ use crate::common::run_fixture::RunFixture;
 use common::AgentFixture;
 use common::ChatRunFixture;
 
-#[path = "wait_for/blocked_turn.rs"]
 mod blocked_turn;
-mod common;
-#[path = "wait_for/groups.rs"]
+
+use crate::common;
+
 mod groups;
-#[path = "wait_for/pr_checks.rs"]
 mod pr_checks;
 
 use cairn_installation::{

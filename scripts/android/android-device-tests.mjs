@@ -438,6 +438,10 @@ async function run(options) {
   const shard = options.shard || { index: 1, count: 1 }
   await mkdir(options.output, { recursive: true })
 
+  // On a slow emulator the launcher can stop responding. Its system dialog would
+  // cover the app and take its focus for the rest of the shard.
+  await adb(['shell', 'settings', 'put', 'global', 'hide_error_dialogs', '1'])
+
   // -g grants runtime permissions as Gradle's connected tests do.
   const installStarted = Date.now()
   await adb(['install', '-r', '-t', '-g', options.apk], { timeout: 300000 })

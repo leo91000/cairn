@@ -34,6 +34,8 @@ pub struct PeerConfig {
     pub enabled: bool,
     pub stun_urls: Vec<String>,
     pub public_ip: Option<IpAddr>,
+    pub request_timeout: std::time::Duration,
+    pub expire_interval: std::time::Duration,
 }
 
 impl Default for PeerConfig {
@@ -42,6 +44,8 @@ impl Default for PeerConfig {
             enabled: true,
             stun_urls: Vec::new(),
             public_ip: None,
+            request_timeout: cairn_protocol::REQUEST_TIMEOUT,
+            expire_interval: std::time::Duration::from_secs(1),
         }
     }
 }
@@ -88,6 +92,7 @@ impl PeerConfig {
             enabled,
             stun_urls,
             public_ip,
+            ..Self::default()
         })
     }
 }
@@ -337,6 +342,8 @@ async fn serve_peer(
     } else {
         settings
     };
+    let request_timeout = config.request_timeout;
+    let expire_interval = config.expire_interval;
     let peer: Arc<dyn PeerConnection> = Arc::new(
         builder
             .with_configuration(
@@ -473,8 +480,9 @@ async fn serve_peer(
                 REASSEMBLY_REJECTION_HEADER,
             };
             let budget = reassembly.for_account(&lease.claims.account_id, lease.claims.role);
-            let mut decoder = FrameDecoder::with_budget(budget);
-            let mut timeout = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut decoder = FrameDecoder::with_budget_and_timeout(budget, request_timeout);
+            let mut timeout =
+                tokio::time::interval(expire_interval.max(std::time::Duration::from_millis(1)));
             loop {
                 tokio::select! {
                     biased;

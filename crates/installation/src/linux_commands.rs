@@ -54,7 +54,6 @@ pub async fn run(args: &[String], stop: CancellationToken) -> Option<Result<i32>
         "native-docker",
         "native-docker-reset",
         "native-pool-migrate",
-        "native-disk-measure",
         "native-watchdog",
         "runner-broker",
     ];
@@ -82,7 +81,6 @@ async fn command(mode: &str, args: &[String], stop: CancellationToken) -> Result
         "native-docker" => docker::ensure().await?,
         "native-docker-reset" => docker::reset().await?,
         "native-pool-migrate" => native::pool_migration(&args[1..]).await?,
-        "native-disk-measure" => native::measure_disk(&args[1..])?,
         "native-watchdog" => {
             native::watchdog(
                 Path::new(arg(args, 1, "Missing native lease file.")?),

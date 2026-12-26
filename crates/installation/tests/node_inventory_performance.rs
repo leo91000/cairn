@@ -1,6 +1,6 @@
 //! Credential-free benchmark of the node inventory used by HTTP, MCP and agents.
 //! Run through scripts/dev/test-backend.mjs with --ignored --nocapture --test-threads=1.
-mod common;
+use crate::common;
 
 use cairn_installation::{config::now, nodes, service::Service};
 use common::{

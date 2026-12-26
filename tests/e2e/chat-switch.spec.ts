@@ -436,6 +436,9 @@ test('a slow conversation opens on a loader, then returns to the previous readin
 
 for (const movement of ['already at the end', 'scrolling back down', 'scrolling down as the queue shrinks'] as const) {
   test(`a growing reply stays in view when ${movement}`, async ({ page, workspace }) => {
+    // About 150 short steps: no single one is slow, but together they take over
+    // 30 seconds in WebKit on a slow runner.
+    test.setTimeout(60000)
     const chat = await workspace.api('/api/chats', 'POST', {})
     try {
       await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this reply. fixture:chat-hang' })

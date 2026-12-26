@@ -1,5 +1,5 @@
 //! Synthetic retained local environment qualification; no real workspaces are opened.
-mod common;
+use crate::common;
 
 use cairn_installation::{config::now, nodes, service::Service};
 use common::{

@@ -2,7 +2,7 @@ use crate::common::run_fixture::DbRunFixture;
 use common::StoreAgentFixture;
 use common::run_fixture::*;
 
-mod common;
+use crate::common;
 
 use cairn_installation::{
     chats::wait_for,
