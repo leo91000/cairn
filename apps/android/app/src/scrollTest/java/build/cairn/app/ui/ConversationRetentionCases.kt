@@ -58,7 +58,7 @@ abstract class ConversationRetentionCases {
         }
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("7")
         compose.onNodeWithText("Jours d’inactivité").performTextReplacement("14")
-        val reserve = compose.onNodeWithText("Espace libre visé par nœud natif (Gio)")
+        val reserve = compose.onNodeWithText("Espace libre visé par machine native (Gio)")
         val save = compose.onNodeWithText("Enregistrer les réglages")
         reserve.performScrollTo().assertTextContains("0")
         reserve.performTextReplacement("65536")
@@ -115,7 +115,7 @@ abstract class ConversationRetentionCases {
         }
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("7")
         compose
-            .onNodeWithText("Espace libre visé par nœud natif (Gio)")
+            .onNodeWithText("Espace libre visé par machine native (Gio)")
             .performScrollTo()
             .performTextReplacement("0")
         compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
@@ -130,7 +130,7 @@ abstract class ConversationRetentionCases {
         reloaded.complete(loaded)
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("0")
         compose
-            .onNodeWithText("Espace libre visé par nœud natif (Gio)")
+            .onNodeWithText("Espace libre visé par machine native (Gio)")
             .performScrollTo()
             .assertTextContains("3")
     }
@@ -151,7 +151,7 @@ abstract class ConversationRetentionCases {
                 }
             }
         }
-        compose.onNodeWithText("Espace libre visé par nœud natif (Gio)").assertDoesNotExist()
+        compose.onNodeWithText("Espace libre visé par machine native (Gio)").assertDoesNotExist()
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("5")
         compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
         compose.onNodeWithText("Confirmer").performClick()

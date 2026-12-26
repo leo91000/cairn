@@ -27,6 +27,10 @@ const root = ref<HTMLElement>()
 // What opened it is gone, and its own title changes once the account is known: the keyboard follows it.
 async function followTitle() {
   await nextTick()
+  // Safari leaves the focus on a control just hidden until it draws the page again.
+  const held = document.activeElement
+  if (held instanceof HTMLElement && held !== document.body && !held.getClientRects().length)
+    held.blur()
   restoreUnclaimedFocus(document, root.value?.querySelector<HTMLElement>('[data-confirmation-title]'))
 }
 

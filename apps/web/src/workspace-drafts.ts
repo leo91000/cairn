@@ -65,6 +65,7 @@ const pendingDrafts = new Map<string, WorkspaceDraft>()
 const recoveryBackups = new Map<string, Map<string, RecoveryBackup>>()
 const draftPrefix = 'cairn-chat-draft:'
 const metaPrefix = 'cairn-chat-draft-meta:'
+const targetPrefix = 'cairn-chat-draft-target:'
 const snapshotPrefix = 'cairn-account-drafts:'
 const workingPrefix = 'cairn-working-drafts:'
 const transferPrefix = 'cairn-draft-transfer:'
@@ -202,6 +203,32 @@ function removeSessionDraftFields(key: string) {
     sessionStorage.removeItem(key)
     sessionStorage.removeItem(`${key}:plan`)
     sessionStorage.removeItem(draftTimestampKey(key))
+    sessionStorage.removeItem(targetPrefix + key)
+  }
+  catch {}
+}
+
+export interface DraftTarget {
+  agentId: string
+  projectId: string
+}
+
+/** The agent and project a new conversation's draft is written for, in this tab. */
+export function readDraftTarget(key: string): DraftTarget | undefined {
+  try {
+    const target = JSON.parse(sessionStorage.getItem(targetPrefix + key) ?? 'null') as DraftTarget | null
+    if (typeof target?.agentId === 'string' && typeof target.projectId === 'string')
+      return target
+  }
+  catch {}
+}
+
+export function saveDraftTarget(key: string, target: DraftTarget | undefined) {
+  try {
+    if (target)
+      sessionStorage.setItem(targetPrefix + key, JSON.stringify(target))
+    else
+      sessionStorage.removeItem(targetPrefix + key)
   }
   catch {}
 }
@@ -662,8 +689,11 @@ export function migrateWorkspaceDraft(previousKey: string, key: string, scope: D
   const previous = readDraftRecord(previousKey)
   const destination = readDraftRecord(key)
   const newer = (previous.updatedAt ?? 0) > (destination.updatedAt ?? 0)
-  if (draftEdited || newer || (hasDraftContent(previous) && !hasDraftContent(destination) && !destination.updatedAt))
+  if (draftEdited || newer || (hasDraftContent(previous) && !hasDraftContent(destination) && !destination.updatedAt)) {
+    const target = readDraftTarget(previousKey)
     saveWorkspaceDraft(key, previous.text, previous.plan, { scope, previousKey, sent: previous.sent })
+    saveDraftTarget(key, target)
+  }
 }
 
 export function reconcileConversationDraft(slugKey: string, key: string, scope: DraftScope) {
@@ -1113,6 +1143,9 @@ function storeDraft(
 
   if (previousKey && saved)
     forgetSessionDraft(previousKey)
+  // Words sent or erased take where they were going along.
+  if (!nextDraft.text?.trim())
+    saveDraftTarget(key, undefined)
   return saved
 }
 

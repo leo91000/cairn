@@ -60,7 +60,7 @@ internal fun ConversationRetentionSettings(
             style = MaterialTheme.typography.titleLarge,
         )
         Text(
-            "Supprime les environnements de travail après ce délai sans activité, y compris pour les conversations existantes. Sur une node native qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes, toutes les versions des livrables et les liens partagés sont conservés. Les modifications non publiées, outils stockés dans l’environnement et autres fichiers de travail sont définitivement supprimés. Le prochain message crée un nouvel environnement et en informe l’agent. Indiquez 0 pour désactiver."
+            "Supprime les environnements de travail après ce délai sans activité, y compris pour les conversations existantes. Sur une machine native qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes, toutes les versions des livrables et les liens partagés sont conservés. Les modifications non publiées, outils stockés dans l’environnement et autres fichiers de travail sont définitivement supprimés. Le prochain message crée un nouvel environnement et en informe l’agent. Indiquez 0 pour désactiver."
         )
         Text(
             "Les agents actifs, messages en attente, questions ouvertes et réveils programmés sont protégés. Le délai part de la dernière activité ou de la fin du travail de l’agent. Lire une conversation ne relance pas le délai."
@@ -78,7 +78,7 @@ internal fun ConversationRetentionSettings(
             )
             if (reserveSupported) {
                 Field(
-                    "Espace libre visé par nœud natif (Gio)",
+                    "Espace libre visé par machine native (Gio)",
                     reserve,
                     {
                         reserve = it
@@ -109,7 +109,7 @@ internal fun ConversationRetentionSettings(
             if (days.toIntOrNull() == 0) {
                 "Le nettoyage automatique sera désactivé. Les fichiers de travail déjà supprimés ne peuvent pas être récupérés."
             } else {
-                "Les environnements inactifs depuis $days jours seront définitivement supprimés, y compris pour les conversations existantes. Sur un nœud natif qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes et les livrables sont conservés. Les modifications non publiées ne pourront pas être récupérées."
+                "Les environnements inactifs depuis $days jours seront définitivement supprimés, y compris pour les conversations existantes. Sur une machine native qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes et les livrables sont conservés. Les modifications non publiées ne pourront pas être récupérées."
             }
         val reserveWarning =
             if (
@@ -117,7 +117,7 @@ internal fun ConversationRetentionSettings(
                     (days.toIntOrNull() ?: 0) > 0 &&
                     (reserve.toIntOrNull() ?: 0) > 0
             ) {
-                "\n\nCairn peut supprimer définitivement des environnements de travail inactifs avant un nouveau démarrage pour garder $reserve Gio disponibles par nœud natif."
+                "\n\nCairn peut supprimer définitivement des environnements de travail inactifs avant un nouveau démarrage pour garder $reserve Gio disponibles par machine native."
             } else {
                 ""
             }

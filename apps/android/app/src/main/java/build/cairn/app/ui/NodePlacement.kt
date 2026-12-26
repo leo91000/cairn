@@ -19,8 +19,8 @@ import kotlinx.coroutines.delay
 
 private val nodeStates =
     mapOf(
-        "waiting-for-node" to "En attente d’une node compatible",
-        "updating" to "Mise à jour de la node",
+        "waiting-for-node" to "En attente d’une machine compatible",
+        "updating" to "Mise à jour de la machine",
     )
 
 @Composable
@@ -94,9 +94,9 @@ fun NodePlacement(
     val currentNode = placement.nodes.find { it.id == execution.nodeId }
     val current =
         currentNode?.name
-            ?: if (execution.nodeId == LOCAL_NODE_ID) "Runner du master" else "Node inconnue"
+            ?: if (execution.nodeId == LOCAL_NODE_ID) "Runner du master" else "Machine inconnue"
     if (!relevant) {
-        SignalRow("Node", current, leading = { RowMark(CairnIcons.Server) })
+        SignalRow("Machine", current, leading = { RowMark(CairnIcons.Server) })
         if (divider) RowDivider()
         return
     }
@@ -132,7 +132,7 @@ fun NodePlacement(
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
     SignalRow(
-        "Node : $current",
+        "Machine : $current",
         sync,
         leading = { RowMark(CairnIcons.Server) },
         subtitleColor = tone,
@@ -141,7 +141,7 @@ fun NodePlacement(
     }
     if (divider) RowDivider()
     if (expanded)
-        DetailSheet("Node d’exécution", { expanded = false }) {
+        DetailSheet("Machine d’exécution", { expanded = false }) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(current, style = MaterialTheme.typography.titleMedium)
                 if (execution.executionBackend == "native")
@@ -152,13 +152,13 @@ fun NodePlacement(
                     val notice =
                         when {
                             privilegeError ->
-                                "Impossible de confirmer les privilèges actuels de la node."
+                                "Impossible de confirmer les privilèges actuels de la machine."
                             currentNode?.nativeModeStatus == "failed" ->
                                 "Échec du basculement ; les privilèges actuels ne sont pas confirmés. Les nouveaux placements sont bloqués."
                             currentNode?.nativeModeStatus == "pending" ->
                                 "Basculement en cours ; les privilèges actuels ne sont pas confirmés. Les nouveaux placements sont bloqués."
                             currentNode?.nativeModeStatus == "applied" ->
-                                "Mode de node confirmé : ${nativeModeLabel(currentNode.nativeModeObserved?.mode ?: currentNode.nativeModeRequest?.mode ?: "protected")}"
+                                "Mode de la machine confirmé : ${nativeModeLabel(currentNode.nativeModeObserved?.mode ?: currentNode.nativeModeRequest?.mode ?: "protected")}"
                             else -> null
                         }
                     if (notice != null) Text(notice)
@@ -184,7 +184,7 @@ fun NodePlacement(
                     Text(exclusiveReservationState(reservation.state))
                     reservation.expiresAt?.let { Text("Réservation jusqu’au ${date(it)}") }
                     Text(
-                        "La reprise est automatique après la libération, dès que la node est disponible."
+                        "La reprise est automatique après la libération, dès que la machine est disponible."
                     )
                 }
             }
@@ -193,7 +193,7 @@ fun NodePlacement(
                 Text(sync, color = tone)
                 execution.storage?.localBytes?.let { local ->
                     Text(
-                        "${formatBytes(local)} sur cette node",
+                        "${formatBytes(local)} sur cette machine",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -201,7 +201,7 @@ fun NodePlacement(
             }
             if (savedMode == "fixed")
                 Text(
-                    "Node fixe : aucune bascule automatique ailleurs.",
+                    "Machine fixe : aucune bascule automatique ailleurs.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             BackendMigration(vm, chatId) { placementRevision++ }
@@ -220,16 +220,16 @@ fun NodePlacement(
                     }
             }
             if (mode != "automatic")
-                Choice("Node", selected, placement.nodes.map { it.id to it.name }) {
+                Choice("Machine", selected, placement.nodes.map { it.id to it.name }) {
                     if (!busy) selected = it
                 }
             Text(
                 when (mode) {
                     "preferred" ->
-                        "Utilise cette node si elle est disponible, sinon reprend ailleurs."
+                        "Utilise cette machine si elle est disponible, sinon reprend ailleurs."
                     "fixed" -> "Attend cette machine, sans bascule automatique."
                     else ->
-                        "Choisit la node autorisée avec des slots libres et des ressources disponibles."
+                        "Choisit la machine autorisée avec des slots libres et des ressources disponibles."
                 } + " Cela ne déplace pas la conversation maintenant.",
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -274,7 +274,7 @@ fun NodePlacement(
         }
     val others = placement.nodes.filter { it.id != execution.nodeId }
     if (moving)
-        DetailSheet("Déplacer vers une autre node", { moving = false }) {
+        DetailSheet("Déplacer vers une autre machine", { moving = false }) {
             Choice(
                 "Destination",
                 destination,
@@ -305,7 +305,7 @@ fun NodePlacement(
                 Text("Déplacer maintenant")
             }
             Text(
-                "Le changement de node fait expirer l’environnement de travail. La première admission attend la capacité sur la destination tant qu’elle reste autorisée.",
+                "Le changement de machine fait expirer l’environnement de travail. La première admission attend la capacité sur la destination tant qu’elle reste autorisée.",
                 style = MaterialTheme.typography.bodySmall,
             )
             saved?.let { Text(it) }
@@ -313,7 +313,7 @@ fun NodePlacement(
         }
     if (confirmMove)
         Confirm(
-            title = "Changer de node ?",
+            title = "Changer de machine ?",
             description =
                 "Les fichiers de travail de cette conversation seront perdus. L’historique, les pièces jointes et les artefacts sont conservés. Le tour en cours s’arrête et les questions ouvertes sont closes. L’attente d’un tour déjà terminé peut reprendre sur la destination. Si un tour s’arrête avec une attente en cours, Cairn conserve l’attente, les résultats enregistrés et les messages en file jusqu’à votre prochain message.",
             busy = busy,
@@ -333,7 +333,7 @@ fun NodePlacement(
                     confirmMove = false
                     moving = false
                 },
-                "Changement de node demandé.",
+                "Changement de machine demandé.",
             )
         }
 }

@@ -37,11 +37,13 @@ import { stopChat } from '../../../../packages/contracts/generated/stopChat'
 import { sameReason } from '../activity'
 import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
+  agentForProject,
   canDirectChat,
   canUseAgent,
   chatAccessList,
   defaultAgent,
   readOnlyNotice,
+  worksIn,
 } from '../agent-use'
 import { analytics } from '../analytics'
 import {
@@ -154,6 +156,13 @@ import { provideLiveMoments } from '../live-moments'
 import { findCatalogModel } from '../model-selection'
 import { modelCatalogs } from '../models'
 import { focusAndReveal } from '../navigation-focus'
+import {
+  draftTarget,
+  nextAgent,
+  NO_PROJECT,
+  plainDraft,
+  shownProject,
+} from '../new-conversation'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
 import {
@@ -191,6 +200,7 @@ import {
   prepareWorkspaceDraftSend,
   readWorkspaceDraft,
   reconcileConversationDraft,
+  saveDraftTarget,
   saveWorkspaceDraft,
   workspaceDraftKey,
   workspaceDraftStorageScope,
@@ -212,6 +222,8 @@ const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecy
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
 const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
+// A link may ask for no project at all, whatever the Fil shows.
+const linkedProject = computed(() => !chatId.value && typeof route.query.project === 'string')
 const resolvedChat = computed(() => {
   const key = chatId.value
   if (!key)
@@ -565,8 +577,52 @@ function requestedAgent() {
   return requested && canUseAgent(draftAccess.value, requested) ? requested : defaultAgent(draftAccess.value, state.agents)
 }
 
-const agentId = ref(requestedAgent())
-const projectId = ref(draftProject.value)
+// A new conversation starts as its link says. The project shown by the Fil completes it, with an agent
+// that may work there. `draft` names what it is written under, whatever is proposed or chosen since:
+// a link that asks for no project at all has its own.
+function startingTarget({ linked = true, shown = true } = {}) {
+  const usual = linked ? requestedAgent() : defaultAgent(draftAccess.value, state.agents)
+  const explicit = linked && linkedProject.value
+  const asked = linked ? draftProject.value : ''
+  const target = {
+    agentId: usual,
+    projectId: asked,
+    draft: { agentId: usual, projectId: explicit && !asked ? NO_PROJECT : asked },
+    // The project waits for the agents: it cannot tell yet who may work there.
+    waiting: false,
+  }
+  const project = explicit ? asked : shown ? shownProject.value?.id ?? '' : ''
+  if (!project)
+    return target
+  if (!state.agents.length)
+    return { ...target, waiting: true }
+
+  const named = linked && !!draftAgent.value && draftAgent.value === usual
+  const agentId = named ? usual : agentForProject(draftAccess.value, state.agents, project)
+  return mayWorkIn(agentId, project) ? { ...target, agentId, projectId: project } : target
+}
+
+function mayWorkIn(id: string, project: string) {
+  const agent = state.agents.find(item => item.id === id)
+  return !!agent && worksIn(agent, project)
+}
+
+let started = startingTarget()
+const agentId = ref(started.agentId)
+const projectId = ref(started.projectId)
+const keepsStart = () => agentId.value === started.agentId && projectId.value === started.projectId
+
+// Only the reader's own choice changes where the message being written goes.
+let applyingTarget = false
+
+function applyTarget(target = startingTarget()) {
+  started = target
+  applyingTarget = true
+  agentId.value = target.agentId
+  projectId.value = target.projectId
+  applyingTarget = false
+}
+
 // A member the owner has not yet given any agent cannot start a conversation.
 const noAgent = computed(() => !route.params.id && state.usableAgents !== null && !state.usableAgents.length)
 
@@ -934,13 +990,63 @@ function validateProject() {
     projectId.value = ''
 }
 
-function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
+// A message already written keeps the agent and the project it was written for, whatever the Fil shows
+// since. What a link asks for comes first.
+let keptUnchecked = false
+
+function keepDraftTarget() {
+  const saved = draftTarget(draftKey, draftAccess.value)
+  const asked = startingTarget({ shown: false })
+  const agent = !!draftAgent.value && draftAgent.value === asked.agentId
+  const fits = !!saved && (!asked.projectId || !state.agents.length || mayWorkIn(saved.agentId, asked.projectId))
+  // Nobody can do what this link asks: the reader's own choice stands.
+  const impossible = !!saved && !!asked.projectId && !!state.agents.length && !mayWorkIn(asked.agentId, asked.projectId)
+  applyTarget({
+    ...started,
+    agentId: agent || !(fits || impossible) ? asked.agentId : saved!.agentId,
+    projectId: !saved || (linkedProject.value && !impossible) ? asked.projectId : saved.projectId,
+    waiting: started.waiting && !state.agents.length,
+  })
+  // Lists still on their way cannot tell whether that agent and that project are still there.
+  keptUnchecked = !state.agents.length || listStatus.projects.phase !== 'ready'
+  if (!linkedProject.value || impossible) {
+    validateProject()
+    started = { ...started, projectId: projectId.value }
+  }
+}
+
+function saveTarget() {
+  if (!chatId.value && draftKey)
+    saveDraftTarget(draftKey, draft.value.trim() ? { agentId: agentId.value, projectId: projectId.value } : undefined)
+}
+
+// Words left by a link that asked for no project were picked up, then erased: what follows is a plain message.
+function leaveAside() {
+  const { agentId, projectId } = started.draft
+  if (draft.value || chatId.value || linkedProject.value || projectId !== NO_PROJECT
+    || draftKey !== workspaceDraftKey(draftScope, undefined, agentId, projectId)) {
+    return
+  }
+
+  started = { ...started, draft: { agentId, projectId: '' } }
+  draftKey = workspaceDraftKey(draftScope, undefined, agentId, '')
+}
+
+function loadDraft({ keepPlanning = false, previousKey, afresh = false }: { keepPlanning?: boolean, previousKey?: string, afresh?: boolean } = {}) {
   restoringDraft = true
   try {
+    // Clearing a project out of reach does not make it another new conversation.
+    const asStarted = keepsStart()
     if (previousKey)
       validateProject()
 
-    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
+    if (!selectedChatId.value && !linkedProject.value) {
+      const { agentId } = started.draft
+      started = { ...started, draft: afresh ? { agentId, projectId: '' } : plainDraft(draftScope, agentId) }
+    }
+
+    const target = asStarted ? started.draft : { agentId: agentId.value, projectId: projectId.value }
+    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, target.agentId, target.projectId)
     if (previousKey)
       migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
     const slugKey = slugDraftKey()
@@ -954,8 +1060,13 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     draft.value = conversationText ?? saved.text ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (conversationText !== undefined)
+    if (conversationText !== undefined) {
       persistDraft(draftKey, draft.value, String(planning.value))
+      saveDraftTarget(draftKey, undefined)
+    }
+
+    if (!selectedChatId.value && draft.value.trim())
+      keepDraftTarget()
   }
   finally {
     draftEdited = false
@@ -967,7 +1078,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
 const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
 const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
 const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(draftAccess.value, MAIN_AGENT_ID)
-  ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
+  ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, started.draft.projectId)
   : undefined
 loadDraft({ previousKey: provisionalMainKey })
 const stopDraftCleanup = onDraftCleanup((matches) => {
@@ -984,6 +1095,12 @@ watch([draftAccess, agents], ([usable]) => {
     return
 
   if (canUseAgent(usable, agentId.value)) {
+    // The words may have been found under an agent this member can no longer use.
+    if (waitingForDraftAgent && !canUseAgent(usable, started.draft.agentId)) {
+      applyTarget({ ...startingTarget(), agentId: agentId.value, projectId: projectId.value })
+      loadDraft({ previousKey: draftKey })
+    }
+
     waitingForDraftAgent = false
     return
   }
@@ -992,7 +1109,19 @@ watch([draftAccess, agents], ([usable]) => {
   if (agent === agentId.value)
     return
 
-  agentId.value = agent
+  if (hasDraft.value) {
+    applyTarget({ ...startingTarget(), agentId: agent, projectId: projectId.value })
+    validateProject()
+    started = { ...started, projectId: projectId.value }
+    saveTarget()
+  }
+  else if (keepsStart()) {
+    applyTarget()
+  }
+  else {
+    agentId.value = agent
+  }
+
   // The initial agent can be a placeholder while a member's access is loading.
   if (waitingForDraftAgent && agent)
     loadDraft({ previousKey: draftKey })
@@ -1008,9 +1137,28 @@ watch([draft, planning], () => {
   if (!restoringDraft && draftKey) {
     draftEdited = true
     saveDraft()
+    saveTarget()
+    leaveAside()
   }
 }, { flush: 'sync' })
 watch(agentId, validateProject, { flush: 'sync' })
+watch([agentId, projectId], () => {
+  if (!applyingTarget && !restoringDraft)
+    saveTarget()
+}, { flush: 'sync' })
+watch([() => state.agents, () => listStatus.projects.phase], () => {
+  if (chatId.value || busy.value || !state.agents.length)
+    return
+  if (started.waiting && !hasDraft.value && keepsStart())
+    applyTarget()
+  else if (keptUnchecked && keepsStart() && draft.value.trim())
+    keepDraftTarget()
+})
+// Showing another project moves a composer still empty there; words already written keep their place.
+watch(() => shownProject.value?.id, () => {
+  if (!chatId.value && !linkedProject.value && !hasDraft.value && !busy.value && !createdChat.value)
+    applyTarget()
+})
 // A full list can repeat the previous conversation after a rename has
 // already succeeded. Keep the saved title until the server advances it.
 watch(() => live.snapshot.value?.chat, (chat, previous) => {
@@ -1074,9 +1222,17 @@ async function focusNewComposer(withContext = false) {
     return
   const destination = route.fullPath
   if (withContext) {
-    const agent = requestedAgent()
-    if (agentId.value !== agent || projectId.value !== draftProject.value)
+    // Words already written only move for what the link itself asks.
+    const target = startingTarget()
+    const moved = hasDraft.value
+      ? agentId.value !== requestedAgent() || (linkedProject.value && projectId.value !== draftProject.value)
+      : agentId.value !== target.agentId || projectId.value !== target.projectId
+    if (moved)
       loadConversation(undefined, undefined)
+  }
+  else if (!hasDraft.value && !busy.value && keepsStart()) {
+    // Emptied since the Fil shows another project: new work starts there.
+    applyTarget()
   }
 
   resetConversationTools()
@@ -1107,6 +1263,7 @@ function forgetAttempt() {
 
 function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
+  const afresh = !chatId.value
   if (chatId.value)
     saveDraft()
   else if (draft.value || planning.value)
@@ -1122,14 +1279,16 @@ function newConversation(text = '', { focus = true } = {}) {
   planning.value = false
   resumeReasoningIntent.value = { kind: 'untouched' }
   speed.value = ''
-  agentId.value = defaultAgent(draftAccess.value, state.agents)
-  projectId.value = ''
+  applyTarget(startingTarget({ linked: false }))
   editing.value = null
   forgetAttempt()
   return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
-    loadDraft()
+    // Leaving a link may have picked other words up on the way.
+    if (afresh)
+      applyTarget()
+    loadDraft({ afresh })
     if (text)
       addWords(text)
     if (focus)
@@ -1154,6 +1313,13 @@ const edgeSwipe = drawerSwipe((direction) => {
 defineExpose({
   newConversation,
   focusNewComposer,
+  /** Who would receive words that start a new conversation from here. */
+  nextAgent() {
+    if (chatId.value)
+      return nextAgent()
+    // This composer is emptied first, or receives them as it is.
+    return route.path.startsWith('/chats') || createdChat.value ? nextAgent(draftKey) : agentId.value || nextAgent()
+  },
   newMessageAgent: computed(() => chatId.value || noAgent.value || createdChat.value ? undefined : agentId.value || undefined),
   addWords,
   /** A first message failed or was never confirmed: new work starts apart from it. */
@@ -1878,16 +2044,15 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   if (outgoing.value?.chatId !== destinationId)
     outgoing.value = null
   if (!id) {
-    agentId.value = requestedAgent()
-    // Keep an explicit project so the server can validate it against the agent's access.
-    projectId.value = draftProject.value
+    // An explicit project stays so the server can validate it against the agent's access.
+    applyTarget()
   }
 
   // Plan mode follows the first message into the conversation it created.
   loadDraft({ keepPlanning: opening })
 }
 
-watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
+watch([chatId, draftAgent, draftProject, linkedProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
   if (event.key === 'Escape' && !event.isComposing)
@@ -2410,7 +2575,7 @@ function key(event: KeyboardEvent) {
                 </UiButton>
               </div>
               <p v-if="!readOnly" class="mt-2.5 text-2xs text-muted">
-                To keep your current Privacy settings, <NewConversationLink :query="{ agent: detail?.agentId, project: detail?.projectId || undefined }" class="font-medium text-accent underline">
+                To keep your current Privacy settings, <NewConversationLink :query="{ agent: detail?.agentId, project: detail?.projectId ?? '' }" class="font-medium text-accent underline">
                   choose another model in a new conversation
                 </NewConversationLink>. This conversation and its files stay saved.
               </p>

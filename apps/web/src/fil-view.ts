@@ -265,6 +265,8 @@ export type FilFocusedControl
 
 /** Shared Fil filter, scroll, row focus and snooze draft state so crossing the 640 px layout switch preserves them. */
 export const filFilter = ref('')
+/** The project whose conversations the Fil shows alone; none shows them all. See `shownProject`. */
+export const filProject = ref('')
 export const filSearchOpen = ref(false)
 export const filSearchFocused = ref(false)
 export const filSearchSelection = ref<FilFilterSelection | null>(null)
@@ -281,6 +283,7 @@ export function openFilSnooze(item: FilItem) {
 
 export function resetFilView() {
   filFilter.value = ''
+  filProject.value = ''
   filSearchOpen.value = false
   filSearchFocused.value = false
   filSearchSelection.value = null

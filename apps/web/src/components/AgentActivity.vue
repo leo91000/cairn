@@ -21,7 +21,12 @@ import { analytics } from '../analytics'
 import { api, notify } from '../api'
 import { chatListKnown } from '../chat-list'
 import { waitUntil } from '../chat-wait'
-import { filFilter, filSearchFocused, filSearchOpen } from '../fil-view'
+import {
+  filFilter,
+  filProject,
+  filSearchFocused,
+  filSearchOpen,
+} from '../fil-view'
 import { blockTitles, canToggleRule, describeTrigger } from '../hook-rules'
 import {
   Circle,
@@ -88,15 +93,16 @@ function mark(item: FilItem): { icon: IconName, tone: string, label: string } {
     : { icon: Circle, tone: 'text-muted', label: item.untouched ? 'Not started' : 'Stopped' }
 }
 
-/** The Fil already lists every conversation: it opens filtered on this agent. */
+/** The Fil lists every conversation once it shows all projects: it opens filtered on this agent. */
 async function showAll() {
-  const before = [filFilter.value, filSearchOpen.value] as const
+  const before = [filFilter.value, filSearchOpen.value, filProject.value] as const
   filFilter.value = props.name
+  filProject.value = ''
   filSearchOpen.value = true
   filSearchFocused.value = true
   // Unsaved changes can keep the person here: the Fil stays as it was.
   if (await router.push('/')) {
-    [filFilter.value, filSearchOpen.value] = before
+    [filFilter.value, filSearchOpen.value, filProject.value] = before
     filSearchFocused.value = false
   }
 }

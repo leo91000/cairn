@@ -1772,7 +1772,7 @@ abstract class AgentPageCases {
                 .onNodeWithText("Partage le GPU et les outils de l’hôte", substring = true)
                 .assertExists()
             compose
-                .onNodeWithContentDescription("Toutes les nodes VM, y compris futures")
+                .onNodeWithContentDescription("Toutes les machines VM, y compris futures")
                 .assertDoesNotExist()
             compose
                 .onNodeWithContentDescription("Exécuter ses conversations sur Runner actuel")
@@ -1794,7 +1794,7 @@ abstract class AgentPageCases {
             back()
             compose
                 .onNodeWithContentDescription(
-                    "Nodes, Exécution native · 1 sur 1 · exclusivité sur 1, modifié"
+                    "Machines, Exécution native · 1 sur 1 · exclusivité sur 1, modifié"
                 )
                 .assertExists()
             compose.onNodeWithText("Enregistrer").performClick()
@@ -1833,9 +1833,9 @@ abstract class AgentPageCases {
                     .isNotEmpty()
             }
             compose.onNodeWithContentDescription("Exécution native sur l’hôte").performClick()
-            waitForDescription("Toutes les nodes natives, y compris futures")
+            waitForDescription("Toutes les machines natives, y compris futures")
             compose
-                .onNodeWithContentDescription("Toutes les nodes natives, y compris futures")
+                .onNodeWithContentDescription("Toutes les machines natives, y compris futures")
                 .assertIsOff()
                 .performClick()
                 .assertIsOn()
@@ -2486,12 +2486,12 @@ abstract class AgentPageCases {
         journey("d3153f9f-724b-59c3-9614-ab78f231c4d3", prepare = { it.failNodes.set(true) }) {
             fixture ->
             // Summaries computed from machines do not pretend there are none.
-            waitForDescription("Nodes, Non chargé")
+            waitForDescription("Machines, Non chargé")
             compose.onNodeWithContentDescription("Pouvoirs spéciaux, Non chargé").assertExists()
             open(AgentSection.Nodes)
-            waitForText("Impossible de charger les nodes", substring = true)
+            waitForText("Impossible de charger les machines", substring = true)
             compose
-                .onNodeWithContentDescription("Toutes les nodes VM, y compris futures")
+                .onNodeWithContentDescription("Toutes les machines VM, y compris futures")
                 .assertIsNotEnabled()
             compose.onNodeWithContentDescription("Exécution native sur l’hôte").assertIsNotEnabled()
             // What the agent holds is listed as saved, not as a guessed machine with a status.
@@ -2504,10 +2504,10 @@ abstract class AgentPageCases {
             compose.onNodeWithText("Réessayer").performClick()
             waitForDescription("Exécuter ses conversations sur gpu-box")
             compose
-                .onNodeWithText("Impossible de charger les nodes", substring = true)
+                .onNodeWithText("Impossible de charger les machines", substring = true)
                 .assertDoesNotExist()
             compose
-                .onNodeWithContentDescription("Toutes les nodes VM, y compris futures")
+                .onNodeWithContentDescription("Toutes les machines VM, y compris futures")
                 .assertIsEnabled()
         }
     }

@@ -598,6 +598,15 @@ class AgentEditingTest {
                 resources,
             ),
         )
+        val everywhere = agent.copy(access = agent.access.copy(nodes = null))
+        assertEquals(
+            listOf("plus aucune machine"),
+            agentReductions(
+                everywhere,
+                everywhere.copy(access = everywhere.access.copy(nodes = emptyList())),
+                resources,
+            ),
+        )
     }
 
     @Test
@@ -871,7 +880,9 @@ class AgentEditingTest {
         assertEquals(listOf(true, false), unusable.map { it.otherBackend })
         val issues = agentIssues(holder, resources.copy(nodes = nodes + desk))
         assertTrue(issues.any { "« desk-native » utilise un autre mode d’exécution" in it.text })
-        assertTrue(issues.any { it.text == "Une node autorisée n’existe plus ou a été révoquée." })
+        assertTrue(
+            issues.any { it.text == "Une machine autorisée n’existe plus ou a été révoquée." }
+        )
 
         val native = agent.withBackend(native = true)
         assertFalse(AgentSection.Nodes in agentErrors(AgentDraft(native)))

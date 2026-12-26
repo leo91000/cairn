@@ -34,7 +34,7 @@ internal fun NodePriorityList(
     var target by remember(ids, enabled) { mutableStateOf<String?>(null) }
     val latestReorder by rememberUpdatedState(reorder)
     Text(
-        "Glissez une poignée sur une autre node, ou utilisez Monter et Descendre.",
+        "Glissez une poignée sur une autre machine, ou utilisez Monter et Descendre.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )

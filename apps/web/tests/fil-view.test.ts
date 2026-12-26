@@ -513,6 +513,7 @@ describe('fil-view', () => {
     installBrowserStub()
     const mod = await import('../src/fil-view')
     mod.filFilter.value = 'sensitive query'
+    mod.filProject.value = 'website'
     mod.filSearchOpen.value = true
     mod.filSearchFocused.value = true
     mod.filSearchSelection.value = { start: 0, end: 4, direction: 'backward' }
@@ -524,6 +525,7 @@ describe('fil-view', () => {
 
     mod.resetFilView()
     expect(mod.filFilter.value).toBe('')
+    expect(mod.filProject.value).toBe('')
     expect(mod.filSearchOpen.value).toBe(false)
     expect(mod.filSearchFocused.value).toBe(false)
     expect(mod.filSearchSelection.value).toBeNull()
