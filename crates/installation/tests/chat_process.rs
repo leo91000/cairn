@@ -1920,6 +1920,12 @@ async fn collect(
     capacity: usize,
     timeout: Timeout,
 ) -> (Vec<Value>, cairn_installation::error::Result<()>) {
+    async fn within<T>(seconds: u64, future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(seconds), future)
+            .await
+            .unwrap()
+    }
+
     let (tx, mut rx) = mpsc::channel(capacity);
     let run = Box::pin(chat_process::run(
         config,
@@ -1935,12 +1941,6 @@ async fn collect(
         }
         events
     };
-
-    async fn within<T>(seconds: u64, future: impl Future<Output = T>) -> T {
-        tokio::time::timeout(Duration::from_secs(seconds), future)
-            .await
-            .unwrap()
-    }
 
     match timeout {
         Timeout::Unbounded => tokio::join!(drain, run),
