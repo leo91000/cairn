@@ -669,7 +669,20 @@ describe('parallel CI coverage', () => {
       expect(steps.some(step => step.run?.startsWith('sudo apt-get update'))).toBe(false)
     }
 
-    const network = quality.jobs['network-bench'].steps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    const buildStep = quality.jobs.build.steps.find(step => step.name === 'Build the browser-test backend and frontend')
+    expect(buildStep.run.match(/\bcargo build\b/g)).toHaveLength(1)
+    expect(buildStep.run).toContain('--workspace')
+    expect(buildStep.run).toContain('vite build --config tests/network-qualification.vite.ts')
+    expect(quality.jobs.build.steps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+
+    const networkSteps = quality.jobs['network-bench'].steps
+    expect(networkSteps.some(step => step.run?.includes('vite build'))).toBe(false)
+    expect(networkSteps.some(step => step.with?.name === 'network-qualification-bundle')).toBe(true)
+    expect(networkSteps.some(step => step.uses?.startsWith('actions/cache@') && step.with?.path === '~/.cache/ms-playwright')).toBe(true)
+
+    const network = networkSteps.find(step => step.name === 'Validate real network topology and authenticated sessions')
+    expect(network.env.NETWORK_GROUP).toBe(`\${{ matrix.group }}`)
+    expect(network.run).toContain('if [[ "$NETWORK_GROUP" == "lan" ]]; then')
     expect(network.run).toContain('python3 tests/network_bench_test.py')
     expect(network.run).toContain('python3 tests/network_probe_test.py')
     expect(network.run).toContain('python3 tests/stun_docker_test.py')
@@ -845,6 +858,16 @@ describe('parallel CI coverage', () => {
   })
 
   it('keeps Android unit tests, lint and all device shards as publication prerequisites', () => {
+    expect(android.jobs.detect.steps.some(step => step.run === 'node scripts/android/android-changes.mjs')).toBe(true)
+    expect(android.jobs.detect.outputs.should_run).toContain('should_run')
+    const downstreamJobs = Object.keys(android.jobs).filter(job => job !== 'detect')
+    expect(downstreamJobs).toEqual(expect.arrayContaining(['check', 'build', 'device', 'device-report', 'release', 'publish']))
+    for (const job of downstreamJobs) {
+      const needs = Array.isArray(android.jobs[job].needs) ? android.jobs[job].needs : [android.jobs[job].needs]
+      expect(needs, `${job} must wait on detect`).toContain('detect')
+      expect(android.jobs[job].if, `${job} must respect detect.outputs.should_run`).toContain('needs.detect.outputs.should_run == \'true\'')
+    }
+
     expect(android.jobs.check.strategy.matrix.task).toEqual(['testDebugUnitTest', 'lintDebug'])
     expect(android.jobs.device.strategy.matrix.shard).toContain('[1, 2, 3, 4]')
     const emulator = android.jobs.device.steps.find(step => step.uses?.startsWith('reactivecircus/android-emulator-runner@'))
@@ -933,6 +956,8 @@ describe('parallel CI coverage', () => {
   it('sets up the shared Robolectric SDK cache before Android unit tests', () => {
     const setupAction = './.github/actions/setup-robolectric'
     const fullSteps = android.jobs.check.steps
+    const spotless = fullSteps.find(step => step.name === 'Check Kotlin formatting')
+    expect(spotless.if).toBe('matrix.task == \'lintDebug\'')
     const fullSetup = fullSteps.findIndex(step => step.uses === setupAction)
     expect(fullSetup).toBeGreaterThan(-1)
     expect(fullSteps[fullSetup].if).toBe('matrix.task == \'testDebugUnitTest\'')

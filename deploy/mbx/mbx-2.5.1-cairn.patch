@@ -1,0 +1,364 @@
+diff --git a/crates/mbx-cache-core/src/agent.rs b/crates/mbx-cache-core/src/agent.rs
+index bd88620..26fc1c8 100644
+--- a/crates/mbx-cache-core/src/agent.rs
++++ b/crates/mbx-cache-core/src/agent.rs
+@@ -51,9 +51,9 @@ pub use manifest::{
+     write_task_manifest,
+ };
+ use manifest::{
+-    merge_task_manifests, near_task_manifest_byte_budget, read_task_manifest_in_dir,
+-    task_manifest_dir, update_task_predictions, validate_task_identity, validate_task_manifest,
+-    write_task_manifest_in_dir,
++    merge_into_local_task_manifest, merge_task_manifests, near_task_manifest_byte_budget,
++    read_task_manifest_in_dir, task_manifest_dir, update_task_predictions, validate_task_identity,
++    validate_task_manifest, write_task_manifest_in_dir,
+ };
+ use stats::FirstUses;
+ pub use stats::{AgentStats, CompilerStats, HitSourceStats};
+@@ -72,6 +72,10 @@ const MAX_TASK_ACTION_PREDICTIONS: usize = 16 * 1024;
+ /// Serialized-size budget for a task manifest, kept under the remote reader's
+ /// 16 MiB limit so whatever is published can always be read back.
+ const MAX_TASK_MANIFEST_BYTES: usize = 15 * 1024 * 1024;
++/// Host-local build. The manifest kept on this machine is shared by many
++/// checkouts and build modes, whose combined working set exceeds what a remote
++/// may serve. What is published still fits [`MAX_TASK_MANIFEST_BYTES`].
++const MAX_LOCAL_TASK_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+ const TASK_ACTION_LRU_REFRESH_MARGIN: usize = MAX_TASK_ACTION_PREDICTIONS / 16;
+ /// Longest shim diagnostic the agent accepts, in bytes.
+ const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
+@@ -1500,18 +1504,7 @@ impl CacheAgent {
+             let local_baseline = local_manifest.clone();
+             let manifest = match (remote_manifest, local_manifest) {
+                 (Some(remote), Some(local)) => {
+-                    let required = local
+-                        .predictions
+-                        .iter()
+-                        .map(|prediction| prediction.invocation.clone())
+-                        .collect();
+-                    match merge_task_manifests(
+-                        task,
+-                        remote,
+-                        local.clone(),
+-                        &required,
+-                        &BTreeSet::new(),
+-                    ) {
++                    match merge_into_local_task_manifest(task, remote, local.clone()) {
+                         Ok(manifest) => Some(manifest),
+                         Err(error) => {
+                             warn!("remote task action manifest merge failed for {task}: {error}");
+@@ -2079,6 +2072,11 @@ impl CacheAgent {
+             let publication_base = write_only_remote.or(state.remote_manifest);
+             if let Some(remote) = publication_base {
+                 manifest = merge_task_manifests(&task, remote, manifest, &required, &fallbacks)?;
++            } else {
++                // Nothing to merge with, as for a new lockfile that inherited
++                // its predictions. The local copy may exceed the remote limit.
++                manifest.predictions =
++                    merge_task_action_predictions(manifest.predictions, Vec::new(), &required)?;
+             }
+             match self
+                 .put_remote_task_manifest(&task, manifest, state.remote_etag, &required, &fallbacks)
+@@ -2090,17 +2088,10 @@ impl CacheAgent {
+                         let _file_guard = self.lock_task_manifest(&task)?;
+                         let manifest = match self.load_task_manifest(&task)? {
+                             Some(local) => {
+-                                let required = local
+-                                    .predictions
+-                                    .iter()
+-                                    .map(|prediction| prediction.invocation.clone())
+-                                    .collect();
+-                                match merge_task_manifests(
++                                match merge_into_local_task_manifest(
+                                     &task,
+                                     remote_manifest,
+                                     local.clone(),
+-                                    &required,
+-                                    &BTreeSet::new(),
+                                 ) {
+                                     Ok(manifest) => manifest,
+                                     Err(error) => {
+diff --git a/crates/mbx-cache-core/src/agent/manifest.rs b/crates/mbx-cache-core/src/agent/manifest.rs
+index 64892e1..5149b77 100644
+--- a/crates/mbx-cache-core/src/agent/manifest.rs
++++ b/crates/mbx-cache-core/src/agent/manifest.rs
+@@ -1,5 +1,8 @@
+ use super::prefetch::recorded_compiler_duration;
+-use super::{MAX_TASK_ACTION_PREDICTIONS, MAX_TASK_MANIFEST_BYTES, TASK_ACTION_MANIFEST_VERSION};
++use super::{
++    MAX_LOCAL_TASK_MANIFEST_BYTES, MAX_TASK_ACTION_PREDICTIONS, MAX_TASK_MANIFEST_BYTES,
++    TASK_ACTION_MANIFEST_VERSION,
++};
+ use crate::{
+     ActionPrediction, CacheDigest, DigestAlgorithm, MAX_ACTION_PREDICTION_PAYLOAD,
+     TaskActionManifest, canonical_json,
+@@ -432,7 +435,13 @@ pub(super) fn update_task_predictions(
+     protected: &BTreeSet<CacheDigest>,
+ ) -> Result<Vec<ActionPrediction>> {
+     let updates = retirement_order(updates.values().cloned().collect())?;
+-    update_task_predictions_in_order(predictions, updates, protected)
++    // Only the store on this machine reads this copy.
++    update_task_predictions_within(
++        predictions,
++        updates,
++        protected,
++        MAX_LOCAL_TASK_MANIFEST_BYTES,
++    )
+ }
+ 
+ /// Order one run's predictions so that the first to be retired are those
+@@ -516,9 +525,18 @@ pub(super) fn near_task_manifest_byte_budget<'a>(
+ /// protecting more entries than the manifest limit, or than fit in
+ /// `MAX_TASK_MANIFEST_BYTES`, returns an error.
+ pub fn update_task_predictions_in_order(
++    predictions: Vec<ActionPrediction>,
++    updates: Vec<ActionPrediction>,
++    protected: &BTreeSet<CacheDigest>,
++) -> Result<Vec<ActionPrediction>> {
++    update_task_predictions_within(predictions, updates, protected, MAX_TASK_MANIFEST_BYTES)
++}
++
++fn update_task_predictions_within(
+     predictions: Vec<ActionPrediction>,
+     mut updates: Vec<ActionPrediction>,
+     protected: &BTreeSet<CacheDigest>,
++    max_bytes: usize,
+ ) -> Result<Vec<ActionPrediction>> {
+     if protected.len() > MAX_TASK_ACTION_PREDICTIONS {
+         bail!("this task run contains too many action predictions");
+@@ -555,16 +573,16 @@ pub fn update_task_predictions_in_order(
+         .map(serialized_prediction_bytes)
+         .collect::<Result<Vec<_>>>()?;
+     let mut total: usize = TASK_MANIFEST_OVERHEAD_BYTES + sizes.iter().sum::<usize>();
+-    if total > MAX_TASK_MANIFEST_BYTES {
++    if total > max_bytes {
+         let mut retained = Vec::with_capacity(kept.len());
+         for (prediction, size) in kept.into_iter().zip(sizes) {
+-            if total > MAX_TASK_MANIFEST_BYTES && !protected.contains(&prediction.invocation) {
++            if total > max_bytes && !protected.contains(&prediction.invocation) {
+                 total -= size;
+             } else {
+                 retained.push(prediction);
+             }
+         }
+-        if total > MAX_TASK_MANIFEST_BYTES {
++        if total > max_bytes {
+             bail!("this task run contains too many action predictions");
+         }
+         kept = retained;
+@@ -584,6 +602,46 @@ pub(super) fn merge_task_manifests(
+     update: TaskActionManifest,
+     required: &BTreeSet<CacheDigest>,
+     fallbacks: &BTreeSet<CacheDigest>,
++) -> Result<TaskActionManifest> {
++    merge_task_manifests_within(
++        task,
++        base,
++        update,
++        required,
++        fallbacks,
++        MAX_TASK_MANIFEST_BYTES,
++    )
++}
++
++/// Fold a remote manifest into this machine's own, keeping every local entry.
++/// The result is never published, so the remote reader's limit does not apply.
++pub(super) fn merge_into_local_task_manifest(
++    task: &str,
++    remote: TaskActionManifest,
++    local: TaskActionManifest,
++) -> Result<TaskActionManifest> {
++    let required = local
++        .predictions
++        .iter()
++        .map(|prediction| prediction.invocation.clone())
++        .collect();
++    merge_task_manifests_within(
++        task,
++        remote,
++        local,
++        &required,
++        &BTreeSet::new(),
++        MAX_LOCAL_TASK_MANIFEST_BYTES,
++    )
++}
++
++fn merge_task_manifests_within(
++    task: &str,
++    base: TaskActionManifest,
++    update: TaskActionManifest,
++    required: &BTreeSet<CacheDigest>,
++    fallbacks: &BTreeSet<CacheDigest>,
++    max_bytes: usize,
+ ) -> Result<TaskActionManifest> {
+     validate_task_manifest(&base, task)?;
+     validate_task_manifest(&update, task)?;
+@@ -619,7 +677,7 @@ pub(super) fn merge_task_manifests(
+         .filter(|prediction| !base_predictions.contains_key(&prediction.invocation))
+         .collect();
+     predictions.extend(base.predictions);
+-    let predictions = update_task_predictions_in_order(predictions, updates, &protected)?;
++    let predictions = update_task_predictions_within(predictions, updates, &protected, max_bytes)?;
+     let manifest = TaskActionManifest {
+         version: TASK_ACTION_MANIFEST_VERSION,
+         task: task.to_owned(),
+@@ -659,6 +717,36 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn local_manifest_outgrows_the_published_limit() {
++        let task = "d".repeat(64);
++        let manifest = |prefix: &str| TaskActionManifest {
++            version: TASK_ACTION_MANIFEST_VERSION,
++            task: task.clone(),
++            predictions: (0..100)
++                .map(|n| {
++                    sample_prediction(
++                        &format!("{prefix}{n}"),
++                        "rustc",
++                        &format!("\"{}\"", "x".repeat(100 * 1024)),
++                    )
++                })
++                .collect(),
++        };
++        let (remote, local) = (manifest("remote"), manifest("local"));
++
++        let merged = merge_into_local_task_manifest(&task, remote.clone(), local.clone()).unwrap();
++        assert_eq!(merged.predictions.len(), 200);
++        let encoded = encode_task_manifest_bin(&merged).unwrap();
++        assert_eq!(decode_task_manifest_bin(&task, &encoded).unwrap(), merged);
++
++        let published =
++            merge_task_manifests(&task, remote, merged, &BTreeSet::new(), &BTreeSet::new())
++                .unwrap();
++        assert!(canonical_json(&published).unwrap().len() <= MAX_TASK_MANIFEST_BYTES);
++        assert!(published.predictions.len() < 200);
++    }
++
+     #[test]
+     fn binary_manifest_round_trips_identically() {
+         let task = "a".repeat(64);
+diff --git a/crates/mbx-cache-core/src/agent/prefetch.rs b/crates/mbx-cache-core/src/agent/prefetch.rs
+index f6e9fb5..cbcf3f3 100644
+--- a/crates/mbx-cache-core/src/agent/prefetch.rs
++++ b/crates/mbx-cache-core/src/agent/prefetch.rs
+@@ -241,6 +241,11 @@ impl CacheAgent {
+         if predictions.is_empty() || !self.remote_mode.reads() || self.remote.is_none() {
+             return;
+         }
++        // Host-local build. Only downloads ahead of demand are skipped.
++        // A hit still fetches its own result, and `mbx prefetch` still works.
++        if std::env::var("MBX_HOST_PREFETCH").as_deref() == Ok("off") {
++            return;
++        }
+         let agent = self.clone();
+         let task = tokio::spawn(async move {
+             agent.prefetch_predictions(predictions.iter()).await;
+diff --git a/crates/mbx-cache-core/src/agent_tests.rs b/crates/mbx-cache-core/src/agent_tests.rs
+index 7dbfcaa..cc3349f 100644
+--- a/crates/mbx-cache-core/src/agent_tests.rs
++++ b/crates/mbx-cache-core/src/agent_tests.rs
+@@ -5602,7 +5602,7 @@ fn a_run_orders_its_predictions_least_valuable_first() {
+ #[test]
+ fn an_overflowing_commit_retires_the_earlier_runs_cheapest_predictions() {
+     let run = |command: &str| {
+-        let large = (0..40).map(|index| {
++        let large = (0..80).map(|index| {
+             timed_prediction(&format!("{command} large {index}"), 50_000_000, 240 * 1024)
+         });
+         let small = (0..12)
+@@ -5638,7 +5638,7 @@ fn an_overflowing_commit_retires_the_earlier_runs_cheapest_predictions() {
+         predictions: manifest,
+     })
+     .unwrap();
+-    assert!(serialized.len() <= MAX_TASK_MANIFEST_BYTES);
++    assert!(serialized.len() <= MAX_LOCAL_TASK_MANIFEST_BYTES);
+ }
+ 
+ #[test]
+@@ -5717,6 +5717,85 @@ fn a_write_only_publication_preserves_remote_history() {
+     assert_eq!(merged.predictions, vec![remote, local]);
+ }
+ 
++#[tokio::test]
++async fn a_first_publication_trims_a_larger_local_manifest() {
++    let directory = tempfile::tempdir().unwrap();
++    let mut server = mockito::Server::new_async().await;
++    let task = "6".repeat(64);
++    let bytes = b"new action".to_vec();
++    let action = CacheDigest::blake3(&bytes);
++    for path in [blob_path(&action), action_path(&action)] {
++        server
++            .mock("PUT", path.as_str())
++            .with_status(200)
++            .create_async()
++            .await;
++    }
++    let (_, selector) = CacheAgent::task_manifest_selector(&task).unwrap();
++    let publication = server
++        .mock("PUT", action_manifest_path(&selector).as_str())
++        .match_request(|request| request.body().unwrap().len() <= MAX_TASK_MANIFEST_BYTES)
++        .with_status(201)
++        .expect(1)
++        .create_async()
++        .await;
++    let agent = remote_agent(
++        &server,
++        directory.path().join("writer"),
++        RemoteCacheMode::WriteOnly,
++    );
++    fs::create_dir_all(agent.manifest_dir.as_path()).unwrap();
++    agent
++        .persist_task_manifest(&TaskActionManifest {
++            version: TASK_ACTION_MANIFEST_VERSION,
++            task: task.clone(),
++            predictions: (0..5000usize)
++                .map(|index| ActionPrediction {
++                    invocation: CacheDigest::blake3(&index.to_le_bytes()),
++                    action: CacheDigest::blake3(&index.to_be_bytes()),
++                    adapter: "rustc".into(),
++                    payload: format!("\"{}\"", "x".repeat(4096)),
++                })
++                .collect(),
++        })
++        .unwrap();
++
++    let run = agent.begin_task(&task).await.unwrap();
++    let source = directory.path().join("source");
++    fs::write(&source, &bytes).unwrap();
++    agent
++        .handle_requests([
++            AgentRequest::StoreBlob {
++                digest: action.clone(),
++                source,
++                link: false,
++            },
++            AgentRequest::StoreActionResult {
++                result: RemoteActionResult {
++                    action: action.clone(),
++                    metadata: None,
++                    output_root: None,
++                    version: 1,
++                },
++            },
++            AgentRequest::RecordActionPrediction {
++                task: run.clone(),
++                prediction: ActionPrediction {
++                    invocation: CacheDigest::blake3(b"new invocation"),
++                    action,
++                    adapter: "rustc".into(),
++                    payload: "{}".into(),
++                },
++            },
++        ])
++        .await;
++    agent.commit_task(&run).await.unwrap();
++
++    publication.assert_async().await;
++    let local = agent.load_task_manifest(&task).unwrap().unwrap();
++    assert_eq!(local.predictions.len(), 5001);
++}
++
+ #[tokio::test]
+ async fn a_task_manifest_omits_predictions_that_were_not_published() {
+     let directory = tempfile::tempdir().unwrap();

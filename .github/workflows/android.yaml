@@ -20,7 +20,29 @@ concurrency:
   group: android-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
+  detect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.changes.outputs.should_run }}
+      previous_tag: ${{ steps.changes.outputs.previous_tag }}
+      reason: ${{ steps.changes.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Detect Android-relevant changes since the last published Android release
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/android/android-changes.mjs
+
   check:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     name: check (${{ matrix.task }})
     strategy:
       fail-fast: false
@@ -35,6 +57,7 @@ jobs:
           install: false
       - uses: ./.github/actions/setup-android-sdk
       - name: Check Kotlin formatting
+        if: matrix.task == 'lintDebug'
         working-directory: apps/android
         run: ./gradlew spotlessCheck --no-daemon
       - uses: ./.github/actions/setup-robolectric
@@ -55,6 +78,8 @@ jobs:
 
   # Device jobs install these APKs instead of compiling the app again.
   build:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -87,6 +112,8 @@ jobs:
   # 25 minutes. The 35-minute limit leaves room for the five-minute stall watchdog
   # and its adb cleanup to name a test that hangs late in a slow shard.
   device:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     name: device (${{ matrix.shard }}/${{ strategy.job-total }})
     # Not gated on build: the system image download and boot overlap with
     # compilation, then the shard waits for the cairn-android-debug artifact.
@@ -145,8 +172,8 @@ jobs:
           overwrite: true
 
   device-report:
-    needs: device
-    if: always() && !cancelled()
+    needs: [detect, device]
+    if: always() && !cancelled() && needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -172,6 +199,8 @@ jobs:
           overwrite: true
 
   release:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -227,8 +256,8 @@ jobs:
           retention-days: 90
           overwrite: true
   publish:
-    needs: [check, device, device-report, release]
-    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'
+    needs: [detect, check, device, device-report, release]
+    if: always() && !cancelled() && needs.detect.outputs.should_run == 'true' && startsWith(github.ref, 'refs/tags/v') && needs.check.result == 'success' && needs.device.result == 'success' && needs.device-report.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
