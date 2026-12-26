@@ -1,4 +1,6 @@
 //! Private captures owned by the child conversation and imported through normal workspace preparation.
+use crate::platform::libc;
+use crate::platform::os::unix::fs::{PermissionsExt, symlink};
 use crate::{
     config::Config,
     error::{Error, Result},
@@ -11,7 +13,6 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -95,7 +96,7 @@ impl Pending {
         self.file
             .persist_noclobber(parent.join(chat))
             .map_err(|error| Error::from(error.error))?;
-        File::open(parent)?.sync_all()?;
+        crate::platform::fs::sync_directory(parent)?;
         db.set_as(&key(chat), &self.seed, None)
     }
 }
@@ -461,6 +462,8 @@ fn git_command(checkout: &Path, args: &[&str], stdin: Stdio) -> Command {
         .kill_on_drop(true);
     // Git reads pack data from the workload. Bound object expansion independently
     // of the encoded archive limit, and use only a freshly initialized repository.
+    // Only a manager verifies snapshots, and no manager runs on Windows.
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             let limits = libc::rlimit {

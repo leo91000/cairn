@@ -1,4 +1,12 @@
 use super::*;
+use crate::platform::libc;
+
+async fn on_windows(s: &Service, node: &str) -> Result<bool> {
+    Ok(s.store
+        .node(node)
+        .await?
+        .is_some_and(|node| node.capabilities.windows()))
+}
 
 /// Require both the controller's authenticated receipt and the matching
 /// relay exit. The latter follows delivery of the entire sealed log range.
@@ -270,13 +278,10 @@ impl Execution<'_> {
             }
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
+            let node = saved.node_id.as_ref().and_then(Option::as_deref);
+            context["nativeWindows"] = on_windows(self.s, node.unwrap_or_default()).await?.into();
             let mut native_chat = chat;
-            run_output::native_chat_privileges(
-                &mut native_chat,
-                &context,
-                &plan["nativeMode"],
-                &workspace.prepared,
-            );
+            run_output::native_chat_privileges(&mut native_chat, &context, &workspace.prepared);
             plan["chat"] = native_chat;
             plan["nativeResumeQuotaRequired"] =
                 (saved.native_resume_quota_required == Some(true)).into();
@@ -285,7 +290,7 @@ impl Execution<'_> {
         }
         let node = saved.node_id.as_ref().and_then(Option::as_deref);
         let backend = plan["backend"].clone();
-        crate::mcps::offer_graphics_card(self.s, &mut plan["chat"], &backend, node).await?;
+        crate::mcps::fit_browser(self.s, &mut plan["chat"], &backend, node).await?;
         plan["buildCache"] = crate::build_cache::for_turn(
             self.s,
             self.run,
@@ -1149,13 +1154,9 @@ impl Execution<'_> {
         let mut context = crate::plugins::agents::with_instructions(s, self.run).await;
         context["snapshot"]["skills"] = run_output::prepared_skills(self.run, prepared);
         context["nativeMode"] = placement["nativeMode"].clone();
+        context["nativeWindows"] = on_windows(s, text(placement, "nodeId")).await?.into();
         if prepared["backend"] == "native" {
-            run_output::native_chat_privileges(
-                &mut chat,
-                &context,
-                &placement["nativeMode"],
-                prepared,
-            );
+            run_output::native_chat_privileges(&mut chat, &context, prepared);
             let id = self.id.clone();
             let reports = s
                 .store
@@ -1175,16 +1176,12 @@ impl Execution<'_> {
             run_output::prompt(&context, false)
         };
         let prompt = if prepared["backend"] == "native" {
-            format!(
-                "{}\n\n{prompt}",
-                run_output::native_privileges(&placement["nativeMode"])
-            )
+            format!("{}\n\n{prompt}", run_output::native_privileges(&context))
         } else {
             prompt
         };
         let storage_node = text(placement, "nodeId");
-        crate::mcps::offer_graphics_card(s, &mut chat, &prepared["backend"], Some(storage_node))
-            .await?;
+        crate::mcps::fit_browser(s, &mut chat, &prepared["backend"], Some(storage_node)).await?;
         let node_storage = if prepared["backend"] == "native" {
             let (run, attempt, placement) = (self.id.clone(), runner.to_owned(), placement.clone());
             s.store

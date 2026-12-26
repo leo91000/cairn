@@ -1,9 +1,10 @@
 //! Root-private cache of immutable skill seeds. Attempt-specific configuration
 //! and credentials always use the existing authenticated transfer.
+use crate::platform::libc;
+use crate::platform::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use crate::{error::Result, nodes::files};
 use std::{
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use tokio::io::{AsyncReadExt, BufReader};
@@ -175,7 +176,7 @@ pub(super) async fn remember(
         .ok_or_else(|| crate::error::Error::bad("Missing seed cache parent."))?;
     match std::fs::symlink_metadata(cache) {
         Ok(metadata)
-            if !metadata.is_dir() || metadata.dev() != std::fs::metadata(staging)?.dev() =>
+            if !metadata.is_dir() || !crate::platform::fs::same_volume(cache, staging)? =>
         {
             return Err(crate::error::Error::conflict(
                 "Native seed cache must share the staging filesystem.",

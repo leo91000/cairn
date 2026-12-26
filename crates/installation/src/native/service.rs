@@ -7,7 +7,11 @@ mod health;
 #[cfg(test)]
 mod terminal_tests;
 
-use super::{atomic_write, bootstrap, directory, disk, mode, systemd, workspace};
+use super::{
+    atomic_write, bootstrap, directory, disk, mode,
+    node_budget::{budget_record, budget_request, load_budget},
+    sudo, systemd, workspace,
+};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
     background_jobs::protocol::Event as EnvironmentEvent,
@@ -290,49 +294,6 @@ fn supervision_stop_reason(
         return Some("node_disk_limit");
     }
     None
-}
-
-pub(crate) fn native_budget(value: &Value) -> Result<Budget> {
-    if value["nativeModeProtocol"] != 1 {
-        return Err(Error::bad("Unknown native mode storage protocol."));
-    }
-    budget_request(value)
-}
-
-fn budget_request(value: &Value) -> Result<Budget> {
-    let mut value = value.clone();
-    if let Some(protocol) = value
-        .as_object_mut()
-        .and_then(|value| value.remove("nativeModeProtocol"))
-        && protocol != 1
-    {
-        return Err(Error::bad("Unknown native mode storage protocol."));
-    }
-    let budget: Budget = serde_json::from_value(value)?;
-    budget.limits.validate().map_err(Error::bad)?;
-    if !(1..=4096).contains(&budget.slots) {
-        return Err(Error::bad("Use between 1 and 4096 execution slots."));
-    }
-    Ok(budget)
-}
-
-fn budget_record(budget: &Budget) -> Value {
-    let mut record = json!(budget);
-    record["nativeModeProtocol"] = 1.into();
-    record
-}
-
-async fn load_budget(path: &Path) -> Result<Budget> {
-    match tokio::fs::read(path).await {
-        Ok(bytes) => {
-            let value: Value = serde_json::from_slice(&bytes)?;
-            native_budget(&value)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            budget_request(&json!({ "slots": 1, "limits": crate::nodes::placement::defaults() }))
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 struct Attempt {
@@ -1053,7 +1014,7 @@ impl Controller {
                     "Native executions have not finished stopping.",
                 ));
             }
-            mode::sudo(
+            sudo::grant(
                 &self.identity,
                 request.mode == crate::nodes::native_mode::Mode::Administrator,
             )
@@ -3164,7 +3125,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
     atomic_write(&budget_path, &serde_json::to_vec(&budget_record(&budget))?).await?;
     let mut mode = mode::load(&state).await?;
     if mode.status == mode::Status::Applied
-        && let Err(error) = mode::sudo(
+        && let Err(error) = sudo::grant(
             &identity,
             mode.confirmed.mode == cairn_contracts::NativeMode::Administrator,
         )

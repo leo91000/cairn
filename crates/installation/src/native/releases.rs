@@ -2,7 +2,6 @@
 use crate::{
     error::{Error, Result},
     http::{App, Input},
-    validation::text,
 };
 use axum::{
     Json,
@@ -14,27 +13,60 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, sync::OnceCell};
 
-static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
-static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
-static BROWSER: OnceCell<(String, u64)> = OnceCell::const_new();
-/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
+/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py
+/// and [`super::host_release`]).
 const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 /// The supervisors' download limit for the Patchright browser bundle (ADR-0101).
 const BROWSER_SIZE: u64 = 512 * 1024 * 1024;
+const BINARY_SIZE: u64 = 256 * 1024 * 1024;
 /// The release contract between this manager and the native host supervisor
 /// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
 /// Version 4 adds the content-addressed Patchright browser bundle.
 const NATIVE_HOST_PROTOCOL: u64 = 4;
-// Nodes can still have this update error saved when the manager upgrades.
-const PREVIOUS_SUPERVISOR_MESSAGE: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
+/// The same contract with the Windows host service, which evolves separately.
+pub(crate) const WINDOWS_HOST_PROTOCOL: u64 = 1;
 
-pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+/// A distributed file. Its digest is computed once per manager process.
+struct Artifact {
+    path: &'static str,
+    maximum: u64,
+    digest: OnceCell<(String, u64)>,
+}
+
+impl Artifact {
+    const fn new(path: &'static str, maximum: u64) -> Self {
+        Self {
+            path,
+            maximum,
+            digest: OnceCell::const_new(),
+        }
+    }
+
+    async fn digest(&self) -> Result<&(String, u64)> {
+        self.digest
+            .get_or_try_init(|| artifact_digest(self.path, self.maximum))
+            .await
+    }
+}
+
+static BINARY: Artifact = Artifact::new("/proc/self/exe", BINARY_SIZE);
+static TOOLS: Artifact = Artifact::new("/opt/cairn-native-tools.zip", TOOLS_SIZE);
+static BROWSER: Artifact = Artifact::new("/opt/cairn-native-browser.zip", BROWSER_SIZE);
+static WINDOWS_BINARY: Artifact = Artifact::new("/opt/cairn-windows/cairn.exe", BINARY_SIZE);
+static WINDOWS_TOOLS: Artifact = Artifact::new("/opt/cairn-windows/tools.zip", TOOLS_SIZE);
+
+// Nodes can still have one of these update errors saved when the manager upgrades.
+const PREVIOUS_SUPERVISOR_MESSAGES: [&str; 2] = [
+    "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.",
+    "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.",
+];
+
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager. On Linux, then restart cairn-native-node when the node is idle.";
 
 pub(crate) fn supervisor_outdated(error: Option<&str>) -> bool {
-    matches!(
-        error,
-        Some(OUTDATED_SUPERVISOR | PREVIOUS_SUPERVISOR_MESSAGE)
-    )
+    error.is_some_and(|error| {
+        error == OUTDATED_SUPERVISOR || PREVIOUS_SUPERVISOR_MESSAGES.contains(&error)
+    })
 }
 
 /// Reserve 422 on release and heartbeat for this refusal. Older connectors
@@ -63,24 +95,39 @@ async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     Ok((hex::encode(digest.finalize()), size))
 }
 
-pub async fn metadata() -> Result<Value> {
-    let (digest, size) = BINARY
-        .get_or_try_init(|| artifact_digest("/proc/self/exe", 256 * 1024 * 1024))
-        .await?;
-    let tools = TOOLS
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", TOOLS_SIZE))
-        .await?;
-    let browser = BROWSER
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-browser.zip", BROWSER_SIZE))
-        .await?;
-    Ok(json!({
-        "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
-        "os": "linux", "arch": "x86_64", "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
+async fn metadata(windows: bool) -> Result<Value> {
+    let (binary, tools) = if windows {
+        (&WINDOWS_BINARY, &WINDOWS_TOOLS)
+    } else {
+        (&BINARY, &TOOLS)
+    };
+    if windows && !tokio::fs::try_exists(binary.path).await? {
+        return Err(Error::unavailable(
+            "This manager was built without its Windows release.",
+        ));
+    }
+    let (digest, size) = binary.digest().await?;
+    let tools = tools.digest().await?;
+    let mut release = json!({
+        "sha256": digest,
+        "size": size,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": if windows { "windows" } else { "linux" },
+        "arch": "x86_64",
+        "nativeHostProtocol": if windows { WINDOWS_HOST_PROTOCOL } else { NATIVE_HOST_PROTOCOL },
         "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         "binaryPath": "/internal/nodes/native-binary",
-        "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
-        "browserPath": "/internal/nodes/native-browser", "browserSha256": browser.0, "browserSize": browser.1,
-    }))
+        "toolsPath": "/internal/nodes/native-tools",
+        "toolsSha256": tools.0,
+        "toolsSize": tools.1,
+    });
+    if !windows {
+        let browser = BROWSER.digest().await?;
+        release["browserPath"] = "/internal/nodes/native-browser".into();
+        release["browserSha256"] = browser.0.clone().into();
+        release["browserSize"] = browser.1.into();
+    }
+    Ok(release)
 }
 
 pub async fn download(State(app): State<App>, request: Request) -> Result<Response> {
@@ -92,7 +139,13 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
     let s = &app.service;
     let release_request = path.ends_with("native-release");
     let protocol = input.body["nativeHostProtocol"].as_u64();
-    let compatible = protocol == Some(NATIVE_HOST_PROTOCOL);
+    let windows = input.body["os"] == "windows";
+    let required = if windows {
+        WINDOWS_HOST_PROTOCOL
+    } else {
+        NATIVE_HOST_PROTOCOL
+    };
+    let other_system = || Error::forbidden("This release is for another operating system.");
 
     if let Some(code) = input.body["code"].as_str() {
         let invitation = s
@@ -103,42 +156,43 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
         if code.len() != 43 || invitation["backend"] != "native" {
             return Err(Error::unauthorized("Invalid native enrollment code."));
         }
+        if windows != (invitation["os"] == "windows") {
+            return Err(other_system());
+        }
     } else {
         let node = crate::nodes::transport::authenticate(s, &input.headers).await?;
-        if !super::policy::node_native(&s.node_boundary(&node).await?) {
+        let record = s.node_boundary(&node).await?;
+        if !super::policy::node_native(&record) {
             return Err(Error::forbidden(
                 "This node is not enrolled for native execution.",
             ));
         }
+        if windows != (record["capabilities"]["os"] == "windows") {
+            return Err(other_system());
+        }
         if release_request {
-            record_supervisor(s, &node, protocol).await?;
+            record_supervisor(s, &node, protocol, required).await?;
         }
     }
-    if release_request && !compatible {
+    if release_request && protocol != Some(required) {
         return Err(supervisor_refusal());
     }
 
-    let release = metadata().await?;
+    let release = metadata(windows).await?;
     if release_request {
         return Ok(Json(release).into_response());
     }
-    let artifact = if path.ends_with("native-tools") {
-        Some(("toolsSize", "toolsSha256", "/opt/cairn-native-tools.zip"))
-    } else if path.ends_with("native-browser") {
-        Some((
-            "browserSize",
-            "browserSha256",
-            "/opt/cairn-native-browser.zip",
-        ))
-    } else if path.ends_with("native-binary") {
-        Some(("size", "sha256", "/proc/self/exe"))
-    } else {
-        None
+    let artifact = match path.rsplit('/').next() {
+        Some("native-tools") if windows => Some(&WINDOWS_TOOLS),
+        Some("native-tools") => Some(&TOOLS),
+        Some("native-browser") if !windows => Some(&BROWSER),
+        Some("native-binary") if windows => Some(&WINDOWS_BINARY),
+        Some("native-binary") => Some(&BINARY),
+        _ => None,
     };
-    if let Some((size, digest, file)) = artifact {
-        let size = &release[size];
-        let digest = text(&release, digest);
-        let file = tokio::fs::File::open(file).await?;
+    if let Some(artifact) = artifact {
+        let (digest, size) = artifact.digest().await?;
+        let file = tokio::fs::File::open(artifact.path).await?;
         return Ok((
             [
                 ("content-type", "application/octet-stream".to_owned()),
@@ -158,8 +212,9 @@ async fn record_supervisor(
     s: &crate::service::Service,
     node: &str,
     protocol: Option<u64>,
+    required: u64,
 ) -> Result<()> {
-    let current = protocol == Some(NATIVE_HOST_PROTOCOL);
+    let current = protocol == Some(required);
     let node = node.to_owned();
     s.store
         .transaction(move |db| {
@@ -173,7 +228,7 @@ async fn record_supervisor(
             } else if !current && error != Some(OUTDATED_SUPERVISOR) {
                 record.update_error = Some(OUTDATED_SUPERVISOR.to_owned());
                 db.save_node(&record)?;
-                tracing::warn!(%node, ?protocol, required = NATIVE_HOST_PROTOCOL, "{OUTDATED_SUPERVISOR}");
+                tracing::warn!(%node, ?protocol, required, "{OUTDATED_SUPERVISOR}");
             }
             Ok(())
         })

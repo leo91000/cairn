@@ -78,7 +78,16 @@ pub(crate) struct PoolStamp {
 
 impl PoolStamp {
     pub(crate) fn capture() -> Option<Self> {
+        #[cfg(unix)]
         let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        // The connector shares the controller's process on Windows, and no
+        // workload outlives it: a restart invalidates a stamp like a reboot.
+        #[cfg(windows)]
+        let boot_id = {
+            static PROCESS: std::sync::LazyLock<uuid::Uuid> =
+                std::sync::LazyLock::new(uuid::Uuid::new_v4);
+            PROCESS.to_string()
+        };
         let boot_id = boot_id.trim();
         crate::validation::uuid(boot_id).ok()?;
         let boot_ms = crate::nodes::boot_ms();

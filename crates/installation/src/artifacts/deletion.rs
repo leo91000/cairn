@@ -111,7 +111,7 @@ async fn cleanup(s: &Service, key: String, versions: Vec<String>) -> Result<()> 
             }
         }
         if directory.try_exists()? {
-            std::fs::File::open(directory)?.sync_all()?;
+            crate::platform::fs::sync_directory(directory)?;
         }
         failure.map_or(Ok(()), |error| Err(error.into()))
     })

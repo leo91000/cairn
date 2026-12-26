@@ -133,8 +133,9 @@ fn environment(config: &Config, home: &Path) -> Environment {
 // A v2 subagent's first shell can run before its creation event is
 // consumed. Install the same boundary at shell launch for every session,
 // including resumed children whose environment override was process-local.
-async fn isolated_shell(home: &Path, settings: &mut Value) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+async fn isolated_shell(home: &Path, settings: &mut Value, _env: &mut Environment) -> Result<()> {
+    use crate::platform::os::unix::fs::PermissionsExt;
     let shell = settings["shell"].as_str().unwrap_or("/bin/bash");
     let path = home.join("cairn-shell");
     let script = format!(
@@ -144,6 +145,25 @@ async fn isolated_shell(home: &Path, settings: &mut Value) -> Result<()> {
     crate::skills::atomic_write(&path, script.as_bytes()).await?;
     tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).await?;
     settings["shell"] = json!(path);
+    Ok(())
+}
+
+/// Windows cannot start a script as a shell. Bash itself drops the variables: it
+/// reads this file before each command that is not interactive.
+#[cfg(windows)]
+async fn isolated_shell(home: &Path, settings: &mut Value, env: &mut Environment) -> Result<()> {
+    let shell = env
+        .get(crate::background_jobs::SHELL_ENV)
+        .ok_or_else(|| Error::unavailable("This Windows node has no Bash."))?;
+    settings["shell"] = json!(shell);
+
+    let path = home.join("cairn-shell-environment");
+    crate::skills::atomic_write(
+        &path,
+        b"unset BASH_ENV OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD\n",
+    )
+    .await?;
+    env.insert("BASH_ENV".into(), path.to_string_lossy().replace('\\', "/"));
     Ok(())
 }
 
@@ -172,9 +192,7 @@ pub(super) struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(pid) = self.child.id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
+            crate::platform::process::kill_group(pid);
         }
         for task in &self.drains {
             task.abort();
@@ -214,7 +232,7 @@ impl Server {
         // credentials to the session database and keep Go and Zen keys distinct.
         let mut settings = native.clone();
         if native["model"].is_string() {
-            isolated_shell(home, &mut settings).await?;
+            isolated_shell(home, &mut settings, &mut env).await?;
         }
         // Local MCP processes inherit the server environment unless overridden.
         for mcp in settings
@@ -266,7 +284,7 @@ impl Server {
         ]
         .map(str::to_owned);
         let mut cmd = command(&config.opencode_bin, &args, &env, Some(cwd));
-        cmd.process_group(0);
+        crate::platform::process::group(&mut cmd);
         let client = Self::http_client()?;
         let launched_at = Instant::now();
         let mut child = cmd.spawn().map_err(|_| {
@@ -274,6 +292,7 @@ impl Server {
                 "Unable to start OpenCode. Install OpenCode {MINIMUM} or newer on the server."
             ))
         })?;
+        crate::platform::process::own(&child)?;
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let (reported_failure, disk_failure) = watch::channel(None);

@@ -7,9 +7,9 @@ use std::{
     },
 };
 
+use crate::platform::net::UnixStream;
 use tokio::{
     io::BufReader,
-    net::UnixStream,
     sync::{mpsc, oneshot},
     time::{Duration, Instant},
 };

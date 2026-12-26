@@ -3843,6 +3843,12 @@
           "maxLength": 100,
           "minLength": 1,
           "type": "string"
+        },
+        "os": {
+          "default": "linux",
+          "description": "Windows machines only offer native execution.",
+          "pattern": "^(linux|windows)$",
+          "type": "string"
         }
       },
       "required": [
@@ -7454,6 +7460,12 @@
         },
         "nodeId": {
           "format": "uuid",
+          "type": "string"
+        },
+        "os": {
+          "default": "linux",
+          "description": "Absent from earlier managers, which only enroll Linux machines.",
+          "pattern": "^(linux|windows)$",
           "type": "string"
         },
         "route": {

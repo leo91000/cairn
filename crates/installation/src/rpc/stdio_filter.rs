@@ -1,22 +1,8 @@
 use super::{BufReader, Error, ReadFailure, Result, read_frame_with_limit};
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    fs::File,
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::fs::FileTypeExt,
-    },
-    path::Path,
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{
-        UnixStream,
-        unix::pipe::{Receiver, Sender},
-    },
+    io::{AsyncWrite, AsyncWriteExt},
     process::Command,
     sync::Mutex,
 };
@@ -49,26 +35,61 @@ fn transport_error(error: ReadFailure) -> Error {
     }
 }
 
-fn socket(file: File) -> Result<UnixStream> {
-    let stream = std::os::unix::net::UnixStream::from(OwnedFd::from(file));
-    stream.set_nonblocking(true)?;
-    Ok(UnixStream::from_std(stream)?)
+#[cfg(unix)]
+use inherited::{inherited_input, inherited_output};
+
+/// Windows reads standard input on a blocking thread, whatever its type.
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "Linux has to inspect the file")]
+fn inherited_input() -> Result<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+    Ok(Box::new(tokio::io::stdin()))
 }
 
-fn inherited_input() -> Result<Box<dyn AsyncRead + Unpin + Send>> {
-    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    if file.metadata()?.file_type().is_socket() {
-        return Ok(Box::new(socket(file)?));
-    }
-    Ok(Box::new(Receiver::from_file(file)?))
-}
-
+#[cfg(windows)]
+#[expect(clippy::unnecessary_wraps, reason = "Linux has to inspect the file")]
 fn inherited_output() -> Result<Box<dyn AsyncWrite + Unpin + Send>> {
-    let file = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
-    if file.metadata()?.file_type().is_socket() {
-        return Ok(Box::new(socket(file)?));
+    Ok(Box::new(tokio::io::stdout()))
+}
+
+#[cfg(unix)]
+mod inherited {
+    use crate::error::Result;
+    use std::{
+        fs::File,
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::fs::FileTypeExt,
+        },
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncWrite},
+        net::{
+            UnixStream,
+            unix::pipe::{Receiver, Sender},
+        },
+    };
+
+    fn socket(file: File) -> Result<UnixStream> {
+        let stream = std::os::unix::net::UnixStream::from(OwnedFd::from(file));
+        stream.set_nonblocking(true)?;
+        Ok(UnixStream::from_std(stream)?)
     }
-    Ok(Box::new(Sender::from_file(file)?))
+
+    pub(super) fn inherited_input() -> Result<Box<dyn AsyncRead + Unpin + Send>> {
+        let file = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        if file.metadata()?.file_type().is_socket() {
+            return Ok(Box::new(socket(file)?));
+        }
+        Ok(Box::new(Receiver::from_file(file)?))
+    }
+
+    pub(super) fn inherited_output() -> Result<Box<dyn AsyncWrite + Unpin + Send>> {
+        let file = File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        if file.metadata()?.file_type().is_socket() {
+            return Ok(Box::new(socket(file)?));
+        }
+        Ok(Box::new(Sender::from_file(file)?))
+    }
 }
 
 /// Run a command MCP in the caller's environment while enforcing its saved live tool allowlist.

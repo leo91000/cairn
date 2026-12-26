@@ -1,49 +1,94 @@
 //! Host execution. Permissions and lifecycle are separate from coding-engine adapters.
+mod base_pins;
+#[cfg(unix)]
 pub(crate) mod bases;
+#[cfg(unix)]
 mod bases_flight;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod bases_tests;
+#[cfg(unix)]
 mod bases_warmer;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod bases_warmer_tests;
+#[cfg(unix)]
 mod bootstrap;
+#[cfg(unix)]
 mod capacity;
+#[cfg(unix)]
 mod cleanup;
+#[cfg(unix)]
 mod dedupe;
+#[cfg(unix)]
 pub(crate) mod directory;
+#[cfg(unix)]
 pub(crate) mod disk;
 pub(crate) mod disk_recovery;
+#[cfg(unix)]
 pub mod docker;
+#[cfg(unix)]
 pub(crate) mod home;
+#[cfg(any(windows, test))]
+mod host_release;
+#[cfg(unix)]
 mod identity;
+#[cfg(unix)]
 pub(crate) mod ingress;
+pub(crate) mod layout;
+#[cfg(unix)]
 pub(crate) mod limits;
 mod mode;
+mod node_budget;
 pub mod policy;
+#[cfg(unix)]
 mod protection;
+#[cfg(unix)]
 mod quota;
-
-pub(crate) use quota::starting_headroom;
-pub(crate) use spares::ROOM_SHARE;
-
 pub mod releases;
+#[cfg(unix)]
 mod service;
+#[cfg(unix)]
 mod spares;
+mod storage;
+#[cfg(unix)]
+mod sudo;
+#[cfg(unix)]
 mod suspension;
+#[cfg(unix)]
 mod systemd;
+#[cfg(unix)]
 mod watchdog;
+#[cfg(windows)]
+mod windows;
+// A manager on Linux relies on these rules, which need no Windows call.
+#[cfg(all(test, unix))]
+#[path = "native/windows/paths.rs"]
+mod windows_paths;
+#[cfg(unix)]
 mod workspace;
 
+pub(crate) use layout::persists_target;
 pub use mode::administrator;
 pub(crate) use mode::matches as mode_matches;
+pub(crate) use node_budget::native_budget;
+pub(crate) use storage::ROOM_SHARE;
+
+#[cfg(unix)]
 pub use quota::migration::command as pool_migration;
-pub(crate) use service::native_budget;
+#[cfg(unix)]
+pub(crate) use quota::starting_headroom;
+#[cfg(unix)]
 pub use service::serve;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use service::tests::{
     output_limit_completion, retired_cleanup_completion, validate_staged_plan,
 };
+#[cfg(unix)]
 pub use watchdog::serve as watchdog;
+
+#[cfg(windows)]
+pub(crate) use windows::{bases, directory, disk, ingress, limits};
+#[cfg(windows)]
+pub use windows::{connect_environment, follow_supervisor, host_service, serve};
 
 pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")
@@ -70,7 +115,7 @@ pub(crate) async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> crate:
     let parent = path
         .parent()
         .ok_or_else(|| crate::error::Error::bad("Native metadata needs a parent directory."))?;
-    tokio::fs::File::open(parent).await?.sync_all().await?;
+    crate::platform::fs::sync_directory_async(parent).await?;
     Ok(())
 }
 
@@ -111,7 +156,7 @@ pub(crate) async fn record_stop_once(
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
             Err(error) => return Err(error.error.into()),
         }
-        std::fs::File::open(parent)?.sync_all()?;
+        crate::platform::fs::sync_directory(parent)?;
         Ok(())
     })
     .await
@@ -119,21 +164,24 @@ pub(crate) async fn record_stop_once(
 }
 
 pub(crate) fn state_dir() -> std::path::PathBuf {
+    // The Windows service always sets this directory.
     std::path::PathBuf::from(
         std::env::var("RUNNER_STATE_DIR").unwrap_or_else(|_| "/var/lib/cairn-native/state".into()),
     )
 }
 
 pub(crate) fn controller_client(path: &std::path::Path) -> crate::error::Result<reqwest::Client> {
+    use crate::platform::net::LocalSocket;
+
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .unix_socket(path.to_owned())
+        .local_socket(path)
         .build()
         .map_err(crate::error::Error::internal)
 }
 
 pub(crate) fn data_path(state: &std::path::Path) -> std::path::PathBuf {
-    workspace::data_root(state)
+    layout::data_root(state)
 }
 
 #[cfg(test)]

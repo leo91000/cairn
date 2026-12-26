@@ -6,6 +6,9 @@
 //! Active run access is serialized by an exclusive lease per agent and rechecked against
 //! live grants, plan-turn boundaries, and delegation coverage.
 
+#[cfg(windows)]
+use crate::platform::os::unix::fs::OpenOptionsExt as _;
+use crate::platform::os::unix::fs::PermissionsExt;
 use crate::{
     auth::safe_equal,
     config::{id, now},
@@ -30,7 +33,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -1455,7 +1457,7 @@ pub fn run_mcp_command(check: bool) -> Result<i32> {
     let mut command = build_mcp_command(&dir, check)?;
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
+        use crate::platform::os::unix::process::CommandExt;
         // Replace the wrapper process so SIGTERM/SIGINT reach mcp-server.mjs directly
         // and MCP clients wait for graceful encrypted profile persistence on shutdown.
         let error = command.exec();

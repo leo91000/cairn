@@ -334,7 +334,7 @@ impl Executor {
             )?;
             let relative = expected.strip_prefix(&manager).map_err(Error::internal)?;
             let target = self.data.join(relative);
-            if value["source"] != expected.to_string_lossy().as_ref() {
+            if Path::new(text(&value, "source")) != expected {
                 return Err(Error::bad("Invalid project destination."));
             }
             let selection = json!({ "kind": "project", "projectId": project });
@@ -584,7 +584,7 @@ async fn stage_plan(
     }
     if crate::native::enabled() {
         let manager = PathBuf::from(text(&descriptor, "dataRoot"));
-        if !manager.is_absolute() {
+        if !manager.has_root() {
             return Err(Error::bad("Invalid manager data root."));
         }
         plan["guestDataRoot"] = descriptor["dataRoot"].clone();
