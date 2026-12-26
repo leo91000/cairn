@@ -126,11 +126,16 @@ class ComposerStateTest {
     private fun staged(id: String) =
         DraftAttachment(file(id), java.io.File(app.cacheDir, id).apply { writeText("abc") }.path)
 
-    private fun context(chatId: String?, held: Boolean = false, resumes: Boolean = false) =
+    private fun context(
+        chatId: String?,
+        held: Boolean = false,
+        resumes: Boolean = false,
+        provider: String = "claude",
+    ) =
         SendContext(
             chatId = chatId,
             draftKey = chatId ?: KEY,
-            provider = "claude",
+            provider = provider,
             knownProjects = emptyList(),
             planAvailable = true,
             responding = false,
@@ -172,6 +177,124 @@ class ComposerStateTest {
 
     private fun sentIds() =
         posts("/chats/$CREATED/messages").map { it["id"]!!.jsonPrimitive.content }
+
+    @Test
+    fun `a chosen model follows the agent only within its coding agent`() {
+        val (first, second, claude) = List(3) { java.util.UUID.randomUUID().toString() }
+        fun agent(id: String, provider: String) =
+            Agent(
+                id = id,
+                name = "Agent",
+                provider = provider,
+                access =
+                    AccessPolicy(
+                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                        skills = null,
+                        mcps = null,
+                        projects = null,
+                    ),
+                createdAt = 0,
+                exclusiveNodes = emptyList(),
+                plugins = emptyList(),
+                revision = "",
+            )
+        val agents = listOf(agent(first, "codex"), agent(second, "codex"), agent(claude, "claude"))
+        val composer =
+            ComposerState(
+                ChatDraft(
+                    model = "gpt-5.5",
+                    reasoning = "high",
+                    speed = "fast",
+                    target = ConversationTarget(first, ""),
+                )
+            )
+
+        composer.changeAgent(second, agents)
+        assertEquals("gpt-5.5", composer.model)
+
+        composer.changeAgent(claude, agents)
+        assertEquals(claude, composer.agent)
+        assertEquals(listOf("", "", ""), composer.run { listOf(model, reasoning, speed) })
+
+        // An agent deleted since used the same coding agent, or another one.
+        composer.choose("claude", agentProvider = "claude", model = "opus")
+        composer.changeAgent(first, agents.filter { it.id != claude })
+        assertEquals("", composer.model)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(second, agents.filter { it.id != first })
+        assertEquals("gpt-5.5", composer.model)
+
+        // An agent edited since moved to another coding agent.
+        val moved = agents.map { if (it.id == first) agent(first, "claude") else it }
+        composer.changeAgent(first, agents)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(second, moved)
+        assertEquals("gpt-5.5", composer.model)
+        composer.changeAgent(first, moved)
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        composer.changeAgent(claude, moved)
+        assertEquals("", composer.model)
+
+        // A coding agent chosen for the message stays with its model.
+        composer.provider = "codex"
+        composer.model = "gpt-5.5"
+        composer.changeAgent(first, agents)
+        composer.changeAgent(claude, agents)
+        assertEquals("gpt-5.5", composer.model)
+    }
+
+    @Test
+    fun `a choice made before the agent is read keeps its catalog until it is taken back`() {
+        val composer = ComposerState(ChatDraft())
+        assertEquals("", composer.codingAgent)
+
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5", reasoning = "high")
+        assertEquals("codex", composer.codingAgent)
+        // The agent, read since, uses another coding agent.
+        composer.choose("codex", agentProvider = "claude", speed = "fast")
+        assertEquals("codex", composer.codingAgent)
+        assertEquals("codex", ComposerState(composer.draft(page = null)).codingAgent)
+
+        composer.choose("codex", agentProvider = "claude", model = "", reasoning = "", speed = "")
+        assertEquals("", composer.codingAgent)
+        composer.choose("claude", agentProvider = "claude", model = "opus")
+        assertEquals("", composer.codingAgent)
+
+        // Restored with its model before the agent is read again.
+        composer.choose("codex", agentProvider = null, reasoning = "high")
+        assertEquals("", composer.codingAgent)
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5")
+        assertEquals("codex", composer.codingAgent)
+    }
+
+    @Test
+    fun `a choice stays with its catalog when the agent's coding agent changes`() {
+        val composer = ComposerState(ChatDraft())
+        assertEquals("claude", composer.sentProvider("claude"))
+        assertEquals("", composer.sentProvider(null))
+
+        composer.choose("codex", agentProvider = "codex", model = "gpt-5.5")
+        assertEquals("codex", composer.sentProvider("codex"))
+        assertEquals("codex", composer.sentProvider("claude"))
+        assertEquals("", composer.sentProvider(null))
+
+        composer.choose("codex", agentProvider = "claude", model = "")
+        assertEquals("claude", composer.sentProvider("claude"))
+    }
+
+    @Test
+    fun `a message brought back before the agent is read leaves its coding agent to the server`() {
+        val message = ChatMessage(id = QUEUED, text = "Bonjour", model = "opus")
+        val composer = ComposerState(ChatDraft())
+        composer.choose("codex", agentProvider = null, model = "gpt-5.5")
+        composer.edit(message, agentProvider = null)
+        assertEquals("", composer.codingAgent)
+
+        val restored = ComposerState(ChatDraft())
+        restored.restore(listOf(message), agentProvider = null)
+        assertEquals("", restored.codingAgent)
+        assertEquals("opus", restored.model)
+    }
 
     @Test
     fun `a first message creates its conversation, then opens it on the message`() {
@@ -242,6 +365,57 @@ class ComposerStateTest {
         assertEquals(2, sentIds().size)
         assertEquals(1, sentIds().distinct().size)
         assertEquals(emptyList<DraftAttachment>(), composer.attachments)
+    }
+
+    @Test
+    fun `a retry repeats the first try though the agent was read since`() {
+        val composer = composer()
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        composer.sendAndWait(context(null, provider = ""))
+        composer.sendAndWait(context(null, provider = "claude"))
+
+        assertEquals(1, posts("/chats/$CREATED/messages").distinct().size)
+        assertEquals(2, sentIds().size)
+
+        // Choosing the coding agent makes it another message.
+        composer.provider = "claude"
+        composer.sendAndWait(context(null, provider = "claude"))
+        assertEquals(2, sentIds().distinct().size)
+        composer.provider = ""
+
+        // Nor does it matter that the agent is no longer read.
+        composer.field.setTextAndPlaceCursorAtEnd("Encore")
+        composer.sendAndWait(context(null, provider = "claude"))
+        val resumed = ComposerState(composer.draft(PAGE))
+        resumed.sendAndWait(context(null, provider = ""))
+        val again = posts("/chats/$CREATED/messages").drop(3)
+        assertEquals(2, again.size)
+        assertEquals(1, again.distinct().size)
+        assertEquals("claude", again.first()["provider"]!!.jsonPrimitive.content)
+
+        // The same coding agent, chosen, is the same message; the conversation's new one is not.
+        composer.provider = "claude"
+        composer.sendAndWait(context(null, provider = "claude"))
+        assertEquals(3, sentIds().distinct().size)
+        composer.provider = ""
+        composer.sendAndWait(context(null, provider = "codex"))
+        assertEquals(4, sentIds().distinct().size)
+    }
+
+    @Test
+    fun `a retry that joins the turn its first try started is the same message`() {
+        val composer = composer()
+        answer = { method, path ->
+            if (method == "POST" && path.endsWith("/messages")) refusal(500) else null
+        }
+        composer.sendAndWait(context(CREATED))
+        composer.sendAndWait(context(CREATED), mode = "steer")
+
+        val tries = posts("/chats/$CREATED/messages")
+        assertEquals(listOf("queue", "steer"), tries.map { it["mode"]!!.jsonPrimitive.content })
+        assertEquals(1, sentIds().distinct().size)
     }
 
     @Test
@@ -400,7 +574,7 @@ class ComposerStateTest {
         val composer = composer("")
         composer.edit(
             ChatMessage(id = QUEUED, text = "Corrigé", provider = "", model = "opus"),
-            currentProvider = "claude",
+            agentProvider = "claude",
         )
         assertEquals("claude", composer.provider)
         assertEquals("opus", composer.model)
@@ -420,7 +594,7 @@ class ComposerStateTest {
 
         composer.restore(
             listOf(ChatMessage(id = "lost", text = "Début", model = "opus", plan = true)),
-            currentProvider = "claude",
+            agentProvider = "claude",
         )
 
         assertEquals("Début\n\nSuite", composer.text)
@@ -474,7 +648,10 @@ class ComposerStateTest {
                 editing = "queued",
                 submissionId = "id",
                 submissionKey = "key",
+                submissionProvider = "claude",
                 provider = "claude",
+                catalog = "codex",
+                catalogAsked = true,
                 rejected = listOf(RejectedAttachment("two", "two", "text/plain", "Trop lourd")),
                 plan = true,
                 speed = "fast",

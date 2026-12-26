@@ -166,6 +166,8 @@ internal fun LazyListScope.feedSections(
     current: String? = null,
     /** What a search found is always in sight. */
     searching: Boolean = false,
+    /** Off in a drawer, where a swipe closes it: a long press still offers to delete. */
+    swipeToDelete: Boolean = true,
 ) {
     browser.shown.forEach { section ->
         // A chosen chip is an explicit request: its section never stays folded.
@@ -188,6 +190,7 @@ internal fun LazyListScope.feedSections(
                 item,
                 { browser.open(item) },
                 onDelete = browser.delete(item),
+                swipeToDelete = swipeToDelete,
                 now = browser.now,
                 nested = nested,
                 depth = depth,

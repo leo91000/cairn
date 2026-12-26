@@ -9,6 +9,7 @@ package build.cairn.app.ui
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
@@ -67,6 +68,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
@@ -230,7 +232,7 @@ internal fun ChatPage(
                 savedTarget == null && composer.agent.isNotEmpty() && composer.agent == initialAgent
             )
                 vm.notify("Cet agent n’est plus accessible.")
-            composer.agent = proposedAgent(state, composer.project)
+            composer.changeAgent(proposedAgent(state, composer.project), state.agents)
             // The conversation already created belongs to the agent that is gone.
             composer.createdId = null
         }
@@ -251,7 +253,7 @@ internal fun ChatPage(
                 ) != composer.project
             // A conversation already created keeps its agent.
             if (composer.agentProposed && refused && composer.createdId == null)
-                composer.agent = proposedAgent(state, composer.project)
+                composer.changeAgent(proposedAgent(state, composer.project), state.agents)
             composer.agentProposed = false
             composer.project =
                 allowedProject(state.agents, state.knownProjects, composer.agent, composer.project)
@@ -429,7 +431,14 @@ internal fun ChatPage(
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
-    var choosingTarget by rememberSaveable(id) { mutableStateOf(false) }
+    var choosingTarget by rememberSaveable(id) { mutableStateOf<TargetChoice?>(null) }
+    val targetFocus = remember { TargetChoice.entries.associateWith { FocusRequester() } }
+    // The choice leaves with the row a keyboard was on, which goes back to its chip. A mouse
+    // press has already taken the focus from the text, and a finger leaves it there.
+    fun targetChosen() {
+        choosingTarget?.let { targetFocus.getValue(it).requestFocus() }
+        choosingTarget = null
+    }
     var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     val currentTimeline by rememberUpdatedState(timeline)
@@ -665,11 +674,15 @@ internal fun ChatPage(
     var errorDismissed by
         remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: composer.agent) }
-    val currentProvider =
-        chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
+    // Unknown while the agent, or the conversation that names it, is not read: the server then
+    // picks the agent's own.
+    val knownProvider =
+        if (id != null && chat == null) null
+        else chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider
+    val currentProvider = knownProvider ?: "codex"
     val editedMessage = chat?.messages?.firstOrNull { it.id == composer.editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
-    val chosenProvider = composer.provider.ifBlank { currentProvider }
+    val chosenProvider = composer.sentProvider(knownProvider).ifBlank { currentProvider }
     val switchingProvider = chat?.execution != null && chosenProvider != currentProvider
     val conversationAssistant = chat?.execution?.snapshot?.agent
     val inheritConversation = chosenProvider == conversationAssistant?.provider
@@ -816,7 +829,7 @@ internal fun ChatPage(
             SendContext(
                 chatId = id,
                 draftKey = draftKey,
-                provider = chosenProvider,
+                provider = composer.sentProvider(knownProvider),
                 knownProjects = state.knownProjects,
                 planAvailable = planAllowed && planAvailable,
                 responding = active || delivery.sending.isNotEmpty(),
@@ -841,7 +854,7 @@ internal fun ChatPage(
             return
         }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
-        composer.edit(message, currentProvider)
+        composer.edit(message, knownProvider)
     }
     // A turn that failed or stopped returns the messages it never delivered to the person who
     // wrote them: they come back to their composer, ahead of any draft, and leave the
@@ -876,7 +889,7 @@ internal fun ChatPage(
             }
         if (composer.editing != null) return@LaunchedEffect
         returned.forEach { restored += it.id }
-        composer.restore(returned, currentProvider, current.goal)
+        composer.restore(returned, knownProvider, current.goal)
         // Restoring recomposes this screen and restarts the effect: the withdrawal must finish.
         withContext(kotlinx.coroutines.NonCancellable) {
             try {
@@ -993,6 +1006,7 @@ internal fun ChatPage(
             !showSkills
     val compact = canFoldComposer && !writing
     val bottomInset = LocalChatBottomInset.current
+    val unfolding = rememberComposerArrival(newChat = id == null)
     val floating = chat != null && !readOnly && !noAgent
     var footerHeight by remember(id) { mutableIntStateOf(0) }
     val overlap =
@@ -1079,10 +1093,21 @@ internal fun ChatPage(
                     val top = historyTop - headerTop
                     top until (top + historyHeight)
                 }
-            if (id == null) BlurredPage(visible = !launching)
+            if (id == null) {
+                val background = MaterialTheme.colorScheme.background
+                Spacer(Modifier.fillMaxSize().then(unfolding.cover(background)))
+                BlurredPage(visible = !launching && unfolding.shown)
+            }
             Column(
                 Modifier.fillMaxSize()
-                    .padding(bottom = bottomInset)
+                    // The dock may still stand below a new conversation, which takes its place.
+                    .then(
+                        if (id == null)
+                            Modifier.windowInsetsPadding(
+                                WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+                            )
+                        else Modifier.padding(bottom = bottomInset)
+                    )
                     .testTag("conversation-surface")
                     .then(navigationGesture)
             ) {
@@ -1110,6 +1135,7 @@ internal fun ChatPage(
                 }
                 ConversationHeader(
                     title = conversationTitle,
+                    modifier = unfolding.surroundings,
                     diskWait = diskWait,
                     project = headerProject,
                     status =
@@ -1127,6 +1153,8 @@ internal fun ChatPage(
                         if (id == null)
                             ({
                                 persistDraft()
+                                // The keyboard goes with the page.
+                                focusManager.clearFocus()
                                 leave()
                             })
                         else null,
@@ -1650,6 +1678,7 @@ internal fun ChatPage(
                         Box(
                             Modifier.weight(1f)
                                 .fillMaxWidth()
+                                .then(unfolding.surroundings)
                                 .onGloballyPositioned {
                                     historyTop = it.positionInRoot().y.toInt()
                                     historyHeight = it.size.height
@@ -1757,7 +1786,10 @@ internal fun ChatPage(
                                         .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture)
-                                        .onReadingTap(if (writing) ::closeComposer else null),
+                                        .onReadingTap(
+                                            besideControls = id == null,
+                                            close = if (writing) ::closeComposer else null,
+                                        ),
                                     state = listState,
                                     gesture = followGesture,
                                     overlap = overlap,
@@ -1789,12 +1821,16 @@ internal fun ChatPage(
                                                 recents,
                                                 otherDrafts,
                                                 choosing = choosingTarget,
+                                                agentsKnown = state.agentsLoaded,
+                                                projectsKnown = state.knownProjects != null,
+                                                unavailable = { rememberProjectsFailure(vm) },
                                                 enabled = composer.createdId == null && !state.busy,
                                                 canOpenDraft = !state.busy,
                                                 chooseAgent = {
+                                                    targetChosen()
                                                     composer.agentProposed = false
                                                     if (composer.agent != it) {
-                                                        composer.agent = it
+                                                        composer.changeAgent(it, state.agents)
                                                         composer.project =
                                                             allowedProject(
                                                                 state.agents,
@@ -1806,11 +1842,11 @@ internal fun ChatPage(
                                                 },
                                                 chooseProject = {
                                                     composer.project = it
-                                                    choosingTarget = false
+                                                    targetChosen()
                                                 },
                                                 chooseRecent = {
                                                     composer.agentProposed = false
-                                                    composer.agent = it.agent
+                                                    composer.changeAgent(it.agent, state.agents)
                                                     composer.project = it.project
                                                 },
                                                 openDraft = {
@@ -2194,6 +2230,7 @@ internal fun ChatPage(
                             Notice(
                                 "Vous pouvez lire toutes les conversations de l’installation. Pour en démarrer une, demandez l’accès à un agent au propriétaire de l’installation.",
                                 Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .then(unfolding.surroundings)
                                     .testTag("conversation-no-agent"),
                                 title = "Aucun agent accessible pour l’instant",
                                 icon = CairnIcons.Shield,
@@ -2208,9 +2245,11 @@ internal fun ChatPage(
                                 icon = CairnIcons.Shield,
                                 maxLines = 4,
                             )
-                        Surface(
+                        ComposerSurface(
+                            unfolding,
                             Modifier.align(Alignment.CenterHorizontally)
                                 .widthIn(max = if (compact) 668.dp else 804.dp)
+                                .then(unfolding.surface)
                                 .padding(
                                     horizontal = if (compact) 24.dp else 12.dp,
                                     vertical = 8.dp,
@@ -2225,16 +2264,7 @@ internal fun ChatPage(
                                     detectHorizontalDragGestures { _, _ -> }
                                 },
                             shape = RoundedCornerShape(if (compact) 30.dp else 24.dp),
-                            shadowElevation = 6.dp,
-                            border =
-                                androidx.compose.foundation.BorderStroke(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.primary.copy(
-                                        alpha = if (writing) 0.48f else 0.24f
-                                    ),
-                                ),
-                            // Keep the draft legible over the unfiltered history.
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            outline = if (writing) 0.48f else 0.24f,
                         ) {
                             Column(Modifier.padding(4.dp)) {
                                 // Queued follow-ups open the composer itself, sharing its
@@ -2281,8 +2311,9 @@ internal fun ChatPage(
                                         composer.project,
                                         open = choosingTarget,
                                         enabled = composer.createdId == null && !state.busy,
+                                        focus = targetFocus::getValue,
                                     ) {
-                                        choosingTarget = !choosingTarget
+                                        choosingTarget = it.takeIf { choosingTarget != it }
                                     }
                                 if (planBlocked)
                                     Text(
@@ -2355,7 +2386,12 @@ internal fun ChatPage(
                                             selection = inserted.selection
                                         }
                                     }
-                                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                                // The app's own lifecycle: the keyboard opens with the page, not
+                                // once the page behind has gone.
+                                val lifecycle =
+                                    (LocalActivity.current as? LifecycleOwner
+                                            ?: LocalLifecycleOwner.current)
+                                        .lifecycle
                                 LaunchedEffect(
                                     lifecycle,
                                     composerEnabled,
@@ -2516,7 +2552,13 @@ internal fun ChatPage(
                                                     switching = switchingProvider,
                                                     speed = composer.speed,
                                                     defaultSpeed = defaultSpeed,
-                                                    changeSpeed = { composer.speed = it },
+                                                    changeSpeed = {
+                                                        composer.choose(
+                                                            chosenProvider,
+                                                            agentProvider = knownProvider,
+                                                            speed = it,
+                                                        )
+                                                    },
                                                     onReasoningIntent = ::setResumeReasoningIntent,
                                                     catalogs = state.modelCatalogs,
                                                     searchCatalog = { vm.refreshModels(it) },
@@ -2533,8 +2575,12 @@ internal fun ChatPage(
                                                             state.isOwner
                                                         },
                                                 ) { m, r ->
-                                                    composer.model = m
-                                                    composer.reasoning = r
+                                                    composer.choose(
+                                                        chosenProvider,
+                                                        agentProvider = knownProvider,
+                                                        model = m,
+                                                        reasoning = r,
+                                                    )
                                                 }
                                             }
                                         if (!compact && (planAllowed || planRequested))

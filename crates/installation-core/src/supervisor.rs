@@ -23,13 +23,13 @@ pub struct Supervised {
 }
 
 impl Supervised {
-    #[cfg(test)]
-    pub(crate) fn exited_fixture() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn exited_fixture() -> Self {
         Self::process_fixture("/bin/true", &[])
     }
 
-    #[cfg(test)]
-    pub(crate) fn process_fixture(program: &str, args: &[&str]) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn process_fixture(program: &str, args: &[&str]) -> Self {
         let (parent, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         parent.set_nonblocking(true).unwrap();
         Self {
