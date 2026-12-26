@@ -48,6 +48,18 @@ async fn production_connector(relay: &mut RelayedInstallation) {
     .await;
 }
 
+async fn fast_timeout_connector(relay: &mut RelayedInstallation, request_timeout: Duration) {
+    configured_connector(
+        relay,
+        cairn_installation::direct::peer::PeerConfig {
+            request_timeout,
+            expire_interval: Duration::from_millis(100),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
 async fn configured_connector(
     relay: &mut RelayedInstallation,
     config: cairn_installation::direct::peer::PeerConfig,
@@ -1293,8 +1305,9 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     );
     let mut relay = RelayedInstallation::new(router).await;
     diagnostics.mark("relay_ready", 0, "fixture");
+    let request_timeout = Duration::from_secs(2);
     diagnostics.mark("connector_setup_begin", 0, "fixture");
-    production_connector(&mut relay).await;
+    fast_timeout_connector(&mut relay, request_timeout).await;
     diagnostics.mark("connector_ready", 0, "fixture");
     diagnostics.mark("accounts_setup_begin", 0, "fixture");
     let cookies = common::stream_accounts_with_members(&relay, 2).await;
@@ -1348,12 +1361,12 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
     );
     diagnostics.mark("barrier_verified", 0, "member");
 
+    let trickle_interval = Duration::from_millis(1400);
     let started = tokio::time::Instant::now();
     for offset in 1_u32..=3 {
         if offset > 1 {
             diagnostics.mark("trickle_delay_begin", offset, "member");
-            tokio::time::sleep_until(started + Duration::from_secs(29 * u64::from(offset - 1)))
-                .await;
+            tokio::time::sleep_until(started + trickle_interval * (offset - 1)).await;
             diagnostics.mark("trickle_delay_end", offset, "member");
         }
         let mut packet = vec![1];
@@ -1755,8 +1768,9 @@ async fn an_upload_making_progress_survives_beyond_thirty_seconds() {
         "/api/fixture/upload",
         axum::routing::post(|bytes: axum::body::Bytes| async move { bytes.len().to_string() }),
     );
+    let request_timeout = Duration::from_secs(2);
     let mut relay = RelayedInstallation::new(router).await;
-    production_connector(&mut relay).await;
+    fast_timeout_connector(&mut relay, request_timeout).await;
     let (peer, channel, _) = client(&relay).await;
     let Frame::Request(mut input) = request("progressing-upload", "/api/fixture/upload") else {
         unreachable!()
@@ -1775,7 +1789,7 @@ async fn an_upload_making_progress_survives_beyond_thirty_seconds() {
         matches!(response(channel.as_ref()).await, Frame::Response(reply) if reply.status == 200)
     );
 
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     channel
         .send(bytes::BytesMut::from(packets.next().unwrap().as_slice()))
         .await
@@ -1790,8 +1804,8 @@ async fn an_upload_making_progress_survives_beyond_thirty_seconds() {
         matches!(response(channel.as_ref()).await, Frame::Response(reply) if reply.status == 200)
     );
 
-    // Total age exceeds thirty seconds; valid progress kept each idle gap shorter.
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    // Total age exceeds request_timeout; valid progress kept each idle gap shorter.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     for packet in packets {
         channel
             .send(bytes::BytesMut::from(packet.as_slice()))
@@ -1821,8 +1835,9 @@ async fn reservations_expire_even_when_the_peer_stops_reading_rejections() {
             "/api/fixture/upload",
             axum::routing::post(|bytes: axum::body::Bytes| async move { bytes.len().to_string() }),
         );
+    let request_timeout = Duration::from_secs(2);
     let mut relay = RelayedInstallation::new(router).await;
-    production_connector(&mut relay).await;
+    fast_timeout_connector(&mut relay, request_timeout).await;
     let (holder, holder_channel, _) = client(&relay).await;
     let (waiter, waiter_channel, _) = client(&relay).await;
     partial_transfer(holder_channel.as_ref(), 1, cairn_protocol::MAX_FRAME - 1024).await;
@@ -1868,7 +1883,7 @@ async fn reservations_expire_even_when_the_peer_stops_reading_rejections() {
         .is_err(),
         "the holder's reservation must actually block the other account peer"
     );
-    tokio::time::sleep(cairn_protocol::REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::sleep(request_timeout + Duration::from_millis(500)).await;
     assert!(
         matches!(response(waiter_channel.as_ref()).await, Frame::Response(reply) if reply.id == "waiter" && reply.status == 200 && reply.body == b"2048")
     );
@@ -1882,8 +1897,9 @@ async fn reservations_expire_even_when_the_peer_stops_reading_rejections() {
 
 #[tokio::test]
 async fn reassembly_waiters_survive_abort_close_and_expiry_of_the_holder() {
+    let request_timeout = Duration::from_secs(2);
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
-    production_connector(&mut relay).await;
+    fast_timeout_connector(&mut relay, request_timeout).await;
     let (holder, holder_channel, _) = client(&relay).await;
     let (waiter, waiter_channel, _) = client(&relay).await;
     // Both peers belong to the same verified account, so they share its cap.
@@ -1977,7 +1993,7 @@ async fn reassembly_waiters_survive_abort_close_and_expiry_of_the_holder() {
         &request("after-expiry", "/api/chats"),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(31)).await;
+    tokio::time::sleep(request_timeout + Duration::from_millis(500)).await;
     assert!(
         matches!(response(waiter_channel.as_ref()).await, Frame::Response(reply) if reply.status == 200)
     );

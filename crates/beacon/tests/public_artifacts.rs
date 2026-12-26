@@ -972,7 +972,9 @@ async fn public_svg_is_downloaded_as_an_attachment() {
 async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without_another_read() {
     use std::time::Duration;
 
-    let relay = RelayedInstallation::new(axum::Router::new()).await;
+    let app = common::Fixture::new().await;
+    app.relay.set_request_timeout(Duration::from_secs(2));
+    let relay = RelayedInstallation::with_app(axum::Router::new(), String::new(), app).await;
     let (run, artifact) =
         seeded_artifact(&relay, &vec![b'x'; 12_000_000], "application/octet-stream").await;
     let shared = visibility(&relay, &run, &artifact, "public").await;
@@ -1015,16 +1017,16 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
     relay.get("/chats").expect_status(StatusCode::OK).await;
     // Keep the stalled responses alive and never poll their bodies. Expiry must
     // be driven by the tunnel, not by a downstream HTTP body read.
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let replacement = tokio::time::timeout(Duration::from_secs(25), async {
+    let replacement = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let response = relay.app.client.get(public).response().await;
             if response.status() == StatusCode::OK {
                 break response;
             }
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await

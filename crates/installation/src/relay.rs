@@ -654,8 +654,7 @@ pub async fn connect(
         tracing::warn!(reason = %error.message, "Invalid direct configuration; retaining relay with direct disabled");
         crate::direct::peer::PeerConfig {
             enabled: false,
-            stun_urls: Vec::new(),
-            public_ip: None,
+            ..Default::default()
         }
     });
     connect_with_peer(directory, router, service, stop, config).await
