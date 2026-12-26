@@ -15,3 +15,7 @@ playwright-report/
 __pycache__/
 # Raw benchmark samples belong to release assets; keep summaries in ADRs.
 /docs/benchmarks/
+
+# Built on a Mac for release images.
+/deploy/nodes/macos/*
+!/deploy/nodes/macos/README.md

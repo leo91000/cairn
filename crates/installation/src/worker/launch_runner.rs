@@ -270,6 +270,8 @@ impl Execution<'_> {
             }
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
+            let node = saved.node_id.as_ref().and_then(Option::as_deref);
+            context["nativeOs"] = nodes::operating_system(self.s, node).await?.into();
             let mut native_chat = chat;
             run_output::native_chat_privileges(
                 &mut native_chat,
@@ -1150,6 +1152,9 @@ impl Execution<'_> {
         context["snapshot"]["skills"] = run_output::prepared_skills(self.run, prepared);
         context["nativeMode"] = placement["nativeMode"].clone();
         if prepared["backend"] == "native" {
+            context["nativeOs"] = nodes::operating_system(s, placement["nodeId"].as_str())
+                .await?
+                .into();
             run_output::native_chat_privileges(
                 &mut chat,
                 &context,
@@ -1177,7 +1182,7 @@ impl Execution<'_> {
         let prompt = if prepared["backend"] == "native" {
             format!(
                 "{}\n\n{prompt}",
-                run_output::native_privileges(&placement["nativeMode"])
+                run_output::native_privileges(&placement["nativeMode"], &context["nativeOs"])
             )
         } else {
             prompt

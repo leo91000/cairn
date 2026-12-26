@@ -134,6 +134,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=beacon-backend /usr/local/bin/cairn-beacon /usr/local/bin/cairn-beacon
 COPY --from=beacon-backend /usr/local/lib/cairn/cairn-node-gateway /usr/local/lib/cairn/cairn-node-gateway
+# Release builds add the macOS gateway to this directory (macos-release.yaml).
+COPY --chmod=755 deploy/nodes/macos /usr/local/lib/cairn/
 COPY --from=build /app/dist ./dist
 ARG VCS_REF=development
 ENV APP_COMMIT=$VCS_REF APP_RUNTIME_ID=$VCS_REF CAIRN_BEACON_LISTEN=0.0.0.0:4311 CAIRN_BEACON_WEB_DIR=/app/dist

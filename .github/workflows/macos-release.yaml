@@ -1,0 +1,59 @@
+name: macOS release files
+# Apple's linker and code signing need a Mac. The images ship these files to Mac nodes.
+on:
+  workflow_call:
+    inputs:
+      codex:
+        type: string
+        required: true
+      claude:
+        type: string
+        required: true
+      opencode:
+        type: string
+        required: true
+      gh:
+        type: string
+        required: true
+      patchright:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  files:
+    name: Build for Apple silicon
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # The oldest macOS that macos-host.py accepts.
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          install: false
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: cargo build --locked --release -p cairn-installation --bin cairn -p cairn-node-gateway --bin cairn-node-gateway
+      - name: Collect the coding engines and the browser driver
+        env:
+          CODEX_VERSION: ${{ inputs.codex }}
+          CLAUDE_VERSION: ${{ inputs.claude }}
+          OPENCODE_VERSION: ${{ inputs.opencode }}
+          GH_VERSION: ${{ inputs.gh }}
+          PATCHRIGHT_VERSION: ${{ inputs.patchright }}
+        run: node deploy/nodes/bundle-macos.mjs
+      - name: Check the files as a Mac node does
+        run: |
+          cp target/release/cairn deploy/nodes/macos/cairn
+          cp target/release/cairn-node-gateway deploy/nodes/macos/cairn-node-gateway-macos-arm64
+          /usr/bin/python3 scripts/tests/macos_release_test.py deploy/nodes/macos
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: macos-node
+          path: |
+            deploy/nodes/macos
+            !deploy/nodes/macos/README.md
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

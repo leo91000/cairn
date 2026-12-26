@@ -2,7 +2,6 @@
 use crate::{
     error::{Error, Result},
     http::{App, Input},
-    validation::text,
 };
 use axum::{
     Json,
@@ -14,9 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncReadExt, sync::OnceCell};
 
-static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
-static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
-static BROWSER: OnceCell<(String, u64)> = OnceCell::const_new();
+const BINARY_SIZE: u64 = 256 * 1024 * 1024;
 /// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
 const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 /// The supervisors' download limit for the Patchright browser bundle (ADR-0101).
@@ -43,6 +40,137 @@ pub(crate) fn supervisor_refusal() -> Error {
     Error::coded(422, "native_supervisor_incompatible", OUTDATED_SUPERVISOR)
 }
 
+/// One downloadable file. Its digest is computed once per manager process.
+struct Artifact {
+    /// The kind in the endpoint `/internal/nodes/native-<kind>`.
+    kind: &'static str,
+    /// The release fields with its digest and size.
+    fields: [&'static str; 2],
+    path: &'static str,
+    maximum: u64,
+    digest: OnceCell<(String, u64)>,
+}
+
+impl Artifact {
+    const fn binary(path: &'static str) -> Self {
+        Self::new("binary", ["sha256", "size"], path, BINARY_SIZE)
+    }
+
+    const fn tools(path: &'static str) -> Self {
+        Self::new("tools", ["toolsSha256", "toolsSize"], path, TOOLS_SIZE)
+    }
+
+    const fn browser(path: &'static str) -> Self {
+        Self::new(
+            "browser",
+            ["browserSha256", "browserSize"],
+            path,
+            BROWSER_SIZE,
+        )
+    }
+
+    const fn new(
+        kind: &'static str,
+        fields: [&'static str; 2],
+        path: &'static str,
+        maximum: u64,
+    ) -> Self {
+        Self {
+            kind,
+            fields,
+            path,
+            maximum,
+            digest: OnceCell::const_new(),
+        }
+    }
+
+    async fn digest(&self) -> Result<&(String, u64)> {
+        self.digest
+            .get_or_try_init(|| artifact_digest(self.path, self.maximum))
+            .await
+    }
+}
+
+/// The files that nodes on one system install.
+struct Platform {
+    os: &'static str,
+    arch: &'static str,
+    /// Ends this system's artifact endpoints.
+    suffix: &'static str,
+    artifacts: [Artifact; 3],
+}
+
+static LINUX: Platform = Platform {
+    os: "linux",
+    arch: "x86_64",
+    suffix: "",
+    artifacts: [
+        Artifact::binary("/proc/self/exe"),
+        Artifact::tools("/opt/cairn-native-tools.zip"),
+        Artifact::browser("/opt/cairn-native-browser.zip"),
+    ],
+};
+
+/// Built on a Mac and copied into the image: Apple's tools do not run on Linux.
+static MACOS: Platform = Platform {
+    os: "macos",
+    arch: "arm64",
+    suffix: "/macos-arm64",
+    artifacts: [
+        Artifact::binary("/opt/cairn-node/macos/cairn"),
+        Artifact::tools("/opt/cairn-node/macos/tools.zip"),
+        Artifact::browser("/opt/cairn-node/macos/browser.zip"),
+    ],
+};
+
+impl Platform {
+    /// Supervisors older than macOS support name no system: they run on Linux.
+    fn requested(body: &Value) -> Result<&'static Self> {
+        if body["os"].is_null() && body["arch"].is_null() {
+            return Ok(&LINUX);
+        }
+        [&LINUX, &MACOS]
+            .into_iter()
+            .find(|platform| body["os"] == platform.os && body["arch"] == platform.arch)
+            .ok_or_else(|| Error::bad("Cairn has no native node release for this system."))
+    }
+
+    /// The artifact behind a download endpoint.
+    fn artifact(path: &str) -> Option<&'static Artifact> {
+        let path = path.strip_prefix("/internal/nodes/native-")?;
+        [&LINUX, &MACOS].into_iter().find_map(|platform| {
+            let kind = path.strip_suffix(platform.suffix)?;
+            platform
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.kind == kind)
+        })
+    }
+
+    async fn metadata(&self) -> Result<Value> {
+        let mut release = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": self.os,
+            "arch": self.arch,
+            "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
+            "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
+        });
+        for artifact in &self.artifacts {
+            let (digest, size) = artifact.digest().await.map_err(|error| {
+                if self.os == LINUX.os {
+                    return error;
+                }
+                Error::unavailable("This Cairn image contains no release for macOS nodes.")
+            })?;
+            release[artifact.fields[0]] = digest.as_str().into();
+            release[artifact.fields[1]] = (*size).into();
+            release[format!("{}Path", artifact.kind)] =
+                format!("/internal/nodes/native-{}{}", artifact.kind, self.suffix).into();
+        }
+        Ok(release)
+    }
+}
+
 async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     let mut file = tokio::fs::File::open(path).await?;
     let size = file.metadata().await?.len();
@@ -61,26 +189,6 @@ async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
         digest.update(&buffer[..count]);
     }
     Ok((hex::encode(digest.finalize()), size))
-}
-
-pub async fn metadata() -> Result<Value> {
-    let (digest, size) = BINARY
-        .get_or_try_init(|| artifact_digest("/proc/self/exe", 256 * 1024 * 1024))
-        .await?;
-    let tools = TOOLS
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", TOOLS_SIZE))
-        .await?;
-    let browser = BROWSER
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-browser.zip", BROWSER_SIZE))
-        .await?;
-    Ok(json!({
-        "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
-        "os": "linux", "arch": "x86_64", "nativeHostProtocol": NATIVE_HOST_PROTOCOL,
-        "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
-        "binaryPath": "/internal/nodes/native-binary",
-        "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
-        "browserPath": "/internal/nodes/native-browser", "browserSha256": browser.0, "browserSize": browser.1,
-    }))
 }
 
 pub async fn download(State(app): State<App>, request: Request) -> Result<Response> {
@@ -118,38 +226,24 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
         return Err(supervisor_refusal());
     }
 
-    let release = metadata().await?;
     if release_request {
-        return Ok(Json(release).into_response());
+        let platform = Platform::requested(&input.body)?;
+        return Ok(Json(platform.metadata().await?).into_response());
     }
-    let artifact = if path.ends_with("native-tools") {
-        Some(("toolsSize", "toolsSha256", "/opt/cairn-native-tools.zip"))
-    } else if path.ends_with("native-browser") {
-        Some((
-            "browserSize",
-            "browserSha256",
-            "/opt/cairn-native-browser.zip",
-        ))
-    } else if path.ends_with("native-binary") {
-        Some(("size", "sha256", "/proc/self/exe"))
-    } else {
-        None
+    let Some(artifact) = Platform::artifact(&path) else {
+        return Err(Error::not_found("Unknown native release operation."));
     };
-    if let Some((size, digest, file)) = artifact {
-        let size = &release[size];
-        let digest = text(&release, digest);
-        let file = tokio::fs::File::open(file).await?;
-        return Ok((
-            [
-                ("content-type", "application/octet-stream".to_owned()),
-                ("content-length", size.to_string()),
-                ("x-cairn-sha256", digest.to_owned()),
-            ],
-            Body::from_stream(tokio_util::io::ReaderStream::new(file)),
-        )
-            .into_response());
-    }
-    Err(Error::not_found("Unknown native release operation."))
+    let (digest, size) = artifact.digest().await?;
+    let file = tokio::fs::File::open(artifact.path).await?;
+    Ok((
+        [
+            ("content-type", "application/octet-stream".to_owned()),
+            ("content-length", size.to_string()),
+            ("x-cairn-sha256", digest.clone()),
+        ],
+        Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+    )
+        .into_response())
 }
 
 /// An older supervisor refuses this release without telling the manager, and
@@ -178,4 +272,52 @@ async fn record_supervisor(
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_system_downloads_its_own_files() {
+        let requested = |body: Value| Platform::requested(&body).map(|platform| platform.os);
+        assert_eq!(requested(json!({})).unwrap(), "linux");
+        assert_eq!(
+            requested(json!({ "os": "linux", "arch": "x86_64" })).unwrap(),
+            "linux"
+        );
+        assert_eq!(
+            requested(json!({ "os": "macos", "arch": "arm64" })).unwrap(),
+            "macos"
+        );
+        assert!(requested(json!({ "os": "macos", "arch": "x86_64" })).is_err());
+
+        for platform in [&LINUX, &MACOS] {
+            for artifact in &platform.artifacts {
+                let path = format!(
+                    "/internal/nodes/native-{}{}",
+                    artifact.kind, platform.suffix
+                );
+                assert_eq!(Platform::artifact(&path).unwrap().path, artifact.path);
+            }
+        }
+        assert!(Platform::artifact("/internal/nodes/native-host.py").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_image_without_mac_files_says_so() {
+        let platform = Platform {
+            artifacts: [
+                Artifact::binary("/nonexistent/cairn"),
+                Artifact::tools("/nonexistent/tools.zip"),
+                Artifact::browser("/nonexistent/browser.zip"),
+            ],
+            os: "macos",
+            arch: "arm64",
+            suffix: "/macos-arm64",
+        };
+        let error = platform.metadata().await.unwrap_err();
+        assert_eq!(error.status, 503);
+        assert!(error.to_string().contains("no release for macOS nodes"));
+    }
 }

@@ -138,7 +138,9 @@ extern "C" fn cairn_unsupported_syscall(_number: c_long) -> c_long {
     unsupported().into()
 }
 
-unsafe extern "C" {
+unsafe extern "C" 
+
+{
     #[link_name = "cairn_unsupported_syscall"]
     pub fn syscall(number: c_long, ...) -> c_long;
 }

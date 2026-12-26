@@ -77,7 +77,15 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
+            "/internal/nodes/native-binary/macos-arm64",
+            any(crate::native::releases::download),
+        )
+        .route(
             "/internal/nodes/native-tools",
+            any(crate::native::releases::download),
+        )
+        .route(
+            "/internal/nodes/native-tools/macos-arm64",
             any(crate::native::releases::download),
         )
         .route(
@@ -85,7 +93,15 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
+            "/internal/nodes/native-browser/macos-arm64",
+            any(crate::native::releases::download),
+        )
+        .route(
             "/internal/nodes/native-host.py",
+            any(crate::nodes::maintenance::downloads),
+        )
+        .route(
+            "/internal/nodes/macos-host.py",
             any(crate::nodes::maintenance::downloads),
         )
         .route(

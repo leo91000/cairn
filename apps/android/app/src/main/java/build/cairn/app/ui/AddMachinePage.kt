@@ -56,7 +56,7 @@ internal fun AddMachinePage(
         Text(
             replacing?.let {
                 "Installez le runtime ${if (native) "natif" else "VM Firecracker"} sur la machine de ${it.name}. Il s’inscrit comme une nouvelle machine ; une fois connectée et configurée, Cairn propose de révoquer ${it.name}. Les conversations gardent leur mode d’exécution, et celui de chaque agent se choisit sur sa fiche."
-            } ?: "Connectez une machine Linux, puis choisissez qui peut l’utiliser.",
+            } ?: "Connectez une machine Linux ou un Mac, puis choisissez qui peut l’utiliser.",
             style = MaterialTheme.typography.bodyMedium,
         )
         Field("Nom de la machine", name, changeName)
@@ -78,7 +78,7 @@ internal fun AddMachinePage(
         }
         if (native)
             Note(
-                "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
+                "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet, ou Mac Apple Silicon avec macOS 14 ou plus récent. Sur un Mac, les agents ont toujours tous les droits du compte qui installe Cairn. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
             )
         SignalSection("Connexion")
         Note(
@@ -119,7 +119,8 @@ private fun EnrollmentSteps(enrollment: NodeEnrollment) {
     )
     if (command != null) {
         Text(
-            if (native) "Linux x86-64 avec Python 3, curl, systemd et e2fsprogs."
+            if (native)
+                "Linux x86-64 avec Python 3, curl, systemd et e2fsprogs, ou Mac avec les outils en ligne de commande Xcode."
             else "Linux x86-64 avec KVM, Docker, curl et systemd.",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

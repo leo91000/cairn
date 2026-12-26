@@ -52,7 +52,13 @@ import {
   SecretRedactor,
 } from '../../deploy/browser/lib/redaction.mjs'
 import { readSecretReference, resolveChannelOrigin } from '../../deploy/browser/lib/secret-bridge.mjs'
-import { fairShares, BrowserSession as ManagedBrowserSession, shareFrameText } from '../../deploy/browser/lib/session.mjs'
+import {
+  fairShares,
+  BrowserSession as ManagedBrowserSession,
+  restoreCookies,
+  saveCookies,
+  shareFrameText,
+} from '../../deploy/browser/lib/session.mjs'
 import { createHandler } from '../../deploy/browser/mcp-server.mjs'
 import { BROWSER_TOOL_NAMES } from '../../deploy/browser/tools.mjs'
 
@@ -2660,5 +2666,44 @@ describe('patchright browser MCP helpers', () => {
     finally {
       await session.close()
     }
+  })
+})
+
+describe('cookies of a profile that changes systems', () => {
+  const lasting = {
+    name: 'login',
+    value: 'kept',
+    domain: 'example.test',
+    path: '/',
+    expires: 4102444800,
+  }
+  const session = {
+    name: 'visit',
+    value: 'open',
+    domain: 'example.test',
+    path: '/',
+    expires: -1,
+  }
+
+  async function restored(from, to) {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'cairn-cookies-'))
+    try {
+      await saveCookies({ cookies: async () => [lasting, session] }, directory, from)
+      const added = []
+      await restoreCookies({ addCookies: async cookies => added.push(...cookies) }, directory, to)
+      return added
+    }
+    finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  }
+
+  it('restores every cookie after a move between Linux and macOS', async () => {
+    expect(await restored('linux', 'darwin')).toEqual([session, lasting])
+    expect(await restored('darwin', 'linux')).toEqual([session, lasting])
+  })
+
+  it('leaves lasting cookies to Chrome on the same system', async () => {
+    expect(await restored('linux', 'linux')).toEqual([session])
   })
 })

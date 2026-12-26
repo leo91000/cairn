@@ -147,6 +147,7 @@ function buildLaunchOptions(noSandbox, downloadsPath, display, graphics) {
       // The encrypted profile moves between machines: a desktop keyring would make its
       // cookies unreadable elsewhere.
       '--password-store=basic',
+      ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
       // A headless browser is silent; one with a window would play on the machine's speakers.
       '--mute-audio',
       // The profile places a real window; a headless one ignores it.
@@ -210,40 +211,55 @@ export async function resolveVolatileProfileRoot(options = {}) {
 // sites at every save or restart. They are kept in the encrypted profile beside the
 // Cookies database and restored after launch.
 const SESSION_COOKIES_FILE = 'cairn-session-cookies.json'
-const MAX_SESSION_COOKIES = 2000
+// Chrome encrypts the Cookies database differently on Linux and macOS, and drops what it
+// cannot read. This copy keeps the other cookies when a profile changes systems.
+const PORTABLE_COOKIES_FILE = 'cairn-portable-cookies.json'
+const MAX_SAVED_COOKIES = 5000
 
-async function saveSessionCookies(context, userDataDir) {
+async function writeCookies(file, cookies, content = cookies) {
+  if (cookies.length === 0)
+    await rm(file, { force: true })
+  else
+    await writeFile(file, JSON.stringify(content), { mode: 0o600 })
+}
+
+export async function saveCookies(context, userDataDir, platform = process.platform) {
   if (!context || !userDataDir || typeof context.cookies !== 'function')
     return
-  const file = path.join(userDataDir, SESSION_COOKIES_FILE)
   try {
-    const cookies = (await context.cookies()).filter(cookie => cookie.expires === -1).slice(0, MAX_SESSION_COOKIES)
-    if (cookies.length === 0)
-      await rm(file, { force: true })
-    else
-      await writeFile(file, JSON.stringify(cookies), { mode: 0o600 })
+    const cookies = await context.cookies()
+    const session = cookies.filter(cookie => cookie.expires === -1).slice(0, MAX_SAVED_COOKIES)
+    const lasting = cookies.filter(cookie => cookie.expires !== -1).slice(0, MAX_SAVED_COOKIES)
+    await writeCookies(path.join(userDataDir, SESSION_COOKIES_FILE), session)
+    await writeCookies(path.join(userDataDir, PORTABLE_COOKIES_FILE), lasting, { platform, cookies: lasting })
   }
   catch {
     // A closed context keeps the cookies saved at the previous save.
   }
 }
 
-async function restoreSessionCookies(context, userDataDir) {
-  if (!context || !userDataDir || typeof context.addCookies !== 'function')
-    return
-  let cookies
+async function readCookies(userDataDir, name) {
   try {
-    cookies = JSON.parse(await readFile(path.join(userDataDir, SESSION_COOKIES_FILE), 'utf8'))
+    return JSON.parse(await readFile(path.join(userDataDir, name), 'utf8'))
   }
   catch {
-    return
+    return null
   }
+}
 
-  if (!Array.isArray(cookies))
+export async function restoreCookies(context, userDataDir, platform = process.platform) {
+  if (!context || !userDataDir || typeof context.addCookies !== 'function')
     return
-  const valid = cookies.filter(cookie => cookie && typeof cookie.name === 'string' && typeof cookie.value === 'string' && typeof cookie.domain === 'string' && typeof cookie.path === 'string').slice(0, MAX_SESSION_COOKIES)
+  const session = await readCookies(userDataDir, SESSION_COOKIES_FILE)
+  const portable = await readCookies(userDataDir, PORTABLE_COOKIES_FILE)
+  const cookies = [
+    ...(Array.isArray(session) ? session.map(cookie => ({ ...cookie, expires: -1 })) : []),
+    // On the same system, Chrome's own database is complete and more recent.
+    ...(Array.isArray(portable?.cookies) && portable.platform !== platform ? portable.cookies : []),
+  ]
+  const valid = cookies.filter(cookie => cookie && typeof cookie.name === 'string' && typeof cookie.value === 'string' && typeof cookie.domain === 'string' && typeof cookie.path === 'string').slice(0, 2 * MAX_SAVED_COOKIES)
   for (const cookie of valid)
-    await context.addCookies([{ ...cookie, expires: -1 }]).catch(() => {})
+    await context.addCookies([cookie]).catch(() => {})
 }
 
 function isDetachedFrameError(error) {
@@ -1118,7 +1134,8 @@ export class BrowserSession {
     }
     catch (error) {
       // A native node may not provide Xvfb: keep the browser usable and say what is lost.
-      this.displayWarning = `Chrome runs headless because no virtual screen is available (${error.message}). Sites that block automated browsers may refuse it. Install Xvfb on this machine.`
+      const remedy = process.platform === 'darwin' ? '' : ' Install Xvfb on this machine.'
+      this.displayWarning = `Chrome runs headless because no virtual screen is available (${error.message}). Sites that block automated browsers may refuse it.${remedy}`
       process.stderr.write(`cairn_browser: ${this.displayWarning}\n`)
     }
 
@@ -1189,7 +1206,7 @@ export class BrowserSession {
       try {
         context = await this.launchContext(this.userDataDir)
         context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-        await restoreSessionCookies(context, this.userDataDir)
+        await restoreCookies(context, this.userDataDir)
         await this.installPageErrorHook(context)
         this.trackNavigations(context)
         this.context = context
@@ -1232,7 +1249,7 @@ export class BrowserSession {
 
       context = await this.launchContext(userDataDir)
       context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-      await restoreSessionCookies(context, userDataDir)
+      await restoreCookies(context, userDataDir)
       await this.installPageErrorHook(context)
       this.trackNavigations(context)
 
@@ -1358,7 +1375,7 @@ export class BrowserSession {
   // that would otherwise end with it.
   async keepSessionCookies() {
     if (this.openPages().length === 1)
-      await saveSessionCookies(this.context, this.userDataDir)
+      await saveCookies(this.context, this.userDataDir)
   }
 
   attachPage(page) {
@@ -2745,7 +2762,7 @@ export class BrowserSession {
       activeRestoreIndex = tabsToRestore.length - 1
     // Flush Chromium SQLite cookie/storage WAL cleanly by closing pages and context,
     // waiting for NetworkService journals to commit, packing/uploading, then reopening.
-    await saveSessionCookies(this.context, this.userDataDir)
+    await saveCookies(this.context, this.userDataDir)
     for (const openPage of this.context.pages()) {
       if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
         await openPage.close().catch(() => {})
@@ -2781,7 +2798,7 @@ export class BrowserSession {
     try {
       this.context = await this.launchContext(this.userDataDir)
       this.context.setDefaultTimeout(DEFAULT_TIMEOUT_MS)
-      await restoreSessionCookies(this.context, this.userDataDir)
+      await restoreCookies(this.context, this.userDataDir)
       await this.installPageErrorHook(this.context)
       this.trackNavigations(this.context)
       this.context.on('page', page => this.attachPage(page))
@@ -2854,7 +2871,7 @@ export class BrowserSession {
       let saved = false
       try {
         if (context) {
-          await saveSessionCookies(context, userDataDir)
+          await saveCookies(context, userDataDir)
           for (const openPage of context.pages()) {
             if (typeof openPage.isClosed === 'function' && !openPage.isClosed() && typeof openPage.close === 'function')
               await openPage.close().catch(() => {})

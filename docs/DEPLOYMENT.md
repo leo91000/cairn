@@ -15,7 +15,8 @@ incoming ports), see [One-command installation](INSTALLATION.md).
 
 In the beacon app, open the installation’s **Machines → Add a machine** screen,
 name the machine and choose **Create enrollment code**. Copy the command onto a
-trusted Linux x86-64 machine and enter the single-use code when asked:
+trusted Linux x86-64 machine, or a [Mac](MACOS-NODES.md) for native execution, and enter
+the single-use code when asked:
 
 ```sh
 curl --fail --silent --show-error 'https://cairn.build/install/node.sh' \
@@ -268,7 +269,7 @@ release checks and failure recovery. The [configuration reference](PRODUCTION-CA
 covers environment setup, DNS, Resend, OAuth and co-location.
 
 Version tags and full publishing dispatches build both installation and Beacon
-images. [PR validation](agents/pr-validation.md) runs locally. All quality,
+images, after a GitHub Mac has built the files for [Mac nodes](MACOS-NODES.md). [PR validation](agents/pr-validation.md) runs locally. All quality,
 browser, network and installation/VM smoke checks remain
 publication prerequisites, alongside the exact beacon-image smoke with
 Postgres, bundled SPA, sign-in, persistence and readiness checks. Both images

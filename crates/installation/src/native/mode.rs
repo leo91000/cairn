@@ -14,6 +14,8 @@ use std::{
 };
 
 pub const FILE: &str = "native-mode.json";
+/// macOS offers no equivalent of the protected sandbox.
+pub const PROTECTED_UNAVAILABLE: &str = "macOS nodes run conversations only in Native administrator mode. Turn it on for this machine first.";
 const SUDO_HEADER: &str = "# Cairn native administrator; protected units retain NoNewPrivileges.";
 
 pub fn request(value: Value) -> Result<Request> {
@@ -74,6 +76,16 @@ impl State {
             target: self.change.take().and_then(|change| change.target),
             error: Some(error),
         });
+    }
+
+    /// Whether this state already records that a Mac refused the same request.
+    pub fn refused(&self, request: &Request) -> bool {
+        request.mode == Mode::Protected
+            && self.status == Status::Failed
+            && self.change.as_ref().is_some_and(|change| {
+                change.target.as_ref() == Some(request)
+                    && change.error.as_deref() == Some(PROTECTED_UNAVAILABLE)
+            })
     }
 
     pub fn confirms(&self, expected: &Request) -> bool {
@@ -188,7 +200,11 @@ async fn remove_sudo_policies(directory: &Path, user: &str) -> Result<()> {
 pub async fn sudo(identity: &systemd::Identity, enabled: bool) -> Result<()> {
     // macOS keeps the owner's own sudo policy.
     if cfg!(target_os = "macos") {
-        return Ok(());
+        return if enabled {
+            Ok(())
+        } else {
+            Err(Error::conflict(PROTECTED_UNAVAILABLE))
+        };
     }
     if !enabled {
         // A supported reinstall can assign this username a different UID.
@@ -244,6 +260,21 @@ pub async fn sudo(identity: &systemd::Identity, enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_answers_a_repeated_protected_request_once() {
+        let mut state = State::applied(Request::default()).pending(Request::default());
+        assert!(!state.refused(&Request::default()));
+        state.fail(PROTECTED_UNAVAILABLE.into());
+        assert!(state.refused(&Request::default()));
+        assert!(!state.confirms(&Request::default()));
+
+        let administrator = Request {
+            mode: Mode::Administrator,
+            generation: Some("8f7ad2a8-9e6f-4b43-a0b7-4f2f5d3a7c11".into()),
+        };
+        assert!(!state.refused(&administrator));
+    }
 
     #[tokio::test]
     async fn protected_cleanup_removes_owned_grants_across_uid_changes_only() {

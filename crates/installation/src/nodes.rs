@@ -139,6 +139,14 @@ pub(crate) fn db_checkpoint(db: &Db<'_>, run: &str) -> Result<Value> {
     Ok(db.checkpoint_boundary(run)?.unwrap_or_default())
 }
 
+/// The system a native attempt runs on, for the instructions its agent receives.
+pub(crate) async fn operating_system(s: &Service, node: Option<&str>) -> Result<Option<String>> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    Ok(s.store.node(node).await?.map(|node| node.capabilities.os))
+}
+
 pub(crate) async fn runner_secret(s: &Service) -> Result<String> {
     crate::execution::secret(&s.config.data_dir, "runner-secret").await
 }

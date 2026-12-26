@@ -81,7 +81,7 @@ impl PoolStamp {
         let boot_id = crate::host::boot_id().ok()?;
         crate::validation::uuid(&boot_id).ok()?;
         let boot_ms = crate::nodes::boot_ms();
-        (boot_ms != u64::MAX).then(|| Self { boot_id, boot_ms })
+        (boot_ms != u64::MAX).then_some(Self { boot_id, boot_ms })
     }
 
     pub(crate) fn after(&self, previous: &Self) -> Option<bool> {

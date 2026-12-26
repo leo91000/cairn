@@ -156,3 +156,13 @@ it.each(['policy-read-failure', 'policy-delete-failure'])('keeps account and sta
   expect(result.stdout).not.toContain('USERDEL')
   expect(result.stdout).not.toContain('REMOVE -rf /opt/cairn-native')
 })
+
+it('shows the same removal command for a Mac on web and Android', () => {
+  const removal = web.match(/const macosUninstallCommand = '([^']+)'/)![1]
+  expect(android).toContain(`private const val MACOS_UNINSTALL_COMMAND =\n    "${removal}"`)
+  const [, file, ...options] = removal.match(/^sudo python3 (\S+) uninstall (--delete-data)$/)!
+  const supervisor = readFileSync(new URL('../../deploy/nodes/macos-host.py', import.meta.url), 'utf8')
+  expect(file).toBe('/opt/cairn-native/macos-host.py')
+  expect(supervisor).toContain('INSTALL = Path(\'/opt/cairn-native\')')
+  expect(supervisor).toContain(`['uninstall', '${options[0]}']`)
+})

@@ -221,8 +221,6 @@ struct TerminalMetadata {
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
 const NATIVE_START_REFUSAL_FILE: &str = "startup-refusal";
 
-/// macOS offers no equivalent of the protected sandbox.
-pub(super) const PROTECTED_UNAVAILABLE: &str = "macOS nodes run conversations only in Native administrator mode. Turn it on for this machine first.";
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
 
@@ -1021,7 +1019,7 @@ impl Controller {
         let request = mode::request(value)?;
         let _admission = self.admission.lock().await;
         let previous = self.mode.lock().await.clone();
-        if previous.confirms(&request) {
+        if previous.confirms(&request) || previous.refused(&request) {
             return Ok(previous);
         }
         let mut pending = previous.pending(request.clone());
@@ -1345,7 +1343,7 @@ impl Controller {
         observation.context(text(&plan, "runId"), plan["runtimeId"].as_str());
         mode::check_plan(&*self.mode.lock().await, &plan)?;
         if cfg!(target_os = "macos") && !mode::administrator(&plan) {
-            return Err(Error::conflict(PROTECTED_UNAVAILABLE));
+            return Err(Error::conflict(mode::PROTECTED_UNAVAILABLE));
         }
         let resources: crate::nodes::Resources = serde_json::from_value(plan["resources"].clone())?;
         super::validate_launch_resources(&resources)?;

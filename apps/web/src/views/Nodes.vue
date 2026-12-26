@@ -77,6 +77,16 @@ const uninstallCommands = {
   firecracker: `sudo systemctl disable --now cairn-node; sudo docker rm -f cairn-execution-node; sudo rm -rf /etc/systemd/system/cairn-node.service /opt/cairn-node /var/lib/cairn-node; sudo sh -c 'if [ ! -e /var/lib/cairn-native ]; then systemctl disable --now cairn-node-gateway 2>/dev/null; rm -rf /etc/systemd/system/cairn-node-gateway.service /opt/cairn-gateway /var/lib/cairn-gateway; systemctl daemon-reload; fi'`,
   native: nativeUninstallCommand,
 }
+const macosUninstallCommand = 'sudo python3 /opt/cairn-native/macos-host.py uninstall --delete-data'
+
+function isMac(node: ExecutionNode) {
+  return node.capabilities.os === 'macos'
+}
+
+function uninstallCommand(node: ExecutionNode) {
+  return isMac(node) ? macosUninstallCommand : uninstallCommands[nodeBackend(node)]
+}
+
 const backendNames = { firecracker: 'Firecracker VM', native: 'native process' }
 const editing = ref<ExecutionNode | null>(null)
 const tags = ref('')
@@ -661,7 +671,7 @@ function revoke() {
           Install the {{ backendNames[enrollmentBackend] }} runtime on the machine running {{ replacing.name }}. It appears here beside {{ replacing.name }}; once it connects and is set up, Cairn offers to revoke {{ replacing.name }}. Conversations keep their execution backend, and each agent’s backend is chosen on its page.
         </p>
         <p v-else class="text-sm text-muted">
-          Connect a trusted Linux machine, then choose its execution backend and authorized agents.
+          Connect a trusted Linux machine or Mac, then choose its execution backend and authorized agents.
         </p>
         <p class="text-sm text-muted">
           Cairn introduces the machine to the manager: no manager address, certificate or open port is needed. They connect directly when the networks allow it. Otherwise their traffic, including conversation disks, passes through Cairn’s servers encrypted end to end, so Cairn cannot read it.
@@ -680,7 +690,7 @@ function revoke() {
             ]"
           />
           <p v-if="enrollmentBackend === 'native'" class="text-sm text-muted">
-            Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem.
+            Shares the host GPU through its installed drivers. Uses weaker isolation than a VM; heavy work can slow your desktop. Requires Linux x86-64 with systemd and a project-quota filesystem, or a Mac with Apple silicon and macOS 14 or newer. On a Mac, agents always run with the full access of the account that installs Cairn.
           </p>
           <label>Machine name<input
             v-model="name"
@@ -708,7 +718,7 @@ function revoke() {
         </form>
         <div v-if="enrollment" class="mt-4 grid gap-2">
           <template v-if="enrollment.installCommand">
-            <p><strong>1.</strong> On the Linux machine ({{ enrollment.backend === 'native' ? 'x86-64 with Python 3, curl, systemd, and e2fsprogs' : 'x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
+            <p><strong>1.</strong> On the machine ({{ enrollment.backend === 'native' ? 'Linux x86-64 with Python 3, curl, systemd, and e2fsprogs, or a Mac with the Xcode Command Line Tools' : 'Linux x86-64 with KVM, Docker, curl and systemd' }}), run:</p>
             <code class="block break-all select-all" aria-label="Machine installation command">{{ enrollment.installCommand }}</code>
             <p><strong>2.</strong> When prompted, enter this single-use code. It expires {{ new Date(enrollment.expiresAt).toLocaleString() }}.</p>
           </template>
@@ -1049,11 +1059,11 @@ function revoke() {
         <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on this machine.</p>
         <p>Their environments expire. The next message starts an empty environment on an authorized machine. Conversations fixed to this machine wait until their placement changes.</p>
         <p>Files stored on the machine are not deleted. To uninstall it, run on the machine:</p>
-        <code class="block break-all select-all">{{ uninstallCommands[nodeBackend(revoking)] }}</code>
+        <code class="block break-all select-all">{{ uninstallCommand(revoking) }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept on that machine.
         </p>
-        <p v-if="revoking.capabilities.backend === 'native'" class="text-sm text-muted">
+        <p v-if="revoking.capabilities.backend === 'native' && !isMac(revoking)" class="text-sm text-muted">
           If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">
@@ -1084,11 +1094,11 @@ function revoke() {
         <p>This conversation's working files will be lost. Its history, attachments and artifacts are kept. This applies to every conversation on the previous runtime.</p>
         <p>Their environments expire. The next message starts an empty environment.</p>
         <p>Then uninstall the previous runtime on the machine:</p>
-        <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommands[nodeBackend(retiring.previous)] }}</code>
+        <code class="block break-all select-all" aria-label="Previous runtime uninstall command">{{ uninstallCommand(retiring.previous) }}</code>
         <p class="text-sm text-muted">
           Removing these directories also deletes the local conversation disks kept for the previous runtime.
         </p>
-        <p v-if="nodeBackend(retiring.previous) === 'native'" class="text-sm text-muted">
+        <p v-if="nodeBackend(retiring.previous) === 'native' && !isMac(retiring.previous)" class="text-sm text-muted">
           If a conversation disk is still mounted, the command lists it and stops before deleting anything: start cairn-native-node so its recovery releases owned disks, then run the command again.
         </p>
         <UiAlert v-if="error">

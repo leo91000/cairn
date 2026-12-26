@@ -1305,6 +1305,7 @@ mod tests {
         assert!(result.elapsed_ms < 7000);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn thaw_after_grace_still_attempts_forced_termination() {
         let (child, control) = launch_with_helper(
@@ -1318,6 +1319,7 @@ mod tests {
         assert_eq!(result.signal, Some(libc::SIGKILL));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn child_status_cannot_authorize_an_unrelated_pidfd() {
         let own = Process::open(std::process::id()).unwrap();
@@ -1340,6 +1342,7 @@ mod tests {
         assert!(error.to_string().contains("UID"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_accepted_kill_cannot_extend_the_wait_beyond_its_budget() {
         let mut child = Command::new("/bin/sleep").arg("8").spawn().unwrap();
@@ -1355,6 +1358,7 @@ mod tests {
         child.wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn denied_forced_signal_reports_the_uid_without_issuing_a_receipt() {
         let (child, mut control) = launch_with_helper(
@@ -1493,7 +1497,7 @@ mod tests {
         let now = boot_ms().unwrap();
         let request = Request {
             command: String::new(),
-            program: Some(vec!["/bin/true".into()]),
+            program: Some(vec!["/usr/bin/true".into()]),
             environment: crate::process::Environment::new(),
             start_before_boot_ms: Some(now),
             startup_project: None,
@@ -1507,7 +1511,7 @@ mod tests {
 
     #[test]
     fn retained_provider_deadline_is_enforced_at_exec() {
-        let mut command = Command::new("/bin/true");
+        let mut command = Command::new("/usr/bin/true");
         require_start_before_exec(
             &mut command,
             Arc::new(AtomicU64::new(boot_ms().unwrap())),
@@ -1528,7 +1532,7 @@ mod tests {
         let control = tempfile::tempdir().unwrap();
         let startup = control.path().join("startup");
         fs::write(&startup, []).unwrap();
-        let mut command = Command::new("/bin/true");
+        let mut command = Command::new("/usr/bin/true");
         require_start_before_exec(
             &mut command,
             Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
@@ -1550,7 +1554,7 @@ mod tests {
     fn pre_exec_reports_inconclusive_pool_pressure_separately_from_fork_errors() {
         let pool = tempfile::tempdir().unwrap();
         let (receipt, report) = UnixDatagram::pair().unwrap();
-        let mut command = Command::new("/bin/true");
+        let mut command = Command::new("/usr/bin/true");
         require_start_before_exec(
             &mut command,
             Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
@@ -1580,7 +1584,7 @@ mod tests {
     fn request_leaves_coalesced_controls_and_eof_for_pre_exec() {
         for suffix in [b"s".as_slice(), GRACEFUL_PROVIDER_STOP, PAUSE_PROVIDER, b""] {
             let (mut sender, mut control) = UnixStream::pair().unwrap();
-            let frame: &[u8] = br#"{"program":["/bin/true"],"command":"","deadlineBootMs":1}"#;
+            let frame: &[u8] = br#"{"program":["/usr/bin/true"],"command":"","deadlineBootMs":1}"#;
             sender.write_all(&[frame, b"\n", suffix].concat()).unwrap();
             if suffix.is_empty() {
                 sender.shutdown(std::net::Shutdown::Write).unwrap();
@@ -1726,28 +1730,34 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("pid");
         let command = format!(
-            "setsid sh -c 'echo $$ > {marker}; exec sleep 30' </dev/null >/dev/null 2>&1 & \
+            "/usr/bin/python3 -IS -c 'import os; os.setsid(); \
+             os.execv(\"/bin/sh\", [\"sh\", \"-c\", \"echo $$ > {marker}; exec sleep 30\"])' \
+             </dev/null >/dev/null 2>&1 & \
              while [ ! -s {marker} ]; do sleep 0.01; done",
             marker = marker.display(),
         );
         let (child, control) = launch(&command, 5000);
         let result = receipt(child, control);
         assert_eq!(result.exit_code, Some(0));
-        let pid: u32 = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        let pid: i32 = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         assert!(result.elapsed_ms < 4000);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reaps_child_that_exits_after_signal_is_denied() {
         assert_denied_child_exit(libc::SIGTERM);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn reaps_child_that_exits_during_denied_forced_signal() {
         assert_denied_child_exit(libc::SIGKILL);
     }
 
+    #[cfg(target_os = "linux")]
     fn assert_denied_child_exit(release_signal: i32) {
         let directory = tempfile::tempdir().unwrap();
         let release = directory.path().join("release");
@@ -1837,6 +1847,7 @@ time.sleep(9)
         assert!(stop.elapsed() < Duration::from_secs(4));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn job_can_reopen_a_pipe_after_eof() {
         let (child, control) = launch(

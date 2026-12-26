@@ -43,6 +43,10 @@ SERVICE = 'dev.cairn.node'
 VOLUME_SERVICE = 'dev.cairn.volume'
 KEYCHAIN = '/Library/Keychains/System.keychain'
 LOG = ROOT / 'node.log'
+# Installed by bootstrap.sh, which reaches the manager without its address.
+GATEWAY_SERVICE = 'dev.cairn.node-gateway'
+GATEWAY_FILES = (Path('/opt/cairn-gateway'), Path('/var/lib/cairn-gateway'))
+GATEWAY_LOG = Path('/var/log/cairn-node-gateway.log')
 MINIMUM_VERSION = (14, 0)
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
 
@@ -303,7 +307,13 @@ def enroll(manager):
     code = sys.stdin.readline().strip()
     if not re.fullmatch('[A-Za-z0-9_-]{43}', code):
         raise InstallError('Invalid enrollment code. Copy it from Cairn again.')
-    directory = node.prepare(manager, node.request_release(manager, code=code), code=code)
+    try:
+        release = node.request_release(manager, code=code)
+    except node.urllib.error.HTTPError as error:
+        reason = {401: 'The enrollment code expired or was already used. Create a new one in Cairn.',
+                  503: 'This Cairn installation has no release for Macs. Update Cairn, then run the same command again.'}
+        raise InstallError(reason.get(error.code, f'The manager refused the installation (HTTP {error.code}).')) from None
+    directory = node.prepare(manager, release, code=code)
     verify_workload_tools(directory)
     subprocess.run([str(directory / 'cairn'), 'node-enroll', manager, str(ROOT / 'data/node')], input=code.encode(),
                    env=environment(directory), check=True)
@@ -383,6 +393,11 @@ def uninstall(delete_data):
             kept = [line for line in FSTAB.read_text().splitlines() if not line.startswith(f'UUID={identifier} ')]
             node.atomic_bytes(FSTAB, ''.join(line + '\n' for line in kept).encode(), mode=0o644)
     service_file(VOLUME_SERVICE).unlink(missing_ok=True)
+    unload_service(GATEWAY_SERVICE)
+    service_file(GATEWAY_SERVICE).unlink(missing_ok=True)
+    GATEWAY_LOG.unlink(missing_ok=True)
+    for path in GATEWAY_FILES:
+        shutil.rmtree(path, ignore_errors=True)
     shutil.rmtree(ROOT, ignore_errors=True)
     shutil.rmtree(INSTALL, ignore_errors=True)
     print('Cairn was removed from this Mac. Delete the machine in Cairn as well.')
@@ -413,5 +428,6 @@ if __name__ == '__main__':
     except InstallError as error:
         sys.exit('Cairn node: ' + str(error))
     except Exception as error:
-        # Other messages can carry manager URLs or response bodies.
-        sys.exit('Cairn node failed: ' + type(error).__name__)
+        # Cairn raises plain ValueErrors with fixed texts. Other messages can carry manager
+        # URLs or response bodies.
+        sys.exit('Cairn node failed: ' + (str(error) if type(error) is ValueError else type(error).__name__))

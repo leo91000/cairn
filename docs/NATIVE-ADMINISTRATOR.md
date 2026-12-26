@@ -3,7 +3,9 @@
 The node has one privilege choice: **Native protected** (the existing default) or
 **Native administrator**. There is no conversation sudo switch and no agent
 privilege-mode permission. All conversations placed on a node use its confirmed
-mode. Firecracker and protected native hardening remain unchanged.
+mode. Firecracker and protected native hardening remain unchanged. A
+[Mac](MACOS-NODES.md) has only the administrator mode, which gives agents the access of
+the account that installed Cairn; the rest of this page describes Linux.
 
 Administrator runs the ordinary Cairn workload account with unrestricted,
 passwordless `sudo`, on the real host filesystem. It omits the protected unit's

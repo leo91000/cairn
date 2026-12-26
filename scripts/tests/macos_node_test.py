@@ -329,6 +329,30 @@ def check_crash(node, run):
     finished(attempt, codes=(70, 137, 143))
 
 
+def check_simulator(node, run):
+    """Agents use the owner's simulators from outside a graphical session."""
+    attempt, turn = node.start(run, '''
+printf 'print("compiled")' > hello.swift
+xcrun swiftc hello.swift -o hello
+test "$(./hello)" = compiled
+runtime=$(xcrun simctl list runtimes | sed -n 's/^iOS .* - //p' | tail -1)
+device=$(xcrun simctl create cairn-check "iPhone 16" "$runtime")
+trap 'xcrun simctl delete "$device"' EXIT
+xcrun simctl bootstatus "$device" -b
+xcrun simctl io "$device" screenshot screen.png
+test -s screen.png
+''')
+
+    def receipt():
+        api(f'/runs/{attempt}/lease', dict(remainingMs=120000))
+        return turn_receipt(attempt, turn)
+
+    result = eventually(receipt, 'The simulator did not finish', timeout=480)
+    assert result['code'] == 0, output(attempt)
+    api(f'/runs/{attempt}/environment', dict(operation='close', requestId=str(uuid.uuid4())))
+    finished(attempt)
+
+
 def check_lease(node, run):
     attempt, _ = node.start(run, long_script())
     node.ready(run, attempt)
@@ -452,6 +476,7 @@ def main():
                 check('an expired lease', check_lease, node, run)
                 check('a crashed node', check_crash, node, run)
                 check('the disk allowance', check_disk_allowance, node, run)
+                check('a Swift program and an iOS simulator', check_simulator, node, str(uuid.uuid4()))
             check('an update', check_update, node, manager)
             check('a second installation', install)
     finally:

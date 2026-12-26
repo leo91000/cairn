@@ -17,11 +17,23 @@ const affectedRules = computed(() => {
 })
 const busy = ref(false)
 const error = ref('')
-const target = computed(() => props.node.nativeModeProposal?.mode ?? (['pending', 'failed'].includes(props.node.nativeModeStatus ?? '') ? props.node.nativeModeRequest?.mode ?? 'protected' : props.node.nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'))
+// A Mac runs agents in its owner's account: it has no protected mode.
+const mac = computed(() => props.node.capabilities.os === 'macos')
+const target = computed(() => {
+  const { nativeModeProposal, nativeModeRequest, nativeModeStatus } = props.node
+  if (nativeModeProposal)
+    return nativeModeProposal.mode
+  if (mac.value)
+    return 'administrator'
+  if (['pending', 'failed'].includes(nativeModeStatus ?? ''))
+    return nativeModeRequest?.mode ?? 'protected'
+  return nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'
+})
 const confirmed = computed(() => {
   const transitioning = ['pending', 'failed'].includes(props.node.nativeModeStatus ?? '')
   return !transitioning && props.node.nativeModeObserved?.status === 'applied'
 })
+const settled = computed(() => mac.value && confirmed.value && !props.node.nativeModeProposal)
 const effective = computed(() => {
   if (props.node.nativeModeObserved) {
     const label = nativeModeLabel(props.node.nativeModeObserved.mode)
@@ -83,10 +95,10 @@ async function confirm() {
     <p v-if="node.nativeModeProposal">
       An agent requested {{ nativeModeLabel(node.nativeModeProposal.mode) }}. Owner confirmation required.
     </p>
-    <UiButton :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
+    <UiButton v-if="!settled" :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
       {{ node.nativeModeProposal ? 'Review requested mode' : `Switch to ${nativeModeLabel(target)}` }}
     </UiButton>
-    <UiButton v-if="node.nativeModeStatus === 'failed' && node.nativeModeRequest?.mode === 'administrator'" :disabled="busy" @click="open('protected')">
+    <UiButton v-if="!mac && node.nativeModeStatus === 'failed' && node.nativeModeRequest?.mode === 'administrator'" :disabled="busy" @click="open('protected')">
       Return to Native protected
     </UiButton>
     <UiAlert v-if="error && !preview">

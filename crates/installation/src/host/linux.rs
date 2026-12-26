@@ -101,6 +101,20 @@ pub(crate) fn cpu_count() -> Result<usize> {
     }
 }
 
+/// Reaches an open directory wherever it was moved.
+pub(crate) fn open_directory_path(
+    directory: &std::fs::File,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+
+    Ok(format!("/proc/self/fd/{}/.", directory.as_raw_fd()).into())
+}
+
+/// The running Cairn inode, even after an update replaced its file.
+pub(crate) fn running_executable() -> std::io::Result<String> {
+    Ok(format!("/proc/{}/exe", std::process::id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::cpu_capacity;
@@ -114,18 +128,4 @@ mod tests {
         assert_eq!(cpu_capacity(32, "max 100000").unwrap(), 32);
         assert!(cpu_capacity(32, "800000 0").is_err());
     }
-}
-
-/// Reaches an open directory wherever it was moved.
-pub(crate) fn open_directory_path(
-    directory: &std::fs::File,
-) -> std::io::Result<std::path::PathBuf> {
-    use std::os::fd::AsRawFd;
-
-    Ok(format!("/proc/self/fd/{}/.", directory.as_raw_fd()).into())
-}
-
-/// The running Cairn inode, even after an update replaced its file.
-pub(crate) fn running_executable() -> std::io::Result<String> {
-    Ok(format!("/proc/{}/exe", std::process::id()))
 }

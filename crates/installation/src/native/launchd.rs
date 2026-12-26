@@ -22,6 +22,7 @@ use tokio::process::{Child, Command};
 
 #[path = "launchd/job.rs"]
 mod job;
+
 pub use job::{attach_job, launch_job};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(25);

@@ -88,6 +88,12 @@ enforces [ADR-0102](../../../docs/adr/0102-bounded-agent-administration.md).
   project again. There it also narrows the list of **Agents** and the conversations drawer, which has
   the same choice; the web's list of agents and its conversation switcher keep every project.
 
+## Macs as machines (2026-12-26)
+
+- Both apps say that a native machine can be a Mac, with its requirements, and give the
+  command that removes Cairn from it. `capabilities.os` identifies a Mac.
+- A Mac has no protected mode: both apps offer only the switch to Native administrator.
+
 ## Web redesign, fifth step: machines (2026-12-25)
 
 - The web page is named **Machines**, as on Android, and says “machine” wherever it said

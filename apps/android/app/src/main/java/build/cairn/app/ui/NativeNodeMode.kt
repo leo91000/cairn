@@ -18,9 +18,12 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
     var review by remember(node.id) { mutableStateOf<NativeModePreview?>(null) }
     var busy by remember(node.id) { mutableStateOf(false) }
     var error by remember(node.id) { mutableStateOf<String?>(null) }
+    // A Mac runs agents in its owner's account: it has no protected mode.
+    val mac = node.capabilities.os == "macos"
     val target =
         node.nativeModeProposal?.mode
-            ?: if (node.nativeModeStatus == "failed" || node.nativeModeStatus == "pending")
+            ?: if (mac) "administrator"
+            else if (node.nativeModeStatus == "failed" || node.nativeModeStatus == "pending")
                 node.nativeModeRequest?.mode ?: "protected"
             else if (node.nativeModeRequest?.mode == "administrator") "protected"
             else "administrator"
@@ -72,17 +75,27 @@ internal fun NativeNodeMode(vm: CairnViewModel, node: ExecutionNode, changed: su
             )
         if (node.nativeModeProposal != null)
             Text("Un agent demande ${nativeModeLabel(target)}. Le propriétaire doit confirmer.")
-        TextButton(
-            onClick = { preview() },
-            enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
-        ) {
-            Text(
-                if (node.nativeModeProposal != null) "Examiner la demande"
-                else if (node.nativeModeStatus == "failed") "Réessayer le basculement"
-                else "Passer en ${nativeModeLabel(target)}"
-            )
-        }
-        if (node.nativeModeStatus == "failed" && node.nativeModeRequest?.mode == "administrator")
+        val settled = mac && node.nativeModeStatus == "applied" && node.nativeModeProposal == null
+        if (!settled)
+            TextButton(
+                onClick = { preview() },
+                enabled = !busy && !node.revoked && node.nativeModeStatus != "pending",
+            ) {
+                Text(
+                    if (node.nativeModeProposal != null) "Examiner la demande"
+                    else if (
+                        node.nativeModeStatus == "failed" &&
+                            node.nativeModeRequest?.mode.orEmpty() == target
+                    )
+                        "Réessayer le basculement"
+                    else "Passer en ${nativeModeLabel(target)}"
+                )
+            }
+        if (
+            !mac &&
+                node.nativeModeStatus == "failed" &&
+                node.nativeModeRequest?.mode == "administrator"
+        )
             TextButton(onClick = { preview("protected") }, enabled = !busy) {
                 Text("Revenir en Natif protégé")
             }

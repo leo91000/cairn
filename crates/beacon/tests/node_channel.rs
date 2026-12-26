@@ -445,6 +445,8 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
 
 #[tokio::test]
 async fn beacon_serves_the_node_gateway_with_its_checksum_in_the_bootstrap() {
+    use cairn_beacon::installer::{Gateways, gateway_router};
+
     let get = |router: axum::Router, path: &'static str| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
@@ -460,25 +462,39 @@ async fn beacon_serves_the_node_gateway_with_its_checksum_in_the_bootstrap() {
         (status, cache, body)
     };
     let binary = b"\x7fELF node gateway".to_vec();
-    let router =
-        cairn_beacon::installer::gateway_router("https://cairn.example", Some(binary.clone()));
+    let macos = b"\xcf\xfa\xed\xfe node gateway".to_vec();
+    let router = gateway_router(
+        "https://cairn.example",
+        Gateways {
+            linux: Some(binary.clone()),
+            macos: Some(macos.clone()),
+        },
+    );
     let (status, cache, script) = get(router.clone(), "/install/node.sh").await;
     assert_eq!(status, 200);
     assert_eq!(cache, "no-store");
     let script = String::from_utf8(script.to_vec()).unwrap();
     assert!(script.starts_with("#!/usr/bin/env bash"));
     assert!(script.contains("CAIRN_BEACON_ORIGIN='https://cairn.example'"));
-    assert!(script.contains(&format!(
-        "CAIRN_GATEWAY_SHA256={}",
-        hex::encode(Sha256::digest(&binary))
-    )));
+    for (variable, binary) in [
+        ("CAIRN_GATEWAY_SHA256", &binary),
+        ("CAIRN_GATEWAY_MACOS_SHA256", &macos),
+    ] {
+        let digest = hex::encode(Sha256::digest(binary));
+        assert!(script.contains(&format!("{variable}={digest}\n")));
+    }
     assert!(!script.contains("__CAIRN_"));
-    let (status, _, served) = get(router, "/install/node-gateway").await;
-    assert_eq!(status, 200);
-    assert_eq!(served.as_ref(), binary.as_slice());
+    for (path, binary) in [
+        ("/install/node-gateway", binary),
+        ("/install/node-gateway/macos-arm64", macos),
+    ] {
+        let (status, _, served) = get(router.clone(), path).await;
+        assert_eq!(status, 200);
+        assert_eq!(served.as_ref(), binary.as_slice());
+    }
 
     // A Beacon without the gateway says so instead of installing half a node.
-    let router = cairn_beacon::installer::gateway_router("https://cairn.example", None);
+    let router = gateway_router("https://cairn.example", Gateways::default());
     let (status, _, script) = get(router, "/install/node.sh").await;
     assert_eq!(status, 200);
     let script = String::from_utf8(script.to_vec()).unwrap();

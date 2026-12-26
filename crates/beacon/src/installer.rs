@@ -62,30 +62,48 @@ pub fn router(origin: &str) -> Router {
         )
 }
 
+/// The node gateway for each system, when this Beacon was built with it.
+#[derive(Default)]
+pub struct Gateways {
+    pub linux: Option<Vec<u8>>,
+    pub macos: Option<Vec<u8>>,
+}
+
 /// Nodes added without a manager address install the node gateway first. It
 /// is built with this Beacon, which serves it with its checksum in the script.
-pub fn gateway_router(origin: &str, gateway: Option<Vec<u8>>) -> Router {
-    let Some(gateway) = gateway else {
+pub fn gateway_router(origin: &str, gateways: Gateways) -> Router {
+    if gateways.linux.is_none() && gateways.macos.is_none() {
         let script = "#!/usr/bin/env bash\necho 'Cairn node installer: this Beacon does not provide the node gateway. Enter a direct manager address instead.' >&2\nexit 1\n";
         return Router::new().route(
             "/install/node.sh",
             get(move || async move { shell_script(script.to_owned()) }),
         );
+    }
+
+    // The script refuses a system whose checksum is empty.
+    let checksum = |gateway: &Option<Vec<u8>>| {
+        gateway
+            .as_ref()
+            .map(|gateway| hex::encode(Sha256::digest(gateway)))
+            .unwrap_or_default()
     };
     let script = include_str!("../../../deploy/nodes/bootstrap.sh")
         .replace("__CAIRN_BEACON_ORIGIN__", &shell_quote(origin))
-        .replace(
-            "__CAIRN_GATEWAY_SHA256__",
-            &hex::encode(Sha256::digest(&gateway)),
-        );
-    let gateway = axum::body::Bytes::from(gateway);
-    Router::new()
-        .route(
-            "/install/node.sh",
-            get(move || async move { shell_script(script) }),
-        )
-        .route(
-            "/install/node-gateway",
+        .replace("__CAIRN_GATEWAY_SHA256__", &checksum(&gateways.linux))
+        .replace("__CAIRN_GATEWAY_MACOS_SHA256__", &checksum(&gateways.macos));
+    let mut router = Router::new().route(
+        "/install/node.sh",
+        get(move || async move { shell_script(script) }),
+    );
+    for (path, gateway) in [
+        ("/install/node-gateway", gateways.linux),
+        ("/install/node-gateway/macos-arm64", gateways.macos),
+    ] {
+        let Some(gateway) = gateway.map(axum::body::Bytes::from) else {
+            continue;
+        };
+        router = router.route(
+            path,
             get(move || async move {
                 (
                     [
@@ -95,7 +113,9 @@ pub fn gateway_router(origin: &str, gateway: Option<Vec<u8>>) -> Router {
                     gateway,
                 )
             }),
-        )
+        );
+    }
+    router
 }
 
 fn shell_script(script: String) -> impl IntoResponse {

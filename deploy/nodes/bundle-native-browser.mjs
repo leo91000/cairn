@@ -14,6 +14,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { linuxPlatform } from './bundle-native-tools.mjs'
 
 // Admission limits enforced by native-host.py and crates/installation/src/native/releases.rs.
 export const nativeBrowserBundle = {
@@ -94,11 +95,12 @@ async function collectFiles(rootDir) {
   return files
 }
 
-export async function createNativeBrowserArchive(sourceDir, outputPrefix, patchrightVersion) {
+export async function createNativeBrowserArchive(sourceDir, outputPrefix, patchrightVersion, platform = linuxPlatform) {
   const collected = await collectFiles(sourceDir)
   if (!collected.some(entry => entry.path === 'mcp-server.mjs'))
     throw new Error('Browser bundle is missing mcp-server.mjs.')
-  if (!collected.some(entry => entry.path === 'chrome/chrome'))
+  // A Mac uses its installed Google Chrome: copying an app would break its signature.
+  if (platform.os === 'linux' && !collected.some(entry => entry.path === 'chrome/chrome'))
     throw new Error('Browser bundle is missing Google Chrome under chrome/.')
 
   const manifestFiles = collected.map(({
@@ -114,8 +116,7 @@ export async function createNativeBrowserArchive(sourceDir, outputPrefix, patchr
   }))
   const manifest = `${JSON.stringify({
     version: 1,
-    os: 'linux',
-    arch: 'x86_64',
+    ...platform,
     patchright: patchrightVersion,
     files: manifestFiles,
   })}\n`

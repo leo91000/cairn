@@ -604,7 +604,12 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
          unavailable (including detached delegations), report the limitation.\n\n"
     };
     let skills = skill_index(&run["snapshot"]["skills"]);
-    let storage = if crate::native::policy::native(&run["snapshot"]["agent"]) {
+    let native = crate::native::policy::native(&run["snapshot"]["agent"]);
+    let storage = if native && run["nativeOs"] == "macos" {
+        "Use $TMPDIR for temporary files: Cairn deletes it with the execution environment, while /tmp belongs to the whole Mac. \
+            Keep SDKs and build caches (including DerivedData and Cargo target directories) in the managed home or workspace. \
+            Cairn stops an execution that exceeds its disk budget."
+    } else if native {
         "The managed /tmp is cleared on every execution attempt. Keep SDKs and build caches \
             (including Cargo target directories) in the managed home or workspace, never in /tmp. \
             Moving a large directory across filesystems copies it before removing the source \
@@ -623,11 +628,16 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
     } else {
         ""
     };
-    let tooling = if crate::native::policy::native(&run["snapshot"]["agent"])
-        && crate::native::administrator(run)
-    {
+    let tooling = if native && run["nativeOs"] == "macos" {
+        "Tooling: This execution runs directly on a real Mac with Apple silicon, in the account of its owner and outside any sandbox. \
+            Cairn supplies the pinned coding engines, Node.js and GitHub CLI. Xcode, simulators, Homebrew and project SDKs depend on this Mac; check availability before using them. \
+            HOME is a managed directory that persists between turns. Keep durable work in it or in the workspace; do not read or change the owner's own home unless the user asks. \
+            Linux tools and paths such as apt, systemd and /proc do not exist here, and system commands are the BSD versions. \
+            Changes outside HOME and the workspace persist on this Mac and may affect other work. Apps opened with `open`, and simulator devices, outlive this execution: close what you started. \
+            Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Do not expose credentials."
+    } else if native && crate::native::administrator(run) {
         "Tooling: This execution uses Native administrator on the real Linux host as an ordinary user with unrestricted passwordless sudo. The owner entrusted this machine to admitted conversations. Keep the managed HOME/workspace for durable work. System changes persist on this node and may affect other work. Respect the user's scope; this mode does not grant new remote Cairn accounts or resources. Root can read credentials present on this host and alter or escape its supervisor, cooperative budgets, leases and cancellation. Do not expose credentials. Returning to protected does not clean or restore this machine."
-    } else if crate::native::policy::native(&run["snapshot"]["agent"]) {
+    } else if native {
         "Tooling: This execution runs on a native Linux node using its installed GPU driver. \
             Cairn supplies the pinned coding engines, Node.js and GitHub CLI. Other tools and \
             project SDKs depend on this node; check availability before using them. Respect \
@@ -918,7 +928,7 @@ pub(crate) fn native_chat_privileges(
     context["snapshot"]["skills"] = prepared_skills(run, prepared);
     context["nativeMode"] = mode.clone();
     context["snapshot"]["task"]["prompt"] = "".into();
-    let notice = native_privileges(mode);
+    let notice = native_privileges(mode, &run["nativeOs"]);
     if chat["reconcileNativeInput"] == true {
         let plan_boundary = if chat["planning"] == true {
             format!("{}\n\n", crate::chats::PLAN_TURN)
@@ -934,8 +944,10 @@ pub(crate) fn native_chat_privileges(
 }
 
 /// Always delivered on a native attempt, including an engine session resumed after a switch.
-pub(crate) fn native_privileges(mode: &Value) -> &'static str {
-    if mode["mode"] == "administrator" {
+pub(crate) fn native_privileges(mode: &Value, os: &Value) -> &'static str {
+    if os == "macos" {
+        "Effective node mode: Native administrator on a Mac. You run with the full access of the account that installed Cairn, including its personal files; sudo works without a password only if that account allows it. The owner confirmed this access. Budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
+    } else if mode["mode"] == "administrator" {
         "Effective node mode: Native administrator. You run as an ordinary user with unrestricted passwordless sudo on the real host. The owner confirmed this access. Root can alter the supervisor and local credentials; budgets, leases and cancellation are cooperative. Existing remote Cairn authorizations remain unchanged. Stay within the user's instructions."
     } else {
         "Effective node mode: Native protected. Host sudo and personal host paths are unavailable. Use the managed HOME/workspace. Previous administrator changes, if any, persist: this mode change did not clean or restore the machine."
@@ -961,6 +973,26 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn agents_on_a_mac_receive_its_own_rules() {
+        let run = serde_json::json!({
+            "isolated": true,
+            "nativeOs": "macos",
+            "nativeMode": { "mode": "administrator" },
+            "snapshot": { "agent": { "access": { "backend": "native", "sandbox": "yolo" } } },
+        });
+        let mut chat = serde_json::json!({ "execution": { "text": "Build the app." } });
+        super::native_chat_privileges(&mut chat, &run, &run["nativeMode"], &serde_json::json!({}));
+        for text in [&chat["instructions"], &chat["execution"]["text"]] {
+            let text = text.as_str().unwrap();
+            assert!(text.contains("Native administrator on a Mac"));
+            assert!(!text.contains("unrestricted passwordless sudo"));
+        }
+        let instructions = chat["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Use $TMPDIR for temporary files"));
+        assert!(!instructions.contains("real Linux host"));
     }
 
     #[test]
