@@ -13,8 +13,10 @@ maintien** on Android. Like Stop, the action is also offered to members who cann
 direct the conversation. Ending it calls `end_chat_environment_keep`, also in the public MCP and
 `cairn_installation`, and records `conversation_environment_keep_ended` without
 properties. Neither app asks for confirmation, unlike Android's Stop: ending a keep
-loses no work, and the agent can start its services again in a later turn. There is
-no platform difference.
+stops no turn and keeps workspace files and Docker images, named volumes and stopped
+containers (containers started with `--rm` are deleted), and the agent can start its
+services again in a later turn. Apart from the notice's placement, there is no
+platform difference.
 
 ## Cargo build cache (2026-12-24)
 
