@@ -884,7 +884,7 @@ internal fun McpAddSheet(
     val addHelp =
         listOf(
                 "Collez l’URL d’un serveur, sa commande, ou un bloc mcpServers de Claude, Cursor ou VS Code.",
-                "Cairn teste chaque serveur juste après son ajout.",
+                "Les serveurs sans connexion OAuth sont testés juste après leur ajout.",
                 "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions.",
             )
             .joinToString("\n\n")

@@ -745,7 +745,7 @@ const submitLabel = computed(() => {
 
 const pasteHelp = [
   'Enter a server URL or a command, or paste an mcpServers block from Claude, Cursor or VS Code.',
-  'Each server is tested right after it is added.',
+  'Servers without an OAuth sign-in are tested right after they are added.',
   'Agents with access to all MCP servers can use new connections.',
 ].join('\n\n')
 

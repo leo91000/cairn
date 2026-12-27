@@ -617,7 +617,7 @@ fun PluginGrantEditor(
                                     "Les identifiants de run donnent tout le pouvoir du compte de service et rendent vaines les restrictions de ressource des outils. Une seule instance par plugin les fournit.\n\nRetirer ce fournisseur laisse l’agent sans identifiants jusqu’à un nouveau choix. L’accès complet aux autres instances n’en fournit pas.",
                                 ) {
                                     Text(
-                                        "Les identifiants de run donnent tout le pouvoir du compte de service. Fournisseur actuel : ${supplier?.name ?: "Aucun"}.",
+                                        "Les identifiants de run donnent tout le pouvoir du compte de service, malgré les restrictions. Fournisseur actuel : ${supplier?.name ?: "Aucun"}.",
                                         Modifier.weight(1f, fill = false),
                                         color = MaterialTheme.colorScheme.error,
                                     )

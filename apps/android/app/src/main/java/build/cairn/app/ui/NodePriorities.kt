@@ -33,11 +33,13 @@ internal fun NodePriorityList(
     var dragged by remember(ids, enabled) { mutableStateOf<String?>(null) }
     var target by remember(ids, enabled) { mutableStateOf<String?>(null) }
     val latestReorder by rememberUpdatedState(reorder)
+
     fun move(from: Int, to: Int) {
         val order = ids.toMutableList()
         order.add(to, order.removeAt(from))
         latestReorder(order)
     }
+
     ids.forEachIndexed { index, id ->
         key(id) {
             val label = name(id)

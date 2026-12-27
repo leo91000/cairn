@@ -503,7 +503,7 @@ internal fun NodesSection(
 
     SwitchRow(
         "Choix automatique · VM ou natif",
-        "",
+        "Peut utiliser un hôte natif, moins isolé qu’une VM",
         automatic,
         enabled = editable,
         help =

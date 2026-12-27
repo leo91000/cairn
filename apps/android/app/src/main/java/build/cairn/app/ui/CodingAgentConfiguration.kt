@@ -384,7 +384,7 @@ internal fun CodingAgentConfigurationEditor(
                                         )
                                     }
                                     if (found) Note(field.description)
-                                    if (field.path == "/enableTerminalSandbox")
+                                    else if (field.path == "/enableTerminalSandbox")
                                         Note("Ne limite ni le réseau ni l’espace de travail.")
                                     if (configuration.agentId != null)
                                         Note(

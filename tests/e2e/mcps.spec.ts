@@ -1192,7 +1192,7 @@ test('an import can stay anonymous after verifying an empty public tools catalog
   await expect(dialog).toContainText('Sign in to OAuth servers after adding them.')
   await dialog.getByRole('switch', { name: 'Use Imported without signing in' }).check()
   await expect(dialog.getByText('Sign in after')).toHaveCount(0)
-  await expect(dialog).toContainText('Each server is tested right after it is added.')
+  await expect(dialog).toContainText('Servers without an OAuth sign-in are tested right after they are added.')
   await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
   await expect(dialog).toBeHidden()
   const saved = await workspace.api('/api/mcps') as { url: string }[]
@@ -2214,7 +2214,7 @@ test('only the exact pasted command keeps the values typed for it', async ({ pag
 
   await paste.fill('SERVICE_KEY=original-fixture npx tools --first')
   await dialog.getByRole('button', { name: 'About Server URL, command or JSON config', exact: true }).click()
-  await expect(dialog.getByText('Each server is tested right after it is added.')).toBeVisible()
+  await expect(dialog.getByText('Servers without an OAuth sign-in are tested right after they are added.')).toBeVisible()
   await page.keyboard.press('Escape')
   await value.fill('edited-fixture')
 

@@ -157,7 +157,6 @@ function toggle(key: string, value: string, checked: boolean) {
             ><span class="truncate text-xs font-semibold">{{ option.label }}</span>
             <small v-if="shown(field, option)" class="col-start-2">{{ shown(field, option) }}</small>
           </label>
-          <small v-if="!choices(field).length" class="text-muted">Nothing to choose yet.</small>
         </fieldset>
         <UiHelp
           v-if="help(field)"
