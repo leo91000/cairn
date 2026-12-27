@@ -754,7 +754,7 @@ fn locked_projects(s: &Service, run: &Value) -> impl Iterator<Item = String> {
         .map(|project| text(&project, "id").to_owned())
 }
 
-async fn report_account_wait(
+pub(super) async fn report_account_wait(
     s: &Service,
     run: &ExecutionState,
     provider: Provider,

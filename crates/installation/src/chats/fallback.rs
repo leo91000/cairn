@@ -260,7 +260,11 @@ pub(crate) async fn start(s: &Service, id: &str, cause: Cause) -> Result<Outcome
                 receipt_expires_at: now() + RECEIPT_TTL_MS,
                 current_expires_at: None,
             })?;
-            applied.previous = db.run(&chat_id)?.as_ref().and_then(current).map(Box::new);
+            applied.previous = db
+                .run(&chat_id)?
+                .as_ref()
+                .and_then(applied_before)
+                .map(Box::new);
             db.change_run(
                 &chat_id,
                 crate::runs::RunChanges {
@@ -401,24 +405,52 @@ fn keep_frozen(db: &Db<'_>, chat: &str, before: &Message, after: &Message) -> Re
     Ok(())
 }
 
-/// Whether `agent` still runs on the fallback `applied` moved the conversation to.
-fn stays(applied: &Applied, agent: &Value) -> bool {
-    let provider = Provider::of_agent(agent).ok().map(Into::into);
+/// Whether this choice is the fallback `applied` moved the conversation to.
+fn joins(applied: &Applied, provider: Option<Provider>, model: &str) -> bool {
+    let provider = provider.map(Into::into);
     provider == applied.to.provider
-        && (provider != Some(applied.from.provider) || text(agent, "model") == applied.to.model)
+        && (provider != Some(applied.from.provider) || model == applied.to.model)
 }
 
-/// The boundary of the next turn: the conversation forgets the fallback once it leaves it.
-pub(super) fn carried(run: &Value, next: &Value) -> Value {
-    applied(run)
-        .filter(|applied| applied.active && stays(applied, next))
-        .and_then(|applied| serde_json::to_value(applied).ok())
-        .unwrap_or(Value::Null)
+/// Whether `agent` still runs on the fallback `applied` moved the conversation to.
+fn stays(applied: &Applied, agent: &Value) -> bool {
+    joins(
+        applied,
+        Provider::of_agent(agent).ok(),
+        text(agent, "model"),
+    )
+}
+
+/// The boundary of the next turn. The conversation forgets the fallback once it leaves it,
+/// unless a waiting message brings it back there.
+pub(super) fn carried(db: &Db<'_>, chat: &str, run: &Value, next: &Value) -> Result<Value> {
+    let Some(applied) = applied_before(run) else {
+        return Ok(Value::Null);
+    };
+    let kept = stays(&applied, next)
+        || db.conversation_messages(chat)?.iter().any(|message| {
+            message.status == MessageStatus::Queued
+                && joins(
+                    &applied,
+                    Provider::parse(&message.provider).ok(),
+                    &message.model,
+                )
+        });
+    Ok(if kept {
+        serde_json::to_value(applied)?
+    } else {
+        Value::Null
+    })
+}
+
+/// The last switch that relaunched its turn on the fallback.
+fn applied_before(run: &Value) -> Option<Applied> {
+    applied(run).filter(|applied| applied.active)
 }
 
 /// The switch that brought the conversation where it runs.
 fn current(run: &Value) -> Option<Applied> {
-    applied(run).filter(|applied| applied.active && stays(applied, &run["snapshot"]["agent"]))
+    applied_before(run).filter(|applied| stays(applied, &run["snapshot"]["agent"]))
 }
 
 /// The model to go back to, while the conversation runs on its agent's fallback.

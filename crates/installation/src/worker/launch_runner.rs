@@ -2469,6 +2469,17 @@ impl Execution<'_> {
                             Outcome::Started | Outcome::Unchanged => None,
                         };
                         if reason != second {
+                            // A turn taken by an environment kept alive says nothing yet.
+                            let state = s.store.run_state(&self.id).await?;
+                            if reason.is_some() && state.account_wait_reason.is_none() {
+                                crate::worker::schedule::report_account_wait(
+                                    s,
+                                    &state,
+                                    self.provider,
+                                    &error,
+                                )
+                                .await?;
+                            }
                             self.report_second_reason(reason.clone()).await?;
                             second = reason;
                         }

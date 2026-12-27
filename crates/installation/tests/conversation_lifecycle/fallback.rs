@@ -129,6 +129,33 @@ async fn switched(app: &App, run_id: &str, provider: Provider) -> Value {
     run
 }
 
+/// Ends the current turn as a success.
+async fn finish(app: &App, run_id: &str) {
+    let run = app.service.store.run(run_id).await.unwrap();
+    app.service
+        .store
+        .change_run_fixture(run_id, json!({ "status": "running" }))
+        .await
+        .unwrap();
+    app.service
+        .chat_acknowledge(run_id, text(&run["chatExecution"], "messageId"))
+        .await
+        .unwrap();
+    app.service
+        .store
+        .save_checkpoint_boundary(run_id, json!({ "completed": true, "launched": true }))
+        .await
+        .unwrap();
+    app.service
+        .store
+        .change_run_fixture(
+            run_id,
+            json!({ "status": "succeeded", "sessionId": "saved", "workspace": "/saved", "recoveryPending": false }),
+        )
+        .await
+        .unwrap();
+}
+
 async fn statuses(app: &App, run_id: &str) -> Vec<(String, Option<Value>)> {
     let run_id = run_id.to_owned();
     let events = app
@@ -519,33 +546,8 @@ async fn the_conversation_stays_on_the_fallback_until_someone_returns_to_the_fir
     let (path, run_id, _) = send(&app, json!({})).await;
     switched(&app, &run_id, Provider::Claude).await;
 
-    let finish = async || {
-        let run = app.service.store.run(&run_id).await.unwrap();
-        app.service
-            .store
-            .change_run_fixture(&run_id, json!({ "status": "running" }))
-            .await
-            .unwrap();
-        app.service
-            .chat_acknowledge(&run_id, text(&run["chatExecution"], "messageId"))
-            .await
-            .unwrap();
-        app.service
-            .store
-            .save_checkpoint_boundary(&run_id, json!({ "completed": true, "launched": true }))
-            .await
-            .unwrap();
-        app.service
-            .store
-            .change_run_fixture(
-                &run_id,
-                json!({ "status": "succeeded", "sessionId": "saved", "workspace": "/saved", "recoveryPending": false }),
-            )
-            .await
-            .unwrap();
-    };
     let next = async |message: Value| {
-        finish().await;
+        finish(&app, &run_id).await;
         let mut input = json!({ "id": id(), "text": "Next" });
         cairn_installation::store::merge(&mut input, &message);
         let (status, body) = app
@@ -580,6 +582,50 @@ async fn the_conversation_stays_on_the_fallback_until_someone_returns_to_the_fir
     let chat = app.create_chat().await;
     let (_, detail) = app.get(&chat_path(&chat)).await;
     assert!(detail["fallback"].is_null(), "{detail}");
+}
+
+#[tokio::test]
+async fn a_message_for_another_model_does_not_hide_the_way_back_from_the_next_one() {
+    let app = with_fallback(json!({ "provider": "claude", "model": "opus" })).await;
+    account(&app, Provider::Codex, exhausted()).await;
+    account(&app, Provider::Claude, json!({})).await;
+    let chat = app.create_chat().await;
+    let path = chat_path(&chat);
+    for message in [
+        json!({ "text": "First" }),
+        json!({ "text": "Another coding agent", "provider": "antigravity" }),
+        json!({ "text": "Written for the first model", "provider": "codex" }),
+        json!({ "text": "Another one", "provider": "antigravity" }),
+    ] {
+        let mut input = json!({ "id": id(), "mode": "queue" });
+        cairn_installation::store::merge(&mut input, &message);
+        let (status, body) = app
+            .request("POST", &format!("{path}/messages"), input)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    app.tick().await;
+    app.service.worker.tick(&app.service).await.unwrap();
+    let run_id = text(&chat, "id");
+    switched(&app, run_id, Provider::Claude).await;
+
+    for (provider, first) in [
+        ("antigravity", Value::Null),
+        ("claude", "gpt-6-sol".into()),
+        ("antigravity", Value::Null),
+    ] {
+        finish(&app, run_id).await;
+        app.tick().await;
+        let detail = app.get(&path).await.1;
+        assert_eq!(
+            detail["execution"]["snapshot"]["agent"]["provider"], provider,
+            "{detail}"
+        );
+        assert_eq!(detail["fallback"]["model"], first, "{detail}");
+    }
+    // Nothing is left to bring the conversation back.
+    let run = app.service.store.run(run_id).await.unwrap();
+    assert!(run["codingAgentFallback"].is_null(), "{run}");
 }
 
 #[tokio::test]
