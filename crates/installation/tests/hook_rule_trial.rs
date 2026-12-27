@@ -711,6 +711,7 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
     assert_eq!(status, StatusCode::OK, "{rule}");
     let open = bind(&f, "open", false).await;
     let held = bind(&f, "held", true).await;
+    bind(&f, "  ", false).await;
 
     let begin = |key: &str, extra: Value| {
         let mut start = start(literal(json!("Go")));
@@ -792,6 +793,7 @@ async fn an_action_its_conversation_would_refuse_fails_in_a_trial_too() {
         begin("free", json!({})),
         // Any text is a key to start with.
         begin(" ", json!({})),
+        on("steerConversation", "  ", "message"),
         begin("open", json!({ "ifBound": steer })),
         on("steerConversation", "open", "message"),
         on("cancelConversation", "held", ""),

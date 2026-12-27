@@ -9,7 +9,12 @@
 //! conversation a rule started records its creator and the external origin; agents
 //! never write rules there.
 use super::*;
-use crate::{chats::Conversation, native::policy::Origin, rules::creator, validation::text};
+use crate::{
+    chats::Conversation,
+    native::policy::Origin,
+    rules::{creator, validation::Creator},
+    validation::text,
+};
 use cairn_contracts::{AgentId, QuestionAnswer, QuestionAnswerInput, QuestionStatus};
 use std::collections::BTreeMap;
 
@@ -1226,7 +1231,7 @@ pub(super) fn admissible(depth: u32, action: &RuleAction, input: &Json) -> Resul
         require_depth(depth)?;
     }
     if !matches!(action, RuleAction::StartAgent { .. }) {
-        text_input(input, "key", "conversation key")?;
+        key(&input["key"]).map_err(Error::bad)?;
     }
     Ok(())
 }
@@ -1247,7 +1252,7 @@ pub(super) fn foreseen(
     let key = match input["key"].as_str() {
         Some(key) if start => key.to_owned(),
         None if start => return Ok(None),
-        _ => text_input(input, "key", "conversation key")?,
+        _ => key(&input["key"]).map_err(Error::bad)?,
     };
     let Some(bound) = bound(db, &creator.account, &key)? else {
         return if start {

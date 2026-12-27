@@ -222,7 +222,7 @@ watch(error, async (next) => {
         :rule-id="rule.id"
         :catalog="catalog"
         :agent-name="agentName"
-        :heading="heading"
+        heading="h3"
       />
       <section
         v-if="!outdated"
