@@ -42,7 +42,8 @@ Another coding agent reads the visible conversation, not the native session of t
 model. Another model of the same coding agent resumes that session. Partway through, it is told to check external effects before it repeats an action.
 This cannot guarantee that nothing is done twice.
 
-A plan turn only moves to a coding agent that can plan.
+A plan turn only moves to a coding agent that can plan. A plan queued behind a turn that moves
+to another one keeps the first model.
 
 These turns do not move. They wait for the first model, or end with the error they would have
 without a fallback, and the next message uses the fallback if it is needed:

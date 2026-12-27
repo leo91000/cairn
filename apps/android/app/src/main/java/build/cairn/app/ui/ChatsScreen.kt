@@ -1358,8 +1358,9 @@ internal fun ChatPage(
                         )
                         ActionIcon("Masquer l’erreur", CairnIcons.Close) { errorDismissed = true }
                     }
-                // A recovery the conversation opens with is already there.
-                if (quota == null && diskWait == null)
+                // A recovery the conversation opens with is already there. A change of coding agent
+                // stops the turn: its card says so.
+                if (quota == null && diskWait == null && chat?.codingAgentSwitch == null)
                     ChatRunWaitingNotice(
                         chat?.execution,
                         openConnections,

@@ -3,7 +3,7 @@
 //! The switch itself is the one a person can ask for when a quota blocks a turn: it is
 //! accepted durably, fences the previous execution and relaunches the same turn.
 use super::{
-    coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
+    Message, coding_agent::RECEIPT_TTL_MS, engine_switch::EngineSwitch, is_compaction, planning,
     turns::set_speed,
 };
 use crate::{
@@ -326,36 +326,77 @@ pub(super) fn undo(db: &Db<'_>, chat: &str) -> Result<()> {
 
 /// Messages waiting at the switch name the model they were written for. One written for the
 /// model that stopped follows the conversation, as does the turn's own, which can still come
-/// back to its author. Any other choice stays.
-pub(super) fn carry_queue(db: &Db<'_>, chat: &str, applied: &Applied) -> Result<()> {
-    let source = Provider::from(applied.from.provider);
+/// back to its author. Any other choice stays, as does a plan the fallback cannot keep.
+pub(super) fn carry_queue(db: &Db<'_>, chat: &str, turn: &str, applied: &Applied) -> Result<()> {
+    let from = &applied.from;
+    let source = Provider::from(from.provider);
+    let fallback = target(&applied.to)?;
+    // A message without a coding agent runs on the one named ahead of it.
+    let mut ahead = source.as_str().to_owned();
     for mut message in db.conversation_messages(chat)? {
-        let waits = matches!(
+        if !matches!(
             message.status,
             MessageStatus::Queued | MessageStatus::Sending
-        );
-        let same = message.provider.is_empty() || message.provider == source.as_str();
-        if !waits || !same {
+        ) {
+            continue;
+        }
+        if !message.provider.is_empty() {
+            ahead.clone_from(&message.provider);
+        }
+        if ahead != source.as_str() {
             continue;
         }
         let before = message.clone();
-        if message.model.is_empty() {
-            // It named no model: it runs on the conversation's.
-            message.provider.clear();
-            message.reasoning.clear();
-            message.speed.clear();
-        } else if message.model == applied.from.model {
-            // Named, or a message ahead of it that keeps another model would lend it its own.
-            message.provider = target(&applied.to)?.as_str().into();
+        let named = !message.provider.is_empty();
+        let first = message.model.is_empty() || message.model == from.model;
+        if !first {
+            // Its model belongs to the coding agent the conversation leaves.
+            message.provider = source.as_str().into();
+        } else if message.plan && !fallback.adapter().plan_turns() {
+            message.provider = source.as_str().into();
+            if message.model.is_empty() {
+                message.model.clone_from(&from.model);
+                if message.reasoning.is_empty() {
+                    message.reasoning.clone_from(&from.reasoning);
+                }
+                if message.speed.is_empty() {
+                    message.speed.clone_from(&from.speed);
+                }
+            }
+        } else if named || !message.model.is_empty() {
+            // Named, or a message ahead of it that keeps its own choice would lend it.
+            message.provider = fallback.as_str().into();
             message.model.clone_from(&applied.to.model);
             message.reasoning.clone_from(&applied.to.reasoning);
             message.speed.clone_from(&applied.to.speed);
         } else {
-            // Its model belongs to the coding agent the conversation leaves.
-            message.provider = source.as_str().into();
+            message.reasoning.clear();
+            message.speed.clear();
         }
         db.save_message(&message)?;
         crate::conversation_writers::keep_attestation(db, &before, &message)?;
+        if message.id == turn {
+            keep_frozen(db, chat, &before, &message)?;
+        }
+    }
+    Ok(())
+}
+
+/// The turn still runs the message it froze: resuming it must not find another one.
+fn keep_frozen(db: &Db<'_>, chat: &str, before: &Message, after: &Message) -> Result<()> {
+    let frozen = crate::conversation_writers::entry_digest(before)?;
+    if db
+        .run(chat)?
+        .is_some_and(|run| run["chatMessageDigest"] == frozen.as_str())
+    {
+        let digest = crate::conversation_writers::entry_digest(after)?;
+        db.change_run(
+            chat,
+            crate::runs::RunChanges {
+                boundary: Some(json!({ "chatMessageDigest": digest })),
+                ..Default::default()
+            },
+        )?;
     }
     Ok(())
 }

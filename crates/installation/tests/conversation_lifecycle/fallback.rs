@@ -390,6 +390,8 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
         json!({ "text": "Another model", "model": "gpt-6-luna" }),
         json!({ "text": "Same model", "provider": "codex", "model": "gpt-6-sol", "reasoning": "low", "speed": "fast" }),
         json!({ "text": "Another coding agent", "provider": "antigravity" }),
+        json!({ "text": "After another coding agent" }),
+        json!({ "text": "Back to the first", "provider": "codex" }),
     ] {
         let mut input = json!({ "id": id(), "mode": "queue" });
         cairn_installation::store::merge(&mut input, &message);
@@ -416,11 +418,13 @@ async fn waiting_messages_written_for_the_first_model_follow_the_conversation() 
     assert_eq!(
         choices,
         [
-            ["", "", "", ""],
+            // Named: a message ahead of it that keeps another choice would lend it its own.
+            ["claude", "opus", "high", ""],
             ["codex", "gpt-6-luna", "", ""],
-            // Named: the message ahead of it keeps another model, which it would take over.
             ["claude", "opus", "high", ""],
             ["antigravity", "", "", ""],
+            ["", "", "", ""],
+            ["claude", "opus", "high", ""],
         ],
         "{detail}"
     );
@@ -632,7 +636,7 @@ async fn a_message_returned_after_the_move_comes_back_for_the_fallback() {
     app.tick().await;
     let detail = app.get(&path).await.1;
     assert!(detail["messages"][0]["returnedTo"].is_string(), "{detail}");
-    assert_eq!(detail["messages"][0]["provider"], "");
+    assert_eq!(detail["messages"][0]["provider"], "claude");
     assert_eq!(detail["fallback"]["provider"], "codex");
 }
 

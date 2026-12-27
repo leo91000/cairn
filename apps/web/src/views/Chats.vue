@@ -67,6 +67,7 @@ import {
   resumesOnSend as resumesOnSendFor,
   returnedMessages,
   scheduledWakeup,
+  shownWaitNotice,
 } from '../chat-delivery'
 import {
   chatFallbackNotice,
@@ -685,6 +686,7 @@ const recovery = useRetryState(() => detail.value?.execution)
 const scheduled = computed(() => scheduledWakeup(detail.value))
 // The scheduled wait shows as a card in the conversation; these notices explain a conversation that cannot start.
 const waitNotice = computed(() => recovery.value ? null : chatWaitNotice(detail.value?.execution))
+const shownNotice = computed(() => shownWaitNotice(detail.value))
 const diskWait = computed(() => waitNotice.value?.diskWait)
 const waitNow = ref(Date.now())
 let waitClock: ReturnType<typeof setInterval> | undefined
@@ -2796,17 +2798,17 @@ function key(event: KeyboardEvent) {
               />
             </MotionCollapse>
             <UiNotice
-              v-if="waitNotice && !diskWait && !quota && !recovery"
+              v-if="shownNotice && !diskWait && !quota && !recovery"
               role="status"
               class="mb-3"
-              :tone="waitNotice.account ? 'warning' : 'info'"
-              :icon="waitNotice.account ? KeyRound : Hourglass"
-              :title="waitNotice.account ? `${waitNotice.account} account needed` : undefined"
+              :tone="shownNotice.account ? 'warning' : 'info'"
+              :icon="shownNotice.account ? KeyRound : Hourglass"
+              :title="shownNotice.account ? `${shownNotice.account} account needed` : undefined"
             >
               <p>
-                {{ waitNotice.message }}
+                {{ shownNotice.message }}
               </p>
-              <RouterLink v-if="waitNotice.account && state.installationRole === 'owner'" to="/connections" class="mt-1 inline-flex font-semibold text-accent underline">
+              <RouterLink v-if="shownNotice.account && state.installationRole === 'owner'" to="/connections" class="mt-1 inline-flex font-semibold text-accent underline">
                 Open Connections
               </RouterLink>
             </UiNotice>

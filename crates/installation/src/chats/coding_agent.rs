@@ -543,7 +543,7 @@ async fn advance(
             crate::conversation_writers::record_relaunch(db, run_id, text(&chat, "id"))?;
             if let Some(applied) = &mut fallback {
                 applied.relaunched(text(&snapshot["snapshot"]["agent"], "model"));
-                super::fallback::carry_queue(db, &id, applied)?;
+                super::fallback::carry_queue(db, &id, &current.turn_id, applied)?;
             }
             db.change_run(
                 run_id,

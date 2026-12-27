@@ -455,8 +455,10 @@ class ComposerStateTest {
             val composer = composer()
             composer.model = model
             composer.sendAndWait(context(CREATED, provider = "codex"))
-            composer.followFallback(left(1), sol)
-            composer.sendAndWait(context(CREATED, provider = "claude"))
+            // The page may have been opened again meanwhile.
+            val reopened = ComposerState(composer.draft(page = null))
+            reopened.followFallback(left(1), sol)
+            reopened.sendAndWait(context(CREATED, provider = "claude"))
             assertEquals(1, sentIds().takeLast(2).distinct().size)
             // Lost for good, the first try must not bring the conversation back either.
             val retry = posts("/chats/$CREATED/messages").last()
@@ -738,6 +740,8 @@ class ComposerStateTest {
                 submissionId = "id",
                 submissionKey = "key",
                 submissionProvider = "claude",
+                submissionModel = "opus",
+                submissionMovedKey = "moved",
                 provider = "claude",
                 catalog = "codex",
                 catalogAsked = true,

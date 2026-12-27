@@ -408,7 +408,7 @@ pub struct Chat {
     #[ts(optional)]
     pub next_selection: Option<crate::CodingAgentPreferences>,
     /// Present while the conversation runs on the fallback's coding agent, or on its model when
-    /// both models belong to one coding agent.
+    /// both models belong to one coding agent. Read with the conversation: lists leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fallback: Option<ChatFallback>,

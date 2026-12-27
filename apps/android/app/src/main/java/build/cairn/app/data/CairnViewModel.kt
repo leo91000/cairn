@@ -259,6 +259,8 @@ internal constructor(
                 submissionId = "",
                 submissionKey = "",
                 submissionProvider = "",
+                submissionModel = "",
+                submissionMovedKey = "",
                 page = held.page.takeIf { open }.orEmpty(),
                 created = null,
             )
@@ -1497,6 +1499,9 @@ data class ChatDraft(
     val submissionKey: String = "",
     /** The coding agent the first try of this submission left with; empty when the server picks. */
     val submissionProvider: String = "",
+    val submissionModel: String = "",
+    /** The key of this submission once its conversation has moved to a fallback model. */
+    val submissionMovedKey: String = "",
     val provider: String = "",
     /** The coding agent whose catalog the choices come from. */
     val catalog: String = "",

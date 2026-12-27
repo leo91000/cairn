@@ -1347,7 +1347,7 @@
               "type": "null"
             }
           ],
-          "description": "Present while the conversation runs on the fallback's coding agent, or on its model when\nboth models belong to one coding agent."
+          "description": "Present while the conversation runs on the fallback's coding agent, or on its model when\nboth models belong to one coding agent. Read with the conversation: lists leave it out."
         },
         "finishedAt": {
           "default": null,

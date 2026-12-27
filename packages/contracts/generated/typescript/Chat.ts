@@ -34,7 +34,7 @@ export interface Chat {
   nextSelection?: CodingAgentPreferences
   /**
    * Present while the conversation runs on the fallback's coding agent, or on its model when
-   * both models belong to one coding agent.
+   * both models belong to one coding agent. Read with the conversation: lists leave it out.
    */
   fallback?: ChatFallback
   /**

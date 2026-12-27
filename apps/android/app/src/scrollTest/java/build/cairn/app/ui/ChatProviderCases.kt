@@ -377,6 +377,7 @@ abstract class ChatProviderCases {
             }
         ) { _, _, _, _ ->
             compose.onNodeWithText("Passage au modèle de secours…").assertIsDisplayed()
+            compose.onNodeWithText("Arrêt demandé", substring = true).assertDoesNotExist()
             compose.onNodeWithTag("model-picker").performClick()
             compose.onNodeWithText("GPT 5.6 Luna", substring = true).performClick()
             compose.onNodeWithText("Terminé").performClick()
@@ -434,7 +435,13 @@ abstract class ChatProviderCases {
             val execution =
                 ConversationExecution(
                     chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                    status = if (error == null) "succeeded" else "failed",
+                    status =
+                        when {
+                            codingAgent != null -> "queued"
+                            error == null -> "succeeded"
+                            else -> "failed"
+                        },
+                    cancelRequestedAt = if (codingAgent != null) 1 else null,
                     error = error,
                     snapshot =
                         Snapshot(

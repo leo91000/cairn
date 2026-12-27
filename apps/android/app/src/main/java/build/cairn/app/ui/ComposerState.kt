@@ -197,10 +197,10 @@ private constructor(
 
     private var submissionKey by mutableStateOf(draft.submissionKey)
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
-    private var submissionModel = ""
+    private var submissionModel by mutableStateOf(draft.submissionModel)
 
     /** [submissionKey] once the conversation has left its model for the fallback. */
-    private var submissionMovedKey = ""
+    private var submissionMovedKey by mutableStateOf(draft.submissionMovedKey)
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -222,6 +222,8 @@ private constructor(
             submissionId = submissionId,
             submissionKey = submissionKey,
             submissionProvider = submissionProvider,
+            submissionModel = submissionModel,
+            submissionMovedKey = submissionMovedKey,
             provider = provider,
             catalog = catalog,
             catalogAsked = catalogAsked,
@@ -416,6 +418,8 @@ private constructor(
                 it.copy(
                     submissionKey = submissionKey,
                     submissionProvider = submissionProvider,
+                    submissionModel = submissionModel,
+                    submissionMovedKey = submissionMovedKey,
                     submissionId = submissionId,
                 )
             }
@@ -594,6 +598,7 @@ private constructor(
                 it.copy(
                     created = it.created.takeIf { !gone },
                     submissionKey = "",
+                    submissionMovedKey = "",
                     submissionId = "",
                 )
             }
