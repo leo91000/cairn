@@ -485,7 +485,14 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
     };
     assert_eq!(
         fields(&shared),
-        ["before", "expiresAt", "files", "messages", "title"]
+        [
+            "before",
+            "expiresAt",
+            "files",
+            "messages",
+            "previousAt",
+            "title"
+        ]
     );
     assert_eq!(
         fields(&messages[1]),
@@ -571,6 +578,9 @@ async fn earlier_pages_count_messages_and_leave_the_files_to_the_latest() {
     assert_eq!(earlier["messages"].as_array().unwrap().len(), 21);
     assert_eq!(earlier["messages"][20]["text"], "Answer 19");
     assert_eq!(earlier["before"], Value::Null);
+    // The reader tells the files of the first message from those of earlier ones.
+    assert_eq!(latest["previousAt"], earlier["messages"][20]["createdAt"]);
+    assert_eq!(earlier["previousAt"], Value::Null);
     assert_eq!(earlier["files"], json!([]));
     relay.close().await;
 }

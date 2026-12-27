@@ -10,6 +10,7 @@ data class SharedConversation(
     val expiresAt: Long,
     val files: List<SharedFile>,
     val messages: List<SharedMessage>,
+    val previousAt: Long?,
     val title: String,
 ) {
     init {}

@@ -17,6 +17,11 @@ export interface SharedConversation {
    */
   before: number | null
   /**
+   * When the message before these was sent, if there is one. Files published since then,
+   * up to the first of these, belong with it.
+   */
+  previousAt: number | null
+  /**
    * Every published version, on the latest page only.
    */
   files: Array<SharedFile>

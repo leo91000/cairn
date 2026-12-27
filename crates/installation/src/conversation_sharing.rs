@@ -162,6 +162,13 @@ fn shared_id(token: &str, id: &str) -> String {
     crate::auth::digest(&format!("{token}:{id}"))
 }
 
+fn created_at(entry: &TimelineEntry) -> i64 {
+    match &entry.content {
+        TimelineContent::UserMessage { sent_at, .. } => *sent_at,
+        _ => entry.created_at,
+    }
+}
+
 fn shared_message(
     token: &str,
     entry: &TimelineEntry,
@@ -170,20 +177,16 @@ fn shared_message(
     let Some((_, text, next)) = section(entry, offset, SHARED_MESSAGE_BYTES)? else {
         return Ok(None);
     };
-    let (role, answers, created_at) = match &entry.content {
-        TimelineContent::UserMessage {
-            question_id,
-            sent_at,
-            ..
-        } => ("user", question_id.is_some(), *sent_at),
-        _ => ("agent", false, entry.created_at),
+    let (role, answers) = match &entry.content {
+        TimelineContent::UserMessage { question_id, .. } => ("user", question_id.is_some()),
+        _ => ("agent", false),
     };
     Ok(Some(SharedMessage {
         id: shared_id(token, &entry.id),
         role: role.into(),
         text,
         answers,
-        created_at,
+        created_at: created_at(entry),
         next_offset: next.map(|next| next as u64),
     }))
 }
@@ -294,10 +297,13 @@ pub(crate) async fn http(
                 serde_json::to_string(&required(shared_message(&token, &entry, offset)?, MISSING)?)?
             } else {
                 let (cards, more) = crate::timeline::messages(db, run, before, 100)?;
+                let start = cards.first().filter(|_| more).map(|first| first.position);
+                let previous = start.map(|start| crate::timeline::messages(db, run, start, 1)).transpose()?;
                 serde_json::to_string(&SharedConversation {
                     title: conversation.title,
                     expires_at: share.expires_at.unwrap_or_default(),
-                    before: cards.first().filter(|_| more).map(|first| first.position),
+                    before: start,
+                    previous_at: previous.and_then(|(cards, _)| cards.first().map(created_at)),
                     messages: cards.iter().filter_map(|card| shared_message(&token, card, 0).transpose()).collect::<Result<_>>()?,
                     files: if before == i64::MAX { shared_files(db.artifacts(Some(run))?) } else { Vec::new() },
                 })?

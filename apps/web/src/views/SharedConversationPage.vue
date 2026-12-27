@@ -129,7 +129,12 @@ async function loadOlder() {
     const page = document.documentElement
     const first = thread.value?.querySelector<HTMLElement>('.chat-message')
     const fromEnd = page.scrollHeight - page.scrollTop
-    conversation.value = { ...current, messages: [...older.messages, ...conversation.value!.messages], before: older.before }
+    conversation.value = {
+      ...current,
+      messages: [...older.messages, ...conversation.value!.messages],
+      before: older.before,
+      previousAt: older.previousAt,
+    }
     await nextTick()
     page.scrollTop = page.scrollHeight - fromEnd
     added.value = `${older.messages.length} earlier ${older.messages.length === 1 ? 'message' : 'messages'} added above`
@@ -176,9 +181,9 @@ const entries = computed(() => {
     text: message.answers ? questionAnswerText(message.text, message.id) : message.text,
     ...(message.role === 'user' ? { role: 'user' as const } : {}),
   })) ?? []
-  // Files older than the messages at hand belong to earlier ones, not to the first of these.
-  const start = conversation.value?.before == null ? 0 : conversation.value.messages[0]?.createdAt ?? Infinity
-  return deliveryEntries(list, files.value.filter(file => file.createdAt >= start))
+  // Files of earlier messages come with them, not under the first message at hand.
+  const previousAt = conversation.value?.previousAt ?? -Infinity
+  return deliveryEntries(list, files.value.filter(file => file.createdAt > previousAt))
 })
 
 function resolveArtifact(id: string) {

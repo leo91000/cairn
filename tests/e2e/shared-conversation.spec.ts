@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
 import { beaconJourneyFixture } from './beacon-journey-fixture'
 import { executeBeaconSql } from './beacon-relay-fixture'
@@ -310,8 +311,22 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     }, new TextEncoder().encode('Draft'))
     ask('The very first question')
     ask('')
-    for (let index = 0; index < 101; index++)
+    for (let index = 0; index < 101; index++) {
+      // The latest page starts with this reply, whose file was published just before it.
+      if (index === 4) {
+        await delay(5)
+        await publish({
+          title: 'Fourth sketch',
+          name: 'sketch.md',
+          kind: 'markdown',
+          mediaType: 'text/markdown',
+        }, new TextEncoder().encode('Sketch'))
+        await delay(5)
+      }
+
       reply(`Answer number ${index}`)
+    }
+
     const notes = await publish({
       title: 'Meeting notes',
       name: 'notes.md',
@@ -355,6 +370,8 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     // A file sent with earlier messages comes with them.
     await expect(page.getByText('The very first question')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Open Early draft' })).toHaveCount(0)
+    await expect(page.locator('article').first()).toContainText('Answer number 4')
+    await expect(page.locator('article:first-of-type + div').getByRole('button')).toHaveAccessibleName('Open Fourth sketch')
     await page.getByRole('button', { name: 'Show earlier messages' }).click()
     await expect(page.getByText('The very first question')).toHaveCount(1)
     await expect(page.getByRole('button', { name: 'Open Early draft' })).toHaveCount(1)
@@ -418,7 +435,7 @@ test('a shared conversation prints whole, on light paper', async ({ page: owner,
       '',
       '```mermaid',
       'graph LR',
-      '  A[Freeze] --> B[Release] --> C[Announce] --> D[Measure] --> E[Improve] --> F[Celebrate]',
+      `  ${columns.map(column => `S${column}[Step number ${column}]`).join(' --> ')}`,
       '```',
       '',
       `![Far chart](artifact:${chart.id})`,
@@ -433,7 +450,8 @@ test('a shared conversation prints whole, on light paper', async ({ page: owner,
       await held
       await route.fallback()
     })
-    await page.goto(link)
+    // The held image would hold the load event too.
+    await page.goto(link, { waitUntil: 'domcontentloaded' })
     await page.getByRole('cell', { name: 'Cell 30-0' }).evaluate(element => element.scrollIntoView({ block: 'center' }))
     const heading = page.locator('.reply-grid thead')
     await expect(heading).not.toHaveCSS('transform', 'none')
@@ -449,6 +467,8 @@ test('a shared conversation prints whole, on light paper', async ({ page: owner,
     const last = (await page.getByRole('cell', { name: 'Cell 0-9', exact: true }).boundingBox())!
     expect(last.x + last.width).toBeLessThanOrEqual(720)
     expect(await page.locator('.diagram-canvas').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+    const steps = (await page.locator('.diagram-svg').boundingBox())!
+    expect(steps.x + steps.width).toBeLessThanOrEqual(720)
     await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
     await expect(page.locator('.cairn-mark-light').first()).toBeVisible()
     release()

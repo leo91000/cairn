@@ -10537,6 +10537,14 @@
           },
           "type": "array"
         },
+        "previousAt": {
+          "description": "When the message before these was sent, if there is one. Files published since then,\nup to the first of these, belong with it.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "title": {
           "type": "string"
         }

@@ -20,7 +20,10 @@
   /* A heading moved for the screen would cover a row. */
   .reply-grid thead { transform: none !important; }
 
-  .diagram-svg { max-width: 100% !important; }
+  .diagram-svg {
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
   .artifact-frame > :is(img, video) {
     opacity: 1 !important;
     animation: none !important;
