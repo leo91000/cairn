@@ -50,7 +50,6 @@ import {
   effectiveExclusive,
   errorSection,
   issues as findIssues,
-  isolationNote,
   machineProblem,
   mainLockedSections,
   nativeReviewNodes,
@@ -60,6 +59,7 @@ import {
   nodesFor,
   rebaseDraft,
   reviewLines,
+  sandboxHelp,
   sandboxOptionsFor,
   savedDraft,
   selectionSummary,
@@ -102,6 +102,7 @@ import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
@@ -109,7 +110,6 @@ import {
   BookOpen,
   ChevronRight,
   FolderGit2,
-  Info,
   KeyRound,
   MessageCircle,
   MoreHorizontal,
@@ -318,6 +318,16 @@ const followupModes = [
 ] as const
 
 const modes = computed(() => sandboxOptionsFor(backendOf(access.value)))
+const mainAccessHelp = 'The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.'
+const detailHelp = computed(() => {
+  if (isMain.value && detail.value && mainLockedSections.includes(detail.value))
+    return mainAccessHelp
+  return detail.value === 'sandbox' ? sandboxHelp(backend.value) : ''
+})
+const modelHelp = computed(() => {
+  const account = `Uses the shared ${provider.value.label} account pool from Connections. Choosing a model grants no permission.`
+  return isNew.value ? account : `${account}\n\nNative configuration: context, native features and advanced options. Installation defaults apply until personalized.`
+})
 const sandbox = computed(() => modes.value.find(option => option.value === access.value.sandbox) ?? modes.value[0]!)
 // Only grants that take effect: the agent may run there and the runtime supports exclusive reservations.
 const exclusiveNodes = computed(() => effectiveExclusive(draft.value, nodes.value))
@@ -365,7 +375,7 @@ const modelText = computed(() => [
 const exclusiveText = computed(() => nodesError.value
   ? 'Not loaded: machines could not be loaded.'
   : exclusiveNodes.value.length
-    ? `It can take ${names(exclusiveNodes.value, node => nodeName(nodes.value.find(item => item.id === node), node), 5)} for itself for up to 15 minutes; other conversations there wait.`
+    ? `It can take ${names(exclusiveNodes.value, node => nodeName(nodes.value.find(item => item.id === node), node), 5)} for itself; other conversations there wait.`
     : 'It cannot take a machine for itself.')
 
 /** The first names of what is chosen; "all" shows what exists today. */
@@ -1336,8 +1346,11 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           <h1 tabindex="-1" class="truncate text-[30px]! leading-tight! font-extrabold! tracking-[-0.035em]! outline-none phone:text-2xl!">
             {{ isNew ? (draft.name.trim() || 'New agent') : (saved.name || 'Agent') }}
           </h1>
-          <p v-if="isNew || saved.description" class="mt-0.5 line-clamp-2 text-[15px] leading-snug text-muted phone:text-sm">
-            {{ isNew ? 'It starts with no access: open what it needs.' : saved.description }}
+          <p v-if="isNew" class="mt-0.5 text-[15px] leading-snug text-muted phone:text-sm">
+            It starts with no access: open what it needs.
+          </p>
+          <p v-else-if="saved.description" class="mt-0.5 line-clamp-2 text-[15px] leading-snug text-muted phone:text-sm">
+            {{ saved.description }}
           </p>
         </div>
       </header>
@@ -1414,16 +1427,19 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             >
               <Icon :name="ArrowLeft" :size="18" />
             </RouterLink>
-            <h2 :id="`agent-section-${detail}`" tabindex="-1" class="min-w-0 flex-1 truncate text-lg! font-bold! outline-none">
+            <h2 :id="`agent-section-${detail}`" tabindex="-1" class="min-w-0 truncate text-lg! font-bold! outline-none">
               {{ titles[detail] }}
             </h2>
+            <UiHelp
+              v-if="detailHelp"
+              class="-ml-1"
+              :about="titles[detail]"
+              :text="detailHelp"
+            />
           </div>
           <UiAlert v-if="fieldErrors[detail]" class="my-0">
             {{ fieldErrors[detail] }}
           </UiAlert>
-          <p v-if="isMain && mainLockedSections.includes(detail)" class="rounded-[18px] bg-soft px-5 py-3.5 text-sm leading-relaxed">
-            The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
-          </p>
           <template v-if="detail === 'people'">
             <AgentPeopleSection
               :agent-name="saved.name"
@@ -1474,9 +1490,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               noun="project"
               :items="projectItems"
             >
-              <template #all>
-                <p>Every project, including those added later.</p>
-              </template>
               <template #empty>
                 No projects registered yet. <RouterLink to="/projects" class="text-accent hover:underline">
                   Add one in Projects ›
@@ -1494,10 +1507,8 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               title="Skills"
               noun="skill"
               :items="skillItems"
+              all-help="Every valid skill, including future ones, limited to global skills and those of allowed projects."
             >
-              <template #all>
-                <p>Every valid skill, including future ones, limited to global skills and those of allowed projects.</p>
-              </template>
               <template #empty>
                 No skill is available to this agent. Global skills and skills of allowed projects appear here.
               </template>
@@ -1594,16 +1605,14 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 <small class="col-start-2">{{ option.description }}</small>
               </label>
             </fieldset>
-            <p class="text-xs text-muted">
-              {{ isolationNote(backend) }}
-            </p>
           </template>
         </section>
 
         <div v-else-if="tab === 'access'" :inert="creating" class="grid min-w-0 gap-3">
-          <p v-if="isMain" class="mb-1 rounded-[18px] bg-soft px-5 py-3.5 text-sm leading-relaxed">
-            The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
-          </p>
+          <div v-if="isMain" class="mb-1 flex min-w-0 items-center gap-1 text-sm">
+            <p>Its projects, skills and MCP connections are fixed.</p>
+            <UiHelp about="fixed access" :text="mainAccessHelp" />
+          </div>
           <AgentAccess :cards="cards" @open="open" />
           <section aria-labelledby="agent-section-powers" class="mt-4 grid gap-2.5">
             <h2 id="agent-section-powers" tabindex="-1" class="text-base! font-bold! outline-none">
@@ -1672,9 +1681,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 
           <div class="grid min-w-0 gap-8">
             <section aria-labelledby="agent-section-model" class="grid min-w-0 gap-3">
-              <h2 id="agent-section-model" tabindex="-1" class="text-base! font-bold! outline-none">
-                {{ titles.model }}
-              </h2>
+              <div class="flex min-w-0 items-center gap-1">
+                <h2 id="agent-section-model" tabindex="-1" class="text-base! font-bold! outline-none">
+                  {{ titles.model }}
+                </h2>
+                <UiHelp :about="titles.model" :text="modelHelp" />
+              </div>
               <UiAlert v-if="fieldErrors.model" class="my-0">
                 {{ fieldErrors.model }}
               </UiAlert>
@@ -1692,18 +1704,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
                 :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
               />
-              <p class="flex items-start gap-2 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed">
-                <Icon :name="Info" :size="15" class="mt-px shrink-0" />Uses the shared {{ provider.label }} account pool from Connections. Choosing a model grants no permission.
-              </p>
               <RouterLink v-if="!isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
                 Native configuration <Icon :name="ChevronRight" :size="16" />
               </RouterLink>
               <UiButton v-else-if="!isNew" disabled>
                 Save the agent to open native configuration
               </UiButton>
-              <p v-if="!isNew" class="text-xs text-muted">
-                Context, native features and advanced options. Installation defaults apply until personalized.
-              </p>
             </section>
             <section aria-labelledby="followup-setting" class="grid min-w-0 gap-3">
               <h2 id="followup-setting" class="text-base! font-bold!">
@@ -1731,9 +1737,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               </div>
             </section>
             <section aria-labelledby="agent-section-advanced" class="grid min-w-0 gap-3">
-              <h2 id="agent-section-advanced" tabindex="-1" class="text-base! font-bold! outline-none">
-                {{ titles.advanced }}
-              </h2>
+              <div class="flex min-w-0 items-center gap-1">
+                <h2 id="agent-section-advanced" tabindex="-1" class="text-base! font-bold! outline-none">
+                  {{ titles.advanced }}
+                </h2>
+                <UiHelp :about="titles.advanced" text="Runs that reach the limit stop." />
+              </div>
               <UiAlert v-if="fieldErrors.advanced" class="my-0">
                 {{ fieldErrors.advanced }}
               </UiAlert>
@@ -1754,9 +1763,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 data-agent-field="advanced"
                 :aria-invalid="Boolean(fieldErrors.advanced)"
               ></label>
-              <p class="text-xs text-muted">
-                Runs that reach the limit stop.
-              </p>
             </section>
           </div>
         </div>

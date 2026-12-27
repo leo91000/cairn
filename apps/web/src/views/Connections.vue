@@ -34,6 +34,7 @@ import ResourceListStatus from '../components/ResourceListStatus.vue'
 import ToolCard from '../components/ToolCard.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import {
   ArrowDown,
   ArrowUp,
@@ -256,10 +257,10 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
 <template>
   <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
-      <h1>Connections</h1>
-      <p class="mt-2 text-sm! text-muted phone:hidden">
-        The accounts your agents run on, and the tools they can use.
-      </p>
+      <div class="flex items-center gap-1">
+        <h1>Connections</h1>
+        <UiHelp about="Connections" text="The accounts your agents run on, and the tools they can use." />
+      </div>
     </div>
     <MenuButton label="Connect something" :trigger-class="primaryButton" :width="250">
       <template #trigger>
@@ -360,9 +361,13 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
           <p v-if="awaited.includes(group.provider)" class="px-5 py-2.5 text-[13px] font-semibold text-danger phone:px-4">
             {{ providers[group.provider].label }} runs wait until you {{ remedy(group.items) }}.
           </p>
-          <p v-if="providers[group.provider].ordered && group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
-            {{ providers[group.provider].label }} models offered by several connections run on the first available one, top to bottom.
-          </p>
+          <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex items-center gap-1 px-5 py-2.5 text-[13px] text-muted phone:px-4">
+            <p>Order of {{ providers[group.provider].label }} connections</p>
+            <UiHelp
+              :about="`Order of ${providers[group.provider].label} connections`"
+              :text="`${providers[group.provider].label} models offered by several connections run on the first available one, top to bottom.`"
+            />
+          </div>
           <p v-else-if="group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             New {{ providers[group.provider].label }} runs prefer the available account with the most capacity left.
           </p>

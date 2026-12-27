@@ -3,7 +3,6 @@ import type { AccessRow } from '../agent-use'
 import { computed, inject } from 'vue'
 import { state } from '../api'
 import {
-  Info,
   LoaderCircle,
   TriangleAlert,
   Users,
@@ -14,6 +13,7 @@ import Icon from './Icon.vue'
 import PersonAvatar from './PersonAvatar.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSwitch from './UiSwitch.vue'
 
 // Who may use this agent: the owner always, members only when the owner allows it. Each
@@ -36,22 +36,23 @@ const emit = defineEmits<{ retry: [], change: [accountId: string, allow: boolean
 const controls = inject(installationKey, null)
 const ownerEmail = computed(() => controls?.current.value?.email || 'Installation owner')
 const name = computed(() => props.agentName || 'this agent')
+const useHelp = computed(() => [
+  `People you allow here can start conversations with ${name.value}, continue and steer them, answer its questions and schedule its tasks. Everyone in the installation still sees every conversation and can pause or stop work.`,
+  'The agent acts as a role. Whoever can use it gets everything it can do: its projects, secrets, tools and powers. Give access to people you would trust with all of that.',
+  'Changes apply right away; messages a member already queued are still sent unless removed from the queue. A member without access keeps reading conversations; their scheduled tasks on this agent are suspended until access returns.',
+].join('\n\n'))
 // The cause, when it says more than the sentence above.
 const reason = computed(() => props.error === 'Members could not be loaded.' ? '' : props.error)
 </script>
 
 <template>
   <div class="grid min-w-0 gap-5">
-    <p class="max-w-160 text-sm leading-relaxed text-muted">
-      People you allow here can start conversations with {{ name }}, continue and steer them, answer its questions and schedule its tasks. Everyone in the installation still sees every conversation and can pause or stop work.
-    </p>
-
-    <div class="flex items-start gap-3 rounded-xl bg-soft px-4.5 py-3.5 text-xs leading-relaxed">
-      <Icon :name="Info" :size="16" class="mt-px shrink-0 text-accent" />
-      <p>
-        <span class="font-semibold text-ink">The agent acts as a role.</span>
-        Whoever can use it gets everything it can do: its projects, secrets, tools and powers. Give access to people you would trust with all of that.
+    <div class="flex min-w-0 items-center gap-1 rounded-xl bg-soft px-4.5 py-2.5 text-xs leading-relaxed">
+      <p class="font-semibold text-ink">
+        Whoever can use it gets everything it can do.
+        <span class="block font-normal text-muted">Everyone here still sees every conversation and can stop work.</span>
       </p>
+      <UiHelp about="Who can use it" :text="useHelp" />
     </div>
 
     <div v-if="installation" class="flex items-start gap-3 rounded-xl border border-power/30 bg-power-surface/40 px-4.5 py-3.5 text-xs leading-relaxed" role="note">
@@ -160,7 +161,7 @@ const reason = computed(() => props.error === 'Members could not be loaded.' ? '
       </UiAlert>
 
       <p v-if="!error" class="text-xs leading-relaxed text-muted">
-        Changes apply right away; messages a member already queued are still sent unless removed from the queue. A member without access keeps reading conversations; their scheduled tasks on this agent are suspended until access returns.
+        Changes apply right away, except to messages already queued. Without access, a member’s scheduled tasks are suspended.
       </p>
     </template>
   </div>

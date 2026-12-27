@@ -18,6 +18,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 import {
   chooseTarget,
   expectClearScrollEdge,
@@ -1006,7 +1007,7 @@ test('installation push registration is removed in favor of the beacon account',
   await expect(details.getByTestId('panel-actions').getByRole('button')).toHaveText(['Connection'])
   await page.keyboard.press('Escape')
   await page.goto(workspacePath('/settings/account'))
-  await expect(page.getByText('Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.')).toBeVisible()
+  await expectHelp(page, 'Agent notifications', 'Know when your agent asks you something or finishes what you asked, across all your installations, even with the app closed. Questions and replies stay private.')
   await expect(page.getByText('Sign in to your Cairn account to manage push notifications on this device.')).toHaveCount(0)
   expect((await page.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/notifications`)).status()).toBe(404)
 })
@@ -1099,9 +1100,11 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   // The dropdown offers renaming and says what it changes.
   let { action } = await openChatDetails(page)
   await action('Rename conversation').click()
-  await expect(dialog).toContainText('Cairn stops naming this conversation automatically')
   await expect(title).toHaveValue('Draft the release notes for the next version')
   await expect(title).toBeFocused()
+  await dialog.getByRole('button', { name: 'About Title', exact: true }).click()
+  await expect(dialog.getByText('Cairn stops naming this conversation automatically')).toBeVisible()
+  await page.keyboard.press('Escape')
   await title.fill('   ')
   await expect(dialog.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
   // Counted in characters like the installation: emoji count once, and too long is explained.

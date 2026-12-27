@@ -488,9 +488,6 @@ abstract class NodePlacementCases {
                     imeReadiness.hidden(ViewCompat.getRootWindowInsets(editorWindow))
                 }
             }
-            compose
-                .onNodeWithText("Tous les slots partagent ces budgets.", substring = true)
-                .assertExists()
             compose.onNodeWithText("Réservation exclusive").assertDoesNotExist()
             compose.onNodeWithText("Personnes de confiance").performScrollTo().assertExists()
             val nativeToggle =
@@ -515,6 +512,13 @@ abstract class NodePlacementCases {
                 assertEquals(6, saved?.slots)
                 assertEquals(node.limits, saved?.limits)
             }
+            compose
+                .onNodeWithContentDescription(helpLabel("Slots et budgets partagés"))
+                .performScrollTo()
+                .performClick()
+            compose
+                .onNodeWithText("Tous les slots partagent ces budgets.", substring = true)
+                .assertExists()
         } finally {
             compose.runOnIdle {
                 ViewCompat.setWindowInsetsAnimationCallback(imeObserver, null)
@@ -698,7 +702,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Activer l’exécution native").performScrollTo().performClick()
             compose.onNodeWithText("trusted@example.test").performScrollTo().performClick()
             compose
-                .onNodeWithText("Utiliser la carte graphique pour les navigateurs")
+                .onNodeWithText("GPU pour les navigateurs")
                 .performScrollTo()
                 .assertIsOn()
                 .performClick()
@@ -748,6 +752,10 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
             waitForEnabledConfirmation()
             compose.onNodeWithText("Confirmer").assertIsEnabled()
+            compose
+                .onNodeWithContentDescription(helpLabel("Désinstallation"))
+                .performScrollTo()
+                .performClick()
             compose
                 .onNodeWithText("l’affiche et s’arrête avant de supprimer", substring = true)
                 .assertExists()
@@ -987,9 +995,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
             compose
-                .onNodeWithText(
-                    "La reprise est automatique après la libération, dès que la machine est disponible."
-                )
+                .onNodeWithText("Reprise automatique dès que la machine est libérée et disponible.")
                 .assertExists()
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Machine d’exécution").performClick()
@@ -1422,6 +1428,11 @@ abstract class NodePlacementCases {
                     .onNodeWithText("Changer encore l’environnement")
                     .performScrollTo()
                     .performClick()
+                compose.onNodeWithText("Passage à une VM Firecracker facultatif.").assertExists()
+                compose
+                    .onNodeWithContentDescription(helpLabel("Changer le mode d’exécution"))
+                    .performScrollTo()
+                    .performClick()
                 compose
                     .onNodeWithText(
                         "Vous pouvez choisir explicitement une VM Firecracker",
@@ -1736,7 +1747,7 @@ abstract class NodePlacementCases {
             waitForEnabledConfirmation()
             compose
                 .onNodeWithText(
-                    "Les fichiers de travail de cette conversation seront perdus.",
+                    "Les fichiers de travail de toutes les conversations de cette machine seront perdus.",
                     substring = true,
                 )
                 .assertExists()

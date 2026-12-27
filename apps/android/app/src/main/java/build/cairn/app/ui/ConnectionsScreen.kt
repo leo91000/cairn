@@ -572,11 +572,20 @@ private fun AccountsSection(
     open: (String) -> Unit,
 ) {
     if (known && shown.isEmpty() && (all.isNotEmpty() || filtered)) return
+    fun canReorder(agent: CodingAgent) =
+        agent.ordered && !filtered && orderedAccounts(agent, shown).size > 1
+    val prioritized = codingAgents.filter(::canReorder).map { providerLabel(it.provider) }
     Column(Modifier.testTag("connections-accounts")) {
         SignalSection(
             "Comptes IA",
             shown.size.takeIf { known && it > 0 },
             action = "Vérifier l’usage".takeIf { shown.isNotEmpty() },
+            help =
+                prioritized
+                    .takeIf { it.isNotEmpty() }
+                    ?.let {
+                        "${it.joinToString(", ")} : un modèle proposé par plusieurs comptes passe par le premier disponible, de haut en bas."
+                    },
             onAction = checkUsage,
         )
         if (!known) {
@@ -597,16 +606,9 @@ private fun AccountsSection(
         codingAgents.forEach { agent ->
             val everyId = orderedAccounts(agent, all).map { it.id }
             val mine = orderedAccounts(agent, shown)
-            val movable = agent.ordered && mine.size > 1 && !filtered
-            if (movable) {
-                if (rows > 0) RowDivider()
-                Note(
-                    "${providerLabel(agent.provider)} : un modèle proposé par plusieurs comptes passe par le premier disponible, de haut en bas.",
-                    Modifier.padding(top = 8.dp),
-                )
-            }
+            val movable = canReorder(agent)
             mine.forEachIndexed { index, account ->
-                if (rows++ > 0 && !(movable && index == 0)) RowDivider()
+                if (rows++ > 0) RowDivider()
                 AccountRow(account, open = { open(account.id) }) {
                     if (!movable) RowEnd(null)
                     else
@@ -720,9 +722,18 @@ internal fun AccountRow(
 @Composable
 private fun FirstMcp(add: () -> Unit) {
     SignalSection("MCP")
-    Text("Connectez vos outils", style = MaterialTheme.typography.titleSmall)
-    Text(
+    Explained(
+        "Connectez vos outils",
         "Collez l’URL d’un serveur, une commande ou une configuration mcpServers. Choisissez ensuite les agents qui peuvent l’utiliser.",
+    ) {
+        Text(
+            "Connectez vos outils",
+            Modifier.weight(1f, fill = false),
+            style = MaterialTheme.typography.titleSmall,
+        )
+    }
+    Text(
+        "Collez une URL, une commande ou une configuration.",
         Modifier.padding(top = 2.dp, bottom = 8.dp),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -765,7 +776,7 @@ private fun AddConnectionSheet(
             SignalSection("Outils et services")
             SignalRow(
                 "Serveur MCP",
-                "Collez une URL, une commande ou une configuration",
+                "URL, commande ou configuration",
                 leading = { RowMark(CairnIcons.Hub) },
                 onClick = addMcp,
             )
@@ -783,7 +794,7 @@ private fun AddConnectionSheet(
             RowDivider()
             SignalRow(
                 "Installer un package",
-                "Choisissez le dossier de votre plugin, puis examinez-le avant de l’activer",
+                "Depuis un dossier, à examiner avant l’activation",
                 leading = { RowMark(CairnIcons.External) },
                 onClick = install,
             )

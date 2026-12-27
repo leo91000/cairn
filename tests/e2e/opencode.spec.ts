@@ -12,6 +12,7 @@ import {
   test,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 async function captureOpenCode(page: Page, testInfo: TestInfo, name: string, options: { region?: Locator, singleScroll?: boolean } = {}) {
   for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
@@ -292,6 +293,7 @@ test('OpenCode keeps an explicitly selected model and reasoning after opening an
   await expect(inherited).toHaveAttribute('aria-checked', 'true')
   await expect(inherited).toContainText('Conversation default')
   await expect(menu.getByText('Models from your connections')).toBeVisible()
+  await expectHelp(menu, 'Models from your connections', 'A listed model may still be blocked when you use it.')
   await page.setViewportSize({ width: 1440, height: 1000 })
   await page.screenshot({ path: testInfo.outputPath('opencode-catalog-desktop.png'), animations: 'disabled' })
   await page.setViewportSize({ width: 390, height: 844 })

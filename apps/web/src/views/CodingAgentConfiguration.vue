@@ -28,6 +28,7 @@ import Modal from '../components/Modal.vue'
 import ProviderMark from '../components/ProviderMark.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import UiSegments from '../components/UiSegments.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
@@ -116,10 +117,20 @@ const status = computed(() => {
 })
 const back = computed(() => agentId.value ? `/agents/${agentId.value}?section=model` : '/settings/installation')
 const backLabel = computed(() => agentId.value ? 'Back to agent' : 'Back to installation settings')
+const target = computed(() => agentId.value ? current.value?.agentName || 'This agent' : 'Installation defaults')
+
+function matchesName(field: CodingAgentSetting) {
+  return `${field.label} ${field.path}`.toLowerCase().includes(search.value.toLowerCase())
+}
+
+function matchesDescriptionOnly(field: CodingAgentSetting) {
+  return !matchesName(field) && field.description.toLowerCase().includes(search.value.toLowerCase())
+}
+
 const groups = computed(() => {
   const groups = new Map<string, CodingAgentSetting[]>()
   for (const field of current.value?.settings ?? []) {
-    if (search.value && !`${field.label} ${field.path} ${field.description}`.toLowerCase().includes(search.value.toLowerCase()))
+    if (search.value && !matchesName(field) && !matchesDescriptionOnly(field))
       continue
     const rows = groups.get(field.group) ?? []
     rows.push(field)
@@ -685,10 +696,15 @@ onBeforeUnmount(() => {
       <ProviderMark :provider="provider" :size="56" />
       <div class="min-w-0 [overflow-wrap:anywhere]">
         <h1>{{ providers[provider]?.label }} configuration</h1>
-        <p class="mt-1.5 max-w-2xl text-sm! leading-relaxed text-muted">
-          <strong class="font-semibold text-ink">{{ agentId ? current?.agentName || 'This agent' : 'Installation defaults' }}.</strong>
-          {{ agentId ? 'What you personalize here is for this agent; the rest follows the installation.' : 'Agents inherit these values. Each one can personalize its own.' }}
-        </p>
+        <div class="mt-1.5 flex min-w-0 items-center gap-1">
+          <p class="text-sm! leading-relaxed font-semibold text-ink">
+            {{ target }}
+          </p>
+          <UiHelp
+            :about="target"
+            :text="agentId ? 'What you personalize here is for this agent; the rest follows the installation.' : 'Agents inherit these values. Each one can personalize its own.'"
+          />
+        </div>
       </div>
     </header>
     <UiAlert v-if="state.installationRole !== 'owner'">
@@ -759,9 +775,16 @@ onBeforeUnmount(() => {
             <div class="overflow-hidden rounded-[20px] border border-line bg-surface">
               <div v-for="field in fields" :key="field.path" class="grid grid-cols-1 gap-3 border-b border-line px-4 py-5 last:border-0 @min-[520px]:grid-cols-[minmax(0,1fr)_minmax(180px,260px)] @min-[520px]:gap-6 @min-[520px]:px-6">
                 <div>
-                  <label :for="`native-${field.path}`" class="text-sm font-semibold text-ink">{{ field.label }}</label>
-                  <p class="mt-1.5 text-xs leading-relaxed text-muted">
+                  <div class="flex min-w-0 items-center gap-1">
+                    <label :for="`native-${field.path}`" class="text-sm font-semibold text-ink">{{ field.label }}</label>
+                    <UiHelp v-if="field.description" :about="field.label" :text="field.description" />
+                  </div>
+                  <!-- A search can match only the explanation: the result then says why it is there. -->
+                  <p v-if="matchesDescriptionOnly(field)" class="mt-1.5 text-xs leading-relaxed text-muted">
                     {{ field.description }}
+                  </p>
+                  <p v-else-if="field.path === '/enableTerminalSandbox'" class="mt-1.5 text-xs leading-relaxed text-muted">
+                    Not a network or workspace boundary.
                   </p>
                   <span v-if="agentId" class="mt-2 inline-flex items-center gap-1.5 text-xs font-medium" :class="field.inherited ? 'text-muted' : 'text-accent'"><span v-if="!field.inherited" class="size-1.5 rounded-full bg-current" />{{ field.inherited ? 'Inherited' : 'Personalized for this agent' }}</span>
                 </div>
@@ -830,7 +853,7 @@ onBeforeUnmount(() => {
         </template>
         <div v-else class="overflow-hidden rounded-[20px] border border-line bg-surface">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
-            <span class="font-mono text-xs font-semibold">{{ current.filename }}</span><span class="text-xs text-muted">{{ agentId ? 'Effective configuration · including inherited values' : 'Native configuration' }}</span>
+            <span class="font-mono text-xs font-semibold">{{ current.filename }}</span><span class="flex items-center gap-1 text-xs text-muted">{{ agentId ? 'Effective configuration' : 'Native configuration' }}<UiHelp v-if="agentId" about="Effective configuration" text="Effective configuration, including inherited values." /></span>
           </div>
           <textarea
             v-model="document"
@@ -864,10 +887,9 @@ onBeforeUnmount(() => {
             </div>
           </dl>
         </details>
-        <div class="mt-6 grid gap-1.5 text-xs leading-relaxed text-muted">
-          <p v-for="notice in current.notices" :key="notice">
-            {{ notice }}
-          </p>
+        <div v-if="current.notices.length" class="mt-6 flex min-w-0 items-center gap-1 text-xs leading-relaxed text-muted">
+          <p>Applies to the next message.</p>
+          <UiHelp about="when changes apply" :text="current.notices.join('\n\n')" />
         </div>
         <Teleport defer to="#coding-configuration-actions" :disabled="!actionsBesideScroll">
           <div

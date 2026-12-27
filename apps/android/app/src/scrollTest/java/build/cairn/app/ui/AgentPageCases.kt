@@ -981,7 +981,9 @@ abstract class AgentPageCases {
     fun mainAgentShowsFixedAccessAndKeepsItsEditableGrants() {
         journey(MAIN_AGENT_ID) { fixture ->
             compose
-                .onNodeWithText("L’agent principal a toujours accès", substring = true)
+                .onNodeWithText(
+                    "L’agent principal a accès à tous les projets, skills et MCP, y compris futurs."
+                )
                 .assertExists()
             assertEquals(3, compose.onAllNodesWithText("🔒 Fixé").fetchSemanticsNodes().size)
             // GitHub has no section of its own: its accounts are plugin grants.
@@ -1016,6 +1018,35 @@ abstract class AgentPageCases {
             )
             assertEquals("m1", body["revision"]!!.jsonPrimitive.content)
             assertTrue(fixture.saved.isEmpty())
+            compose
+                .onNodeWithContentDescription(helpLabel("Accès de l’agent principal"))
+                .performScrollTo()
+                .performClick()
+            compose
+                .onNodeWithText("L’agent principal a toujours accès", substring = true)
+                .assertExists()
+        }
+    }
+
+    @Test
+    fun helpKeepsWhatTheAgentPageNoLongerWritesInFull() {
+        journey("d3153f9f-724b-59c3-9614-ab78f231c4d3") {
+            fun explains(about: String, text: String) {
+                compose.onNodeWithText(text, substring = true).assertDoesNotExist()
+                compose
+                    .onNodeWithContentDescription(helpLabel(about))
+                    .performScrollTo()
+                    .performClick()
+                waitForText(text, substring = true)
+            }
+            open(AgentSection.Nodes)
+            waitForDescription("Exécuter ses conversations sur gpu-box")
+            explains("Exécution native sur l’hôte", "Partage le GPU et les outils de l’hôte")
+            explains("Exécuter ou suspendre les autres", "pour 15 minutes par demande")
+            back()
+            open(AgentSection.Powers)
+            explains("Navigateur (Patchright)", "lire les cookies et le stockage web")
+            explains("Déléguer des tâches", "une limite de 5 tâches déléguées simultanées")
         }
     }
 
@@ -1148,7 +1179,11 @@ abstract class AgentPageCases {
             open(AgentSection.Plugins)
             waitForDescription("Accès à Production")
             compose.onAllNodesWithText("1Password · comptes de service").assertCountEquals(2)
-            compose.onAllNodesWithText("Aucun accès par défaut, Main compris").assertCountEquals(2)
+            compose
+                .onAllNodesWithText(
+                    "L’agent peut lire les secrets du compte, et en écrire si le compte l’autorise. Aucun accès par défaut, Main compris. Un secret déjà lu ne peut pas être rappelé."
+                )
+                .assertCountEquals(2)
             compose.onNodeWithText("Compte désactivé").assertExists()
             compose
                 .onNodeWithText("Répond en tant que cet agent sur « #support »", substring = true)
@@ -1491,15 +1526,19 @@ abstract class AgentPageCases {
                 .onNodeWithContentDescription("Receive messages (Événement)")
                 .performScrollTo()
                 .performClick()
-            compose
-                .onNodeWithText(
-                    "Toutes les ressources. Choisissez une ressource pour restreindre cette contribution."
-                )
-                .assertExists()
+            compose.onNodeWithText("Toutes les ressources").assertExists()
             // The checked tool and hook each have a picker; reveal the hook's whole block.
             compose.onAllNodesWithText("Choisir les ressources").assertCountEquals(2)
             compose.onAllNodesWithText("Choisir les ressources").onLast().performScrollTo()
             capture("agent-plugin-grants-hook")
+            compose
+                .onNodeWithContentDescription(helpLabel("Ressources · Receive messages · Support"))
+                .performScrollTo()
+                .performClick()
+            waitForText(
+                "Choisissez une ressource pour restreindre cette contribution.",
+                substring = true,
+            )
 
             compose
                 .onNodeWithContentDescription("Accès à Automation : full")
@@ -1616,9 +1655,7 @@ abstract class AgentPageCases {
                 .onNodeWithContentDescription("Exécution native sur l’hôte")
                 .assertIsOff()
                 .performClick()
-            compose
-                .onNodeWithText("Partage le GPU et les outils de l’hôte", substring = true)
-                .assertExists()
+            compose.onNodeWithText("Isolation plus faible qu’une VM").assertExists()
             compose
                 .onNodeWithContentDescription("Toutes les machines VM, y compris futures")
                 .assertDoesNotExist()
@@ -2325,10 +2362,12 @@ abstract class AgentPageCases {
             waitForText("⚠ 1 point à vérifier")
             open(AgentSection.Plugins)
             waitForDescription("Retirer #support")
+            compose.onNodeWithText("Accès conservé, mais sans effet.").assertExists()
             compose
-                .onNodeWithText("Ce plugin ne donne plus d’accès aux agents", substring = true)
+                .onNodeWithContentDescription(helpLabel("#support · Discord"))
                 .performScrollTo()
-                .assertExists()
+                .performClick()
+            waitForText("Ce plugin ne donne plus d’accès aux agents", substring = true)
             compose
                 .onNodeWithContentDescription("Retirer #support")
                 .performScrollTo()

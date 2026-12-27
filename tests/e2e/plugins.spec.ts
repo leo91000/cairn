@@ -121,8 +121,8 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(dialog.getByRole('button', { name: 'Continue' })).toBeDisabled()
   await expect(dialog.getByRole('button', { name: 'Where it answers' })).toBeDisabled()
 
-  await expect(dialog.getByLabel('Bot token')).toHaveAttribute('type', 'password')
-  await dialog.getByLabel('Bot token').fill(token)
+  await expect(dialog.getByLabel('Bot token', { exact: true })).toHaveAttribute('type', 'password')
+  await dialog.getByLabel('Bot token', { exact: true }).fill(token)
   await expect(dialog.getByRole('status').filter({ hasText: 'Signed in as Cairn Bot' })).toBeVisible()
   await expect(dialog.getByRole('link', { name: 'Invite the bot to a server' })).toHaveAttribute('href', /permissions=309237746752/)
   await dialog.getByRole('button', { name: 'Continue' }).click()
@@ -133,7 +133,16 @@ test('Discord bots are set up through the package’s own form and keep the toke
   await expect(dialog.getByRole('radio', { name: /#leadership/ })).toBeDisabled()
   await expect(dialog.getByText('The bot can’t read this channel')).toBeVisible()
   await dialog.getByRole('radio', { name: /#support/ }).check()
-  await expect(dialog.getByRole('checkbox', { name: /Read replies without a mention/ })).not.toBeChecked()
+  const replies = dialog.getByRole('checkbox', { name: /Read replies without a mention/ })
+  await expect(replies).not.toBeChecked()
+  // What a switch needs at the other service is written out once it is on.
+  const needed = dialog.locator('small', { hasText: 'Turn on Message Content for the bot in the Developer Portal first.' })
+  await expect(needed).toHaveCount(0)
+  await replies.check()
+  await expect(needed).toBeVisible()
+  await expect(replies).toHaveAccessibleDescription(/Turn on Message Content for the bot/)
+  await replies.uncheck()
+  await expect(needed).toHaveCount(0)
   await dialog.getByRole('button', { name: 'Continue' }).click()
 
   await expect(dialog.getByRole('heading', { name: 'Who can talk to it' })).toBeVisible()
@@ -193,7 +202,7 @@ test('Discord bots are set up through the package’s own form and keep the toke
 
   await bot.getByRole('button', { name: 'Edit #support on Acme' }).click()
   const editor = page.getByRole('dialog', { name: 'Edit #support on Acme' })
-  await expect(editor.getByLabel('New bot token (optional)')).toHaveValue('')
+  await expect(editor.getByLabel('New bot token (optional)', { exact: true })).toHaveValue('')
   await expect(editor.getByRole('status').filter({ hasText: 'Signed in as Cairn Bot' })).toBeVisible()
   // An edit opens every step.
   await editor.getByRole('button', { name: 'Next' }).click()
@@ -402,10 +411,10 @@ values = { more = true, extra = true }
     { name: 'notes.luau', mimeType: 'text/plain', buffer: Buffer.from(module) },
   ]
   // Admission names the limit rather than accepting a declaration it would cap on save.
-  await install.getByLabel('Package files').setInputFiles(files(10001))
+  await install.getByLabel('Package files', { exact: true }).setInputFiles(files(10001))
   await install.getByRole('button', { name: 'Install', exact: true }).click()
   await expect(install.getByRole('alert')).toHaveText('Plugin setting maxLength must be an integer from 1 to 10000 (text limit).')
-  await install.getByLabel('Package files').setInputFiles(files(10000))
+  await install.getByLabel('Package files', { exact: true }).setInputFiles(files(10000))
   await install.getByRole('button', { name: 'Install', exact: true }).click()
 
   const review = page.getByRole('dialog', { name: 'Review Team notes' })
@@ -1026,7 +1035,7 @@ test('a package with device sign-in saves an account without the token reaching 
   await signIn(page, '/plugins/codehost')
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'New account' })
-  await expect(editor.getByLabel('Code host token')).toHaveAttribute('required', '')
+  await expect(editor.getByLabel('Code host token', { exact: true })).toHaveAttribute('required', '')
 
   // A sign-in shows its code and the service's page, and can be cancelled.
   await editor.getByRole('button', { name: 'Sign in with Code host', exact: true }).click()
@@ -1043,7 +1052,7 @@ test('a package with device sign-in saves an account without the token reaching 
   await expect(editor.getByText('Signed in as octocat')).toBeVisible()
   expect(completions.at(-1)).toMatchObject({ credentialFlow: 'second', changed: 'credential' })
   expect(completions.at(-1)).not.toHaveProperty('token')
-  await expect(editor.getByLabel('Code host token')).not.toHaveAttribute('required', '')
+  await expect(editor.getByLabel('Code host token', { exact: true })).not.toHaveAttribute('required', '')
   await editor.getByLabel('Name', { exact: true }).fill('Work')
   await editor.getByRole('button', { name: 'Save account', exact: true }).click()
   await expect(editor).toHaveCount(0)

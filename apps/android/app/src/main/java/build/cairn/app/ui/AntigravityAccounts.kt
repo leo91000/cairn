@@ -74,17 +74,17 @@ internal val antigravityConnections =
         Triple(
             GEMINI_KEY,
             "Clé API Gemini",
-            "Recommandé. Une clé créée dans Google AI Studio.",
+            "Recommandé · Google AI Studio",
         ),
         Triple(
             GOOGLE_CLOUD,
             "Google Cloud",
-            "Fichier JSON de compte de service ou d’utilisateur autorisé, avec projet et région.",
+            "Fichier JSON, projet et région",
         ),
         Triple(
             GOOGLE_ACCOUNT,
             "Compte Google",
-            "Connexion sur la page de Google. Pour votre usage personnel uniquement.",
+            "Page de Google · usage personnel uniquement",
         ),
     )
 
@@ -176,13 +176,17 @@ internal fun GoogleCloudFields(
             changeCredentials(it.take(CREDENTIALS_LIMIT.toInt()))
         },
         label = { Text("Identifiants JSON") },
+        trailingIcon = {
+            HelpTip(
+                "Identifiants JSON",
+                "Fichier JSON de compte de service ou d’utilisateur autorisé, avec projet et région. Collez-le ou choisissez-le sur l’appareil.\n\nLes identifiants sont chiffrés sur votre installation. Antigravity n’indique pas l’usage restant.",
+            )
+        },
         placeholder = { Text("{\"type\": \"service_account\", …}") },
         minLines = 4,
         maxLines = 8,
         isError = error != null,
-        supportingText = {
-            Text(error ?: "Collez le fichier JSON ou choisissez-le sur l’appareil.")
-        },
+        supportingText = { Text(error ?: "Collez ou choisissez le fichier.") },
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
         enabled = enabled,

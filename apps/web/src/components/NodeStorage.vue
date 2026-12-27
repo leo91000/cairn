@@ -7,9 +7,14 @@ import { HardDrive } from '../icons'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ node: ExecutionNode }>()
 const emit = defineEmits<{ saved: [] }>()
+const diskHelp = [
+  'Working files remain local to this machine.',
+  'The larger reserve applies to controller staging and machines that run VMs. A native work volume reserves space for active executions and can reclaim inactive environments when it needs room.',
+].join('\n\n')
 const policy = ref<NodeStoragePolicy | null>(null)
 const revision = ref('')
 const error = ref('')
@@ -56,24 +61,32 @@ async function save() {
     @close="policy = null"
   >
     <form class="storage-form" @submit.prevent="save">
-      <p>Working files remain local to this machine.</p>
-      <fieldset>
-        <legend>Local disk</legend><label>Minimum free disk (MiB)<input
-          v-model.number="policy.reserveMiB"
-          type="number"
-          min="64"
-          max="16777216"
-          required
-        ></label>
-        <label>Minimum free disk (%)<input
-          v-model.number="policy.reservePercent"
-          type="number"
-          min="1"
-          max="50"
-          required
-        ></label>
-        <p>The larger reserve applies to controller staging and machines that run VMs. A native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
-      </fieldset><p v-if="error" role="alert" class="text-coral">
+      <div class="relative min-w-0">
+        <fieldset>
+          <legend>Local disk</legend><label>Minimum free disk (MiB)<input
+            v-model.number="policy.reserveMiB"
+            type="number"
+            min="64"
+            max="16777216"
+            required
+          ></label>
+          <label>Minimum free disk (%)<input
+            v-model.number="policy.reservePercent"
+            type="number"
+            min="1"
+            max="50"
+            required
+          ></label>
+        </fieldset>
+        <UiHelp
+          class="rounded-full bg-raised"
+          about="Local disk"
+          :text="diskHelp"
+          corner
+        />
+      </div>
+      <p>Native work volumes can remove inactive environments to make room.</p>
+      <p v-if="error" role="alert" class="text-coral">
         {{ error }}
       </p>
       <UiButton type="submit" :disabled="busy">

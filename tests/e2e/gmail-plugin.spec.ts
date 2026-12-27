@@ -111,8 +111,11 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await expect(editor.getByRole('link', { name: /Open Audience/ })).toHaveAttribute('href', 'https://console.cloud.google.com/auth/audience')
   await expect(editor.getByRole('button', { name: 'Continue' })).toBeDisabled()
   await capture('step-app', editor)
-  await editor.getByLabel('Google OAuth client ID').fill('public-client')
-  await editor.getByLabel('Google OAuth client secret').fill('synthetic-client-secret')
+  await editor.getByRole('button', { name: 'About Google OAuth client ID', exact: true }).click()
+  await expect(editor.getByText('Shown by Google once the client is created.')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await editor.getByLabel('Google OAuth client ID', { exact: true }).fill('public-client')
+  await editor.getByLabel('Google OAuth client secret', { exact: true }).fill('synthetic-client-secret')
   await editor.getByRole('button', { name: 'Continue' }).click()
 
   await expect(editor.getByRole('heading', { name: 'Permissions' })).toBeVisible()
@@ -121,6 +124,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   await editor.getByText('Fine-tune').click()
   await expect(editor.getByRole('checkbox', { name: /Send messages/ })).toBeChecked()
   await expect(editor.getByRole('checkbox', { name: /Permanently delete mail.*High risk/ })).not.toBeChecked()
+  await expect(editor.getByText('Bypasses the trash. Grants full access to the mailbox.')).toBeVisible()
   await capture('step-permissions', editor)
   await editor.getByRole('button', { name: 'Continue' }).click()
 
@@ -148,7 +152,7 @@ test('Gmail connects two explicit mailboxes with OAuth and saves no browser toke
   // The second mailbox can reuse the Google Cloud app and choose its own permissions.
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   await expect(editor.getByRole('radio', { name: /Use the same one as alice@example\.test/ })).toBeChecked()
-  await expect(editor.getByLabel('Google OAuth client ID')).toHaveCount(0)
+  await expect(editor.getByLabel('Google OAuth client ID', { exact: true })).toHaveCount(0)
   await capture('second-account-reuse', editor)
   await editor.getByRole('button', { name: 'Continue' }).click()
   await editor.getByRole('button', { name: 'Continue' }).click()

@@ -19,6 +19,7 @@ import Icon from './Icon.vue'
 import OtpCodeInput from './OtpCodeInput.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 /** Signs in with a code sent by email. The slot holds the other ways to sign in, offered next. */
 const props = defineProps<{ request: (route: string, body?: unknown) => Promise<any> }>()
@@ -125,12 +126,12 @@ function changeEmail() {
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-9.5 shrink-0 place-items-center rounded-xl border border-line bg-surface"><CairnStones class="w-6.5" /></span>
       <div class="min-w-0 pt-1.5">
-        <h1 class="text-[17px]! leading-normal! font-semibold! tracking-normal!">
-          Hello. What is your email address?
-        </h1>
-        <p class="text-sm leading-relaxed text-muted">
-          New here or coming back, it is the same way in.
-        </p>
+        <div class="flex min-w-0 items-center gap-1">
+          <h1 class="text-[17px]! leading-normal! font-semibold! tracking-normal!">
+            Hello. What is your email address?
+          </h1>
+          <UiHelp about="signing in" text="New here or coming back, it is the same way in." />
+        </div>
       </div>
     </div>
 
@@ -221,14 +222,14 @@ function changeEmail() {
       </UiButton>
       <UiButton
         size="small"
-        class="-mr-2 rounded-full border-transparent disabled:border-transparent! disabled:bg-transparent!"
+        class="rounded-full border-transparent disabled:border-transparent! disabled:bg-transparent!"
         :disabled="busy || resendCooldown > 0"
         @click="submit('resend')"
       >
         {{ resendCooldown > 0 ? `Try again in ${resendCooldown}s` : 'Request a code' }}
       </UiButton>
     </div>
-    <p class="mt-3 text-[13px] leading-relaxed text-muted">
+    <p class="mt-2 text-xs text-muted">
       Codes are valid for up to 10 minutes after sending. Cairn sends a new code after the previous one expires.
     </p>
   </template>

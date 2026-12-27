@@ -31,6 +31,7 @@ import Modal from './Modal.vue'
 import ProviderMark from './ProviderMark.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 // Adds an account or signs one in again, with the same steps for every coding agent: the
 // beacon page opens in a new tab and this window follows until the account is verified.
@@ -56,14 +57,21 @@ const choices = computed(() => offersChoice.value
       ...keyProviders.value.map(item => ({
         id: item.id,
         name: item.id === 'google-cloud' ? 'Google Cloud credentials' : item.id === 'gemini' ? 'Gemini API key' : item.name,
-        description: item.id === 'google-cloud' ? 'Service account or authorized-user JSON, with a project and region.' : 'Recommended. A key from Google AI Studio.',
+        description: item.id === 'google-cloud' ? 'JSON file, project and region' : 'Recommended. A key from Google AI Studio.',
       })),
-      { id: googleAccount, name: 'Google account', description: 'Sign in on Google’s page. For your own use only.' },
+      { id: googleAccount, name: 'Google account', description: 'For your own use only' },
     ]
   : [])
 const usesKey = computed(() => connectsWithKey(chosen.value, offersChoice.value ? modelProvider.value : null))
 const usesCredentials = computed(() => offersChoice.value && modelProvider.value === 'google-cloud')
 const signsInWithGoogle = computed(() => chosen.value === 'antigravity' && modelProvider.value === googleAccount)
+const credentialsHelp = 'Service account or authorized-user JSON, with a project and region.\n\nThe credentials are encrypted on your installation and used only for Antigravity runs. Antigravity doesn’t report usage.'
+const keyHelp = computed(() => {
+  const usage = modelProvider.value === 'opencode-go'
+    ? 'OpenCode Go usage is checked automatically.'
+    : chosen.value === 'antigravity' ? 'Antigravity doesn’t report usage.' : 'Provider usage isn’t reported here.'
+  return `The key is encrypted on your installation and used only for this model provider. ${usage}\n\nModel access is checked when you send a message. Your provider’s plan, balance and Privacy settings still apply.`
+})
 const credentials = ref('')
 const project = ref('')
 const location = ref('')
@@ -329,20 +337,23 @@ async function close() {
           </div>
         </template>
         <template v-if="usesCredentials">
-          <label class="gap-1.5 text-sm text-ink">
-            Credentials JSON
-            <textarea
-              v-model="credentials"
-              rows="5"
-              spellcheck="false"
-              autocomplete="off"
-              required
-              class="font-mono text-xs"
-              placeholder="Paste a service-account or authorized-user JSON file"
-              :disabled="busy || loadingProviders"
-              @input="editCredentials"
-            />
-          </label>
+          <div class="relative min-w-0">
+            <label class="gap-1.5 text-sm text-ink">
+              Credentials JSON
+              <textarea
+                v-model="credentials"
+                rows="5"
+                spellcheck="false"
+                autocomplete="off"
+                required
+                class="font-mono text-xs"
+                placeholder="Paste a service-account or authorized-user JSON file"
+                :disabled="busy || loadingProviders"
+                @input="editCredentials"
+              />
+            </label>
+            <UiHelp corner about="Credentials JSON" :text="credentialsHelp" />
+          </div>
           <label class="gap-1.5 text-sm text-ink">
             Or choose the file
             <input
@@ -381,7 +392,7 @@ async function close() {
             {{ credentialsError }}
           </p>
           <p class="text-xs text-muted">
-            The credentials are encrypted on your installation and used only for Antigravity runs. Antigravity doesn’t report usage.
+            Encrypted, for Antigravity only.
           </p>
         </template>
         <template v-else-if="usesKey">
@@ -394,34 +405,34 @@ async function close() {
               <option v-for="item in keyProviders" :key="item.id" :value="item.id">{{ item.name }}</option>
             </select>
           </label>
-          <label class="gap-1.5 text-sm text-ink">
-            API key
-            <input
-              v-model="apiKey"
-              type="password"
-              autocomplete="new-password"
-              spellcheck="false"
-              maxlength="8192"
-              required
-              placeholder="Paste your model-provider key"
-              :disabled="busy || loadingProviders"
-            >
-          </label>
+          <div class="relative min-w-0">
+            <label class="gap-1.5 text-sm text-ink">
+              API key
+              <input
+                v-model="apiKey"
+                type="password"
+                autocomplete="new-password"
+                spellcheck="false"
+                maxlength="8192"
+                required
+                placeholder="Paste your model-provider key"
+                :disabled="busy || loadingProviders"
+              >
+            </label>
+            <UiHelp corner about="API key" :text="keyHelp" />
+          </div>
           <p class="text-xs text-muted">
-            The key is encrypted on your installation and used only for this model provider.
-            {{ modelProvider === 'opencode-go' ? 'OpenCode Go usage is checked automatically.' : chosen === 'antigravity' ? 'Antigravity doesn’t report usage.' : 'Provider usage isn’t reported here.' }}
-          </p>
-          <p class="text-xs text-muted">
-            Model access is checked when you send a message. Your provider’s plan, balance and Privacy settings still apply.
+            Encrypted, for this provider only. Your plan and balance with it still apply.
           </p>
         </template>
         <template v-else>
           <p v-if="signsInWithGoogle" class="text-xs text-muted">
             {{ antigravityTermsNotice }}
           </p>
-          <p class="text-xs text-muted">
-            You sign in on {{ providers[chosen].vendor }}’s page. Your password stays there.
-          </p>
+          <div class="flex min-w-0 items-center gap-1 text-xs text-muted">
+            <p>Your password stays with {{ providers[chosen].vendor }}.</p>
+            <UiHelp :about="`signing in with ${providers[chosen].vendor}`" :text="`You sign in on ${providers[chosen].vendor}’s page. Your password stays there.`" />
+          </div>
         </template>
         <UiButton type="submit" variant="primary" :disabled="busy || (usesKey && (loadingProviders || !keyProviders.length || !keyReady))">
           <template v-if="usesCredentials">

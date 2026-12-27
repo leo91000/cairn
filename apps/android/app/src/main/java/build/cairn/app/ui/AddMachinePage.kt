@@ -42,13 +42,26 @@ internal fun AddMachinePage(
 ) {
     val native = backend == NATIVE_BACKEND
     val windows = os == WINDOWS
+    val title =
+        replacing?.let { "Passer en ${if (native) "natif" else "VM"}" } ?: "Ajouter une machine"
     SignalPage(
-        replacing?.let { "Passer en ${if (native) "natif" else "VM"}" } ?: "Ajouter une machine",
+        title,
         back,
         Modifier.testTag("machine-add"),
         subtitle =
             replacing?.name
                 ?: if (enrollment != null) "$name · ${if (native) "Natif" else "VM"}" else "",
+        action = {
+            if (enrollment != null) Spacer(Modifier.size(48.dp))
+            else
+                HelpTip(
+                    title,
+                    replacing?.let {
+                        "Installez le runtime ${if (native) "natif" else "VM Firecracker"} sur la machine de ${it.name}. Il s’inscrit comme une nouvelle machine ; une fois connectée et configurée, Cairn propose de révoquer ${it.name}. Les conversations gardent leur mode d’exécution, et celui de chaque agent se choisit sur sa fiche."
+                    }
+                        ?: "Connectez une machine Linux ou Windows, puis choisissez qui peut l’utiliser.",
+                )
+        },
         spacing = 14.dp,
     ) {
         if (enrollment != null) {
@@ -56,12 +69,8 @@ internal fun AddMachinePage(
             TextButton(onClick = forget) { Text("Créer un autre code") }
             return@SignalPage
         }
-        Text(
-            replacing?.let {
-                "Installez le runtime ${if (native) "natif" else "VM Firecracker"} sur la machine de ${it.name}. Il s’inscrit comme une nouvelle machine ; une fois connectée et configurée, Cairn propose de révoquer ${it.name}. Les conversations gardent leur mode d’exécution, et celui de chaque agent se choisit sur sa fiche."
-            } ?: "Connectez une machine Linux ou Windows, puis choisissez qui peut l’utiliser.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        if (replacing != null)
+            Note("S’inscrit comme une nouvelle machine ; l’ancienne pourra ensuite être révoquée.")
         Field("Nom de la machine", name, changeName)
         if (replacing == null) {
             SignalSection("Système")
@@ -75,7 +84,9 @@ internal fun AddMachinePage(
         }
         if (windows)
             Note(
-                "Réservé aux personnes de confiance : les agents travaillent directement sur l’ordinateur, sans VM, avec les droits administrateur. Il n’y a pas de mode protégé. Windows 10 (1809 ou plus récent), Windows 11 ou Windows Server 2019 ou plus récent, en x86-64. Le navigateur géré par Cairn et Antigravity n’y sont pas encore disponibles."
+                "Réservé aux personnes de confiance : les agents ont les droits administrateur sur l’ordinateur, sans VM. Windows 10 (1809), 11 ou Server 2019, ou plus récent, en x86-64.",
+                "Windows",
+                "Les agents travaillent directement sur l’ordinateur. Il n’y a pas de mode protégé. Le navigateur géré par Cairn et Antigravity n’y sont pas encore disponibles.",
             )
         if (replacing == null && !windows) {
             SignalSection("Isolation")
@@ -95,23 +106,25 @@ internal fun AddMachinePage(
         }
         if (native && !windows)
             Note(
-                "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
+                "Isolation plus faible qu’une VM. Il faut Linux x86-64 avec systemd et un système de fichiers avec quotas de projet.",
+                "Isolation",
+                "Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir.",
             )
-        SignalSection("Connexion")
-        Note(
-            "Cairn met la machine en relation avec le manager : aucune adresse du manager, aucun certificat ni port ouvert n’est nécessaire. Ils se connectent directement quand les réseaux le permettent. Sinon, leurs échanges, disques des conversations compris, transitent par les serveurs de Cairn chiffrés de bout en bout : Cairn ne peut pas les lire."
+        SignalSection(
+            "Connexion",
+            help =
+                "Cairn met la machine en relation avec le manager : aucune adresse du manager, aucun certificat ni port ouvert n’est nécessaire. Ils se connectent directement quand les réseaux le permettent. Sinon, leurs échanges, disques des conversations compris, transitent par les serveurs de Cairn chiffrés de bout en bout : Cairn ne peut pas les lire.",
         )
         if (directAddress == null)
             TextButton(onClick = { changeAddress("") }) { Text("Se connecter directement plutôt") }
         else {
             Field(
-                "Adresse directe du manager",
+                "Adresse directe du manager (facultatif)",
                 directAddress,
                 changeAddress,
                 keyboardOptions = InputKeyboards.Uri,
-            )
-            Note(
-                "Facultatif. Une adresse sur le réseau local ou un VPN évite que le trafic de la machine passe par Cairn, même quand les réseaux empêchent une connexion directe. Utilisez HTTPS avec un certificat reconnu par la machine ; HTTP n’est accepté qu’en boucle locale pour les tests. C’est l’adresse du manager, pas celle de l’application."
+                help =
+                    "Facultatif. Une adresse sur le réseau local ou un VPN évite que le trafic de la machine passe par Cairn, même quand les réseaux empêchent une connexion directe. Utilisez HTTPS avec un certificat reconnu par la machine ; HTTP n’est accepté qu’en boucle locale pour les tests. C’est l’adresse du manager, pas celle de l’application.",
             )
         }
         SignalButton(
@@ -148,7 +161,7 @@ private fun EnrollmentSteps(enrollment: NodeEnrollment) {
             ShareButton(command)
         }
         Text(
-            "Saisissez ce code à usage unique quand il est demandé. Il expire le ${Date(enrollment.expiresAt)}."
+            "Saisissez ensuite ce code à usage unique, valable jusqu’au ${Date(enrollment.expiresAt)}."
         )
     } else {
         Text(
@@ -166,10 +179,12 @@ private fun EnrollmentSteps(enrollment: NodeEnrollment) {
             leading = { RowMark(CairnIcons.Server) },
         )
         Note(
+            "Détection automatique.",
+            "En attente de la machine",
             if (native)
                 "Cette page la détecte dès qu’elle se connecte, ouvre sa configuration pour activer l’exécution native et choisir les personnes de confiance, puis demande quels agents peuvent l’utiliser."
             else
-                "Cette page la détecte dès qu’elle se connecte et demande quels agents peuvent l’utiliser."
+                "Cette page la détecte dès qu’elle se connecte et demande quels agents peuvent l’utiliser.",
         )
     }
 }

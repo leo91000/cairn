@@ -38,6 +38,7 @@ import PluginReview from '../components/PluginReview.vue'
 import PluginView from '../components/PluginView.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import UiSwitch from '../components/UiSwitch.vue'
 import {
   credentialInput,
@@ -84,6 +85,7 @@ import {
   effortLabels,
   matchingPreset,
   pluginSetup,
+  presetWarns,
   sharedSources,
   shortValue,
   stepFields,
@@ -166,6 +168,23 @@ const last = computed(() => step.value >= steps.value.length - 1)
 const sources = computed(() => sharedSources(steps.value, manifest.value?.settings ?? [], connections.value, editing.value?.id ?? undefined))
 // The installation copies the reused values, secrets included, without sending them here.
 const sharing = computed(() => reuse.value ? { sharedFrom: reuse.value } : {})
+const stepHelp = computed(() => {
+  const item = current.value
+  const presets = item?.shared && reuse.value ? [] : item?.presets ?? []
+  return presets
+    .filter(preset => preset.description && !presetWarns(preset))
+    .map(preset => `${preset.title}: ${preset.description}`)
+    .join('\n\n')
+})
+const credentialLabel = computed(() => {
+  const label = manifest.value?.credential?.label ?? ''
+  return editing.value ? `New ${label.toLowerCase()} (optional)` : label
+})
+const talkHelp = [
+  'Approve people as they ask: unknown people get a request you approve here; their messages aren’t kept until then.',
+  'Only people I add: everyone else is ignored without a trace.',
+  'Anyone: everyone who can post in the channel, within an hourly limit per person.',
+].join('\n\n')
 const sharedKeys = computed(() => steps.value.filter(item => item.shared).flatMap(item => item.settings ?? []))
 // A package whose runs receive the instance's credentials gives each agent one instance.
 const onePerAgent = computed(() => Boolean(manifest.value?.runCredentials && Object.keys(manifest.value.runCredentials).some(key => key === 'files' || key === 'git')))
@@ -927,12 +946,12 @@ onBeforeUnmount(() => {
           </div>
 
           <aside v-if="manifest.agentAccess" class="mt-5 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3 rounded-[20px] border border-line bg-surface p-4.5" aria-labelledby="plugin-agents">
-            <h2 id="plugin-agents" class="flex items-center gap-2 text-[13px]! font-semibold">
-              <Icon :name="Terminal" :size="16" class="text-accent" />How agents use it
-            </h2>
-            <p class="text-xs leading-relaxed text-muted">
-              Only agents granted an active {{ singular.toLowerCase() }} on their page get these, in their conversations.
-            </p>
+            <div class="flex items-center gap-1">
+              <h2 id="plugin-agents" class="flex items-center gap-2 text-[13px]! font-semibold">
+                <Icon :name="Terminal" :size="16" class="text-accent" />How agents use it
+              </h2>
+              <UiHelp about="How agents use it" :text="`Only agents granted an active ${singular.toLowerCase()} on their page get these, in their conversations.`" />
+            </div>
             <div v-if="manifest.commands?.length" class="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
               <h3 class="text-xs! font-semibold text-subtle">
                 Commands
@@ -1023,10 +1042,13 @@ onBeforeUnmount(() => {
             <p class="text-xs font-semibold text-subtle">
               Step {{ step + 1 }} of {{ steps.length }}
             </p>
-            <h3 class="mt-1 text-[17px]! font-bold">
-              {{ current.title }}
-            </h3>
-            <p v-if="current.description" class="mt-1 text-xs leading-relaxed text-muted">
+            <div class="mt-1 flex min-w-0 items-center gap-1">
+              <h3 class="text-[17px]! font-bold">
+                {{ current.title }}
+              </h3>
+              <UiHelp v-if="stepHelp" :about="`Step ${step + 1}: ${current.title}`" :text="stepHelp" />
+            </div>
+            <p v-if="current.description" class="mt-1 text-xs text-muted">
               {{ current.description }}
             </p>
           </header>
@@ -1113,21 +1135,33 @@ onBeforeUnmount(() => {
           </template>
 
           <template v-if="current.kind === 'credential'">
-            <label v-if="manifest.credential && !manifest.credential.oauth">{{ editing ? `New ${manifest.credential.label.toLowerCase()} (optional)` : manifest.credential.label }}<input
-              v-model="form.token"
-              type="password"
-              autocomplete="new-password"
-              spellcheck="false"
-              :required="!editing && !signIn.completed.value"
-              :placeholder="signIn.completed.value ? 'Signed in · or paste a token instead' : editing ? 'Saved · leave blank to keep' : ''"
-              :aria-invalid="Boolean(completion?.errors.credential)"
-              @input="typed()"
-            ><small :class="completion?.errors.credential ? 'text-coral' : ''">{{ completion?.errors.credential || 'Stored encrypted. Cairn adds it to this plugin’s requests; the plugin never sees it.' }}</small></label>
+            <div v-if="manifest.credential && !manifest.credential.oauth" class="relative">
+              <label>{{ credentialLabel }}<input
+                v-model="form.token"
+                type="password"
+                autocomplete="new-password"
+                spellcheck="false"
+                :required="!editing && !signIn.completed.value"
+                :placeholder="signIn.completed.value ? 'Signed in · or paste a token instead' : editing ? 'Saved · leave blank to keep' : ''"
+                :aria-invalid="Boolean(completion?.errors.credential)"
+                aria-describedby="plugin-credential-help"
+                @input="typed()"
+              ><small v-if="completion?.errors.credential" class="text-coral">{{ completion.errors.credential }}</small></label>
+              <UiHelp
+                id="plugin-credential-help"
+                :about="credentialLabel"
+                text="Stored encrypted. Cairn adds it to this plugin’s requests; the plugin never sees it."
+                corner
+              />
+            </div>
             <UiAlert v-if="manifest.credential?.oauth && completion?.errors.credential">
               {{ completion.errors.credential }}
             </UiAlert>
             <section v-if="manifest.credential?.deviceFlow || manifest.credential?.oauth" class="grid gap-3" :aria-label="current.title">
-              <label v-if="manifest.credential?.oauth && oauthCallbackUrl && !callbackShown">Callback URL<input :value="oauthCallbackUrl" readonly><small>Register this address in your provider’s OAuth application before signing in.</small></label>
+              <div v-if="manifest.credential?.oauth && oauthCallbackUrl && !callbackShown" class="relative">
+                <label>Callback URL<input :value="oauthCallbackUrl" readonly><small>Register it with your provider first.</small></label>
+                <UiHelp about="Callback URL" text="Register this address in your provider’s OAuth application before signing in." corner />
+              </div>
               <UiButton
                 v-if="!signIn.flow.value || signIn.completed.value"
                 class="justify-self-start"
@@ -1194,29 +1228,32 @@ onBeforeUnmount(() => {
           </div>
 
           <template v-if="current.kind === 'people' && delegates">
-            <fieldset class="grid gap-2" :disabled="busy">
-              <legend class="mb-1 text-xs font-semibold">
-                Who can talk to it
-              </legend>
-              <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
-                v-model="form.accessMode"
-                type="radio"
-                value="requests"
-                class="mt-0.5 w-auto!"
-              >Approve people as they ask<small class="col-start-2 font-normal">Unknown people get a request you approve here; their messages aren’t kept until then.</small></label>
-              <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
-                v-model="form.accessMode"
-                type="radio"
-                value="allowlist"
-                class="mt-0.5 w-auto!"
-              >Only people I add<small class="col-start-2 font-normal">Everyone else is ignored without a trace.</small></label>
-              <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
-                v-model="form.accessMode"
-                type="radio"
-                value="everyone"
-                class="mt-0.5 w-auto!"
-              >Anyone<small class="col-start-2 font-normal">Everyone who can post in the channel, within an hourly limit per person.</small></label>
-            </fieldset>
+            <div class="relative min-w-0">
+              <fieldset class="grid gap-2" :disabled="busy">
+                <legend class="mb-1 text-xs font-semibold">
+                  Who can talk to it
+                </legend>
+                <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
+                  v-model="form.accessMode"
+                  type="radio"
+                  value="requests"
+                  class="mt-0.5 w-auto!"
+                >Approve people as they ask<small class="col-start-2 font-normal">You approve each request here.</small></label>
+                <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
+                  v-model="form.accessMode"
+                  type="radio"
+                  value="allowlist"
+                  class="mt-0.5 w-auto!"
+                >Only people I add<small class="col-start-2 font-normal">Others are ignored.</small></label>
+                <label class="grid! grid-cols-[auto_1fr] items-start gap-x-2! gap-y-0.5!"><input
+                  v-model="form.accessMode"
+                  type="radio"
+                  value="everyone"
+                  class="mt-0.5 w-auto!"
+                >Anyone<small class="col-start-2 font-normal">Everyone in the channel.</small></label>
+              </fieldset>
+              <UiHelp about="Who can talk to it" :text="talkHelp" corner />
+            </div>
             <fieldset class="grid gap-2" :disabled="busy">
               <legend class="mb-1 text-xs font-semibold">
                 {{ form.accessMode === 'everyone' ? 'Already allowed' : 'Allowed now' }}
@@ -1243,26 +1280,29 @@ onBeforeUnmount(() => {
                 </UiButton>
               </div>
             </fieldset>
-            <fieldset class="grid gap-1.5" :disabled="busy">
-              <legend class="mb-1 text-xs font-semibold">
-                Answers as
-              </legend>
-              <label
-                v-for="agent in agents"
-                :key="agent.id"
-                class="grid! grid-cols-[auto_1fr_auto] items-center gap-x-2.5! rounded-xl border border-line px-3.5 py-2 font-normal!"
-                :class="form.agentId === agent.id ? 'border-accent bg-soft' : ''"
-              >
-                <input
-                  v-model="form.agentId"
-                  type="radio"
-                  class="w-auto!"
-                  :value="agent.id"
-                ><span class="truncate text-xs font-semibold">{{ agent.name }}</span>
-                <span v-if="risks(agent).length" class="rounded-full bg-warning-surface px-2 py-px text-3xs font-semibold text-warning">Broad access</span>
-              </label>
-              <small>People reach this agent with all of its access. <RouterLink to="/agents" class="text-accent">Create a dedicated agent</RouterLink> to limit what they can do.</small>
-            </fieldset>
+            <div class="relative min-w-0">
+              <fieldset class="grid gap-1.5" :disabled="busy">
+                <legend class="mb-1 text-xs font-semibold">
+                  Answers as
+                </legend>
+                <label
+                  v-for="agent in agents"
+                  :key="agent.id"
+                  class="grid! grid-cols-[auto_1fr_auto] items-center gap-x-2.5! rounded-xl border border-line px-3.5 py-2 font-normal!"
+                  :class="form.agentId === agent.id ? 'border-accent bg-soft' : ''"
+                >
+                  <input
+                    v-model="form.agentId"
+                    type="radio"
+                    class="w-auto!"
+                    :value="agent.id"
+                  ><span class="truncate text-xs font-semibold">{{ agent.name }}</span>
+                  <span v-if="risks(agent).length" class="rounded-full bg-warning-surface px-2 py-px text-3xs font-semibold text-warning">Broad access</span>
+                </label>
+                <small>They get all of its access. <RouterLink to="/agents" class="text-accent">Create a dedicated agent</RouterLink></small>
+              </fieldset>
+              <UiHelp about="Answers as" text="People reach this agent with all of its access. Create a dedicated agent to limit what they can do." corner />
+            </div>
             <label>Messages per hour<input
               v-model="form.maxMessagesPerHour"
               type="number"
@@ -1278,42 +1318,50 @@ onBeforeUnmount(() => {
           </template>
 
           <template v-if="current.kind === 'agents' && manifest.agentAccess">
-            <p v-if="manifest.agentAccess.description" class="text-xs leading-relaxed text-muted">
-              {{ manifest.agentAccess.description }}
-            </p>
-            <fieldset v-if="!editing" class="grid gap-1.5" :disabled="busy">
-              <legend class="mb-1 text-xs font-semibold">
-                Agents that can use it
-              </legend>
-              <label
-                v-for="agent in state.agents"
-                :key="agent.id"
-                class="grid! grid-cols-[auto_1fr_auto] items-center gap-x-2.5! rounded-xl border border-line px-3.5 py-2 font-normal!"
-                :class="holder(agent) ? 'opacity-60' : grants.includes(agent.id) ? 'border-accent bg-soft' : ''"
-              >
-                <input
-                  type="checkbox"
-                  class="w-auto!"
-                  :checked="grants.includes(agent.id)"
-                  :disabled="Boolean(holder(agent))"
-                  @change="toggleGrant(agent.id, ($event.target as HTMLInputElement).checked)"
-                ><span class="truncate text-xs font-semibold">{{ agent.name }}</span>
-                <span v-if="holder(agent)" class="rounded-full bg-hover px-2 py-px text-3xs font-semibold text-muted">Uses {{ holder(agent) }}</span>
-              </label>
-              <small>You can skip this: no agent can use it until you grant one here or on the agent’s page.</small>
-            </fieldset>
+            <div v-if="!editing" class="relative min-w-0">
+              <fieldset class="grid gap-1.5" :disabled="busy">
+                <legend class="mb-1 text-xs font-semibold">
+                  Agents that can use it
+                </legend>
+                <label
+                  v-for="agent in state.agents"
+                  :key="agent.id"
+                  class="grid! grid-cols-[auto_1fr_auto] items-center gap-x-2.5! rounded-xl border border-line px-3.5 py-2 font-normal!"
+                  :class="holder(agent) ? 'opacity-60' : grants.includes(agent.id) ? 'border-accent bg-soft' : ''"
+                >
+                  <input
+                    type="checkbox"
+                    class="w-auto!"
+                    :checked="grants.includes(agent.id)"
+                    :disabled="Boolean(holder(agent))"
+                    @change="toggleGrant(agent.id, ($event.target as HTMLInputElement).checked)"
+                  ><span class="truncate text-xs font-semibold">{{ agent.name }}</span>
+                  <span v-if="holder(agent)" class="rounded-full bg-hover px-2 py-px text-3xs font-semibold text-muted">Uses {{ holder(agent) }}</span>
+                </label>
+              </fieldset>
+              <UiHelp about="Agents that can use it" text="You can skip this: no agent can use it until you grant one here or on the agent’s page." corner />
+              <p v-if="manifest.agentAccess.description" class="mt-1.5 text-xs text-muted">
+                {{ manifest.agentAccess.description }}
+              </p>
+            </div>
             <section v-else class="grid gap-1.5 rounded-xl border border-line bg-inset px-4 py-3" aria-label="Agents">
-              <p class="text-xs">
-                <template v-if="agentNames(editing).length">
-                  Authorized agents: <b>{{ agentNames(editing).join(', ') }}</b>
-                </template>
-                <template v-else-if="!grantStatus">
-                  No agent can use it yet.
-                </template>
-                <span v-if="grantStatus" class="block">{{ grantStatus }}</span>
+              <div class="flex items-start justify-between gap-2">
+                <p class="text-xs">
+                  <template v-if="agentNames(editing).length">
+                    Authorized agents: <b>{{ agentNames(editing).join(', ') }}</b>
+                  </template>
+                  <template v-else-if="!grantStatus">
+                    No agent can use it yet.
+                  </template>
+                  <span v-if="grantStatus" class="block">{{ grantStatus }}</span>
+                </p>
+                <UiHelp class="-my-0.5" about="Authorized agents" text="Change it from the Secrets & plugins section of each agent." />
+              </div>
+              <p v-if="manifest.agentAccess.description" class="text-2xs text-muted">
+                {{ manifest.agentAccess.description }}
               </p>
               <p class="text-2xs text-muted">
-                Change it from the Secrets &amp; plugins section of each agent. <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
+                <RouterLink to="/agents" class="text-accent hover:underline phone:-my-3.5 phone:inline-block phone:py-3.5">
                   Manage on agent pages ›
                 </RouterLink>
               </p>

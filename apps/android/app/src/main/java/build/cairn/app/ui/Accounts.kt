@@ -363,9 +363,18 @@ internal fun AccountPage(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Conversations simultanées", style = MaterialTheme.typography.bodyLarge)
+                    Explained(
+                        "Conversations simultanées",
+                        "Réduire ce nombre laisse finir les conversations en cours.",
+                    ) {
+                        Text(
+                            "Conversations simultanées",
+                            Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
                     Text(
-                        "${account.activeChatIds.size} en cours sur ${account.maxConcurrentRuns} · réduire laisse finir celles en cours",
+                        "${account.activeChatIds.size} en cours sur ${account.maxConcurrentRuns}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -608,12 +617,11 @@ internal fun usageNotes(account: Account, none: Boolean): List<String> = buildLi
                 account.provider == "antigravity" ->
                     if (account.modelProvider == "google")
                         quotaNotice.ifEmpty { prerequisite }
-                            ?: "Utilisez « Vérifier l’usage » dans le menu pour consulter le quota de ce compte Google."
+                            ?: "Utilisez « Vérifier l’usage » dans le menu."
                     else "Consultez l’usage de votre projet dans le tableau de bord Google."
-                account.status == "unavailable" ->
-                    "L’usage apparaît après la première vérification, sous une minute."
+                account.status == "unavailable" -> "Première vérification sous une minute."
                 else ->
-                    "${providerLabel(account.provider)} n’a pas encore indiqué son usage. Les exécutions peuvent utiliser ce compte."
+                    "${providerLabel(account.provider)} n’a pas encore indiqué son usage. Compte utilisable."
             }
         )
     else if (quotaNotice.isNotEmpty()) add(quotaNotice)
@@ -629,10 +637,7 @@ internal fun usageNotes(account: Account, none: Boolean): List<String> = buildLi
     if (account.resetError.isNotBlank()) add(account.resetError)
     // Google figures have their own age, told above: the account itself always reads stale there.
     else if (!none && account.antigravityQuota?.windows.isNullOrEmpty() && account.stale)
-        add(
-            account.usage?.error
-                ?: "Ces valeurs datent. L’usage est vérifié à nouveau automatiquement."
-        )
+        add(account.usage?.error ?: "Valeurs anciennes · nouvelle vérification automatique.")
     if (account.usage?.useBalance == true)
         add(
             "L’option Use balance est activée dans OpenCode. Les requêtes peuvent utiliser des crédits Zen payants une fois les limites Go atteintes."
@@ -673,12 +678,14 @@ private fun AccountKeyField(
     value: String,
     label: String,
     enabled: Boolean,
+    help: String,
     change: (String) -> Unit,
 ) {
     OutlinedTextField(
         value = value,
         onValueChange = { change(it.take(8192)) },
         label = { Text(label) },
+        trailingIcon = { HelpTip(label, help) },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
@@ -800,11 +807,10 @@ internal fun AccountSignInSheet(
                     },
                     style = MaterialTheme.typography.headlineSmall,
                 )
-                if (flow == null)
+                // The choices below already name what Antigravity accepts.
+                if (flow == null && !antigravity)
                     Text(
-                        if (antigravity)
-                            "Une clé API Gemini, des identifiants Google Cloud ou un compte Google."
-                        else if (usesKey) "Une clé API par fournisseur de modèles."
+                        if (usesKey) "Une clé API par fournisseur de modèles."
                         else "Votre mot de passe reste chez ${agent.vendor}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -858,15 +864,19 @@ internal fun AccountSignInSheet(
                                     changeLocation = { location = it },
                                 )
                             else ->
-                                AccountKeyField(apiKey, "Clé API Gemini", enabled = !state.busy) {
+                                AccountKeyField(
+                                    apiKey,
+                                    "Clé API Gemini",
+                                    enabled = !state.busy,
+                                    help =
+                                        "Une clé créée dans Google AI Studio. Elle est chiffrée sur votre installation. Antigravity n’indique pas l’usage restant.",
+                                ) {
                                     apiKey = it
                                 }
                         }
                         if (usesKey)
-                            Text(
-                                "${if (googleCloud) "Les identifiants sont chiffrés" else "La clé est chiffrée"} sur votre installation. Antigravity n’indique pas l’usage restant.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Note(
+                                "${if (googleCloud) "Chiffrés" else "Chiffrée"} sur votre installation."
                             )
                     } else if (usesKey) {
                         if (providerError.isNotBlank())
@@ -915,21 +925,17 @@ internal fun AccountSignInSheet(
                             apiKey,
                             "Clé API",
                             enabled = !state.busy && !loadingProviders,
+                            help =
+                                (if (modelProvider == "opencode-go")
+                                    "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
+                                else
+                                    "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.") +
+                                    "\n\nL’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
                         ) {
                             apiKey = it
                         }
-                        Text(
-                            if (modelProvider == "opencode-go")
-                                "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
-                            else
-                                "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            "L’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Note(
+                            "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
                         )
                     }
                     fun submit() = vm.perform {

@@ -10,11 +10,20 @@ import { bytesToBase64 } from '../skill-bundle'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ agentId: string | null, name: string, disabled?: boolean }>()
 const agent = computed(() => state.agents.find(item => item.id === props.agentId))
 const generating = computed(() => agent.value?.avatar?.status === 'generating')
 const configured = ref<boolean | null>(null)
+const help = computed(() => {
+  if (!props.agentId)
+    return configured.value ? 'A unique illustrated portrait will be created from the name and description after you save.' : ''
+  const source = configured.value
+    ? 'Generation uses your connected Codex subscription quota. Changes are saved immediately.'
+    : 'Upload an image to give your agent a face. Changes here are saved immediately.'
+  return `${source}\n\nImages are PNG, JPEG or WebP, up to 5 MB, and cropped to a square.`
+})
 const busy = ref(false)
 const error = ref('')
 const fileInput = ref<HTMLInputElement>()
@@ -66,17 +75,20 @@ async function upload(event: Event) {
   <section aria-label="Agent portrait" class="flex items-start gap-4 rounded-xl border border-line bg-hover/50 p-4">
     <AgentAvatar :name="name || '?'" :identity="agentId || ''" :size="64" />
     <div class="min-w-0 flex-1">
-      <h3 class="text-sm font-semibold">
-        Portrait
-      </h3>
+      <div class="flex min-w-0 items-center gap-1">
+        <h3 class="text-sm font-semibold">
+          Portrait
+        </h3>
+        <UiHelp v-if="help" about="Portrait" :text="help" />
+      </div>
       <p v-if="generating" role="status" class="mt-1 flex items-center gap-1.5 text-xs text-muted">
         <Icon :name="LoaderCircle" :size="13" class="animate-spin motion-reduce:animate-none" />Creating a portrait… You can keep working.
       </p>
       <p v-else-if="!agentId" class="mt-1 text-xs text-muted">
-        {{ configured ? 'A unique illustrated portrait will be created from the name and description after you save.' : 'Save your agent to upload a portrait.' }}
+        {{ configured ? 'Created after you save.' : 'Save your agent to upload a portrait.' }}
       </p>
       <p v-else class="mt-1 text-xs text-muted">
-        {{ configured ? 'Generation uses your connected Codex subscription quota. Changes are saved immediately.' : 'Upload an image to give your agent a face. Changes here are saved immediately.' }}
+        {{ configured ? 'Uses your Codex quota. Saved immediately.' : 'Saved immediately.' }}
       </p>
       <div v-if="agentId" class="mt-3 flex flex-wrap gap-2">
         <UiButton
@@ -101,7 +113,7 @@ async function upload(event: Event) {
         >
       </div>
       <p v-if="agentId" class="mt-2 text-xs text-muted">
-        PNG, JPEG or WebP · up to 5 MB · cropped to a square.
+        PNG, JPEG or WebP, up to 5 MB
       </p>
       <p v-if="configured === false" class="mt-2 text-xs text-muted">
         Connect and enable a Codex account in Connections to generate portraits.

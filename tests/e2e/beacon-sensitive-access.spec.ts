@@ -99,7 +99,7 @@ test('personal token confirmation preserves its name and permissions without cre
   await confirmIdentity(page, installation, confirm)
   await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Confirmed personal client')
   await expect(dialog.getByLabel('Start and cancel configured tasks')).toBeChecked()
-  await expect(dialog).not.toContainText('This token is shown once')
+  await expect(dialog).not.toContainText('Shown once. Store it securely.')
   const grants = await (await page.request.get(`${url}/api/installations/${installationId}/tokens`)).json()
   expect(grants).toEqual([])
   // The list behind reads itself again: the token can be put away before it answers.
@@ -111,7 +111,7 @@ test('personal token confirmation preserves its name and permissions without cre
     await route.fallback()
   })
   await dialog.getByRole('button', { name: 'Create token', exact: true }).click()
-  await expect(dialog).toContainText('This token is shown once')
+  await expect(dialog).toContainText('Shown once. Store it securely.')
   await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   answer()

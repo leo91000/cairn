@@ -5,11 +5,14 @@ import { Search, X } from '../icons'
 import AccessChip from './AccessChip.vue'
 import Icon from './Icon.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{
   title: string
   noun: string
   items: SelectionItem[]
+  /** What "All, including future" covers, when its name does not say it all. */
+  allHelp?: string
 }>()
 const model = defineModel<string[] | null>({ required: true })
 const query = ref('')
@@ -57,23 +60,26 @@ function clear() {
 
 <template>
   <div class="grid min-w-0 gap-4">
-    <div class="flex w-fit max-w-full gap-0.5 rounded-lg border border-line p-0.5" role="group" :aria-label="`${title} access`">
-      <button
-        v-for="option in [{ value: 'all', label: 'All, including future' }, { value: 'choose', label: 'Choose' }] as const"
-        :key="option.value"
-        type="button"
-        class="min-h-9 rounded-md px-3 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
-        :class="mode === option.value ? 'bg-hover text-ink' : 'text-muted hover:text-ink'"
-        :aria-pressed="mode === option.value"
-        @click="mode = option.value"
-      >
-        {{ option.label }}
-      </button>
+    <div class="flex min-w-0 items-center gap-1.5">
+      <div class="flex w-fit max-w-full gap-0.5 rounded-lg border border-line p-0.5" role="group" :aria-label="`${title} access`">
+        <button
+          v-for="option in [{ value: 'all', label: 'All, including future' }, { value: 'choose', label: 'Choose' }] as const"
+          :key="option.value"
+          type="button"
+          class="min-h-9 rounded-md px-3 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent phone:min-h-11"
+          :class="mode === option.value ? 'bg-hover text-ink' : 'text-muted hover:text-ink'"
+          :aria-pressed="mode === option.value"
+          @click="mode = option.value"
+        >
+          {{ option.label }}
+        </button>
+      </div>
+      <UiHelp v-if="mode === 'all' && allHelp" :about="`${title} access`" :text="allHelp" />
     </div>
-    <div v-if="mode === 'all'" class="text-sm leading-relaxed text-muted">
+    <div v-if="mode === 'all' && $slots.all" class="text-sm leading-relaxed text-muted">
       <slot name="all" />
     </div>
-    <template v-else>
+    <template v-if="mode === 'choose'">
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <label v-if="searchable" class="search-field flex min-w-0 flex-1 basis-56 flex-row items-center gap-[7px] rounded-[7px] border border-line bg-raised px-2.5 py-0 text-subtle"><Icon :name="Search" :size="16" /><input
           v-model="query"

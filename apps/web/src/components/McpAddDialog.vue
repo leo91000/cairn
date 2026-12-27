@@ -69,6 +69,7 @@ import McpMark from './McpMark.vue'
 import Modal from './Modal.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSwitch from './UiSwitch.vue'
 
 type Auth = McpInput['auth']
@@ -611,7 +612,7 @@ const choices = computed(() => [
     value: 'oauth' as const,
     icon: LogIn,
     title: 'Sign in',
-    detail: `Approve access on ${name.value || 'the provider'}. Tokens refresh on their own.`,
+    detail: 'Approve with your account.',
   },
   {
     value: 'bearer' as const,
@@ -696,7 +697,6 @@ function editImportedEnvironment(server: McpDraft, variable: McpVariable, input:
 }
 
 const selectedDrafts = computed(() => drafts.value.filter(server => chosen.value.includes(server.key) && canImport(server)))
-const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 
 function signInAfterImport(server: McpDraft) {
   return !server.token && !usesAnonymousImport(server) && detectedAuth(probeOf(server)) === 'oauth'
@@ -743,6 +743,12 @@ const submitLabel = computed(() => {
   return parsed.value.kind === 'url' && selectedAuth === 'oauth' ? 'Add and sign in' : 'Add and test'
 })
 
+const pasteHelp = [
+  'Enter a server URL or a command, or paste an mcpServers block from Claude, Cursor or VS Code.',
+  'Servers without an OAuth sign-in are tested right after they are added.',
+  'Agents with access to all MCP servers can use new connections.',
+].join('\n\n')
+
 const footerHint = computed(() => {
   if (needsListCheck.value)
     return 'Check the MCP list before adding another connection. An earlier request may have been saved.'
@@ -763,22 +769,20 @@ const footerHint = computed(() => {
     if (probingConfig.value)
       return slowConfig.value ? 'Some servers are slow to answer: they are added without a detected sign-in.' : 'Checking how each server signs in…'
     if (selectedDrafts.value.some(signInAfterImport))
-      return 'Sign in to OAuth servers after adding them. Other new connections are tested immediately.'
-    return 'Each server is tested right after it is added.'
+      return 'Sign in to OAuth servers after adding them. Agents with access to all MCP servers can use them.'
+    return 'Agents with access to all MCP servers can use them.'
   }
 
   if (unresolvedSingle.value)
     return 'Replace the placeholders in the URL or command.'
   if (kind === 'url' && auth.value === 'oauth')
-    return `${name.value || 'The provider'} opens to approve access, then you come back here.`
+    return `${name.value || 'The provider'} opens to approve access, then you come back here. Agents with access to all MCP servers can then use it.`
   if (kind === 'command' && duplicateSingle.value)
     return 'Use a unique name for each environment variable.'
-  if (kind === 'command')
-    return ''
-  if (kind === 'url')
-    return 'Cairn tests the connection right after adding it.'
-  return 'Agents with access to all MCP servers can use new connections.'
+  return parsed.value.kind === 'url' || kind === 'command' ? 'Agents with access to all MCP servers can use it.' : ''
 })
+// Adding starts a command at once, away from the agents' machines.
+const testsCommands = computed(() => single.value?.transport === 'stdio' || selectedDrafts.value.some(server => server.transport === 'stdio'))
 
 function chooseAuth(value: Auth) {
   auth.value = value
@@ -1168,19 +1172,22 @@ function endpoint(server: McpDraft) {
           </div>
         </div>
         <div class="grid gap-3">
-          <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
-            <span class="text-xs font-semibold text-subtle">Server URL, command or JSON config</span>
-            <textarea
-              v-model="text"
-              aria-label="Server URL, command or JSON config"
-              class="field-sizing-content max-h-60 min-h-8 resize-none border-0! bg-transparent! p-0! font-mono text-[13px]! leading-relaxed shadow-none!"
-              spellcheck="false"
-              autocomplete="off"
-              autofocus
-              placeholder="https://mcp.example.com/mcp"
-              @keydown.enter.exact="parsed.kind !== 'config' && !text.trimStart().startsWith('{') && ($event.preventDefault(), submit())"
-            />
-          </label>
+          <div class="relative">
+            <label class="mcp-paste rounded-xl border-[1.5px] border-[color-mix(in_srgb,var(--color-accent)_55%,var(--color-line))] bg-inset px-3.5 pt-3 pb-1 shadow-[0_0_0_4px_color-mix(in_srgb,var(--color-accent)_10%,transparent)]">
+              <span class="text-xs font-semibold text-subtle">Server URL, command or JSON config</span>
+              <textarea
+                v-model="text"
+                aria-label="Server URL, command or JSON config"
+                class="field-sizing-content max-h-60 min-h-8 resize-none border-0! bg-transparent! p-0! font-mono text-[13px]! leading-relaxed shadow-none!"
+                spellcheck="false"
+                autocomplete="off"
+                autofocus
+                placeholder="https://mcp.example.com/mcp"
+                @keydown.enter.exact="parsed.kind !== 'config' && !text.trimStart().startsWith('{') && ($event.preventDefault(), submit())"
+              />
+            </label>
+            <span class="absolute top-2 right-2.5"><UiHelp about="Server URL, command or JSON config" :text="pasteHelp" /></span>
+          </div>
           <p v-if="parsed.kind === 'empty'" class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
             Try
             <button type="button" class="rounded-md bg-hover px-2 py-0.5 font-mono text-2xs text-ink" @click="text = 'https://mcp.linear.app/mcp'">
@@ -1189,7 +1196,6 @@ function endpoint(server: McpDraft) {
             <button type="button" class="rounded-md bg-hover px-2 py-0.5 font-mono text-2xs text-ink" @click="text = 'npx -y @playwright/mcp@latest'">
               npx -y @playwright/mcp@latest
             </button>
-            or paste an <span class="font-mono">mcpServers</span> block from Claude, Cursor or VS Code.
           </p>
           <p v-else-if="parsed.kind === 'invalid'" class="flex items-center gap-2 text-xs text-warning" role="status">
             <Icon :name="TriangleAlert" :size="14" />{{ parsed.message }}
@@ -1211,6 +1217,9 @@ function endpoint(server: McpDraft) {
           >
             <span class="grid size-7.5 shrink-0 place-items-center rounded-lg bg-soft text-accent"><Icon :name="Braces" :size="15" /></span>
             <span><strong class="font-semibold">Client configuration</strong> <span class="text-muted">· {{ parsed.drafts.length }} {{ parsed.drafts.length === 1 ? 'server' : 'servers' }} found{{ parsed.skipped.length ? `, ${parsed.skipped.length} without a URL or command` : '' }}</span></span>
+          </p>
+          <p v-if="testsCommands" class="text-xs text-muted">
+            Adding {{ single ? 'it' : 'a command' }} starts it in the installation manager’s home directory, outside any VM.
           </p>
         </div>
 
@@ -1243,29 +1252,32 @@ function endpoint(server: McpDraft) {
             </span>
           </label>
 
-          <fieldset v-if="single.transport === 'http'" class="grid gap-2 border-0 p-0">
-            <legend class="mb-2 text-xs font-medium text-muted">
-              How Cairn signs in
-            </legend>
-            <div class="grid grid-cols-3 gap-2 phone:grid-cols-1" role="radiogroup" aria-label="How Cairn signs in">
-              <button
-                v-for="choice in choices"
-                :key="choice.value"
-                type="button"
-                role="radio"
-                :aria-checked="auth === choice.value"
-                class="grid content-start gap-1 rounded-xl border px-3 py-2.5 text-left phone:flex phone:items-center phone:gap-2.5"
-                :class="auth === choice.value ? 'border-[color-mix(in_srgb,var(--color-accent)_60%,var(--color-line))] bg-soft text-accent' : 'border-line bg-raised text-ink hover:bg-hover'"
-                @click="chooseAuth(choice.value)"
-              >
-                <span class="flex items-center gap-1.5 text-[12.5px] font-semibold">
-                  <Icon :name="choice.icon" :size="14" />{{ choice.title }}
-                  <span v-if="detectedAuth(probe) === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
-                </span>
-                <span class="text-2xs leading-snug text-muted phone:hidden">{{ choice.detail }}</span>
-              </button>
-            </div>
-          </fieldset>
+          <div v-if="single.transport === 'http'" class="relative">
+            <fieldset class="grid gap-2 border-0 p-0">
+              <legend class="mb-2 text-xs font-medium text-muted">
+                How Cairn signs in
+              </legend>
+              <div class="grid grid-cols-3 gap-2 phone:grid-cols-1" role="radiogroup" aria-label="How Cairn signs in">
+                <button
+                  v-for="choice in choices"
+                  :key="choice.value"
+                  type="button"
+                  role="radio"
+                  :aria-checked="auth === choice.value"
+                  class="grid content-start gap-1 rounded-xl border px-3 py-2.5 text-left phone:flex phone:items-center phone:gap-2.5"
+                  :class="auth === choice.value ? 'border-[color-mix(in_srgb,var(--color-accent)_60%,var(--color-line))] bg-soft text-accent' : 'border-line bg-raised text-ink hover:bg-hover'"
+                  @click="chooseAuth(choice.value)"
+                >
+                  <span class="flex items-center gap-1.5 text-[12.5px] font-semibold">
+                    <Icon :name="choice.icon" :size="14" />{{ choice.title }}
+                    <span v-if="detectedAuth(probe) === choice.value" class="ml-auto rounded-[5px] bg-[light-dark(#dff3ee,#163a33)] px-1.5 py-0.5 text-micro font-bold uppercase tracking-[.06em] text-success">Detected</span>
+                  </span>
+                  <span class="text-2xs leading-snug text-muted phone:hidden">{{ choice.detail }}</span>
+                </button>
+              </div>
+            </fieldset>
+            <UiHelp about="How Cairn signs in" :text="`With « Sign in », you approve access on ${name || 'the provider'}, and tokens refresh on their own.`" corner />
+          </div>
           <label v-if="single.transport === 'http' && auth === 'bearer'">
             API token
             <input
@@ -1280,10 +1292,17 @@ function endpoint(server: McpDraft) {
               OAuth client and scopes <span class="font-normal text-subtle">· {{ slackEndpoint ? 'Slack Client ID and scopes required' : 'automatic when supported' }}</span>
             </summary>
             <div class="mt-3 grid gap-4">
-              <div class="grid gap-1">
+              <div class="relative">
                 <label>Client ID<input v-model="clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
-                <small v-if="slackEndpoint" class="text-2xs text-muted">Use a Slack app with MCP and PKCE enabled.</small>
-                <small v-else class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                <p v-if="slackEndpoint" class="mt-1 text-xs text-muted">
+                  Use a Slack app with MCP and PKCE enabled.
+                </p>
+                <UiHelp
+                  v-else
+                  about="Client ID"
+                  text="If the provider refuses the automatic client, enter the client ID it issued."
+                  corner
+                />
               </div>
               <label>Client secret<input
                 v-model="clientSecret"
@@ -1307,9 +1326,6 @@ function endpoint(server: McpDraft) {
             <legend class="px-1 text-xs font-medium text-muted">
               Environment variables
             </legend>
-            <p v-if="requiredVariableKeys.size" class="text-xs text-muted">
-              Edit the pasted command to remove a required variable.
-            </p>
             <div v-for="(row, index) in env" :key="index" class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_36px] gap-1.75 phone:grid-cols-[minmax(0,1fr)_36px]">
               <input
                 :value="row.key"
@@ -1341,14 +1357,16 @@ function endpoint(server: McpDraft) {
                 <Icon :name="X" :size="15" />
               </button>
             </div>
-            <UiButton
-              type="button"
-              size="small"
-              class="justify-self-start"
-              @click="env.push({ key: '', value: '', missing: false, pasted: false })"
-            >
-              <Icon :name="Plus" :size="14" />Add variable
-            </UiButton>
+            <div class="flex items-center justify-between gap-2">
+              <UiButton
+                type="button"
+                size="small"
+                @click="env.push({ key: '', value: '', missing: false, pasted: false })"
+              >
+                <Icon :name="Plus" :size="14" />Add variable
+              </UiButton>
+              <UiHelp v-if="requiredVariableKeys.size" about="Environment variables" text="Edit the pasted command to remove a required variable." />
+            </div>
           </fieldset>
         </template>
 
@@ -1381,14 +1399,14 @@ function endpoint(server: McpDraft) {
             <span class="text-2xs font-semibold">
               <span v-if="alreadyAdded(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted">Already added</span>
               <span v-else-if="hasUnconfirmedAlias(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Check MCP list</span>
-              <span v-else-if="server.legacySse" class="rounded-full bg-hover px-2 py-0.75 text-muted" title="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport.">SSE not supported</span>
+              <span v-else-if="server.legacySse" class="flex items-center gap-1"><span class="rounded-full bg-hover px-2 py-0.75 text-muted">SSE not supported</span><UiHelp :about="`SSE not supported for ${server.name}`" text="Cairn connects to Streamable HTTP servers; this one uses the legacy SSE transport." /></span>
               <span v-else-if="hasEndpointPlaceholders(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Placeholders</span>
               <span v-else-if="hasDuplicateEnvironment(server.env)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Duplicate variables</span>
               <span v-else-if="server.invalidArguments" class="rounded-full bg-hover px-2 py-0.75 text-muted">Arguments must be an array of strings</span>
               <span v-else-if="server.invalidUrl" class="rounded-full bg-hover px-2 py-0.75 text-muted">Enter an HTTP(S) URL without embedded credentials or a fragment</span>
               <span v-else-if="server.invalidEnvironment" class="rounded-full bg-hover px-2 py-0.75 text-muted">Environment must be a name-value object</span>
               <span v-else-if="server.invalidHeaders" class="rounded-full bg-hover px-2 py-0.75 text-muted">Headers must be a name-value object</span>
-              <span v-else-if="unsupported(server)" class="rounded-full bg-hover px-2 py-0.75 text-muted" :title="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`">Headers not supported</span>
+              <span v-else-if="unsupported(server)" class="flex items-center gap-1"><span class="rounded-full bg-hover px-2 py-0.75 text-muted">Headers not supported</span><UiHelp :about="`Headers not supported for ${server.name}`" :text="`Cairn can only send an Authorization: Bearer header, not ${server.unsupportedHeaders.join(', ')}.`" /></span>
               <span v-else-if="requiresPrivateForImport(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">Allow private</span>
               <span v-else-if="configMissing(server)" class="rounded-full bg-warning-surface px-2 py-0.75 text-warning">{{ configMissing(server) }} to fill</span>
               <span v-else-if="configProbingFor(server)" class="text-muted">Checking…</span>
@@ -1456,19 +1474,15 @@ function endpoint(server: McpDraft) {
             </template>
           </div>
         </div>
-        <p v-if="parsed.kind === 'config'" class="flex gap-2.5 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed text-accent">
-          <Icon :name="Shield" :size="15" class="mt-px shrink-0" />Cairn encrypts environment values and bearer tokens on this installation. Fill in placeholders such as &lt;YOUR_TOKEN&gt; before adding.
-        </p>
+        <div v-if="parsed.kind === 'config'" class="flex items-center gap-2.5 rounded-xl bg-soft px-4 py-2 text-xs leading-relaxed text-accent">
+          <Icon :name="Shield" :size="15" class="shrink-0" />Fill in placeholders before adding.
+          <UiHelp about="Placeholders" text="Fill in placeholders such as <YOUR_TOKEN> before adding. Cairn encrypts environment values and bearer tokens on this installation." />
+        </div>
       </fieldset>
       <footer class="modal-actions sticky bottom-0 flex items-center justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <div class="mr-auto text-xs text-muted phone:w-full">
-          <p v-if="busy || footerHint">
-            {{ busy || footerHint }}
-          </p>
-          <p v-if="testsCommands">
-            Command tests run in the installation manager’s home directory.
-          </p>
-        </div>
+        <p v-if="busy || footerHint" class="mr-auto text-xs text-muted phone:w-full">
+          {{ busy || footerHint }}
+        </p>
         <UiButton type="button" :disabled="!!busy" @click="emit('close')">
           Cancel
         </UiButton>

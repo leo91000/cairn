@@ -415,10 +415,7 @@ private fun MachineState(
                 color = MaterialTheme.colorScheme.error,
             )
         }
-        if (!live)
-            Note(
-                "Aucune mesure récente. Les valeurs d’utilisation affichées peuvent être anciennes."
-            )
+        if (!live) Note("Aucune mesure récente : valeurs peut-être anciennes.")
         CapacityMeter("Slots occupés", node.occupiedSlots, slotCapacity(node), live) {
             it.toString()
         }
@@ -517,11 +514,16 @@ private fun MachineDetails(node: ExecutionNode) {
     if (!technical) return
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         node.diskAccounting?.let { disk ->
-            Text(
+            Explained(
                 "Capacité disque",
-                Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleSmall,
-            )
+                "Ces mesures se recoupent. Les disques restent sur cette machine ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
+            ) {
+                Text(
+                    "Capacité disque",
+                    Modifier.weight(1f, fill = false).semantics { heading() },
+                    style = MaterialTheme.typography.titleSmall,
+                )
+            }
             Note(
                 "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
             )
@@ -532,9 +534,6 @@ private fun MachineDetails(node: ExecutionNode) {
             disk.estimatedStarts?.let {
                 Note("Démarrages estimés avant préparation (8 Gio chacun) · $it")
             }
-            Note(
-                "Ces mesures se recoupent. Les disques restent sur cette machine ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement."
-            )
         }
         Note(
             "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.isNative()) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}"

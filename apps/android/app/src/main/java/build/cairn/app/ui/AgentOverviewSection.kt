@@ -220,6 +220,12 @@ internal fun InlineError(text: String) {
     )
 }
 
+/** A short line under a title or a control, with its longer explanation behind an "i". */
+@Composable
+internal fun Note(text: String, about: String, help: String?, modifier: Modifier = Modifier) {
+    Explained(about, help, modifier) { Note(text, Modifier.weight(1f, fill = false)) }
+}
+
 @Composable
 internal fun Note(text: String, modifier: Modifier = Modifier) {
     Text(
@@ -266,10 +272,22 @@ internal fun LockedChip(label: String = "🔒 Fixé") {
 
 @Composable
 private fun LockedNotice() {
-    InfoBox(
+    Explained(
+        "Accès de l’agent principal",
         "L’agent principal a toujours accès à tous les projets, skills et connexions MCP, y compris futurs. Créez un autre agent pour un accès restreint.",
-        Modifier.padding(top = 12.dp),
-    )
+        Modifier.padding(top = 12.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .padding(start = 14.dp),
+    ) {
+        Text(
+            "L’agent principal a accès à tous les projets, skills et MCP, y compris futurs.",
+            Modifier.weight(1f).padding(vertical = 14.dp),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+    }
 }
 
 @Composable
@@ -417,12 +435,12 @@ private fun AgentSettings(
     val agent = draft.agent
     val access = agent.access
     Column {
-        if (creating)
-            Note(
-                "Donnez-lui un nom et un moteur, puis choisissez ses accès. Il est créé avec le bouton en bas de l’écran.",
-                Modifier.padding(top = 12.dp),
-            )
-        SignalSection("Identité")
+        SignalSection(
+            "Identité",
+            help =
+                "Donnez-lui un nom et un moteur, puis choisissez ses accès. Il est créé avec le bouton en bas de l’écran."
+                    .takeIf { creating },
+        )
         OverviewRow(
             AgentSection.Identity,
             agent.description.take(60),

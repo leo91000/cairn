@@ -26,6 +26,7 @@ import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import PluginMark from './PluginMark.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{
   source: PluginSourceChoice
@@ -34,6 +35,10 @@ const props = defineProps<{
   selected: string
 }>()
 const emit = defineEmits<{ select: [project: PluginProject] }>()
+const pickerHelp = computed(() => [
+  `${props.source.description || `Pick a project from ${props.source.pluginName}.`} It is cloned when you save.`,
+  'With a keyboard: ↑ and ↓ to browse, Enter to choose, Esc to clear.',
+].join('\n\n'))
 const projects = ref<PluginProject[]>([])
 const query = ref('')
 const loading = ref(false)
@@ -198,7 +203,8 @@ onBeforeUnmount(() => observer?.disconnect())
       <div class="flex min-w-0 items-center justify-between gap-3">
         <p class="flex min-w-0 items-center gap-2 text-xs text-muted">
           <PluginMark :plugin="source.pluginId" :brand="source.brand" :size="20" />
-          <span>{{ source.description || `Pick a project from ${source.pluginName}.` }} It is cloned when you save.</span>
+          <span>{{ source.pluginName }}</span>
+          <UiHelp :about="source.pluginName" :text="pickerHelp" />
         </p>
         <button
           type="button"
@@ -338,9 +344,6 @@ onBeforeUnmount(() => observer?.disconnect())
           </UiButton>
         </div>
       </div>
-      <p class="text-2xs text-subtle phone:hidden">
-        <kbd class="rounded border border-line px-1">↑</kbd> <kbd class="rounded border border-line px-1">↓</kbd> to browse · <kbd class="rounded border border-line px-1">Enter</kbd> to choose · <kbd class="rounded border border-line px-1">Esc</kbd> to clear
-      </p>
     </template>
   </section>
 </template>

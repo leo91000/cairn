@@ -55,7 +55,7 @@ internal fun AppearanceBottomSheet(
                 modifier = Modifier.semantics { heading() },
             )
             Text(
-                "Choisissez le thème de Cairn sur cet appareil.",
+                "Sur cet appareil",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

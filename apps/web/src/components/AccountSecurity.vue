@@ -324,7 +324,7 @@ onMounted(() => {
     <template v-if="part !== 'deletion'">
       <SettingsSection
         title="Where you are signed in"
-        description="Sign out a lost device to close its live views. Agent work continues on your installations."
+        help="Sign out a lost device to close its live views. Agent work continues on your installations."
       >
         <ul>
           <SettingsRow
@@ -369,8 +369,16 @@ onMounted(() => {
         <p v-if="!sessions.length" role="status" class="py-4 text-[13px] text-muted">
           {{ busy ? 'Loading your devices…' : 'Your devices could not be read.' }}
         </p>
-        <SettingsRow detail="Signing out the others needs an email code or passkey confirmed in the last five minutes." class="border-t!">
-          <template #label />
+        <SettingsRow
+          label="signing out other devices"
+          help="Signing out the others needs an email code or passkey confirmed in the last five minutes."
+          class="border-t!"
+        >
+          <template #label>
+            <p class="text-[13px] leading-relaxed text-muted">
+              Needs a recent identity confirmation.
+            </p>
+          </template>
           <div class="flex flex-wrap gap-2">
             <UiButton
               size="small"
@@ -397,7 +405,7 @@ onMounted(() => {
       </SettingsSection>
       <SettingsSection
         title="Access history"
-        description="Account and installation access changes from the last 90 days."
+        help="Account and installation access changes from the last 90 days."
       >
         <ul class="text-[13px]">
           <li v-for="event in historyShown" :key="event.id" class="flex flex-wrap justify-between gap-x-4 gap-y-1 border-t border-line py-3 first:border-t-0">

@@ -260,7 +260,10 @@ private fun NewSkillSheet(
             textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace),
             keyboardOptions = InputKeyboards.Literal,
             isError = problem != null,
-            supportingText = { Text(problem ?: "Ce nom sera aussi celui déclaré dans SKILL.md.") },
+            trailingIcon = {
+                HelpTip("Nom du dossier", "Ce nom sera aussi celui déclaré dans SKILL.md.")
+            },
+            supportingText = problem?.let { { Text(it) } },
         )
         Eyebrow("Portée")
         SkillScopeChips(state.projects, scope) { scope = it }

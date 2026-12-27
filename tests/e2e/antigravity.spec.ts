@@ -276,7 +276,7 @@ test('Antigravity composes Google Cloud credentials with their project and regio
     private_key: '-----BEGIN PRIVATE KEY-----\nsynthetic-browser-private-key\n-----END PRIVATE KEY-----\n',
     client_email: 'agent@synthetic-browser-project.iam.gserviceaccount.com',
   }
-  const credentials = dialog.getByLabel('Credentials JSON')
+  const credentials = dialog.getByRole('textbox', { name: 'Credentials JSON' })
   await credentials.fill(JSON.stringify(serviceAccount))
   await expect(save).toBeEnabled()
 

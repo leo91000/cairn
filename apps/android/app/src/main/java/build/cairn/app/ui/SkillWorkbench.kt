@@ -775,7 +775,11 @@ private fun SkillAccess(
             .padding(bottom = 32.dp)
             .testTag("skill-access")
     ) {
-        SignalSection("Agents avec accès", allowed.size.takeIf { state.agentsLoaded })
+        SignalSection(
+            "Agents avec accès",
+            allowed.size.takeIf { state.agentsLoaded },
+            help = "L’accès se règle sur la page de chaque agent.",
+        )
         if (!state.agentsLoaded) Unlisted("Agents indisponibles.", failed)
         else if (allowed.isEmpty()) Note("Aucun agent n’a accès à ce skill.")
         allowed.forEachIndexed { index, agent ->
@@ -788,7 +792,6 @@ private fun SkillAccess(
                 open(agent.id)
             }
         }
-        Note("L’accès se règle sur la page de chaque agent.", Modifier.padding(top = 10.dp))
     }
 }
 
@@ -1489,13 +1492,12 @@ private fun FileActionsSheet(
                 ) {
                     Icon(CairnIcons.Terminal, null, Modifier.size(22.dp))
                     Spacer(Modifier.width(16.dp))
-                    Column(Modifier.weight(1f)) {
+                    Explained(
+                        "Exécutable",
+                        "Les scripts exécutables gardent leur mode dans la VM.",
+                        Modifier.weight(1f),
+                    ) {
                         Text("Exécutable", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Les scripts exécutables gardent leur mode dans la VM.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                     Switch(
                         file.executable,
@@ -1579,10 +1581,7 @@ private fun PathSheet(
             keyboardOptions = InputKeyboards.Literal,
             isError = (refused ?: problem) != null && path.isNotEmpty(),
             supportingText = {
-                Text(
-                    (refused ?: problem)?.takeIf { path.isNotEmpty() }
-                        ?: "Séparez les dossiers par /, par exemple scripts/check.sh."
-                )
+                Text((refused ?: problem)?.takeIf { path.isNotEmpty() } ?: "Ex. scripts/check.sh")
             },
         )
     }
@@ -1651,18 +1650,19 @@ private fun ChangesSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
+                Explained(
                     "Modifications non enregistrées",
+                    "Elles seront envoyées ensemble à l’enregistrement, à partir de la révision ${draft.base?.revision?.take(8).orEmpty()}.",
                     Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleLarge,
-                )
+                ) {
+                    Text(
+                        "Modifications non enregistrées",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
                 ActionIcon("Fermer les modifications", CairnIcons.Close, onClick = close)
             }
-            Text(
-                "Elles seront envoyées ensemble à l’enregistrement, à partir de la révision ${draft.base?.revision?.take(8).orEmpty()}.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             changes.forEach { change ->
                 val (icon, label, color) =
                     when (change) {

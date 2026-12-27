@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { notify } from '../api'
-import { formatInstallationCommand, INSTALLATION_INSTRUCTIONS } from '../beacon-session'
+import { formatInstallationCommand, INSTALLATION_INSTRUCTIONS, INSTALLATION_SUMMARY } from '../beacon-session'
 import { Check, Copy } from '../icons'
 import Icon from './Icon.vue'
 import UiAlert from './UiAlert.vue'
+import UiHelp from './UiHelp.vue'
 
 /** The command that adds an installation. An empty code is still being generated. */
 const props = defineProps<{ code: string }>()
@@ -64,9 +65,10 @@ async function copy() {
         autocomplete="off"
         class="font-mono"
       ></label>
-      <p class="text-[13px] leading-relaxed text-muted">
-        {{ INSTALLATION_INSTRUCTIONS }}
-      </p>
+      <div class="flex min-w-0 items-center gap-1 text-[13px] leading-relaxed text-muted">
+        <p>{{ INSTALLATION_SUMMARY }}</p>
+        <UiHelp about="running this command" :text="INSTALLATION_INSTRUCTIONS" />
+      </div>
       <div v-if="$slots.default" class="flex flex-wrap gap-2">
         <slot />
       </div>

@@ -110,7 +110,7 @@ test('claims an installation and sends after relay restarts and beacon session r
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     expect(code.length).toBeGreaterThanOrEqual(32)
-    await expect(page.getByText('This code expires in 10 minutes.')).toBeVisible()
+    await expect(page.getByText('Expires in 10 minutes. Run on your Linux x86-64 machine.', { exact: true })).toBeVisible()
     const installation = start('target/debug/cairn', {
       DATA_DIR: join(root, 'data'),
       AGENT_HOME: join(root, 'home'),

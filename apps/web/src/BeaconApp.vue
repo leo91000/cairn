@@ -78,6 +78,7 @@ import SettingsSection from './components/SettingsSection.vue'
 import SocialBrandIcon from './components/SocialBrandIcon.vue'
 import UiAlert from './components/UiAlert.vue'
 import UiButton from './components/UiButton.vue'
+import UiHelp from './components/UiHelp.vue'
 import VirtualSelect from './components/VirtualSelect.vue'
 import WebUpdateNotice from './components/WebUpdateNotice.vue'
 import { restoreInstallationDrafts, transferInstallationDrafts, transferParameter } from './draft-transfer'
@@ -1056,7 +1057,7 @@ onMounted(async () => {
         <SettingsSection title="General" label="General">
           <SettingsRow label="Owner" :detail="installation.role === 'owner' ? session.account?.email : 'The account that shared this installation'" />
           <SettingsRow label="Your access" :detail="installation.role === 'owner' ? 'Owner' : 'Member'" />
-          <SettingsRow label="Another installation" detail="Keeps other conversations and accounts apart, on a machine of its own.">
+          <SettingsRow label="Another installation" help="Keeps other conversations and accounts apart, on a machine of its own.">
             <UiButton
               size="small"
               class="rounded-full"
@@ -1069,27 +1070,32 @@ onMounted(async () => {
         </SettingsSection>
         <SettingsSection v-if="installationHost && installation.role === 'owner'" title="Web address" label="Web address">
           <form class="grid min-w-0 grid-cols-1 gap-3 py-5 text-sm" @submit.prevent="saveSubdomain">
-            <label>
-              Installation subdomain
-              <span class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-                <input
-                  v-model="subdomain"
-                  required
-                  maxlength="63"
-                  autocapitalize="none"
-                  autocomplete="off"
-                  :spellcheck="false"
-                  class="min-w-40 flex-1 basis-40"
-                  :disabled="busy"
-                  aria-describedby="subdomain-help"
-                  @input="subdomainError = ''"
-                >
-                <span aria-hidden="true" class="font-normal wrap-anywhere text-muted">.{{ domainSuffix }}</span>
-              </span>
-            </label>
-            <p id="subdomain-help" class="text-[13px] leading-relaxed text-muted">
-              Use lowercase letters, digits and internal hyphens. Old addresses stay reserved and redirect here.
-              Save any browser drafts before changing the address. They stay on the old site.
+            <div class="relative min-w-0">
+              <label>
+                Installation subdomain
+                <span class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+                  <input
+                    v-model="subdomain"
+                    required
+                    maxlength="63"
+                    autocapitalize="none"
+                    autocomplete="off"
+                    :spellcheck="false"
+                    class="min-w-40 flex-1 basis-40"
+                    :disabled="busy"
+                    aria-describedby="subdomain-help"
+                    @input="subdomainError = ''"
+                  >
+                  <span aria-hidden="true" class="font-normal wrap-anywhere text-muted">.{{ domainSuffix }}</span>
+                </span>
+              </label>
+              <UiHelp id="subdomain-help" corner about="Installation subdomain">
+                Use lowercase letters, digits and internal hyphens. Old addresses stay reserved and redirect here.
+                Save any browser drafts before changing the address. They stay on the old site.
+              </UiHelp>
+            </div>
+            <p class="text-[13px] leading-relaxed text-muted">
+              Save browser drafts first: they stay on the old address.
             </p>
             <UiAlert v-if="subdomainError" class="my-0!">
               {{ subdomainError }}
@@ -1337,11 +1343,14 @@ onMounted(async () => {
         </SettingsRow>
       </ul>
       <div class="grid min-w-0 grid-cols-1 gap-3">
-        <p v-if="!session.installations.length" class="text-sm text-muted">
-          Your Cairn account is ready. Choose Add an installation to get a command,
-          then run it on your Linux x86-64 machine. The installation
-          will appear here; choose Refresh installations once it is connected.
-        </p>
+        <div v-if="!session.installations.length" class="flex min-w-0 items-center gap-1 text-sm text-muted">
+          <p>Add an installation, then run the command on your Linux x86-64 machine.</p>
+          <UiHelp about="adding an installation">
+            Your Cairn account is ready. Choose Add an installation to get a command,
+            then run it on your Linux x86-64 machine. The installation
+            will appear here; choose Refresh installations once it is connected.
+          </UiHelp>
+        </div>
         <div class="flex flex-wrap gap-2.5">
           <UiButton
             variant="primary"

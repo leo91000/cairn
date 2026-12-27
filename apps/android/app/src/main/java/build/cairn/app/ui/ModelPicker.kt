@@ -800,7 +800,7 @@ internal fun ModelPicker(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                "Au prochain message, ${providerLabel(provider)} reprend le contexte du chat et les fichiers existants.",
+                                "Au prochain message, ${providerLabel(provider)} reprend le contexte et les fichiers.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -856,21 +856,18 @@ internal fun ModelPicker(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                     ) {
-                        Column(
-                            Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        Explained(
+                            "Modèles de vos connexions",
+                            if (provider == "antigravity")
+                                "Chaque modèle passe par une connexion de son type : clé API Gemini, Google Cloud ou compte Google."
+                            else
+                                "L’accès dépend de l’offre, du solde et des réglages Privacy du fournisseur. Un modèle affiché peut rester bloqué à l’utilisation.",
+                            Modifier.padding(start = 12.dp),
                         ) {
                             Text(
                                 "Modèles de vos connexions",
+                                Modifier.weight(1f, fill = false),
                                 style = MaterialTheme.typography.labelLarge,
-                            )
-                            Text(
-                                if (provider == "antigravity")
-                                    "Chaque modèle passe par une connexion de son type : clé API Gemini, Google Cloud ou compte Google."
-                                else
-                                    "L’accès dépend de l’offre, du solde et des réglages Privacy du fournisseur. Un modèle affiché peut rester bloqué à l’utilisation.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -1437,12 +1434,20 @@ private fun RouteControl(
     }
     if (routes.isEmpty()) return
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
+        Explained(
             "Connexion",
+            if (pinned != null)
+                "Uniquement sur ${pinned.providerName}. Si sa limite est atteinte, l’exécution attend."
+            else
+                "Essaie ${routes.joinToString(", puis ") { it.providerName }}, dans l’ordre de vos connexions.",
             Modifier.weight(1f),
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurfaceVariant,
-        )
+        ) {
+            Text(
+                "Connexion",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+            )
+        }
         Text(
             pinned?.providerName ?: "Auto",
             style = MaterialTheme.typography.titleSmall,
@@ -1465,10 +1470,8 @@ private fun RouteControl(
         }
     }
     Text(
-        if (pinned != null)
-            "Uniquement sur ${pinned.providerName}. Si sa limite est atteinte, l’exécution attend."
-        else
-            "Essaie ${routes.joinToString(", puis ") { it.providerName }}, dans l’ordre de vos connexions.",
+        if (pinned != null) "Attend si la limite est atteinte."
+        else "Dans l’ordre de vos connexions.",
         style = MaterialTheme.typography.bodySmall,
         color = colors.onSurfaceVariant,
     )
@@ -1476,15 +1479,21 @@ private fun RouteControl(
 }
 
 @Composable
-private fun ModelSettingHeading(label: String, value: String, defaultNote: String?) {
+private fun ModelSettingHeading(
+    label: String,
+    value: String,
+    defaultNote: String?,
+    help: String? = null,
+) {
     val colors = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            label,
-            Modifier.weight(1f),
-            style = MaterialTheme.typography.labelLarge,
-            color = colors.onSurfaceVariant,
-        )
+        Explained(label, help, Modifier.weight(1f)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.onSurfaceVariant,
+            )
+        }
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1749,6 +1758,14 @@ private fun SpeedControl(
         "Vitesse",
         speedLabel(applied, knownTiers),
         defaultLabel.takeIf { value.isBlank() && offered },
+        help =
+            when {
+                !offered ->
+                    "Le catalogue de Codex ne liste pas la vitesse ${speedLabel(current, knownTiers)} pour ce modèle : ses tours passeront sans doute en Standard ; chaque tour l’indique."
+                tier?.limited == true ->
+                    "Tous vos comptes Codex ne la confirment pas ; les exécutions privilégient un compte qui la confirme. Chaque tour indique s’il passe en Standard ou si Codex ne peut pas confirmer la vitesse."
+                else -> null
+            },
     )
     FlowRow(
         Modifier.testTag("speed-options").semantics { contentDescription = "Vitesse" },
@@ -1769,7 +1786,7 @@ private fun SpeedControl(
     }
     if (!offered)
         Text(
-            "Le catalogue de Codex ne liste pas la vitesse ${speedLabel(current, knownTiers)} pour ce modèle : ses tours passeront sans doute en Standard ; chaque tour l’indique.",
+            "Vitesse ${speedLabel(current, knownTiers)} non listée, sans doute Standard.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.tertiary,
         )
@@ -1777,9 +1794,7 @@ private fun SpeedControl(
         Text(
             listOfNotNull(
                     tier.description.ifBlank { "Vitesse ${tier.name}" },
-                    if (tier.limited)
-                        "Tous vos comptes Codex ne la confirment pas ; les exécutions privilégient un compte qui la confirme. Chaque tour indique s’il passe en Standard ou si Codex ne peut pas confirmer la vitesse."
-                    else null,
+                    "Non confirmée par tous vos comptes Codex".takeIf { tier.limited },
                 )
                 .joinToString(" · "),
             style = MaterialTheme.typography.bodySmall,

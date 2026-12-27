@@ -112,11 +112,24 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
                 }
         }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Portrait", style = MaterialTheme.typography.titleMedium)
+        val help =
+            listOf(
+                    if (configured) "La génération utilise le quota de votre abonnement Codex."
+                    else
+                        "Connectez et activez un compte Codex dans Connexions pour générer des portraits.",
+                    "Import : PNG, JPEG ou WebP · 5 Mo maximum. L’image est recadrée en carré. Le portrait est enregistré immédiatement.",
+                )
+                .joinToString("\n\n")
+        Explained("Portrait", help) {
+            Text(
+                "Portrait",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
         AgentAvatar(agent.name, agent.id, 64.dp)
         Text(
-            if (configured) "La génération utilise le quota de votre abonnement Codex."
-            else "Connectez et activez un compte Codex dans Connexions pour générer des portraits.",
+            if (configured) "Utilise votre quota Codex." else "Compte Codex requis pour générer.",
             style = MaterialTheme.typography.bodySmall,
         )
         if (agent.avatar?.status == "generating")
@@ -139,7 +152,7 @@ internal fun AgentPortraitEditor(vm: CairnViewModel, state: Workspace, initial: 
             }
         }
         Text(
-            "PNG, JPEG ou WebP · 5 Mo maximum. Le portrait est enregistré immédiatement.",
+            "PNG, JPEG, WebP · 5 Mo max. Enregistré immédiatement.",
             style = MaterialTheme.typography.bodySmall,
         )
         if (agent.avatar?.status == "failed")

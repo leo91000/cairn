@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import build.cairn.app.data.*
@@ -26,20 +27,22 @@ fun NotificationSettings(vm: CairnViewModel) {
             if (allowed) vm.perform { setNativeNotifications(true) }
         }
     Panel {
-        Text("Notifications", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Être prévenu lorsqu’un agent vous pose une question, ou termine ce que vous lui avez demandé."
-        )
+        Explained(
+            "Notifications",
+            "Être prévenu lorsqu’un agent vous pose une question, ou termine ce que vous lui avez demandé.\n\nRecevez les notifications de toutes vos installations accessibles avec un seul enregistrement de cet appareil. Android peut retarder leur réception pour économiser la batterie.",
+        ) {
+            Text(
+                "Notifications",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
         Toggle("Notifications push", enabled) { next ->
             if (next && Build.VERSION.SDK_INT >= 33 && !allowed)
                 permission.launch(Manifest.permission.POST_NOTIFICATIONS)
             else vm.perform { setNativeNotifications(next) }
         }
         if (reenrollmentRequired) Text(NATIVE_PUSH_REENROLLMENT_MESSAGE)
-        Text(
-            "Recevez les notifications de toutes vos installations accessibles avec un seul enregistrement de cet appareil. Android peut retarder leur réception pour économiser la batterie.",
-            style = MaterialTheme.typography.bodySmall,
-        )
         if (!allowed) Text("Les notifications sont actuellement désactivées dans Android.")
         TextButton(
             onClick = {

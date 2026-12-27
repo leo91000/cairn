@@ -15,6 +15,7 @@ import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import { fillSessionStorage } from './account-draft-journey'
 import { closeBeaconJourney } from './beacon-journey-fixture'
+import { expectHelp } from './help'
 import { revokeMcpClient } from './mcp-revocation'
 import { NativeFixture } from './native-fixture'
 import { openSettings, sidebar } from './navigation'
@@ -112,8 +113,10 @@ test('selects installations, remembers the last one and honours deep workspace U
     await openSettings(page, 'Machines')
     await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
     const nodeDialog = page.getByRole('dialog', { name: 'Add a machine' })
-    await expect(nodeDialog).toContainText('no manager address, certificate or open port is needed')
-    await expect(nodeDialog).toContainText('encrypted end to end')
+    await nodeDialog.getByRole('button', { name: 'About Adding a machine', exact: true }).click()
+    await expect(nodeDialog.getByText('no manager address, certificate or open port is needed')).toBeVisible()
+    await expect(nodeDialog.getByText('encrypted end to end')).toBeVisible()
+    await page.keyboard.press('Escape')
     await nodeDialog.getByLabel('Machine name').fill('Office machine')
     await nodeDialog.getByRole('button', { name: 'Create enrollment code' }).click()
     const beaconScript = `${url}/install/node.sh`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -122,7 +125,7 @@ test('selects installations, remembers the last one and honours deep workspace U
     // A LAN or VPN address remains available to keep node traffic off the beacon.
     await nodeDialog.getByLabel('Machine name').fill('VPN machine')
     await nodeDialog.getByText('Connect directly instead').click()
-    await nodeDialog.getByLabel('Direct manager address').fill('https://manager.vpn.example:4310/')
+    await nodeDialog.getByLabel('Direct manager address', { exact: true }).fill('https://manager.vpn.example:4310/')
     await nodeDialog.getByRole('button', { name: 'Create enrollment code' }).click()
     await expect(nodeDialog.getByLabel('Machine installation command')).toHaveText('curl --fail --silent --show-error \'https://manager.vpn.example:4310/internal/nodes/install.sh\' | sudo bash -s -- \'https://manager.vpn.example:4310\'')
     await expect(nodeDialog.getByLabel('Single-use enrollment code')).toHaveText(/^[\w-]{43}$/)
@@ -344,7 +347,8 @@ test('selects installations, remembers the last one and honours deep workspace U
     await expect(page.getByText('Browser MCP client', { exact: true })).toBeVisible()
 
     const tokenDialog = page.getByRole('dialog')
-    await expect(tokenDialog).toContainText('This token is shown once')
+    await expect(tokenDialog.getByText('Shown once. Store it securely.', { exact: true })).toBeVisible()
+    await expectHelp(tokenDialog, 'this token', 'use it as a Bearer token in your MCP client')
     await tokenDialog.getByRole('button', { name: 'Close dialog', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke Browser MCP client', exact: true }).click()
     await expect(page.getByText('Browser MCP client', { exact: true })).toHaveCount(0)

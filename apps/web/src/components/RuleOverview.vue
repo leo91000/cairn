@@ -39,6 +39,7 @@ import PluginMark from './PluginMark.vue'
 import RuleRunMark from './RuleRunMark.vue'
 import RuleTrial from './RuleTrial.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 // A rule told in one page: what happens, what it did lately, and which version runs.
 const props = defineProps<{
@@ -230,9 +231,12 @@ watch(error, async (next) => {
         aria-labelledby="rule-lately"
         class="min-w-0"
       >
-        <h3 id="rule-lately" tabindex="-1" class="mb-3 text-lg! font-bold!">
-          Last {{ DAYS }} days
-        </h3>
+        <div class="mb-3 flex items-center gap-1">
+          <h3 id="rule-lately" tabindex="-1" class="text-lg! font-bold!">
+            Last {{ DAYS }} days
+          </h3>
+          <UiHelp :about="`Last ${DAYS} days`" :text="`${summary.skipped ? 'A launch is skipped while a conversation of the rule still works. ' : ''}An event that led to no action leaves no run here.`" />
+        </div>
         <div v-if="error" class="grid justify-items-start gap-2 text-[13px] text-muted" role="alert">
           The runs could not be loaded. {{ error }}
           <UiButton size="small" data-runs-retry @click="load">
@@ -258,9 +262,6 @@ watch(error, async (next) => {
           </p>
           <p v-if="runs.runsTruncated.length" class="mt-1 text-xs text-muted">
             Some may be missing: Cairn keeps the 200 latest runs of a rule.
-          </p>
-          <p class="mt-1 text-xs text-muted">
-            {{ summary.skipped ? 'A launch is skipped while a conversation of the rule still works. ' : '' }}An event that led to no action leaves no run here.
           </p>
           <ul v-if="recent.length" class="mt-3 divide-y divide-line border-y border-line">
             <li v-for="run in recent" :key="run.id" class="flex min-h-10 items-center gap-2.5 text-[13px]">

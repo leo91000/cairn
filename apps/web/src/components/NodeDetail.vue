@@ -34,6 +34,7 @@ import NodeMeter from './NodeMeter.vue'
 import NodeStorage from './NodeStorage.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 
 // Everything about one machine, in four sections: how it is doing, who may use it, its disks, and its settings.
@@ -251,9 +252,12 @@ const reserve = computed(() => {
           </section>
 
           <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="node-capacity">
-            <h3 id="node-capacity" class="eyebrow mb-3.5">
-              Shared capacity
-            </h3>
+            <div class="mb-3.5 flex items-center gap-1">
+              <h3 id="node-capacity" class="eyebrow">
+                Shared capacity
+              </h3>
+              <UiHelp class="-my-1" about="Shared capacity" text="Limits set for Cairn, shared by all slots." />
+            </div>
             <p v-if="!live" class="mb-3 text-xs text-muted">
               Last reported values: this machine is not reporting.
             </p>
@@ -300,7 +304,7 @@ const reserve = computed(() => {
               </div>
             </dl>
             <p class="mt-3 text-xs text-muted">
-              Limits set for Cairn, shared by all slots. {{ node.occupiedSlots ?? 0 }} active or reserved.
+              {{ node.occupiedSlots ?? 0 }} active or reserved.
             </p>
           </section>
 
@@ -366,10 +370,13 @@ const reserve = computed(() => {
         <!-- Access stays mounted, so a privilege preview started there still opens after switching sections. -->
         <div v-show="section === 'access'">
           <section class="border-b border-line px-6.5 py-5 phone:px-5" :aria-label="`Agents on ${node.name}`">
-            <div class="mb-3.5 flex items-baseline justify-between gap-3">
-              <h3 class="eyebrow">
-                Agents allowed
-              </h3>
+            <div class="mb-3.5 flex items-center justify-between gap-3">
+              <div class="flex items-center gap-1">
+                <h3 class="eyebrow">
+                  Agents allowed
+                </h3>
+                <UiHelp class="-my-1" about="Agents allowed" text="Access is set on each agent’s page." />
+              </div>
               <RouterLink to="/agents" class="text-xs font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                 Manage access from the agents ›
               </RouterLink>
@@ -396,9 +403,6 @@ const reserve = computed(() => {
                 {{ exclusive.join(', ') }}
               </p>
             </template>
-            <p class="mt-4 text-xs text-muted">
-              Access is set on each agent’s page.
-            </p>
           </section>
           <section v-if="native" class="px-6.5 py-5 phone:px-5" aria-labelledby="node-native">
             <h3
@@ -424,9 +428,12 @@ const reserve = computed(() => {
 
         <template v-if="section === 'storage'">
           <section v-if="node.diskAccounting" class="border-b border-line px-6.5 py-5 phone:px-5" aria-label="Disk capacity details">
-            <h3 class="eyebrow mb-3.5">
-              Disk capacity
-            </h3>
+            <div class="mb-3.5 flex items-center gap-1">
+              <h3 class="eyebrow">
+                Disk capacity
+              </h3>
+              <UiHelp class="-my-1" about="Disk capacity" text="These figures overlap. Disks remain on this machine. Environment expiration and deletion release space; waiting conversations take priority over further growth." />
+            </div>
             <dl class="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 text-sm">
               <dt class="text-muted">
                 Stored locally
@@ -463,9 +470,6 @@ const reserve = computed(() => {
                 </dd>
               </template>
             </dl>
-            <p class="mt-3 text-xs text-muted">
-              These figures overlap. Disks remain on this machine. Environment expiration and deletion release space; waiting conversations take priority over further growth.
-            </p>
           </section>
           <section v-if="node.staleDisks?.count" class="flex items-center justify-between gap-3 border-b border-line px-6.5 py-4 text-sm phone:px-5">
             <span>Old disks: {{ formatMiB(node.staleDisks.diskMiB) }} from {{ node.staleDisks.count }} conversation{{ node.staleDisks.count > 1 ? 's' : '' }}</span>

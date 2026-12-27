@@ -27,6 +27,7 @@ import Modal from './Modal.vue'
 import ProviderMark from './ProviderMark.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSwitch from './UiSwitch.vue'
 import UsageBar from './UsageBar.vue'
 import UsageRing from './UsageRing.vue'
@@ -258,7 +259,7 @@ const note = computed(() => {
           >
         </label>
         <div class="flex items-center justify-between gap-4 text-sm">
-          <span>Parallel runs<small class="block text-2xs text-muted">Lowering it lets current runs finish</small></span>
+          <span class="flex items-center gap-1">Parallel runs<UiHelp about="Parallel runs" text="Lowering it lets current runs finish." /></span>
           <span class="inline-flex h-9 items-center rounded-full border border-line phone:h-11.5">
             <button
               type="button"
@@ -282,7 +283,10 @@ const note = computed(() => {
           </span>
         </div>
         <div class="flex items-center justify-between gap-4 text-sm">
-          <label for="account-new-runs" class="block! flex-1 cursor-pointer text-sm! font-normal! text-ink!">Use for new runs<small class="block text-2xs! text-muted!">Turn off to pause this account</small></label>
+          <div class="flex min-w-0 flex-1 items-center gap-1">
+            <label for="account-new-runs" class="block! cursor-pointer text-sm! font-normal! text-ink!">Use for new runs</label>
+            <UiHelp about="Use for new runs" text="Turn off to pause this account." />
+          </div>
           <UiSwitch
             input-id="account-new-runs"
             :model-value="account.enabled"

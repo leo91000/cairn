@@ -501,7 +501,9 @@ class AccountsJourneyTest {
 
     private fun openAntigravity() {
         openProvider("Antigravity")
-        waitText("Une clé API Gemini, des identifiants Google Cloud ou un compte Google.")
+        waitText("Recommandé · Google AI Studio")
+        waitText("Fichier JSON, projet et région")
+        waitText("Page de Google · usage personnel uniquement")
     }
 
     private fun waitForSignInDismissal() {

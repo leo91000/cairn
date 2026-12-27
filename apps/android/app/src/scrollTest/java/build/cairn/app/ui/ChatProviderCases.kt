@@ -247,7 +247,7 @@ abstract class ChatProviderCases {
             }
             compose
                 .onNodeWithText(
-                    "Au prochain message, Claude Code reprend le contexte du chat et les fichiers existants."
+                    "Au prochain message, Claude Code reprend le contexte et les fichiers."
                 )
                 .assertExists()
             compose.onNodeWithText("Terminé").performClick()

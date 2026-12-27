@@ -107,7 +107,7 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
         if (Build.VERSION.SDK_INT >= 28)
             SignalRow(
                 "Créer une passkey",
-                "Avec l’empreinte, le visage ou le code du téléphone",
+                "Empreinte, visage ou code du téléphone",
                 leading = { RowMark(CairnIcons.Key) },
                 enabled = !state.busy,
             ) {
@@ -135,8 +135,14 @@ fun AccountSettings(vm: CairnViewModel, state: Workspace) {
         SignalSection("Sécurité")
         SignalRow(
             "Confirmer mon identité",
-            "Demandé avant un changement sensible, comme réactiver les notifications push",
             leading = { RowMark(CairnIcons.Shield) },
+            trailing = {
+                HelpTip(
+                    "Confirmer mon identité",
+                    "Demandé avant un changement sensible, comme réactiver les notifications push.",
+                )
+                RowEnd(null)
+            },
             enabled = !state.busy,
         ) {
             vm.clearMessage()
@@ -264,10 +270,10 @@ internal fun ConfirmIdentitySheet(
             state.error?.let { ErrorNotice(it, vm::clearMessage) }
             val sent = challenge
             if (sent != null) {
-                Text(
+                Note(
+                    "Utilisez le code du dernier e-mail.",
+                    "Code de confirmation",
                     "Utilisez le code du dernier e-mail. Cairn en envoie un nouveau après l’expiration du précédent.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OtpCodeField("Code de confirmation", code, { code = it }, enabled = !state.busy)
                 MainAction(

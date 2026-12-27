@@ -15,6 +15,7 @@ import {
 } from '../plugin-grants'
 import AccessChip from './AccessChip.vue'
 import PluginResourcePicker from './PluginResourcePicker.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 
 const props = defineProps<{
@@ -35,6 +36,14 @@ const modes = [
   { value: 'full' as const, label: 'Full access' },
   { value: 'selected' as const, label: 'Choose contributions' },
 ]
+const modeHelp = [
+  'Full access: all current and future contributions. Run credentials require the explicit supplier choice below. Shared setup steps are available only with full access.',
+  'Choose contributions: only checked contributions are granted. New contributions stay off. Nothing is granted until you save.',
+].join('\n\n')
+const credentialsHelp = [
+  'Run credentials give direct access to everything this service account can do and void tool resource restrictions. One instance per plugin package supplies them.',
+  'Removing this supplier leaves no credentials until you choose another instance. Full access to other instances does not supply credentials.',
+].join('\n\n')
 const label = (item: { kind: typeof available.value[number]['kind'], name: string }) => contributionLabel(props.manifest, item)
 // Credentials and instructions are named by their kind already.
 const tagged = (item: { kind: typeof available.value[number]['kind'] }) => !['runCredentials', 'instructions'].includes(item.kind)
@@ -102,19 +111,19 @@ function supplier(on: boolean) {
 
 <template>
   <div class="grid w-full gap-3">
-    <UiSegments
-      v-model="mode"
-      :label="`Access to ${instanceName}`"
-      :options="modes"
-      stretch
-    />
+    <div class="flex min-w-0 items-center gap-1">
+      <UiSegments
+        v-model="mode"
+        :label="`Access to ${instanceName}`"
+        :options="modes"
+        stretch
+      />
+      <UiHelp :about="`Access to ${instanceName}`" :text="modeHelp" />
+    </div>
     <p v-if="mode === 'full'" class="text-xs text-muted">
-      All current and future contributions. Run credentials require the explicit supplier choice below. Shared setup steps are available only with full access.
+      {{ manifest.runCredentials ? 'Everything it offers, now and in the future, except run credentials: choose their supplier below.' : 'Everything it offers, now and in the future.' }}
     </p>
     <div v-if="mode === 'selected'" class="grid gap-3">
-      <p class="text-xs text-muted">
-        Only checked contributions are granted. New contributions stay off. Nothing is granted until you save.
-      </p>
       <div v-if="stale.length" role="alert" class="grid gap-2 rounded-lg border border-warning p-3">
         <p class="text-sm text-warning">
           Some saved grants refer to contributions this plugin no longer provides. Remove each stale grant before saving.
@@ -160,6 +169,7 @@ function supplier(on: boolean) {
         </div>
         <PluginResourcePicker
           v-if="held(item) && ['tool', 'command', 'hook'].includes(item.kind) && item.resourceTypes.length"
+          :contribution="item.description"
           :model-value="held(item)!.resources"
           :plugin-id="manifest.id"
           :instance-id="instanceId"
@@ -170,14 +180,17 @@ function supplier(on: boolean) {
           This grant has stale resource restrictions and fails closed. Remove the contribution to revoke its access.
         </p>
         <p v-else-if="held(item)" class="text-xs text-muted">
-          {{ item.kind === 'condition' ? 'No resource restriction. Waiting remains limited by project access.' : 'No resource restriction.' }}
+          {{ item.kind === 'condition' ? 'No resource restriction: project access limits waiting.' : 'No resource restriction.' }}
         </p>
       </div>
     </div>
     <template v-if="manifest.runCredentials">
-      <p class="rounded-lg bg-warning-surface p-3 text-xs text-warning">
-        Run credentials give direct access to everything this service account can do and void tool resource restrictions. One instance per plugin package supplies them. Current supplier: {{ supplierName || 'None' }}.
-      </p>
+      <div class="flex items-start justify-between gap-2 rounded-lg bg-warning-surface p-3 text-warning">
+        <p class="text-xs">
+          Run credentials: full access of this service account, whatever the restrictions. Current supplier: {{ supplierName || 'None' }}.
+        </p>
+        <UiHelp class="-my-1" :about="`Run credentials of ${instanceName}`" :text="credentialsHelp" />
+      </div>
       <label v-if="mode === 'full'" class="flex flex-row! items-start gap-2! text-sm font-normal!">
         <input
           type="checkbox"
@@ -187,9 +200,6 @@ function supplier(on: boolean) {
         >
         Supply run credentials from {{ instanceName }}
       </label>
-      <p class="text-xs text-muted">
-        Removing this supplier leaves no credentials until you choose another instance. Full access to other instances does not supply credentials.
-      </p>
     </template>
   </div>
 </template>

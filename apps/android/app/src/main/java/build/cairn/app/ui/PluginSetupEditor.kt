@@ -549,8 +549,9 @@ internal fun InstanceEditor(
                 completion?.errors?.get("form")?.let { FormError(it) }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (steps.size > 1) Eyebrow("Étape ${index + 1} sur ${steps.size}")
+                    val title = current.shownTitle(manifest)
                     Text(
-                        current.shownTitle(manifest),
+                        title,
                         Modifier.semantics { heading() },
                         style = MaterialTheme.typography.titleLarge,
                     )
@@ -638,6 +639,9 @@ internal fun InstanceEditor(
                         val problem = completion?.errors?.get("credential")
                         val signedIn = signIn?.completed == true
                         if (credential.oauth == null) {
+                            val label =
+                                if (creating) credential.label
+                                else "Nouveau ${credential.label.lowercase()} (facultatif)"
                             OutlinedTextField(
                                 token,
                                 {
@@ -647,10 +651,11 @@ internal fun InstanceEditor(
                                     if (manifest.instanceForm) refresh("credential")
                                 },
                                 Modifier.fillMaxWidth(),
-                                label = {
-                                    Text(
-                                        if (creating) credential.label
-                                        else "Nouveau ${credential.label.lowercase()} (facultatif)"
+                                label = { Text(label) },
+                                trailingIcon = {
+                                    HelpTip(
+                                        label,
+                                        "Chiffré. Cairn l’ajoute aux requêtes de ce plugin ; le plugin ne le voit jamais.",
                                     )
                                 },
                                 singleLine = true,
@@ -669,10 +674,7 @@ internal fun InstanceEditor(
                                             })
                                     },
                                 supportingText = {
-                                    Text(
-                                        problem
-                                            ?: "Chiffré. Cairn l’ajoute aux requêtes de ce plugin ; le plugin ne le voit jamais."
-                                    )
+                                    Text(problem ?: "Chiffré, invisible pour le plugin.")
                                 },
                             )
                         } else if (problem != null) {
@@ -725,9 +727,7 @@ internal fun InstanceEditor(
                         accessMode = it
                     }
                     if (accessMode == "everyone")
-                        Note(
-                            "Toute personne qui peut écrire dans le salon, avec une limite horaire par personne."
-                        )
+                        Note("Tout le salon, avec une limite horaire par personne.")
                     Text("Personnes autorisées", style = MaterialTheme.typography.labelLarge)
                     people.forEach { label ->
                         val shown = label.name.ifBlank { "Personne" }
@@ -792,12 +792,12 @@ internal fun InstanceEditor(
                                 )
                             },
                         enabled = !state.busy,
+                        help =
+                            "Les personnes parlent à cet agent avec tous ses accès. Créez un agent dédié pour limiter ce qu’elles peuvent faire.",
                     ) {
                         agentId = it
                     }
-                    Note(
-                        "Les personnes parlent à cet agent avec tous ses accès. Créez un agent dédié pour limiter ce qu’elles peuvent faire."
-                    )
+                    Note("Les personnes auront tous les accès de cet agent.")
                     Field(
                         "Messages par heure",
                         perHour,
@@ -817,12 +817,18 @@ internal fun InstanceEditor(
 
                 if (current.kind == "agents")
                     manifest.agentAccess?.let { access ->
-                        if (access.description.isNotBlank()) Note(access.description)
                         if (creating) {
-                            Text(
+                            Explained(
                                 "Agents qui peuvent l’utiliser",
-                                style = MaterialTheme.typography.labelLarge,
-                            )
+                                "Vous pouvez passer cette étape : aucun agent ne peut l’utiliser tant que vous ne lui en donnez pas l’accès ici ou sur sa fiche.",
+                            ) {
+                                Text(
+                                    "Agents qui peuvent l’utiliser (facultatif)",
+                                    Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                            if (access.description.isNotBlank()) Note(access.description)
                             state.agents.forEach { agent ->
                                 AgentGrant(
                                     agent.name,
@@ -833,17 +839,18 @@ internal fun InstanceEditor(
                                     grants = if (checked) grants + agent.id else grants - agent.id
                                 }
                             }
-                            Note(
-                                "Vous pouvez passer cette étape : aucun agent ne peut l’utiliser tant que vous ne lui en donnez pas l’accès ici ou sur sa fiche."
-                            )
                         } else {
-                            Text(
-                                initial.authorizedAgentsSummary(state.agents, display),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Note(
-                                "Les accès se règlent sur la fiche de chaque agent (Secrets & plugins)."
-                            )
+                            Explained(
+                                "Agents autorisés",
+                                "Les accès se règlent sur la fiche de chaque agent (Secrets & plugins).",
+                            ) {
+                                Text(
+                                    initial.authorizedAgentsSummary(state.agents, display),
+                                    Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                            }
+                            if (access.description.isNotBlank()) Note(access.description)
                             TextButton(onClick = openAgents) {
                                 Text("Gérer sur les fiches agents ›")
                             }
@@ -1106,7 +1113,7 @@ private fun SetupPresets(
                 selected == preset.id,
                 preset.title,
                 enabled = enabled,
-                description = preset.description.takeIf { it.isNotBlank() },
+                help = preset.description.takeIf { it.isNotBlank() },
                 risk = preset.risk,
             ) {
                 choose(step.presetValues(fields, preset))
@@ -1153,7 +1160,7 @@ private fun RadioCard(
     chosen: Boolean,
     title: String,
     enabled: Boolean = true,
-    description: String? = null,
+    help: String? = null,
     /** A short value set in monospace, e.g. the reused OAuth client ID. */
     detail: String? = null,
     risk: String? = null,
@@ -1185,12 +1192,17 @@ private fun RadioCard(
                 Modifier.weight(1f).padding(top = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(title, style = MaterialTheme.typography.titleSmall)
-                    RiskPill(risk)
+                // What a risky choice allows stays written.
+                val warns = risk == "medium" || risk == "high"
+                Explained(title, help.takeUnless { warns }) {
+                    FlowRow(
+                        Modifier.weight(1f, fill = false),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(title, style = MaterialTheme.typography.titleSmall)
+                        RiskPill(risk)
+                    }
                 }
                 if (detail != null)
                     Text(
@@ -1199,7 +1211,7 @@ private fun RadioCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                if (description != null) Note(description)
+                if (help != null && warns) Note(help)
             }
         }
     }
@@ -1311,25 +1323,24 @@ internal fun FirstSetup(manifest: PluginManifest, setup: PluginSetup, start: () 
                     if (index > 0)
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     val title = item.shownTitle(manifest)
-                    // One node per step, read as a whole.
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 8.dp).clearAndSetSemantics {
-                            contentDescription =
-                                "${index + 1}. $title" +
-                                    (if (item.shared) " · une fois" else "") +
-                                    item.description
-                                        .takeIf { it.isNotBlank() }
-                                        ?.let { " · $it" }
-                                        .orEmpty()
-                        },
-                        verticalAlignment = Alignment.Top,
+                    Explained(
+                        "Étape ${index + 1} : $title",
+                        item.description.takeIf { it.isNotBlank() },
+                        Modifier.fillMaxWidth(),
                     ) {
-                        StepNumber(index + 1, done = false, current = false)
-                        Spacer(Modifier.width(10.dp))
-                        Column(
-                            Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        // One node per step, read as a whole; its help stays out of it.
+                        Row(
+                            Modifier.weight(1f, fill = false)
+                                .padding(vertical = 8.dp)
+                                .clearAndSetSemantics {
+                                    contentDescription =
+                                        "${index + 1}. $title" +
+                                            if (item.shared) " · une fois" else ""
+                                },
+                            verticalAlignment = Alignment.Top,
                         ) {
+                            StepNumber(index + 1, done = false, current = false)
+                            Spacer(Modifier.width(10.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1342,7 +1353,6 @@ internal fun FirstSetup(manifest: PluginManifest, setup: PluginSetup, start: () 
                                         MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                             }
-                            if (item.description.isNotBlank()) Note(item.description)
                         }
                     }
                 }

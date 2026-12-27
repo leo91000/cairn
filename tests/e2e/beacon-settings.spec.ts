@@ -919,7 +919,7 @@ isolatedWorkspaceTest('Cargo build cache supports local defaults, R2 and removal
 isolatedWorkspaceTest('private Cargo caching requires each isolated client and publishing to opt in', async ({ page }) => {
   await signInToInstallationSettings(page)
   await page.getByLabel('Share compiled Rust code').check()
-  const server = page.getByLabel('Private mbx-cache server')
+  const server = page.getByRole('textbox', { name: 'Private mbx-cache server' })
   const native = page.getByLabel('Include protected native tasks')
   const vm = page.getByLabel('Include virtual machines')
   const publish = page.getByLabel('Allow participating tasks to publish binaries')

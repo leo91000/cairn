@@ -33,6 +33,7 @@ export interface DeviceReview {
   confirmation: string
 }
 
+export const INSTALLATION_SUMMARY = 'Expires in 10 minutes. Run on your Linux x86-64 machine.'
 export const INSTALLATION_INSTRUCTIONS = 'This code expires in 10 minutes. Run this command on your Linux x86-64 machine. No domain, certificate, incoming port or S3 setup is needed.'
 
 export function formatInstallationCommand(claimCode: string) {

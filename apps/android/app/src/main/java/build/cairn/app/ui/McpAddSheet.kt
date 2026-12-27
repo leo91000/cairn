@@ -868,20 +868,26 @@ internal fun McpAddSheet(
                         "Certains serveurs répondent lentement : ils sont ajoutés sans connexion détectée."
                     probingConfig -> "Vérification de la connexion de chaque serveur…"
                     selected.any { configAuth(it, configProbeFor(it)) == "oauth" } ->
-                        "Après l’ajout, connectez-vous aux serveurs OAuth. Les autres sont testés automatiquement."
-                    else -> "Chaque serveur est testé juste après son ajout."
+                        "Après l’ajout, connectez-vous aux serveurs OAuth. Les agents qui ont accès à tous les MCP pourront les utiliser."
+                    else -> "Les agents qui ont accès à tous les MCP pourront les utiliser."
                 }
             unresolvedSingle -> "Remplacez les paramètres d’exemple de l’adresse ou de la commande."
             signsIn && otherSignInPending -> "Terminez la connexion OAuth en cours."
             signsIn ->
-                "${name.ifBlank { "Le fournisseur" }} s’ouvre pour approuver l’accès, puis vous revenez ici."
+                "${name.ifBlank { "Le fournisseur" }} va s’ouvrir pour l’autorisation. Les agents qui ont accès à tous les MCP pourront ensuite l’utiliser."
             parsed is McpPaste.Command && duplicateSingle ->
                 "Utilisez un nom différent pour chaque variable d’environnement."
-            parsed is McpPaste.Command -> ""
-            single != null -> "Cairn teste la connexion juste après l’ajout."
-            else ->
-                "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions."
+            parsed is McpPaste.Url || parsed is McpPaste.Command ->
+                "Les agents qui ont accès à tous les MCP pourront l’utiliser."
+            else -> ""
         }
+    val addHelp =
+        listOf(
+                "Collez l’URL d’un serveur, sa commande, ou un bloc mcpServers de Claude, Cursor ou VS Code.",
+                "Les serveurs sans connexion OAuth sont testés juste après leur ajout.",
+                "Les agents qui ont accès à tous les MCP peuvent utiliser les nouvelles connexions.",
+            )
+            .joinToString("\n\n")
     val callbackUrl =
         connections.firstNotNullOfOrNull { it.callbackUrl.ifBlank { null } } ?: mcpCallbackUrl(vm)
 
@@ -1202,7 +1208,13 @@ internal fun McpAddSheet(
                     .padding(bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text("Ajouter un MCP", style = MaterialTheme.typography.titleLarge)
+                Explained("Ajouter un MCP", addHelp) {
+                    Text(
+                        "Ajouter un MCP",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
                 state.error?.let { InlineError(it) }
                 for (entry in recoverable) {
                     SignalCard(Modifier.fillMaxWidth()) {
@@ -1321,6 +1333,12 @@ internal fun McpAddSheet(
                     }
                 }
 
+                // Adding starts a command at once, away from the agents' machines.
+                if (testsCommands)
+                    Note(
+                        "${if (single != null) "L’ajout la" else "L’ajout d’une commande la"} lance dans le dossier personnel du gestionnaire d’installation, hors de toute VM."
+                    )
+
                 if (single != null) {
                     existing(single)
                         ?.takeUnless {
@@ -1350,9 +1368,8 @@ internal fun McpAddSheet(
                         ) {
                             Text(
                                 if (privateRegistration)
-                                    "L’enregistrement automatique OAuth nécessite l’accès au réseau privé. Autorisez l’accès si vous faites confiance au fournisseur, ou saisissez un identifiant client déjà enregistré dans les réglages OAuth."
-                                else
-                                    "Le serveur ou son fournisseur OAuth utilise une adresse privée ou HTTP. Autorisez l’accès si vous faites confiance à ce serveur.",
+                                    "OAuth passe par une adresse privée. Autorisez-la si vous faites confiance au fournisseur."
+                                else "Adresse privée ou HTTP : serveurs de confiance seulement.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = signal.warning,
                             )
@@ -1361,6 +1378,11 @@ internal fun McpAddSheet(
                                 "",
                                 allowPrivate,
                                 enabled = editable,
+                                help =
+                                    if (privateRegistration)
+                                        "L’enregistrement automatique OAuth nécessite l’accès au réseau privé. Autorisez l’accès si vous faites confiance au fournisseur, ou saisissez un identifiant client déjà enregistré dans les réglages OAuth."
+                                    else
+                                        "Le serveur ou son fournisseur OAuth utilise une adresse privée ou HTTP. Autorisez l’accès si vous faites confiance à ce serveur.",
                             ) { allowed ->
                                 privateUrlHash = if (allowed) urlHash else ""
                             }
@@ -1379,7 +1401,7 @@ internal fun McpAddSheet(
                             label = { Text("Nom") },
                             supportingText =
                                 if (probe?.name?.isNotBlank() == true && !nameEdited) {
-                                    { Text("Fourni par le serveur · vous pouvez le renommer") }
+                                    { Text("Proposé par le serveur") }
                                 } else null,
                             singleLine = true,
                             keyboardOptions = InputKeyboards.Sentences,
@@ -1397,7 +1419,8 @@ internal fun McpAddSheet(
                                     Triple(
                                         "oauth",
                                         "OAuth",
-                                        "Approuvez l’accès sur ${name.ifBlank { "le fournisseur" }}. Les jetons se renouvellent seuls.",
+                                        if (name.isBlank()) "Autorisation chez le fournisseur"
+                                        else "Autorisation sur $name",
                                     ),
                                     Triple(
                                         "bearer",
@@ -1417,6 +1440,9 @@ internal fun McpAddSheet(
                                         auth == value,
                                         detected = probe?.detectedAuth() == value,
                                         enabled = editable,
+                                        help =
+                                            "Approuvez l’accès sur ${name.ifBlank { "le site du fournisseur" }}, puis revenez ici. Les jetons se renouvellent seuls."
+                                                .takeIf { value == "oauth" },
                                     ) {
                                         auth = value
                                         authChosen = true
@@ -1465,12 +1491,17 @@ internal fun McpAddSheet(
                             }
                         }
                     } else {
-                        Text(
+                        Explained(
                             "Variables d’environnement",
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                        if (requiredVariables.isNotEmpty())
-                            Note("Modifiez la commande collée pour retirer une variable requise.")
+                            "Modifiez la commande collée pour retirer une variable requise."
+                                .takeIf { requiredVariables.isNotEmpty() },
+                        ) {
+                            Text(
+                                "Variables d’environnement",
+                                Modifier.weight(1f, fill = false),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
                         env.forEachIndexed { index, row ->
                             val key = row.key.trim()
                             val required =
@@ -1559,10 +1590,11 @@ internal fun McpAddSheet(
                             }
                         }
                     }
-                    Text(
-                        "Cairn chiffre les valeurs d’environnement et les jetons Bearer sur cette installation. Renseignez les valeurs d’exemple comme <YOUR_TOKEN> avant l’ajout.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Note(
+                        "Valeurs chiffrées sur l’installation.",
+                        about = "Valeurs chiffrées",
+                        help =
+                            "Cairn chiffre les valeurs d’environnement et les jetons Bearer sur cette installation. Renseignez les valeurs d’exemple comme <YOUR_TOKEN> avant l’ajout.",
                     )
                 }
             }
@@ -1578,10 +1610,6 @@ internal fun McpAddSheet(
                         if (checkingList) "Vérification de la liste des MCP…"
                         else progress.ifBlank { hint }
                     if (detail.isNotEmpty()) Note(detail)
-                    if (testsCommands)
-                        Note(
-                            "Les tests de commande s’exécutent dans le dossier personnel du gestionnaire d’installation."
-                        )
                 }
                 Row(
                     Modifier.fillMaxWidth(),
@@ -1635,7 +1663,7 @@ private fun PasteHints(use: (String) -> Unit) {
             )
         }
         Text(
-            "ou collez un bloc mcpServers de Claude, Cursor ou VS Code.",
+            "ou un bloc mcpServers",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1684,6 +1712,7 @@ internal fun AuthChoice(
     selected: Boolean,
     detected: Boolean = false,
     enabled: Boolean = true,
+    help: String? = null,
     select: () -> Unit,
 ) {
     Row(
@@ -1702,8 +1731,9 @@ internal fun AuthChoice(
                     Pill("Détecté", signal.success.copy(alpha = 0.14f), signal.success)
                 }
             }
-            Note(detail)
+            if (detail.isNotBlank()) Note(detail)
         }
+        if (help != null) HelpTip(title, help)
     }
 }
 

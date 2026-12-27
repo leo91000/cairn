@@ -20,6 +20,7 @@ import Modal from './Modal.vue'
 import PluginMark from './PluginMark.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ entry: PluginEntry, capabilities: Catalog['capabilities'] }>()
 const emit = defineEmits<{ close: [], changed: [] }>()
@@ -34,6 +35,19 @@ const selected = ref(
 )
 const version = computed(() => valid.value.find(item => item.version === selected.value))
 const manifest = computed(() => version.value?.manifest)
+const counted = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`
+const contributed = computed(() => {
+  const counts = `${counted(manifest.value?.commands?.length ?? 0, 'command')} and ${counted(manifest.value?.tools?.length ?? 0, 'tool')}`
+  return manifest.value?.instructions ? `${counts}, and instructions in the prompt` : counts
+})
+const abilitiesHelp = computed(() => {
+  const { credential, agentAccess } = manifest.value ?? {}
+  return [
+    credential && `Each instance’s ${credential.label} is added by Cairn to its requests (${credential.header} header). The plugin never sees it.`,
+    agentAccess && `Agents you authorize on an instance get ${contributed.value}. Nothing is granted by default.`,
+    'The script runs in Cairn’s Luau sandbox: no files, processes or other network access of its own. Editing any of its files on disk requires a new approval.',
+  ].filter(Boolean).join('\n\n')
+})
 const active = computed(() => valid.value.find(item => item.version === props.entry.active)?.manifest)
 const added = computed(() => manifest.value?.capabilities.filter(name => active.value && !active.value.capabilities.includes(name)) ?? [])
 const busy = ref(false)
@@ -126,9 +140,12 @@ async function askConfirmation() {
       </p>
 
       <section v-if="manifest">
-        <h3 class="text-xs! font-semibold">
-          What it can do
-        </h3>
+        <div class="flex items-center gap-1">
+          <h3 class="text-xs! font-semibold">
+            What it can do
+          </h3>
+          <UiHelp about="What it can do" :text="abilitiesHelp" />
+        </div>
         <ul class="mt-2 grid gap-2">
           <li v-for="name in manifest.capabilities" :key="name" class="flex items-start gap-3 rounded-xl border border-line bg-inset px-3.5 py-3">
             <Icon :name="capabilityLabels[name]?.[0] ?? ShieldCheck" :size="16" class="mt-px text-accent" />
@@ -147,7 +164,7 @@ async function askConfirmation() {
           <Icon :name="Globe" :size="13" class="mt-px" />Can reach only {{ manifest.hosts.join(', ') }}, over HTTPS, without following redirects.
         </p>
         <p v-if="manifest.credential" class="mt-1.5 flex items-start gap-2 text-2xs leading-relaxed text-muted">
-          <Icon :name="KeyRound" :size="13" class="mt-px" />Each instance’s {{ manifest.credential.label }} is added by Cairn to its requests ({{ manifest.credential.header }} header). The plugin never sees it.
+          <Icon :name="KeyRound" :size="13" class="mt-px" />The plugin never sees the {{ manifest.credential.label }}.
         </p>
         <p
           v-for="program in manifest.programs ?? []"
@@ -157,10 +174,7 @@ async function askConfirmation() {
           <Icon :name="TriangleAlert" :size="13" class="mt-px shrink-0" /><span>Runs <code>{{ program.path || program.name }}</code> on this server, outside the Luau sandbox, with the files and network that program can reach.<template v-if="program.installer"> Installed and updated by <code>{{ program.installer }}</code> from the declared hosts.</template><template v-if="program.description"> {{ program.description }}</template></span>
         </p>
         <p v-if="manifest.agentAccess" class="mt-1.5 flex items-start gap-2 text-2xs leading-relaxed text-muted">
-          <Icon :name="KeyRound" :size="13" class="mt-px" /><span>Agents you authorize on an instance get {{ manifest.commands?.length ?? 0 }} command{{ manifest.commands?.length === 1 ? '' : 's' }} and {{ manifest.tools?.length ?? 0 }} tool{{ manifest.tools?.length === 1 ? '' : 's' }}<template v-if="manifest.instructions">, and instructions in their prompt</template>. Nothing is granted by default.</span>
-        </p>
-        <p class="mt-1.5 flex items-start gap-2 text-2xs leading-relaxed text-muted">
-          <Icon :name="ShieldCheck" :size="13" class="mt-px" />The script runs in Cairn’s Luau sandbox: no files, processes or other network access of its own. Editing any of its files on disk requires a new approval.
+          <Icon :name="KeyRound" :size="13" class="mt-px" /><span>{{ contributed }}, granted per agent.</span>
         </p>
         <ul v-if="version?.files?.length" class="mt-2 grid gap-0.5 font-mono text-3xs text-muted" aria-label="Package files">
           <li v-for="file in version.files" :key="file.path">

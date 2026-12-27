@@ -45,6 +45,7 @@ import SettingsSection from '../components/SettingsSection.vue'
 import TaskStorageSettings from '../components/TaskStorageSettings.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import {
   ArrowLeft,
   Copy,
@@ -147,6 +148,7 @@ watch([sectionPanel, settingsSectionRequest], ([panel, request]) => {
 }, { flush: 'post' })
 
 const account = computed(() => installation?.current.value?.email)
+const connectHelp = 'Add Cairn as a remote MCP server in your assistant’s connector settings.\n\nChoose OAuth authentication. You’ll sign in here and approve exactly what the assistant can access. Connect using the Streamable HTTP transport supported by Codex and other compatible MCP clients.'
 const engines = [
   { id: 'codex', file: 'config.toml' },
   { id: 'claude', file: 'settings.json' },
@@ -410,7 +412,7 @@ async function copy(value: string) {
           <template v-if="settings && installationSettingsAvailable">
             <SettingsSection
               title="Coding agent defaults"
-              description="Native settings shared by this installation. Agents can personalize their own configuration."
+              help="Native settings shared by this installation. Agents can personalize their own configuration."
               bare
             >
               <div class="grid grid-cols-1 gap-3 @min-[420px]:grid-cols-2">
@@ -427,7 +429,7 @@ async function copy(value: string) {
             </SettingsSection>
             <SettingsSection
               title="Connect from ChatGPT or Claude"
-              description="Add Cairn as a remote MCP server in your assistant’s connector settings."
+              :help="connectHelp"
             >
               <div class="grid min-w-0 grid-cols-1 gap-3 py-5">
                 <label>MCP server URL
@@ -451,16 +453,11 @@ async function copy(value: string) {
                 <UiAlert v-if="copyError" class="my-0!">
                   {{ copyError }}
                 </UiAlert>
-                <p class="text-[13px] leading-relaxed text-muted">
-                  Choose OAuth authentication. You’ll sign in here and approve exactly
-                  what the assistant can access. Connect using the Streamable HTTP
-                  transport supported by Codex and other compatible MCP clients.
-                </p>
               </div>
             </SettingsSection>
             <SettingsSection
               title="Access tokens and connected apps"
-              description="Review and revoke access without disconnecting your agent accounts."
+              help="Review and revoke access without disconnecting your agent accounts."
               anchor="tokens"
             >
               <template #action>
@@ -505,7 +502,7 @@ async function copy(value: string) {
             <ConversationRetentionSettings />
             <SettingsSection
               title="Worker environment"
-              description="Infrastructure settings are configured through your deployment environment."
+              help="Infrastructure settings are configured through your deployment environment."
             >
               <dl class="text-[13px]">
                 <div v-for="fact in facts" :key="fact.name" class="grid grid-cols-1 gap-x-5 gap-y-1 border-t border-line py-3.5 first:border-t-0 @min-[460px]:grid-cols-[180px_minmax(0,1fr)]">
@@ -554,10 +551,10 @@ async function copy(value: string) {
         @confirmed="confirmingIdentity = false; tokenError = ''"
       />
       <div v-if="created" class="grid min-w-0 grid-cols-1 gap-4">
-        <p>
-          This token is shown once. Store it securely and use it as a Bearer
-          token in your MCP client.
-        </p>
+        <div class="flex min-w-0 items-center gap-1">
+          <p>Shown once. Store it securely.</p>
+          <UiHelp about="this token" text="This token is shown once. Store it securely and use it as a Bearer token in your MCP client." />
+        </div>
         <div class="token-display rounded-xl border border-line bg-inset p-4 font-mono text-[13px] wrap-anywhere">
           {{ created }}
         </div>

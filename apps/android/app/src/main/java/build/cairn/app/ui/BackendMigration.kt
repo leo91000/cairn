@@ -85,7 +85,24 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
     val target = if (value.toBackend == "native") "l’exécution native" else "une VM Firecracker"
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         HorizontalDivider()
-        Text("Changer le mode d’exécution", style = MaterialTheme.typography.titleSmall)
+        Explained(
+            "Changer le mode d’exécution",
+            when {
+                completed || value.pending -> null
+                value.environmentExpired ->
+                    "L’environnement précédent a expiré. Confirmez $target pour continuer dans le même fil avec un environnement vide. L’historique, les pièces jointes et les livrables sont conservés."
+                value.optional ->
+                    "Vous pouvez choisir explicitement $target pour cette conversation. Son environnement actuel est conservé jusqu’à votre confirmation."
+                else ->
+                    "L’agent utilise maintenant $target. Changez cette conversation pour continuer avec son historique dans un environnement vide."
+            },
+        ) {
+            Text(
+                "Changer le mode d’exécution",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleSmall,
+            )
+        }
         when {
             completed -> Text("Mode d’exécution changé. Vous pouvez continuer dans ce fil.")
             value.pending ->
@@ -98,11 +115,10 @@ fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit
             else -> {
                 Text(
                     if (value.environmentExpired)
-                        "L’environnement précédent a expiré. Confirmez $target pour continuer dans le même fil avec un environnement vide. L’historique, les pièces jointes et les livrables sont conservés."
-                    else if (value.optional)
-                        "Vous pouvez choisir explicitement $target pour cette conversation. Son environnement actuel est conservé jusqu’à votre confirmation."
+                        "Environnement expiré. Confirmez $target pour continuer dans un environnement vide."
+                    else if (value.optional) "Passage à $target facultatif."
                     else
-                        "L’agent utilise maintenant $target. Changez cette conversation pour continuer avec son historique dans un environnement vide."
+                        "L’agent utilise maintenant $target. Changez pour continuer dans un environnement vide."
                 )
                 if (value.reason != null) Text(value.reason)
                 else if (value.nodes.isEmpty())

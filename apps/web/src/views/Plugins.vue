@@ -10,6 +10,7 @@ import PluginMark from '../components/PluginMark.vue'
 import PluginReview from '../components/PluginReview.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import {
   ArrowUpRight,
   BookOpen,
@@ -193,11 +194,9 @@ async function install() {
 <template>
   <div class="@container">
     <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5">
-      <div class="min-w-0">
+      <div class="flex min-w-0 items-center gap-1.5">
         <h1>Plugins</h1>
-        <p class="mt-2 max-w-140 text-sm! leading-relaxed text-muted">
-          New abilities for your agents, and new places to reach them. A plugin runs isolated and only gets the access you approve.
-        </p>
+        <UiHelp about="Plugins" text="New abilities for your agents, and new places to reach them. A plugin runs isolated and only gets the access you approve." />
       </div>
       <div class="flex flex-wrap items-center gap-1">
         <a
@@ -304,19 +303,24 @@ async function install() {
       </div>
     </section>
 
-    <a
-      :href="guide"
-      target="_blank"
-      rel="noopener"
-      class="lift mt-7 flex items-center gap-4 rounded-[18px] border border-line bg-surface px-5 py-4.5 text-ink"
-    >
+    <div class="lift relative mt-7 flex items-center gap-4 rounded-[18px] border border-line bg-surface px-5 py-4.5 text-ink">
       <span class="grid size-10 shrink-0 place-items-center rounded-xl bg-soft text-accent"><Icon :name="Puzzle" :size="20" /></span>
-      <span class="min-w-0 flex-1">
-        <span class="block text-[13px] font-semibold">Write your own</span>
-        <span class="mt-0.5 block text-xs text-muted">A plugin is a manifest.json or manifest.toml and a main.luau: its connection, forms, panels and commands. Start from the Discord or 1Password source.</span>
-      </span>
-      <span class="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-accent phone:hidden">Read the guide<Icon :name="ArrowUpRight" :size="13" /></span>
-    </a>
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-1">
+          <a
+            :href="guide"
+            target="_blank"
+            rel="noopener"
+            class="text-[13px] font-semibold after:absolute after:inset-0 after:rounded-[18px]"
+          >Write your own</a>
+          <UiHelp class="z-1" about="Write your own" text="A plugin is a manifest.json or manifest.toml and a main.luau: its connection, forms, panels and commands. Start from the Discord or 1Password source." />
+        </div>
+        <p class="mt-0.5 text-xs text-muted">
+          A manifest and a Luau file.
+        </p>
+      </div>
+      <span class="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-accent phone:hidden" aria-hidden="true">Read the guide<Icon :name="ArrowUpRight" :size="13" /></span>
+    </div>
 
     <PluginReview
       v-if="reviewing"
@@ -332,18 +336,21 @@ async function install() {
           {{ error }}
         </UiAlert>
         <p class="text-xs leading-relaxed text-muted">
-          Choose the package’s <code>manifest.json</code> or <code>manifest.toml</code>, <code>main.luau</code> and its other <code>.luau</code> files, or its whole folder. It is saved on this installation but stays inactive until you review and approve what it can do.
+          Files or a whole folder. Inactive until you approve it.
         </p>
-        <label class="text-xs font-semibold">
-          Package files
-          <input
-            type="file"
-            multiple
-            accept=".json,.toml,.luau"
-            aria-label="Package files"
-            @change="files = [...(($event.target as HTMLInputElement).files ?? [])]"
-          >
-        </label>
+        <div class="relative">
+          <label class="text-xs font-semibold">
+            Package files
+            <input
+              type="file"
+              multiple
+              accept=".json,.toml,.luau"
+              aria-label="Package files"
+              @change="files = [...(($event.target as HTMLInputElement).files ?? [])]"
+            >
+          </label>
+          <UiHelp about="Package files" text="Choose the package’s manifest.json or manifest.toml, main.luau and its other .luau files, or its whole folder. It is saved on this installation but stays inactive until you review and approve what it can do." corner />
+        </div>
         <label class="text-xs font-semibold">
           Or the package folder
           <input

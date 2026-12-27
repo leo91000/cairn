@@ -14,6 +14,7 @@ import AccessChip from './AccessChip.vue'
 import Icon from './Icon.vue'
 import PluginGrantEditor from './PluginGrantEditor.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSwitch from './UiSwitch.vue'
 
 // Plugin instances whose package gives agents something, grouped by package, and the
@@ -75,6 +76,19 @@ function update(next: GrantDraft, pluginId: string, instanceId: string) {
 function supplierName(pluginId: string) {
   return props.connections.find(connection => connection.pluginId === pluginId && grants.value.runCredentialInstances.includes(connection.id))?.name ?? ''
 }
+
+function groupHelp(entry: PluginEntry) {
+  return entry.id === 'onepassword'
+    ? 'No access by default, including Main.\n\nWith a granted account the agent can list vaults, items and field names, and read a value with “cairn plugin onepassword read”. It can create items and change fields only with accounts whose owner allowed writing; it never deletes items. What the account can see and write is set in 1Password; create another service account for different rights. Removing access blocks the next reads and writes immediately; secrets already read cannot be recalled.'
+    : 'Agents with access receive the commands, tools and instructions of the instance.'
+}
+
+// What access gives stays written.
+function groupAccess(entry: PluginEntry) {
+  return entry.id === 'onepassword'
+    ? 'With access, the agent reads the secrets of the account, and writes them where the account allows it. No access by default, including Main. Secrets already read cannot be recalled.'
+    : entry.manifest?.agentAccess?.description
+}
 </script>
 
 <template>
@@ -100,12 +114,15 @@ function supplierName(pluginId: string) {
       class="min-w-0 overflow-hidden rounded-xl border border-line bg-surface"
       :aria-label="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name"
     >
-      <header class="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-line px-5 py-3.5 phone:px-4">
-        <h3 class="text-sm! font-semibold">
-          {{ entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name }}
-        </h3>
-        <p class="text-2xs text-muted">
-          {{ entry.id === 'onepassword' ? 'No access by default, including Main' : 'Commands, tools and instructions from each instance' }}
+      <header class="border-b border-line px-5 py-3 phone:px-4">
+        <div class="flex items-center gap-1">
+          <h3 class="text-sm! font-semibold">
+            {{ entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name }}
+          </h3>
+          <UiHelp :about="entry.id === 'onepassword' ? '1Password · service accounts' : entry.manifest?.name ?? entry.id" :text="groupHelp(entry)" />
+        </div>
+        <p v-if="groupAccess(entry)" class="text-xs text-muted">
+          {{ groupAccess(entry) }}
         </p>
       </header>
       <ul v-if="rows.length" class="divide-y divide-line">
@@ -148,14 +165,6 @@ function supplierName(pluginId: string) {
           Add one ›
         </RouterLink>
       </p>
-      <p class="mx-5 mb-4 rounded-lg bg-soft px-4 py-3 text-xs leading-relaxed phone:mx-4" :class="rows.length ? '' : 'mt-0'">
-        <template v-if="entry.id === 'onepassword'">
-          With a granted account the agent can list vaults, items and field names, and read a value with <code>cairn plugin onepassword read</code>. It can create items and change fields only with accounts whose owner allowed writing; it never deletes items. What the account can see and write is set in 1Password; create another service account for different rights. Removing access blocks the next reads immediately; secrets already read cannot be recalled.
-        </template>
-        <template v-else>
-          {{ entry.manifest?.agentAccess?.description || 'Agents with access receive this instance’s commands, tools and instructions.' }}
-        </template>
-      </p>
     </section>
 
     <p v-if="!grantable.length" class="rounded-xl border border-dashed border-line p-5 text-sm text-muted">
@@ -169,9 +178,6 @@ function supplierName(pluginId: string) {
         <h3 class="text-sm! font-semibold">
           Unavailable access
         </h3>
-        <p class="text-2xs text-muted">
-          Granted instances whose plugin needs review or no longer gives agents access. The agent cannot use them.
-        </p>
       </header>
       <ul class="divide-y divide-line">
         <li v-for="connection in unusable" :key="connection.id" class="flex min-w-0 flex-wrap items-center gap-3 px-5 py-3 phone:px-4">
@@ -215,13 +221,11 @@ function supplierName(pluginId: string) {
     </div>
 
     <section v-if="delegations.length" class="min-w-0 overflow-hidden rounded-xl border border-line bg-surface" aria-label="Answers as this agent">
-      <header class="border-b border-line px-5 py-3.5 phone:px-4">
+      <header class="flex items-center gap-1 border-b border-line px-5 py-3 phone:px-4">
         <h3 class="text-sm! font-semibold">
           Answers as this agent
         </h3>
-        <p class="text-2xs text-muted">
-          External people talk to this agent through these instances.
-        </p>
+        <UiHelp about="Answers as this agent" text="External people talk to this agent through these instances." />
       </header>
       <ul class="divide-y divide-line">
         <li v-for="connection in delegations" :key="connection.id" class="flex min-w-0 items-start gap-3 px-5 py-3 phone:flex-wrap phone:px-4">

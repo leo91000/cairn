@@ -39,6 +39,7 @@ import MenuButton from '../components/MenuButton.vue'
 import Modal from '../components/Modal.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import UiHelp from '../components/UiHelp.vue'
 import UiSegments from '../components/UiSegments.vue'
 import UiSwitch from '../components/UiSwitch.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
@@ -716,12 +717,27 @@ onMounted(() => {
   void loadConnection()
 })
 
+const sectionHelp = computed(() => {
+  if (section.value === 'sign-in')
+    return draft.value.auth === 'oauth' ? 'You approve access with your account, and tokens refresh on their own.' : undefined
+  if (section.value === 'tools') {
+    return [
+      `Agents with access to ${connection.value?.name} can call only the enabled tools. You can narrow this further per agent.`,
+      'With « All tools, including new ones », tools the server adds later are available right away. With « Only the tools I pick », new tools stay off until you enable them here.',
+      `You can pick at most ${MAX_PICKED_TOOLS} tools. To give agents more, choose « All tools, including new ones ».`,
+    ].join('\n\n')
+  }
+
+  if (section.value === 'agents')
+    return 'Give another agent access from its page, under MCP & tools.'
+  return undefined
+})
 const signInChoices = computed(() => [
   {
     value: 'oauth' as const,
     icon: LogIn,
     title: 'Sign in',
-    detail: 'Approve access with your account. Tokens refresh on their own.',
+    detail: 'Approve with your account.',
   },
   {
     value: 'bearer' as const,
@@ -873,11 +889,11 @@ const accountState = computed(() => {
               <template v-else>
                 {{ connection.error || 'The last check failed.' }}
               </template>
-              <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 block text-xs text-muted">
-                If the provider stops sign-in, return here and enter its registered client ID in
+              <span v-if="fix !== 'oauth-settings' && health !== 'off' && connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="mt-1.5 flex items-center gap-1 text-xs text-muted">
                 <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="open('sign-in', true)">
                   OAuth settings
-                </button>.
+                </button>
+                <UiHelp about="OAuth settings" text="If the provider stops sign-in, return here and enter its registered client ID in OAuth settings." />
               </span>
             </p>
             <UiButton
@@ -1033,15 +1049,18 @@ const accountState = computed(() => {
             :aria-labelledby="`mcp-section-${section}`"
             class="grid min-w-0 gap-5 outline-none"
           >
-            <h2
-              :id="`mcp-section-${section}`"
-              ref="heading"
-              tabindex="-1"
-              class="text-xl! font-heading outline-none"
-            >
-              {{ titles[section] }}
-              <small v-if="section === 'tools'" class="ml-2 font-sans text-sm font-medium text-muted">{{ enabledCount }} of {{ connection.tools.length }} enabled</small>
-            </h2>
+            <div class="flex min-w-0 items-center gap-1.5">
+              <h2
+                :id="`mcp-section-${section}`"
+                ref="heading"
+                tabindex="-1"
+                class="text-xl! font-heading outline-none"
+              >
+                {{ titles[section] }}
+                <small v-if="section === 'tools'" class="ml-2 font-sans text-sm font-medium text-muted">{{ enabledCount }} of {{ connection.tools.length }} enabled</small>
+              </h2>
+              <UiHelp v-if="sectionHelp" :about="titles[section]" :text="sectionHelp" />
+            </div>
 
             <template v-if="section === 'server'">
               <label>Name<input :value="draft.name" required @input="draft.name = editedMcpName($event)"></label>
@@ -1064,12 +1083,18 @@ const accountState = computed(() => {
                 </button> if the new URL requires private access.
               </p>
               <template v-if="draft.transport === 'stdio'">
-                <label>Command<input
-                  v-model="draft.command"
-                  required
-                  placeholder="e.g. npx"
-                  class="font-mono"
-                ></label>
+                <div class="relative">
+                  <label>Command<input
+                    v-model="draft.command"
+                    required
+                    placeholder="e.g. npx"
+                    class="font-mono"
+                  ></label>
+                  <UiHelp about="Command" text="Commands run in the agent’s environment." corner />
+                  <p class="mt-1 text-xs text-muted">
+                    Test starts it in the installation manager’s home directory, outside any VM.
+                  </p>
+                </div>
                 <fieldset class="grid min-w-0 gap-2.5 rounded-xl border border-line p-3.5">
                   <legend class="px-1 text-xs font-medium text-muted">
                     Arguments
@@ -1137,9 +1162,6 @@ const accountState = computed(() => {
                     <Icon :name="Plus" :size="14" />Add variable
                   </UiButton>
                 </fieldset>
-                <p class="flex items-start gap-2 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed">
-                  <Icon :name="Info" :size="15" class="mt-px shrink-0" />Commands run in the agent’s environment. Test starts the command in the manager’s home.
-                </p>
               </template>
               <p v-if="endpointChanged" class="text-xs text-warning">
                 {{ endpointNotice }}
@@ -1189,11 +1211,11 @@ const accountState = computed(() => {
                   <p v-if="fix === 'oauth-settings'" class="w-full text-xs text-warning">
                     {{ connection.error }}
                   </p>
-                  <p v-else-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="w-full text-xs text-muted">
-                    If the provider stops sign-in, enter its registered client ID in
+                  <p v-else-if="connection.auth === 'oauth' && !connection.clientId && connection.state !== 'connected'" class="flex w-full items-center gap-1 text-xs text-muted">
                     <button type="button" class="font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5" @click="oauthSettingsOpen = true">
                       OAuth settings
-                    </button>.
+                    </button>
+                    <UiHelp about="OAuth settings" text="If the provider stops sign-in, enter its registered client ID in OAuth settings." />
                   </p>
                 </div>
                 <details
@@ -1205,10 +1227,17 @@ const accountState = computed(() => {
                     OAuth client and scopes <span class="font-normal text-muted">· {{ slackEndpoint ? 'Slack Client ID and scopes required' : 'automatic when supported' }}</span>
                   </summary>
                   <div class="mt-3 grid gap-4">
-                    <div class="grid gap-1">
+                    <div class="relative">
                       <label>Client ID<input v-model="draft.clientId" :placeholder="slackEndpoint ? 'Registered Slack app Client ID' : 'Automatic when supported'"></label>
-                      <small v-if="slackEndpoint" class="text-2xs text-muted">Use a Slack app with MCP and PKCE enabled.</small>
-                      <small v-else class="text-2xs text-muted">If the provider refuses the automatic client, enter the client ID it issued.</small>
+                      <p v-if="slackEndpoint" class="mt-1 text-xs text-muted">
+                        Use a Slack app with MCP and PKCE enabled.
+                      </p>
+                      <UiHelp
+                        v-else
+                        about="Client ID"
+                        text="If the provider refuses the automatic client, enter the client ID it issued."
+                        corner
+                      />
                     </div>
                     <label>Client secret<input
                       v-model="draft.clientSecret"
@@ -1229,7 +1258,7 @@ const accountState = computed(() => {
                 </details>
               </template>
               <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-line px-5 py-4 text-xs text-muted">
-                Saved tokens and secrets stay encrypted on this installation.
+                <span class="flex items-center gap-1">Saved credentials<UiHelp about="Saved credentials" text="Saved tokens and secrets stay encrypted on this installation." /></span>
                 <UiButton size="small" :disabled="!!busy" @click="openRemoval('credentials')">
                   <Icon :name="KeyRound" :size="14" />Remove credentials
                 </UiButton>
@@ -1237,12 +1266,9 @@ const accountState = computed(() => {
             </template>
 
             <template v-else-if="section === 'tools'">
-              <p class="-mt-3 text-[13px] text-muted">
-                Agents with access to {{ connection.name }} can call only the enabled tools. You can narrow this further per agent.
-              </p>
               <div class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,200px),1fr))] gap-2.5" role="radiogroup" aria-label="Tool access">
                 <button
-                  v-for="choice in [{ all: true, title: 'All tools, including new ones', detail: 'Tools the server adds later are available right away.' }, { all: false, title: 'Only the tools I pick', detail: 'New tools stay off until you enable them here.' }]"
+                  v-for="choice in [{ all: true, title: 'All tools, including new ones', detail: 'New tools are on.' }, { all: false, title: 'Only the tools I pick', detail: 'New tools are off.' }]"
                   :key="String(choice.all)"
                   type="button"
                   role="radio"
@@ -1262,7 +1288,7 @@ const accountState = computed(() => {
                 :class="overPicked ? 'bg-coral-soft text-danger' : 'bg-soft text-accent'"
                 role="status"
               >
-                {{ draft.enabledTools.length }} of at most {{ MAX_PICKED_TOOLS }} tools picked. To give agents more, choose « All tools, including new ones ».
+                {{ draft.enabledTools.length }} of at most {{ MAX_PICKED_TOOLS }} tools picked.
               </p>
               <p v-if="!canToggleTools" class="text-xs text-muted">
                 Choose « Only the tools I pick » to select up to {{ MAX_PICKED_TOOLS }} tools.
@@ -1390,7 +1416,7 @@ const accountState = computed(() => {
                 </p>
               </div>
               <p class="flex items-start gap-2 text-xs leading-relaxed text-muted">
-                <Icon :name="Info" :size="15" class="mt-px shrink-0" />Give another agent access from its page, under MCP &amp; tools.
+                Access is set on each agent’s page.
                 <RouterLink to="/agents" class="shrink-0 font-semibold text-accent hover:underline phone:-my-3.5 phone:py-3.5">
                   Agents
                 </RouterLink>
@@ -1400,8 +1426,8 @@ const accountState = computed(() => {
             <template v-else-if="section === 'network'">
               <div class="flex items-center justify-between gap-4 rounded-[18px] border border-line bg-surface px-5 py-4">
                 <span class="min-w-0">
-                  <span class="flex items-center gap-2 text-sm font-semibold"><Icon :name="Shield" :size="15" />Allow private network</span>
-                  <span class="mt-1 block text-xs leading-relaxed text-muted">Lets this server and its OAuth provider use plain HTTP or internal addresses. Use only for trusted self-hosted services.</span>
+                  <span class="flex items-center gap-2 text-sm font-semibold"><Icon :name="Shield" :size="15" />Allow private network<UiHelp about="Allow private network" text="Lets this server and its OAuth provider use plain HTTP or internal addresses. Use only for trusted self-hosted services." /></span>
+                  <span class="mt-1 block text-xs leading-relaxed text-muted">Only for servers you trust.</span>
                 </span>
                 <UiSwitch v-model="draft.allowPrivateNetwork" label="Allow private network" />
               </div>

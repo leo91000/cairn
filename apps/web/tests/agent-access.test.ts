@@ -21,6 +21,7 @@ import {
   nodesFor,
   rebaseDraft,
   reviewLines,
+  sandboxHelp,
   sandboxOptionsFor,
   savedDraft,
   selectionSummary,
@@ -801,8 +802,16 @@ it('flags run permissions on removed nodes or nodes of the other backend', () =>
 })
 
 it('describes execution modes for what is known', () => {
-  expect(sandboxOptionsFor('firecracker')[0]!.description).toBe('Private VM with sudo and Docker. Default.')
-  expect(sandboxOptionsFor('native')[0]!.description).toBe('Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.')
+  expect(sandboxOptionsFor('firecracker')[0]!.description).toBe('Private VM, sudo and Docker')
+  expect(sandboxOptionsFor('native')[0]!.description).toBe('Native process with the machine’s privileges')
+  expect(sandboxHelp('firecracker')).toBe([
+    'YOLO: Private VM with sudo and Docker. Default.',
+    'Workspace write: Writes limited to task workspaces, no sudo.',
+    'Read only: Project files are read-only; nothing can be changed.',
+    'Every agent runs in a private VM. Sandboxed runs never bypass denied operations or wait for unattended approvals.',
+  ].join('\n\n'))
+  expect(sandboxHelp('native')).toContain('YOLO: Native process under a managed account. Host privileges follow the machine’s confirmed protected or administrator mode. Default.')
+  expect(sandboxHelp('auto')).toContain('YOLO: Privileges follow the selected machine: private VM or trusted native host.')
 })
 
 it('never sends tool choices of deleted MCP connections', () => {

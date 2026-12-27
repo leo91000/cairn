@@ -1564,6 +1564,18 @@ abstract class PluginsCases {
             compose.onNode(hasText("Helper") and isToggleable()).assertIsOn()
             compose.onNodeWithText("Nom").performScrollTo().performTextInput("Staging")
             capture("plugin-onepassword-instance-editor")
+            compose.onNodeWithText("Off by default.", substring = true).assertExists()
+            // What happens without any agent waits behind the "i" of the agents' list.
+            compose
+                .onNodeWithContentDescription(helpLabel("Agents qui peuvent l’utiliser"))
+                .performScrollTo()
+                .performClick()
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Vous pouvez passer cette étape", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
             compose.onNodeWithText("Enregistrer").performClick()
             compose.waitUntil(10000) { saved.isNotEmpty() }
             val payload = wireJson.parseToJsonElement(saved.single()).jsonObject

@@ -4,6 +4,7 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import { artifactUrl } from '../../../../packages/contracts/artifacts'
 import { analytics } from '../analytics'
 import { api, notify, state } from '../api'
+import UiHelp from './UiHelp.vue'
 
 const props = defineProps<{ item: Deliverable }>()
 const record = ref(props.item)
@@ -83,9 +84,12 @@ void refresh()
           Disable public link
         </button>
       </div>
-      <p class="m-0! text-xs text-muted">
-        Disabling the link blocks future access. Downloaded copies remain with their recipients.
-      </p>
+      <div class="flex items-center gap-1">
+        <p class="m-0! text-xs text-muted">
+          Downloaded copies remain.
+        </p>
+        <UiHelp about="Downloaded copies" text="Disabling the link blocks future access. Downloaded copies remain with their recipients." />
+      </div>
     </template>
     <button
       v-else-if="state.installationRole === 'owner'"

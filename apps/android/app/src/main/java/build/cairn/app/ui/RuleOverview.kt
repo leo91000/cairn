@@ -179,7 +179,18 @@ internal fun RuleLately(vm: CairnViewModel, ruleId: String) {
         }
     }
     if (unknown) return
-    SignalSection("$HISTORY_DAYS derniers jours")
+    SignalSection(
+        "$HISTORY_DAYS derniers jours",
+        help =
+            listOfNotNull(
+                    "Un lancement est ignoré tant qu’une conversation de la règle travaille encore."
+                        .takeIf { output?.runs.orEmpty().any { it.skipped == true } },
+                    "Certaines exécutions peuvent manquer : Cairn garde les 200 dernières de chaque règle."
+                        .takeIf { output?.runsTruncated.orEmpty().isNotEmpty() },
+                )
+                .joinToString("\n\n")
+                .takeIf { it.isNotEmpty() },
+    )
     if (error.isNotEmpty())
         Column {
             Text(
@@ -198,10 +209,7 @@ internal fun RuleLately(vm: CairnViewModel, ruleId: String) {
     val summary = remember(loaded) { ruleRunsSummary(loaded.runs) }
     RuleBars(days, "$summary, sur les $HISTORY_DAYS derniers jours")
     Text(summary, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-    if (loaded.runs.any { it.skipped })
-        Note("Un lancement est ignoré tant qu’une conversation de la règle travaille encore.")
-    if (loaded.runsTruncated.isNotEmpty())
-        Note("Certaines peuvent manquer : Cairn garde les 200 dernières de chaque règle.")
+    if (loaded.runsTruncated.isNotEmpty()) Note("Certaines peuvent manquer.")
 }
 
 @Composable

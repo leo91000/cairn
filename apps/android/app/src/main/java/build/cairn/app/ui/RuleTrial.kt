@@ -216,7 +216,9 @@ internal fun RuleTrial(
         Note(
             if (clock)
                 "Voyez ce qu’elle ferait à ses prochaines dates. Aucune action n’est exécutée."
-            else "Voyez ce qu’elle ferait des derniers événements. Aucune action n’est exécutée."
+            else "Voyez ce qu’elle ferait des derniers événements. Aucune action n’est exécutée.",
+            "Essayer",
+            "Chaque action est supposée réussir. Les conversations et les valeurs retenues sont lues telles qu’elles sont maintenant. Les limites par heure et les refus d’un outil ne sont pas prévus.",
         )
         // It stays enabled while it tries, so it keeps the keyboard.
         OutlinedButton(::attempt, enabled = definition != null) {
@@ -278,10 +280,6 @@ internal fun RuleTrial(
         if (tried.truncated)
             Note(
                 "Des ${if (clock) "dates sont laissées" else "événements sont laissés"} de côté : tout essayer prend trop de temps, ou donne trop à montrer."
-            )
-        if (tried.trials.isNotEmpty())
-            Note(
-                "Chaque action est supposée réussir. Les conversations et les valeurs retenues sont lues telles qu’elles sont maintenant. Les limites par heure et les refus d’un outil ne sont pas prévus."
             )
     }
 }

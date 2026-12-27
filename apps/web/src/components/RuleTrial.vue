@@ -24,6 +24,7 @@ import { relativeTime } from '../time'
 import Icon from './Icon.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 
 // What a rule would do with the latest events, before it is enabled. None of its actions is run.
 const props = defineProps<{
@@ -122,9 +123,12 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
     <component :is="heading" id="rule-trial" class="text-lg! font-bold!">
       Try it
     </component>
-    <p class="text-[13px] leading-relaxed text-muted">
-      See what it would do with {{ clock ? 'its next dates' : 'recent events' }}. No action is run.
-    </p>
+    <div class="flex items-start gap-1">
+      <p class="text-[13px] leading-relaxed text-muted">
+        See what it would do with {{ clock ? 'its next dates' : 'recent events' }}. No action is run.
+      </p>
+      <UiHelp class="-my-0.5" about="Trying a rule" text="Each action is supposed to succeed. Conversations and remembered values are read as they are now. Hourly limits and refusals of a tool are not foreseen." />
+    </div>
     <UiButton
       class="justify-self-start"
       :disabled="!definition"
@@ -191,9 +195,6 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2)
       </p>
       <p v-if="output.truncated" class="text-xs text-muted">
         Some {{ clock ? 'dates' : 'events' }} were left out: trying them all takes too long, or gives too much to show.
-      </p>
-      <p v-if="output.trials.length" class="text-xs leading-relaxed text-muted">
-        Each action is supposed to succeed. Conversations and remembered values are read as they are now. Hourly limits and refusals of a tool are not foreseen.
       </p>
     </template>
   </section>

@@ -83,6 +83,7 @@ import SkillFileTree from './SkillFileTree.vue'
 import SkillSourcePanel from './SkillSourcePanel.vue'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
+import UiHelp from './UiHelp.vue'
 import UiSegments from './UiSegments.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
@@ -1251,21 +1252,39 @@ onMounted(async () => {
               placeholder="references"
               spellcheck="false"
             ><small v-if="creatingFile.parent">Inside {{ creatingFile.parent }}/</small></label>
-            <label>First file<input
-              v-model="creatingFile.first"
-              aria-label="First file name"
-              required
-              spellcheck="false"
-            ><small>Folders hold at least one file.</small></label>
+            <div class="relative">
+              <label>First file<input
+                v-model="creatingFile.first"
+                aria-label="First file name"
+                aria-describedby="new-file-help"
+                required
+                spellcheck="false"
+              ></label>
+              <UiHelp
+                id="new-file-help"
+                about="First file"
+                text="Folders hold at least one file."
+                corner
+              />
+            </div>
           </template>
-          <label v-else>Path<input
-            v-model="creatingFile.path"
-            aria-label="New file path"
-            required
-            autofocus
-            placeholder="scripts/check.sh"
-            spellcheck="false"
-          ><small>Use slashes for folders, like references/checklist.md.</small></label>
+          <div v-else class="relative">
+            <label>Path<input
+              v-model="creatingFile.path"
+              aria-label="New file path"
+              aria-describedby="new-file-help"
+              required
+              autofocus
+              placeholder="scripts/check.sh"
+              spellcheck="false"
+            ></label>
+            <UiHelp
+              id="new-file-help"
+              about="Path"
+              text="Use slashes for folders, like references/checklist.md."
+              corner
+            />
+          </div>
           <label v-if="!creatingFile.folder" class="checkbox flex-row items-center gap-2 text-xs font-normal"><input v-model="creatingFile.executable" type="checkbox" @change="creatingFile.touched = true">Executable script</label>
           <p v-if="creatingFile.error" class="m-0! text-xs text-danger" role="alert">
             {{ creatingFile.error }}
@@ -1285,13 +1304,22 @@ onMounted(async () => {
     <Modal v-if="renaming" :title="renaming.folder ? 'Rename folder' : 'Rename or move'" @close="renaming = undefined">
       <form @submit.prevent="applyRename">
         <div class="modal-body grid gap-4 px-6.5 py-6 phone:p-5">
-          <label>{{ renaming.folder ? 'Folder path' : 'New path' }}<input
-            v-model="renaming.to"
-            aria-label="New path"
-            required
-            autofocus
-            spellcheck="false"
-          ><small>Change folders by editing the path, like references/{{ basename(renaming.from) }}.</small></label>
+          <div class="relative">
+            <label>{{ renaming.folder ? 'Folder path' : 'New path' }}<input
+              v-model="renaming.to"
+              aria-label="New path"
+              aria-describedby="renamed-path-help"
+              required
+              autofocus
+              spellcheck="false"
+            ></label>
+            <UiHelp
+              id="renamed-path-help"
+              :about="renaming.folder ? 'Folder path' : 'New path'"
+              :text="`Change folders by editing the path, like references/${basename(renaming.from)}.`"
+              corner
+            />
+          </div>
           <p v-if="renaming.error" class="m-0! text-xs text-danger" role="alert">
             {{ renaming.error }}
           </p>

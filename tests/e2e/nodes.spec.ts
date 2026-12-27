@@ -11,6 +11,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectHelp } from './help'
 
 function escape(text: string) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -206,7 +207,9 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await expect(figure(details, 'Deduplicated since Cairn started')).toHaveText('3 GiB')
   await expect(figure(details, 'Estimated starts before staging (8 GiB each)')).toHaveText('2')
   await expect(details).not.toContainText('Reclaimable, at least')
-  await expect(details).toContainText('Disks remain on this machine')
+  await details.getByRole('button', { name: 'About Disk capacity', exact: true }).click()
+  await expect(details.getByText('Disks remain on this machine')).toBeVisible()
+  await page.keyboard.press('Escape')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(details).toBeVisible()
   expect(await details.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
@@ -296,7 +299,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
   await page.getByLabel('Machine name').fill('Browser Linux')
   await page.getByText('Connect directly instead').click()
-  await page.getByLabel('Direct manager address').fill(workspace.url)
+  await page.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await page.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await page.getByLabel('Single-use enrollment code').textContent()
   expect(code).toHaveLength(43)
@@ -304,7 +307,9 @@ test('registers, configures and revokes a node through the owner interface', asy
   // Once the machine connects, the last step asks who may use it; nothing is preselected.
   const grant = page.getByRole('dialog', { name: 'Who can use “Browser Linux”?' })
   await expect(grant).toBeVisible({ timeout: 20000 })
-  await expect(grant).toContainText('You can change this later on each agent’s page.')
+  await grant.getByRole('button', { name: 'About Agents', exact: true }).click()
+  await expect(grant.getByText('You can change this later on each agent’s page.')).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(grant.getByRole('checkbox', { name: 'Main agent', exact: true })).not.toBeChecked()
   await page.screenshot({ path: 'test-results/nodes-enrollment-grant.png' })
   await grant.getByRole('checkbox', { name: 'Main agent', exact: true }).check()
@@ -613,7 +618,10 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   expect(await panel.evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1)
   await expect(panel.getByRole('button', { name: 'Save preference' })).toBeInViewport()
   await panel.getByRole('button', { name: 'Move…' }).click()
-  await expect(move).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
+  await expect(move.getByText('The current turn stops and open questions close.', { exact: true })).toBeVisible()
+  await move.getByRole('button', { name: 'About Moving to another machine', exact: true }).click()
+  await expect(move.getByText('Cairn keeps that wait, its recorded results and queued messages until your next message')).toBeVisible()
+  await page.keyboard.press('Escape')
   await move.getByRole('combobox', { name: 'Destination', exact: true }).click()
   await move.getByRole('option', { name: 'Destination server · Firecracker VM', exact: true }).click()
   await expect(move.getByRole('combobox', { name: 'Destination', exact: true })).toHaveValue('Destination server · Firecracker VM')
@@ -723,7 +731,7 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   await page.getByRole('button', { name: 'Add a machine', exact: true }).click()
   await page.getByLabel('Machine name').fill('Shared Linux')
   await page.getByText('Connect directly instead').click()
-  await page.getByLabel('Direct manager address').fill(workspace.url)
+  await page.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await page.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await page.getByLabel('Single-use enrollment code').textContent()
   const { nodeId } = await enrollNode(page, workspace, 'Shared Linux', { code })
@@ -786,10 +794,10 @@ test('native enrollment requires explicit people and native agent grants', async
   const enrollment = page.getByRole('dialog', { name: 'Add a machine', exact: true })
   await enrollment.getByRole('combobox', { name: 'Execution backend' }).click()
   await page.getByRole('option', { name: 'Native process · trusted people only', exact: true }).click()
-  await expect(enrollment).toContainText('weaker isolation')
+  await expect(enrollment.getByText('Weaker isolation than a VM. Needs Linux x86-64 with systemd and a project-quota filesystem.', { exact: true })).toBeVisible()
   await enrollment.getByLabel('Machine name').fill('Native desktop')
   await enrollment.getByText('Connect directly instead').click()
-  await enrollment.getByLabel('Direct manager address').fill(workspace.url)
+  await enrollment.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await enrollment.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await enrollment.getByLabel('Single-use enrollment code').textContent()
   const { nodeId: desktop } = await enrollNode(page, workspace, 'Native desktop', { code, backend: 'native' })
@@ -802,13 +810,15 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByRole('group', { name: 'Exclusive reservations' })).toHaveCount(0)
   await expect(dialog.getByLabel('Enable native execution')).not.toBeChecked()
   await expect(dialog.getByRole('group', { name: 'Trusted people', exact: true })).toBeVisible()
-  await expect(dialog).toContainText('All slots share these budgets.')
+  await dialog.getByRole('button', { name: 'About Slots and shared budgets', exact: true }).click()
+  await expect(dialog.getByText('All slots share these budgets.')).toBeVisible()
+  await page.keyboard.press('Escape')
   const callers = await workspace.api('/api/nodes/native-callers')
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
   await dialog.getByLabel('Enable native execution').check()
   // Agent browsers use the graphics card unless someone turns it off for this machine.
-  await expect(dialog.getByLabel('Use the graphics card for agent browsers')).toBeChecked()
+  await expect(dialog.getByLabel('Use the graphics card for agent browsers', { exact: true })).toBeChecked()
   const saving = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}`))
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
   expect((await saving).ok()).toBe(true)
@@ -841,10 +851,14 @@ test('native enrollment requires explicit people and native agent grants', async
   await showSection(node, 'Settings')
   await node.getByRole('button', { name: 'Revoke', exact: true }).click()
   const revoke = page.getByRole('dialog', { name: 'Revoke machine', exact: true })
-  await expect(revoke).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
+  await expect(revoke).toContainText('The working files of every conversation on this machine will be lost. Their history, attachments and artifacts are kept.')
   await page.screenshot({ path: 'test-results/node-revoke-confirm.png' })
   await expect(revoke).toContainText('mounts=$(findmnt -rno TARGET)')
-  await expect(revoke).toContainText('the command lists it and stops before deleting anything')
+  await revoke.getByRole('button', { name: 'About Uninstalling the machine', exact: true }).click()
+  await expect(revoke.getByText('the command lists it and stops before deleting anything')).toBeVisible()
+  // Escape closes the explanation first, then the dialog.
+  await page.keyboard.press('Escape')
+  await expect(revoke).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(revoke).toHaveCount(0)
   // Agents are granted on their own page; the panel lists them read-only.
@@ -858,7 +872,7 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByLabel('Execution slots')).toHaveValue('6')
   await expect(dialog.getByLabel(callers[0].email, { exact: true })).toBeChecked()
   await dialog.getByLabel('Enable native execution').uncheck()
-  await dialog.getByLabel('Use the graphics card for agent browsers').uncheck()
+  await dialog.getByLabel('Use the graphics card for agent browsers', { exact: true }).uncheck()
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
   await expect(dialog).toHaveCount(0)
   // Configuring it again does not ask who may use it.
@@ -888,9 +902,9 @@ test('switching a machine to native enrolls it again and retires the previous no
   await expect(switching.getByLabel('Machine name')).toHaveValue('Workstation')
   // The backend is the point of the switch: it is not offered again.
   await expect(switching.getByRole('combobox', { name: 'Execution backend' })).toHaveCount(0)
-  await expect(switching).toContainText('weaker isolation')
+  await expect(switching.getByText('Weaker isolation than a VM. Needs Linux x86-64 with systemd and a project-quota filesystem.', { exact: true })).toBeVisible()
   await switching.getByText('Connect directly instead').click()
-  await switching.getByLabel('Direct manager address').fill(workspace.url)
+  await switching.getByLabel('Direct manager address', { exact: true }).fill(workspace.url)
   await switching.getByRole('button', { name: 'Create enrollment code' }).click()
   const code = await switching.getByLabel('Single-use enrollment code').textContent()
   // A different invitation can connect first, even with the same name and backend.
@@ -913,11 +927,11 @@ test('switching a machine to native enrolls it again and retires the previous no
   const grant = page.getByRole('dialog', { name: 'Who can use “Workstation”?' })
   await grant.getByRole('button', { name: 'Later', exact: true }).click()
   const retire = page.getByRole('dialog', { name: 'Retire the previous Firecracker VM runtime?', exact: true })
-  await expect(retire).toContainText('Workstation now runs with the native process runtime. Revoke Workstation, its previous Firecracker VM runtime, to finish the switch')
+  await expect(retire).toContainText('Workstation now runs with the native process runtime. Revoke Workstation, its previous Firecracker VM runtime, to finish the switch: it loses access to the master, and agents lose their permission to use it.')
   await expect(retire).toContainText('Agents allowed on the previous runtime: Main agent.')
   await expect(retire).toContainText('Conversations fixed to or preferring the previous runtime return to automatic placement.')
   await expect(retire.getByLabel('Previous runtime uninstall command')).toContainText('sudo docker rm -f cairn-execution-node')
-  await expect(retire).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
+  await expect(retire).toContainText('The working files of every conversation on the previous runtime will be lost. Their history, attachments and artifacts are kept.')
   await page.screenshot({ path: 'test-results/node-switch-retire.png' })
   const revoking = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname.endsWith(`/nodes/${vm}/revoke`))
   await retire.getByRole('button', { name: 'Revoke previous runtime', exact: true }).click()
@@ -979,7 +993,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
 
     await page.getByRole('button', { name: 'Migrate this conversation…', exact: true }).click()
     const confirm = page.getByRole('dialog', { name: 'Migrate this conversation?', exact: true })
-    await expect(confirm).toContainText('fresh engine session')
+    await expectHelp(confirm, 'Migrating this conversation', 'fresh engine session')
     if (expired) {
       await expect(confirm).toContainText('new empty environment')
       await expect(confirm).toContainText('attachments and artifacts')
@@ -987,7 +1001,10 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     }
     else {
       await expect(confirm).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
-      await expect(confirm).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
+      await expect(confirm.getByText('The current turn stops and open questions close.', { exact: true })).toBeVisible()
+      await confirm.getByRole('button', { name: 'About Migrating this conversation', exact: true }).click()
+      await expect(confirm.getByText('Cairn keeps that wait, its recorded results and queued messages until your next message')).toBeVisible()
+      await page.keyboard.press('Escape')
     }
 
     expect(requestBody).toBeUndefined()
@@ -1012,6 +1029,8 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     if (automatic) {
       await expect(page.getByRole('button', { name: 'Migrate this conversation…', exact: true })).toHaveCount(0)
       await page.getByRole('button', { name: 'Change environment again', exact: true }).click()
+      await expect(page.getByText('Changing to a Firecracker VM is optional.', { exact: true })).toBeVisible()
+      await page.getByRole('button', { name: 'About Change execution backend', exact: true }).click()
       await expect(page.getByText('You can explicitly change this conversation to a Firecracker VM.', { exact: false })).toBeVisible()
     }
 

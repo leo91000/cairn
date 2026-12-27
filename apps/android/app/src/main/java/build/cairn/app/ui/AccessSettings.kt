@@ -67,12 +67,16 @@ internal fun AccessSettingsScreen(
         if (info == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         else
             Panel {
-                Text("Connecter un assistant", style = MaterialTheme.typography.titleMedium)
-                Text(
+                Explained(
+                    "Connecter un assistant",
                     "Ajoutez cette adresse comme serveur MCP dans votre assistant, puis choisissez l’authentification OAuth.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                ) {
+                    Text(
+                        "Connecter un assistant",
+                        Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
                 val mcpUrl = state.origin.trimEnd('/') + "/mcp"
                 Code(mcpUrl)
                 CopyButton("Copier l’adresse MCP", mcpUrl)

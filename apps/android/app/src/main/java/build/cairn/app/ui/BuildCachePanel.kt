@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.CairnViewModel
@@ -63,10 +64,17 @@ internal fun BuildCachePanel(
 
     LaunchedEffect(Unit) { request() }
     Panel {
-        Text("Cache de compilation Cargo", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "Réservé aux projets de confiance. Sur les machines équipées du lanceur mbx de Cairn, les tâches natives administrateur avec accès sans restriction (YOLO) peuvent réutiliser les binaires des autres tâches dès le prochain tour."
-        )
+        Explained(
+            "Cache de compilation Cargo",
+            "Réservé aux projets de confiance. Sur les machines équipées du lanceur mbx de Cairn, les tâches natives administrateur avec accès sans restriction (YOLO) peuvent réutiliser les binaires des autres tâches dès le prochain tour.",
+        ) {
+            Text(
+                "Cache de compilation Cargo",
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleLarge,
+            )
+        }
+        Note("Réservé aux projets de confiance.")
         draft?.let { value ->
             SwitchRow(
                 "Partager les compilations Rust",
@@ -85,10 +93,10 @@ internal fun BuildCachePanel(
                 },
                 enabled = !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                help =
+                    "De 1 à 4 096 Gio. Les fichiers actifs peuvent dépasser temporairement la cible. Laissez les deux destinations vides pour un cache local administrateur seul.",
             )
-            Text(
-                "De 1 à 4 096 Gio. Les fichiers actifs peuvent dépasser temporairement la cible. Laissez les deux destinations vides pour un cache local administrateur seul."
-            )
+            Note("1 à 4 096 Gio")
             fun clearRemote() {
                 edit(
                     value.copy(
@@ -114,9 +122,6 @@ internal fun BuildCachePanel(
                     value.region.isNotEmpty() ||
                     value.endpoint.isNotEmpty()
             if (direct) {
-                Text(
-                    "Installez les identifiants sur chaque machine. Pour Cloudflare R2, collez l’adresse HTTPS S3 sans barre finale. La région sera remplie automatiquement. Pour AWS, laissez l’adresse vide."
-                )
                 Field(
                     "Adresse S3",
                     value.endpoint,
@@ -128,7 +133,10 @@ internal fun BuildCachePanel(
                         edit(value.copy(endpoint = endpoint, region = region))
                     },
                     enabled = !busy,
+                    help =
+                        "Pour Cloudflare R2, collez l’adresse HTTPS S3 sans barre finale. La région sera remplie automatiquement. Pour AWS, laissez l’adresse vide.",
                 )
+                Note("Installez les identifiants sur chaque machine.")
                 Field(
                     "Région S3",
                     value.region,
@@ -143,10 +151,12 @@ internal fun BuildCachePanel(
                         if (it.isBlank()) clearRemote() else edit(value.copy(serverUrl = it.trim()))
                     },
                     enabled = !busy,
+                    help =
+                        "Utilisez une adresse HTTPS sans barre finale. Tous les lecteurs, y compris les administrateurs, peuvent exécuter les binaires publiés par ces tâches. Vérifiez que vous faites confiance à chaque contributeur.",
                 )
                 if (value.serverUrl.isNotEmpty()) {
-                    Text(
-                        "Utilisez une adresse HTTPS sans barre finale et installez un jeton de projet par environnement. Tous les lecteurs, y compris les administrateurs, peuvent exécuter les binaires publiés par ces tâches. Vérifiez que vous faites confiance à chaque contributeur."
+                    Note(
+                        "Installez un jeton de projet par environnement. Les lecteurs exécutent les binaires publiés par ces tâches. Faites confiance à chaque contributeur."
                     )
                     SwitchRow(
                         "Inclure les tâches natives protégées",

@@ -7,6 +7,7 @@ import { expect, test } from '@playwright/test'
 import { beaconJourneyFixture } from './beacon-journey-fixture'
 import { executeBeaconSql, expireAccountProof } from './beacon-relay-fixture'
 import { closeChatDetails, openChatDetails } from './fixtures'
+import { expectHelp } from './help'
 import { NativeFixture } from './native-fixture'
 import { openSettings } from './navigation'
 import { scheduleDefinition } from './schedule-fixture'
@@ -143,7 +144,8 @@ test('owner shares an installation and member works without management controls'
     await expect(peopleCard.getByText('Only you', { exact: true }).first()).toBeVisible()
     await peopleCard.getByRole('button', { name: 'Change Who can use it', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Who can use it', exact: true })).toBeVisible()
-    await expect(page.getByText('The agent acts as a role.', { exact: true })).toBeVisible()
+    await expect(page.getByText('Whoever can use it gets everything it can do.')).toBeVisible()
+    await expectHelp(page, 'Who can use it', 'The agent acts as a role.')
     const people = page.getByRole('list', { name: 'People who can use this agent' })
     await expect(people.getByText(`${ownerEmail} · Owner`, { exact: true })).toBeVisible()
     const access = people.getByRole('switch', { name: `Allow ${memberEmail} to use ${agents[0].name}`, exact: true })

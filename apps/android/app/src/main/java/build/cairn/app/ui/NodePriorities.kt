@@ -40,11 +40,6 @@ internal fun NodePriorityList(
         latestReorder(order)
     }
 
-    Text(
-        "Glissez une poignée sur une autre machine, ou utilisez Monter et Descendre.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
     ids.forEachIndexed { index, id ->
         key(id) {
             val label = name(id)

@@ -106,22 +106,20 @@ internal fun PeopleSection(
     retry: () -> Unit,
 ) {
     val name = agentName.ifBlank { "cet agent" }
-    Text(
-        "Les personnes que vous autorisez ici peuvent démarrer des conversations avec $name, les poursuivre et les orienter, répondre à ses questions et programmer cet agent. Tout le monde dans l’installation voit toujours chaque conversation et peut mettre en pause ou arrêter le travail.",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+    Note("Tous les membres voient chaque conversation et peuvent arrêter le travail.")
     AccessNotice(
         "L’agent agit comme un rôle",
-        "Qui peut l’utiliser obtient tout ce qu’il peut faire : ses projets, secrets, outils et pouvoirs. Ne donnez l’accès qu’à des personnes à qui vous confieriez tout cela.",
+        "Qui l’utilise obtient tous ses accès, secrets et pouvoirs.",
         MaterialTheme.colorScheme.secondaryContainer,
         MaterialTheme.colorScheme.onSecondaryContainer,
+        help =
+            "Qui peut l’utiliser obtient tout ce qu’il peut faire : ses projets, secrets, outils et pouvoirs. Ne donnez l’accès qu’à des personnes à qui vous confieriez tout cela.",
     )
     if (installation) {
         val (container, content) = powerColors
         AccessNotice(
             "⚠ Cet agent gère toute l’installation",
-            "Par lui, qui peut l’utiliser peut travailler avec les autres agents et les modifier, comme s’il pouvait utiliser tous les agents.",
+            "Ses utilisateurs peuvent utiliser et modifier tous les agents.",
             container,
             content,
             Modifier.testTag("agent-people-installation"),
@@ -255,7 +253,7 @@ internal fun PeopleSection(
                     invitation.email,
                     invitation.email,
                     invitation.email,
-                    "Vous choisirez son accès une fois l’invitation acceptée",
+                    "Accès à choisir après acceptation",
                     modifier = Modifier.testTag("agent-invited-${invitation.id}"),
                 ) {
                     ToneChip(PluginBadge("En attente", PluginTone.MUTED))
@@ -264,7 +262,7 @@ internal fun PeopleSection(
             if (people.loaded && people.rows.isEmpty() && people.invited.isEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text(
-                    "Aucun membre pour l’instant. Invitez des personnes depuis « People » dans les réglages de l’installation sur le web, puis choisissez ici qui peut utiliser $name.",
+                    "Aucun membre. Invitez-en depuis « People », dans les réglages de l’installation sur le web.",
                     Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -272,10 +270,8 @@ internal fun PeopleSection(
             }
         }
     }
-    Text(
-        "Les changements s’appliquent tout de suite ; les messages qu’un membre a déjà mis en file partent quand même, sauf s’ils en sont retirés. Un membre sans accès continue de lire les conversations ; ses programmations sur cet agent sont suspendues jusqu’au retour de l’accès.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    Note(
+        "Effet immédiat, sauf pour les messages déjà en file. Sans accès, les programmations d’un membre sont suspendues."
     )
 }
 
@@ -286,6 +282,7 @@ private fun AccessNotice(
     container: Color,
     content: Color,
     modifier: Modifier = Modifier,
+    help: String? = null,
 ) {
     Column(
         modifier
@@ -295,7 +292,14 @@ private fun AccessNotice(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(title, style = MaterialTheme.typography.titleSmall, color = content)
+        Explained(title, help) {
+            Text(
+                title,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.titleSmall,
+                color = content,
+            )
+        }
         Text(explanation, style = MaterialTheme.typography.bodyMedium, color = content)
     }
 }
