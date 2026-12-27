@@ -953,6 +953,106 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
 }
 
 #[tokio::test]
+async fn discord_feedback_steers_replies_that_arrive_during_startup() {
+    for phase in ["before tick", "queued", "preparing", "stopping"] {
+        let (_root, s, connection) = fixture().await;
+        let submit = async |id: &str| {
+            work::submit(
+                &s,
+                &context(&connection, &plugin_message(&connection, id)),
+                &json!({
+                    "text": format!("Message {id}"),
+                    "thread": "710",
+                    "shared": true,
+                    "preferSteer": true,
+                }),
+            )
+            .await
+            .unwrap()
+        };
+        let first = submit("710").await;
+        let chat = text(&first, "chatId");
+        let tick = async || {
+            s.chat_tick(&std::collections::HashSet::new())
+                .await
+                .unwrap();
+        };
+        let running = async || {
+            s.store
+                .change_run(
+                    chat,
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Running,
+                    ),
+                )
+                .await
+                .unwrap();
+        };
+        if phase != "before tick" {
+            tick().await;
+        }
+        if matches!(phase, "preparing" | "stopping") {
+            running().await;
+            common::set_checkpoint(&s.store, chat, json!({ "turnPending": true })).await;
+        }
+        if phase == "stopping" {
+            s.store
+                .change_run(
+                    chat,
+                    cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
+                )
+                .await
+                .unwrap();
+        }
+
+        let reply = submit("711").await;
+        assert_eq!(reply["chatId"], chat);
+        let messages = s
+            .store
+            .read({
+                let chat = chat.to_owned();
+                move |db| db.messages(&chat)
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages[0]["mode"], "queue");
+        if phase == "stopping" {
+            assert_eq!(messages[1]["mode"], "queue");
+            continue;
+        }
+        assert_eq!(messages[1]["mode"], "steer", "{phase}");
+        assert_eq!(messages[1]["status"], "queued");
+        if phase == "before tick" {
+            tick().await;
+        }
+        running().await;
+        common::set_checkpoint(
+            &s.store,
+            chat,
+            json!({
+                "launched": true,
+                "launchedTurn": first["messageId"],
+            }),
+        )
+        .await;
+        s.chat_acknowledge(chat, text(&first, "messageId"))
+            .await
+            .unwrap();
+        tick().await;
+        let path = s
+            .config
+            .data_dir
+            .join("runs")
+            .join(chat)
+            .join("chat-input/messages.json");
+        let inbox: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(inbox.len(), 1, "{phase}");
+        assert_eq!(inbox[0]["id"], reply["messageId"]);
+        assert_eq!(inbox[0]["inboxTurn"], first["messageId"]);
+    }
+}
+
+#[tokio::test]
 async fn discord_feedback_keeps_direct_and_nested_replies_on_the_original_turn() {
     let (_root, s, original) = fixture().await;
     let (mock, server) = mock(&s).await;

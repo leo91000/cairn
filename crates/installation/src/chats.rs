@@ -1013,19 +1013,32 @@ fn require_current_proposal(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
     AsRequested,
+    /// MCP promises a next-turn fallback unless the provider is already open.
     PreferSteer,
+    /// Thread replies can wait in the steering inbox while the agent starts.
+    SteerWhenReady,
 }
 
-/// Decide in the insertion transaction. A fallback must stay queued even if
-/// the provider starts accepting steering before the next worker tick.
-fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<bool> {
+/// Decide in the insertion transaction. Recording steering intent is separate
+/// from claiming the message for an admitted provider in the worker.
+fn can_steer(
+    db: &Db<'_>,
+    chat: &Conversation,
+    message: &Message,
+    delivery: Delivery,
+) -> Result<bool> {
     use crate::worker::progress::Phase;
 
-    let Some(run) = db.run(&chat.id)? else {
+    if chat.paused {
         return Ok(false);
+    }
+    let wait_for_start = delivery == Delivery::SteerWhenReady;
+    let Some(run) = db.run(&chat.id)? else {
+        // Two Discord messages may arrive before the first scheduler tick.
+        return Ok(wait_for_start && db.has_pending_messages(&chat.id)?);
     };
-    if chat.paused
-        || run["status"] != RunStatus::Running
+    let starting = wait_for_start && run["status"] == RunStatus::Queued;
+    if (!starting && run["status"] != RunStatus::Running)
         || !run["cancelRequestedAt"].is_null()
         || run["providerTurnTerminal"] == true
         || continuation::suspended(&run)
@@ -1043,6 +1056,23 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
     let Ok(provider) = Provider::of_run(&run) else {
         return Ok(false);
     };
+    if !can_join_current_turn(db, &run)? || !steering_fits_turn(db, message, &run)? {
+        return Ok(false);
+    }
+    // Like Send now, follow the initial message through workspace preparation.
+    // The usual worker admission checks still gate the actual inbox write.
+    if wait_for_start
+        && let Some(id) = run["chatExecution"]["messageId"].as_str()
+        && db.conversation_message(&chat.id, id)?.is_some_and(|first| {
+            matches!(first.status, MessageStatus::Queued | MessageStatus::Sending)
+        })
+    {
+        return Ok(true);
+    }
+    if starting {
+        return Ok(false);
+    }
+
     // A resumed message can retain its previous launch while a replacement
     // prepares. Only this attempt's provider can receive steering.
     let checkpoint = RunCheckpoint::load_in(db, &chat.id)?;
@@ -1077,14 +1107,12 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         return Ok(false);
     }
 
-    Ok(can_join_current_turn(db, &run)?
-        && !RunCheckpoint::held_steering_blocked_in(
-            db,
-            &chat.id,
-            crate::waits::execution_id(&run).as_str(),
-            now(),
-        )?
-        && steering_fits_turn(db, message, &run)?)
+    Ok(!RunCheckpoint::held_steering_blocked_in(
+        db,
+        &chat.id,
+        crate::waits::execution_id(&run).as_str(),
+        now(),
+    )?)
 }
 
 pub(crate) fn send(
@@ -1154,9 +1182,9 @@ pub(crate) fn send_with_delivery(
     if goal {
         // The running turn answers another request: the goal starts with its own.
         values.mode = MessageMode::Queue;
-    } else if delivery == Delivery::PreferSteer {
+    } else if delivery != Delivery::AsRequested {
         values.mode = MessageMode::Steer;
-        if !can_steer_now(db, &chat, &values)? {
+        if !can_steer(db, &chat, &values, delivery)? {
             values.mode = MessageMode::Queue;
         }
     }

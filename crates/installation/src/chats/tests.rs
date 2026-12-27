@@ -1237,7 +1237,7 @@ async fn preferred_steering_requires_an_open_provider_for_the_current_attempt() 
                 "snapshot": { "agent": { "provider": provider } },
             }))?;
             let chat = conversation(db, id)?;
-            let ready = || can_steer_now(db, &chat, &message);
+            let ready = || can_steer(db, &chat, &message, Delivery::PreferSteer);
             let mut saved = RunCheckpoint::fresh(None);
             saved.launched = Some(true);
             saved.launched_turn = Some("current".into());

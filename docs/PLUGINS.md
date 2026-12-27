@@ -178,7 +178,9 @@ later, for example after a platform rate limit. Capabilities exposed to scripts:
   again resumes a stopped conversation. With shared threads, `replyTo` looks up
   another shared binding on the same connection. The submitted thread becomes
   an alias for that conversation. Deliveries carry its original thread.
-  `preferSteer` joins a running turn when possible and queues otherwise.
+  `preferSteer` joins a running turn when possible. Replies arriving while the
+  first message is waiting for its workspace or provider keep their steering
+  intent. An idle conversation starts a new turn.
 - `cairn.conversations.check({ conversation|thread })` checks the current person's
   control rights before collecting partial answers.
 - `cairn.conversations.answer({ conversation|thread, question, answers })` and

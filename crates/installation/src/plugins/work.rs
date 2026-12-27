@@ -388,7 +388,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
     let shared = args["shared"] == true;
     let reply_to = text(args, "replyTo").to_owned();
     let delivery = if args["preferSteer"] == true {
-        crate::chats::Delivery::PreferSteer
+        crate::chats::Delivery::SteerWhenReady
     } else {
         crate::chats::Delivery::AsRequested
     };
