@@ -67,7 +67,9 @@ internal fun PerformanceSettings(
                 "Aidez à améliorer Cairn en envoyant automatiquement les mesures de performances à Beacon. Les rapports sont liés à votre compte et conservés 14 jours. Aucun message, identifiant de conversation ou secret n’est envoyé.\n\nL’envoi est automatique pendant l’utilisation de l’application. Désactivé, les mesures restent sur ce téléphone.",
             onChange = setTelemetryEnabled,
         )
-        Note("Sans message ni secret. Lié à votre compte, conservé 14 jours.")
+        Note(
+            "Mesures de performances, sans message ni secret. Liées à votre compte, conservées 14 jours."
+        )
         if (!telemetryEnabled) Note("Les mesures restent sur ce téléphone.")
         snapshot?.let { data ->
             val frames = data.frames.sumOf { it.count }

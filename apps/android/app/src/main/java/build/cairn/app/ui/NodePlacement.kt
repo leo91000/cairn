@@ -305,7 +305,9 @@ fun NodePlacement(
                 Text("Déplacer maintenant")
             }
             Note(
-                "Les fichiers de travail actuels seront perdus.",
+                if (execution.environmentExpired)
+                    "L’environnement précédent a expiré : ses fichiers de travail ne sont plus là."
+                else "Les fichiers de travail actuels seront perdus.",
                 "Déplacer maintenant",
                 "Le changement de machine fait expirer l’environnement de travail et ses fichiers. La première admission attend la capacité sur la destination tant qu’elle reste autorisée.",
             )

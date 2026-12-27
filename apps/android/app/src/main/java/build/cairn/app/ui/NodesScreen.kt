@@ -917,7 +917,7 @@ internal fun NodeEditor(
                         style = MaterialTheme.typography.titleSmall,
                     )
                 }
-                Note("Retirer un accès arrête les travaux concernés.")
+                Note("Désactiver l’exécution ou retirer un accès arrête les travaux concernés.")
                 if (node.nativeModeRequest?.mode == "administrator")
                     Text(
                         "Chaque personne sélectionnée pourra diriger l’administration complète de cet hôte via les agents admis. Enregistrer confirme cet accès."

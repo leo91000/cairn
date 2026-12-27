@@ -44,7 +44,7 @@ private const val SAME_PRESS_MS = 400L
 internal fun helpLabel(about: String) = "À propos : $about"
 
 /**
- * The longer explanation of a setting, behind a small "i" that a press opens and any other press
+ * The longer explanation of a setting, behind a small "i" that a press opens and a press elsewhere
  * closes. What a person must know before acting (losses, costs, access) stays written on the page.
  */
 @OptIn(ExperimentalMaterial3Api::class)

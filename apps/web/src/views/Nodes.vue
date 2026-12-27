@@ -1010,7 +1010,7 @@ function revoke() {
           <legend>Native execution</legend>
           <div class="mb-3 flex items-start gap-1">
             <p class="mb-0!">
-              Only selected agents and people may run here. Removing access stops the affected work.
+              Only selected agents and people may run here. Turning this off or removing access stops the affected work.
             </p>
             <UiHelp class="-my-0.5" about="Native execution" text="Only selected native agents and trusted people may run here. Disabling native execution or removing a person stops affected work after its lease expires." />
           </div>

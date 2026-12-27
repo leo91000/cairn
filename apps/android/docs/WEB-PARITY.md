@@ -15,7 +15,7 @@ settings section in analytics. Machine credentials stay outside the apps.
   behind an "i" beside the name of the control or section, on both: web `UiHelp.vue`
   (a mouse resting on it reads it; a press or the keyboard keeps it open; Escape, a
   second press or a press elsewhere closes it), Android `HelpTip` (a press opens it;
-  Back or any other press closes it).
+  Back, a second press or a press elsewhere closes it).
 - What a person must know before acting stays on the page: lost data, weakened
   isolation, access and cost, what the diagnostics send, errors, states and
   confirmations.

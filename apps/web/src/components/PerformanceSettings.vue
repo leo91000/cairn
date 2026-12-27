@@ -49,7 +49,7 @@ async function share() {
         browser responsiveness measures event-loop delays and long tasks where supported, rather than display frames.
         Measurements pause in the background. Reset starts a new local report; it does not delete reports already sent.
       </template>
-      <SettingsRow label="Send performance diagnostics" detail="No messages, URLs or account details. Kept 14 days.">
+      <SettingsRow label="Send performance diagnostics" detail="Durations, screen categories, connection type and web build, kept 14 days under your account. No messages or URLs.">
         <template #label>
           <p class="cursor-pointer text-sm font-semibold text-ink" @click="enabled = !enabled">
             Send performance diagnostics
@@ -104,7 +104,7 @@ async function share() {
     </SettingsSection>
 
     <SettingsSection title="Product analytics" label="Product analytics" :bare="!embedded">
-      <SettingsRow label="Share product analytics" detail="Linked to your account and email address. Never your content.">
+      <SettingsRow label="Share product analytics" detail="Usage events through PostHog, linked to your account and email address. Never your content.">
         <template #label>
           <p class="cursor-pointer text-sm font-semibold text-ink" @click="analyticsEnabled = !analyticsEnabled">
             Share product analytics

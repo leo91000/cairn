@@ -53,7 +53,7 @@ const powers = computed<Power[]>(() => [
     key: 'browser',
     icon: Globe,
     title: 'Use a browser',
-    summary: 'Its sign-ins are encrypted and kept between tasks.',
+    summary: 'Its sign-ins are encrypted and kept between tasks. It can read their cookies.',
     detail: 'Provides the managed cairn_browser MCP server (Patchright Chrome) as the default browser in Firecracker VMs and native machines, with an encrypted persistent profile shared across this agent’s conversations. The agent can type any text, passwords included; credentials kept in 1Password or a file are typed by Cairn without being shown to the agent, and the agent can attempt to solve CAPTCHA challenges itself with the browser tools. The agent can run JavaScript in pages, so it can read the cookies and web storage of sites where its profile is signed in.',
   },
   {
