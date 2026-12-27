@@ -583,15 +583,22 @@ async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail(
 
 #[tokio::test]
 async fn lost_provider_supervisor_requires_environment_fencing() {
+    // Only a job's helper turns SIGTERM into a confirmed stop.
+    for signal in ["KILL", "TERM"] {
+        verify_lost_provider_supervisor(signal).await;
+    }
+}
+
+async fn verify_lost_provider_supervisor(signal: &'static str) {
     let directory = tempfile::tempdir().unwrap();
     let plan = serde_json::json!({"id": "attempt", "runId": "run", "cwd": directory.path()});
     let jobs = registry(directory.path());
-    let (channel, _events, serving) = environment_channel(&plan, jobs, |plan| {
+    let (channel, _events, serving) = environment_channel(&plan, jobs, move |plan| {
         let cwd = plan["cwd"].as_str().unwrap().to_owned();
         Box::pin(async move {
             Ok(environment::Launch {
                 program: "/bin/sh".into(),
-                args: vec!["-c".into(), "kill -KILL $PPID; exit 0".into()],
+                args: vec!["-c".into(), format!("kill -{signal} $PPID; exit 0")],
                 cwd: cwd.into(),
                 environment: Environment::new(),
                 prompt: String::new(),
@@ -646,6 +653,156 @@ async fn unknown_job_stops_new_admission_and_requires_fencing() {
     }
     assert!(jobs.start("new", "new", "true").await.is_err());
     assert!(jobs.close().await.unwrap_err().message.contains("fencing"));
+}
+
+/// An agent stops its job by signalling the parent of the job's shell, while its
+/// own turn runs in the same environment.
+#[tokio::test]
+async fn terminating_a_job_supervisor_stops_that_job_and_keeps_the_running_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let (channel, mut events, serving) = running_turn(directory.path()).await;
+    let provider = wait_pid(&directory.path().join("provider")).await;
+    let job = supervised_job(&channel, directory.path()).await;
+
+    signal(job.supervisor, libc::SIGTERM);
+
+    let receipt = loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .expect("the environment outlives the job");
+        match event {
+            Event::JobChanged { job_id, outcome } => {
+                assert_eq!(job_id, job.id);
+                match outcome {
+                    Outcome::Finished { receipt, .. } => break receipt,
+                    Outcome::Running => {}
+                    Outcome::Unknown { message } => panic!("{message}"),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(receipt.stopped);
+    assert!(!receipt.timed_out);
+    for pid in [job.command, job.detached] {
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+    assert!(Path::new(&format!("/proc/{provider}")).exists());
+
+    // A replayed request must not run the stopped command again.
+    let replayed = channel.request(job_request()).await.unwrap();
+    assert!(matches!(replayed, Event::JobStarted { job_id, .. } if job_id == job.id));
+    let next = channel
+        .request(Request::StartJob {
+            request_id: "next".into(),
+            name: "next".into(),
+            command: "true".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(next, Event::JobStarted { .. }), "{next:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("executions")).unwrap(),
+        "one\n"
+    );
+    close(&channel, serving).await;
+}
+
+/// A killed supervisor can prove nothing about its descendants.
+#[tokio::test]
+async fn killing_a_job_supervisor_still_requires_environment_fencing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (channel, _events, serving) = running_turn(directory.path()).await;
+    let job = supervised_job(&channel, directory.path()).await;
+
+    signal(job.supervisor, libc::SIGKILL);
+
+    let failure = tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    for pid in [job.command, job.detached] {
+        signal(pid, libc::SIGKILL);
+    }
+    assert_eq!(
+        failure.message,
+        "Workload ownership is unknown; environment fencing is required."
+    );
+    assert!(channel.request(job_request()).await.is_err());
+}
+
+async fn running_turn(directory: &Path) -> (Channel, tokio::sync::mpsc::Receiver<Event>, Serving) {
+    let plan = serde_json::json!({"id": "attempt", "runId": "run", "cwd": directory});
+    let jobs = Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory,
+        Environment::new(),
+        deadline() + 15_000,
+    );
+    let (channel, mut events, serving) = environment_channel(&plan, jobs, |plan| {
+        let cwd = plan["cwd"].as_str().unwrap().into();
+        Box::pin(async move {
+            Ok(environment::Launch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "echo $$ > provider; exec sleep 20".into()],
+                cwd,
+                environment: Environment::new(),
+                prompt: String::new(),
+            })
+        })
+    })
+    .await;
+    let resumed = channel
+        .request(Request::ResumeTurn {
+            request_id: "turn".into(),
+            turn_id: "turn".into(),
+            plan,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(resumed, Event::Accepted { .. }), "{resumed:?}");
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TurnStarted { .. })
+    ));
+    (channel, events, serving)
+}
+
+struct SupervisedJob {
+    id: String,
+    supervisor: u32,
+    command: u32,
+    detached: u32,
+}
+
+fn job_request() -> Request {
+    Request::StartJob {
+        request_id: "job".into(),
+        name: "validation".into(),
+        command: "echo one >> executions; echo $PPID > supervisor; \
+                  setsid sh -c 'echo $$ > detached; exec sleep 20' >/dev/null 2>&1 & \
+                  echo $$ > command; exec sleep 20"
+            .into(),
+    }
+}
+
+async fn supervised_job(channel: &Channel, directory: &Path) -> SupervisedJob {
+    let started = channel.request(job_request()).await.unwrap();
+    let Event::JobStarted { job_id, .. } = started else {
+        panic!("{started:?}");
+    };
+    SupervisedJob {
+        id: job_id,
+        supervisor: wait_pid(&directory.join("supervisor")).await,
+        command: wait_pid(&directory.join("command")).await,
+        detached: wait_pid(&directory.join("detached")).await,
+    }
+}
+
+fn signal(pid: u32, signal: i32) {
+    assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
 }
 
 #[tokio::test]

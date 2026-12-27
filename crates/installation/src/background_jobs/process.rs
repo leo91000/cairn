@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,9 @@ use super::request::*;
 const FORCE_BUDGET: Duration = Duration::from_millis(1500);
 const MAX_PROCESSES: usize = 4096;
 const INCONCLUSIVE_STARTUP_PRESSURE: u64 = u64::MAX;
+
+/// Set by SIGTERM in a job's helper process, which supervises a single job.
+static TERMINATED: AtomicBool = AtomicBool::new(false);
 
 struct Process {
     descriptor: OwnedFd,
@@ -233,6 +236,9 @@ fn run_helper(
     let request = read_request(&mut control)?;
     control.set_read_timeout(None)?;
     control.set_nonblocking(true)?;
+    if request.program.is_none() {
+        stop_job_on_term()?;
+    }
     let result = supervise(&mut control, &request, use_cgroup, signal_child);
     if let Err(error) = &result
         && let Some(failure) = error.get_ref().and_then(|e| e.downcast_ref::<Unstopped>())
@@ -249,6 +255,31 @@ fn run_helper(
         serde_json::to_writer(&mut control, &receipt)?;
     }
     control.write_all(b"\n")
+}
+
+/// People and agents stop a job by signalling its processes, this helper
+/// included. Dying here would lose the only proof that the job has stopped and
+/// fence the whole environment, so treat SIGTERM as a request to stop the job.
+fn stop_job_on_term() -> io::Result<()> {
+    extern "C" fn record(_: libc::c_int) {
+        TERMINATED.store(true, Ordering::Release);
+    }
+
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &raw mut action) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The command inherits an ignored signal, but not a handler.
+    if action.sa_sigaction == libc::SIG_IGN {
+        return Ok(());
+    }
+
+    action.sa_sigaction = record as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    if unsafe { libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn cancelled(control: &mut UnixStream) -> io::Result<bool> {
@@ -611,6 +642,7 @@ fn supervise(
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => stopped = true,
         }
+        stopped |= TERMINATED.load(Ordering::Acquire);
         timed_out |= boot_ms()? >= request.deadline_boot_ms;
         // An incomplete inventory cannot prove termination. Let the trusted
         // environment observe helper failure and fence its owned cgroup.
@@ -1713,6 +1745,40 @@ time.sleep(9)
         assert!(result.stopped);
         assert_eq!(result.signal, Some(libc::SIGKILL));
         assert!(stop.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn terminated_helper_kills_a_job_ignoring_term_before_its_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("pid");
+        let (child, control) = launch(
+            &format!(
+                "trap '' TERM; echo $$ > '{}'; while :; do sleep 1; done",
+                marker.display()
+            ),
+            10_000,
+        );
+        let start = Instant::now();
+        let pid = loop {
+            let written = fs::read_to_string(&marker).unwrap_or_default();
+            if let Ok(pid) = written.trim().parse::<u32>() {
+                break pid;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // A repeated request changes nothing: the helper still finishes its proof.
+        for _ in 0..2 {
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let result = receipt(child, control);
+        assert!(result.stopped);
+        assert!(!result.timed_out);
+        assert_eq!(result.signal, Some(libc::SIGKILL));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
