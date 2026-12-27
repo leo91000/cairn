@@ -1235,14 +1235,22 @@ the bot. The event worker does the rest:
 - reacts 👀 on receipt and opens a thread named after the request, so each
   conversation lives in its own thread (it stays in the channel if the bot can't
   create threads); attachments go to the agent with the message;
-- while the agent works, keeps “typing…” visible and edits one status message with
-  the current step and a Stop button; “stop” or “cancel” in the thread does the same;
+- while the agent works, keeps “typing…” visible and edits a status message with
+  the current step and a Stop button. A scheduled check keeps the request open.
+  The status shows the wait and the resumed step without sharing private job details.
+  “stop” or “cancel” in the thread also stops the agent.
 - shows up to five rows of five option buttons for agent questions. Thread
   replies provide free text. Open Cairn to select options without buttons or
   answer a question with private fields.
-- posts the final answer in Discord-sized chunks with deterministic nonces, uploads
-  the turn's deliverables as files (up to 10 MB each, otherwise noted as available
-  in Cairn), then marks the request ✅, ❌ or ⏹;
+- posts the final answer in Discord-sized chunks with deterministic nonces, then
+  marks the request ✅, ❌ or ⏹. Deliverables published with
+  `cairn_workspace.publish_artifact` during the request, including its scheduled
+  continuations, go to the thread as attachments. Discord receives the file bytes
+  and inline captions as alt text. No public Cairn link is needed. Everyone in the
+  thread can see the files. In feedback mode the bot asks the agent to include a
+  screenshot or short clip for visual changes when possible. The bot takes up to
+  ten files, up to 10 MiB each and 50 MiB total. It reports oversized files and
+  rejected uploads in the thread.
 - answers access requests once, using storage to remember who was told;
 - with “Answer every message in the channel”, treats every new message in the channel
   as a request. Messages that don't mention the bot are handled quietly: the agent is

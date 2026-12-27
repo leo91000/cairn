@@ -312,12 +312,12 @@ async fn record(
     });
     if posting {
         let mut statuses = mock.statuses.lock().await;
-        if !statuses.is_empty() && statuses.remove(0) == 429 {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "retry_after": 1 })),
-            )
-                .into_response();
+        if !statuses.is_empty() {
+            let status = StatusCode::from_u16(statuses.remove(0)).unwrap();
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                return status.into_response();
+            }
+            return (status, Json(json!({ "retry_after": 1 }))).into_response();
         }
         let count = mock.requests.lock().await.len();
         return Json(json!({ "id": format!("{}", 9000 + count) })).into_response();
@@ -1022,6 +1022,7 @@ async fn discord_feedback_keeps_direct_and_nested_replies_on_the_original_turn()
         .unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1]["mode"], "steer");
+    assert!(text(&messages[0], "text").contains("cairn_workspace.publish_artifact"));
 
     // Both deliveries have the same final answer. The deterministic nonce lets
     // Discord collapse the two attempts even when they arrive on different ticks.
@@ -1688,6 +1689,180 @@ async fn stop_plugin_turn_for_wait(
 }
 
 #[tokio::test]
+async fn discord_follows_scheduled_checks_and_delivers_the_final_images_and_video() {
+    let (root, s, connection) = fixture().await;
+    let (mock, server) = mock(&s).await;
+    let mut session = session(&s, "discord").await;
+    accept(
+        &s,
+        &connection,
+        message("500", "300", "<@400> Show the result"),
+    )
+    .await
+    .unwrap();
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    let chat = text(&delivery, "chatId");
+    let mut turn = text(&delivery, "id").to_owned();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    s.chat_acknowledge(chat, &turn).await.unwrap();
+
+    let files = root.path().join("data/artifacts");
+    std::fs::create_dir_all(&files).unwrap();
+    let mut links = String::new();
+    for (name, media, bytes) in [
+        ("battle.png", "image/png", PNG),
+        ("turn.mp4", "video/mp4", b"synthetic clip".as_slice()),
+    ] {
+        let id = cairn_installation::config::id();
+        std::fs::write(files.join(&id), bytes).unwrap();
+        s.store
+            .event(
+                chat,
+                &EventKind::Artifact,
+                name,
+                Some(json!({
+                    "id": id, "name": name, "mediaType": media, "size": bytes.len()
+                })),
+            )
+            .await
+            .unwrap();
+        links.push_str(&format!("\n![{name}](artifact:{id})"));
+
+        let wakeup = cairn_installation::config::id();
+        let mut boundary = s.conversation_boundary(chat).await.unwrap();
+        boundary["wakeup"] = json!({
+            "id": wakeup, "messageId": turn, "reason": "Private job name",
+            "seconds": 60, "createdAt": now() - 61_000, "wakeAt": now() - 1000,
+        });
+        s.store.save_conversation_boundary(boundary).await.unwrap();
+        complete_turn(&s, chat, "I will check").await;
+        common::set_checkpoint(
+            &s.store,
+            chat,
+            json!({
+                "completed": true, "launched": true, "launchedTurn": turn,
+            }),
+        )
+        .await;
+        s.store
+            .change_run(
+                chat,
+                cairn_installation::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Succeeded),
+                    recovery_pending: Some(false),
+                    session_id: Some(Some("saved-session".into())),
+                    workspace: Some(Some("/saved/workspace".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        due(&s).await;
+        runtime::pump(&s, &connection, &mut session).await.unwrap();
+        assert_eq!(common::plugin_deliveries(&s.store).await.unwrap().len(), 1);
+        let posts = mock.posts("/api/v10/channels/500/messages").await;
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["content"], "⏳ Waiting for a scheduled check");
+
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let resumed = s.store.run(chat).await.unwrap();
+        assert_eq!(
+            resumed["chatExecution"]["messageId"],
+            wakeup,
+            "after {name}: status {}, error {}",
+            resumed["status"],
+            s.chat_detail(chat).await.unwrap()["error"]
+        );
+        turn = wakeup;
+        due(&s).await;
+        runtime::pump(&s, &connection, &mut session).await.unwrap();
+        assert!(mock.requests.lock().await.iter().any(|call| {
+            call.method == "PATCH" && call.body["content"] == "⏳ Resumed · Thinking"
+        }));
+        assert!(
+            common::plugin_reply(&s, &connection, &delivery)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    complete_turn(&s, chat, &format!("Verified{links}")).await;
+    due(&s).await;
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let posts = mock.posts("/api/v10/channels/500/messages").await;
+    assert_eq!(posts.len(), 2);
+    let upload = posts[1].as_str().unwrap();
+    for expected in [
+        r#""content":"Verified""#,
+        r#""description":"battle.png""#,
+        "image/png",
+        r#""description":"turn.mp4""#,
+        "video/mp4",
+        "synthetic clip",
+    ] {
+        assert!(upload.contains(expected), "{upload}");
+    }
+    assert!(!upload.contains("artifact:") && !upload.contains("I will check"));
+    assert!(
+        common::plugin_deliveries(&s.store)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    session.stop().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn discord_keeps_the_answer_when_upload_permission_is_missing() {
+    let (root, s, connection) = fixture().await;
+    let (mock, server) = mock(&s).await;
+    let mut session = session(&s, "discord").await;
+    accept(&s, &connection, message("520", "300", "<@400> Screenshot"))
+        .await
+        .unwrap();
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    start_delivery_turn(&s, &delivery).await;
+    let chat = text(&delivery, "chatId");
+    let files = root.path().join("data/artifacts");
+    std::fs::create_dir_all(&files).unwrap();
+    let id = cairn_installation::config::id();
+    std::fs::write(files.join(&id), PNG).unwrap();
+    s.store
+        .event(
+            chat,
+            &EventKind::Artifact,
+            "Screenshot",
+            Some(json!({
+                "id": id, "name": "shot.png", "mediaType": "image/png", "size": PNG.len()
+            })),
+        )
+        .await
+        .unwrap();
+    complete_turn(&s, chat, &format!("Fixed. ![Result](artifact:{id})")).await;
+    mock.statuses.lock().await.push(403);
+    due(&s).await;
+    runtime::pump(&s, &connection, &mut session).await.unwrap();
+    let posts = mock.posts("/api/v10/channels/520/messages").await;
+    assert_eq!(posts.len(), 2);
+    assert!(posts[0].as_str().unwrap().contains("shot.png"));
+    assert_eq!(
+        posts[1]["content"],
+        "Fixed.\n\nDiscord could not attach the files. They are available in Cairn."
+    );
+    assert!(posts[1].get("attachments").is_none());
+    session.stop().await;
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
     let (_root, s, connection) = fixture().await;
     let (_, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
@@ -2096,6 +2271,30 @@ impl<'a> ReplyTurn<'a> {
 }
 
 const OVERLOADED: &str = "API Error: 529 Overloaded";
+
+#[tokio::test]
+async fn plugin_delivery_does_not_follow_an_unrelated_scheduled_check() {
+    let (_root, s, connection) = fixture().await;
+    let turn = ReplyTurn::start(&s, &connection).await;
+    turn.user_message().await;
+    complete_turn(&s, &turn.run_id, "Original result").await;
+    turn.event(
+        "chat.wakeup",
+        "",
+        Some(json!({ "id": "unrelated", "messageId": "someone-else" })),
+    )
+    .await;
+    turn.event("artifact", "", Some(json!({ "id": "private-file" })))
+        .await;
+    complete_turn(&s, &turn.run_id, "Private result").await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.text, "Original result");
+    assert!(reply.files.is_empty());
+}
 
 #[tokio::test]
 async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {

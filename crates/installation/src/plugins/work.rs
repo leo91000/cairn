@@ -724,6 +724,7 @@ pub async fn cancel(s: &Service, context: &Context, args: &Value) -> Result<Valu
 /// Where the admitted message stands in its conversation's run.
 enum Turn {
     Waiting,
+    Scheduled,
     Working {
         delivered: i64,
         run: String,
@@ -751,9 +752,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         return Err(Error::forbidden("Reply authorization was revoked."));
     }
     let chat = db
-        .conversation_boundary(&delivery.chat_id)?
+        .conversation(&delivery.chat_id)?
         .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
-    if !crate::conversation_lifecycle::is_active(&chat) {
+    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Err(Error::forbidden("Conversation is no longer active."));
     }
     let run_id = delivery.chat_id.clone();
@@ -763,11 +764,10 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     // The stopped turn starts again on another coding agent.
     let switching = crate::chats::coding_agent::pending_for_run(db, &run_id)?;
     let mut pending_wakeup = None;
-    if let Some(wakeup) = chat["wakeup"]["id"].as_str()
-        && let Some(conversation) = db.conversation(&delivery.chat_id)?
-        && crate::chats::continuation::takeover_pending(db, &conversation, &run)?
+    if let Some(wakeup) = &chat.wakeup
+        && crate::chats::continuation::takeover_pending(db, &chat, &run)?
     {
-        pending_wakeup = Some(wakeup);
+        pending_wakeup = Some(wakeup.id.as_str());
     }
     let delivered: Option<(i64, Option<String>)> = db.0.query_row(
         "SELECT id,json_extract(payload,'$.turnMessageId') FROM events
@@ -775,10 +775,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         rusqlite::params![run_id, delivery.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((delivered, delivered_turn)) = delivered else {
-        if let Some(chat) = db.conversation(&delivery.chat_id)?
-            && db
-                .conversation_message(&chat.id, &delivery.id)?
-                .is_some_and(|message| message.status == cairn_contracts::MessageStatus::Queued)
+        if db
+            .conversation_message(&chat.id, &delivery.id)?
+            .is_some_and(|message| message.status == cairn_contracts::MessageStatus::Queued)
             && (RunCheckpoint::wait_launch_claimed_in(db, &run)?
                 || crate::chats::continuation::preserves_queue(db, &chat, &run)?)
         {
@@ -804,15 +803,10 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             CASE WHEN e.type='chat.user' THEN json_extract(e.payload,'$.turnMessageId') END
          FROM events e LEFT JOIN stopped_turn_events ON stopped_turn_events.event_id=e.id
          WHERE e.chat_id=?1 AND e.id>?2
-         AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
+         AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled','chat.wakeup')
               OR (e.type='chat.user' AND json_type(e.payload,'$.turnMessageId')='text')
               OR (e.type='status' AND (e.text IN ('failed','cancelled','interrupted')
-                  OR json_type(e.payload,'$.switchedTurnId')='text'))
-              OR (e.type='chat.wakeup' AND EXISTS (
-                  SELECT 1 FROM events stop WHERE stop.chat_id=e.chat_id AND stop.id<e.id
-                    AND stop.type='status' AND stop.text='cancelled'
-                    AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(e.payload,'$.id')
-              )))
+                  OR json_type(e.payload,'$.switchedTurnId')='text')))
          AND NOT (e.type='status' AND e.text='cancelled'
              AND json_type(e.payload,'$.waitTakeoverWakeupId') IS 'text'
              AND (json_extract(e.payload,'$.waitTakeoverWakeupId') IS ?3 OR EXISTS (
@@ -839,8 +833,8 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    // Follow this message across its own explicitly resumed waits. An earlier
-    // attempt may have failed before an account switch or controller recovery.
+    // Both scheduled and explicitly resumed waits continue their parent message.
+    // A goal or another turn must never export its answer to this delivery.
     let owns_turn = delivered_turn
         .as_deref()
         .is_none_or(|turn| turn == delivery.id);
@@ -848,7 +842,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     let mut resumed_at = delivered;
     let mut cancelled_at = None;
     let mut next_turn = None;
-    for (index, (event, _, wakeup, stopped_turn, user_turn)) in history.iter().enumerate() {
+    for (index, (event, kind, wakeup, stopped_turn, user_turn)) in history.iter().enumerate() {
         // Steering still belongs to this turn. A new message starting its own
         // turn ends the search, even if the old stop did not publish an event.
         if user_turn
@@ -858,9 +852,15 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             next_turn = Some(index);
             break;
         }
-        if let Some((id, previous)) = wakeup
-            && previous == &message
-        {
+        if kind == "chat.wakeup" {
+            let Some((id, previous)) = wakeup else {
+                next_turn = Some(index);
+                break;
+            };
+            if previous != &message || crate::chats::goals::owns(id) {
+                next_turn = Some(index);
+                break;
+            }
             message.clone_from(id);
             resumed_at = *event;
         }
@@ -882,6 +882,18 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     let active = switching
         || crate::run_status::RunStatus::of(&run)
             .is_some_and(crate::run_status::RunStatus::is_active);
+    // A successful provider turn can merely confirm a scheduled wait. Keep the
+    // delivery open even while that completion is still being finalized.
+    let scheduled = current
+        && next_turn.is_none()
+        && !chat.environment_expired
+        && chat.wakeup.as_ref().is_some_and(|wait| {
+            wait.message_id.as_deref() == Some(message.as_str())
+                && !crate::chats::goals::owns(&wait.id)
+        })
+        && ((active && !chat.paused && run["cancelRequestedAt"].is_null())
+            || crate::chats::continuation::resumable(&chat, Some(&run)));
+
     // Waiting for an account can last hours: once it lasts, the failure answers the person
     // meanwhile. A quick switch to another account, recovery and capacity waits continue the
     // message; a wait for the person to reconnect an account answers at once. These are the
@@ -926,6 +938,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             continue;
         }
         let failed = kind == "turn.failed";
+        if scheduled && !failed {
+            return Ok(Turn::Scheduled);
+        }
         if failed && cancelled_at.is_some_and(|cancelled| *end < cancelled) {
             continue;
         }
@@ -1016,7 +1031,7 @@ pub async fn reply(
     let delivery = delivery.clone();
     s.store.read(move |db| read_turn(db, &expected, &delivery, |db, _, phase| {
         match phase {
-            Turn::Waiting | Turn::Working { .. } => Ok(None),
+            Turn::Waiting | Turn::Scheduled | Turn::Working { .. } => Ok(None),
             Turn::Stopped { failed: false } => Ok(Some(Reply { response_id: delivery.id.clone(), text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
             Turn::Stopped { failed: true } => Ok(Some(Reply { response_id: delivery.id.clone(), text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
             Turn::Done { delivered, end, run, status } => {
@@ -1067,9 +1082,12 @@ pub async fn progress(
     let delivery = delivery.clone();
     s.store
         .read(move |db| read_turn(db, &expected, &delivery, |db, _, phase| {
-            let (delivered, run) = match phase {
+            let (delivered, run, resumed) = match phase {
                 Turn::Waiting => return Ok(Some(json!({ "state": "queued" }))),
-                Turn::Working { delivered, run, .. } => (delivered, run),
+                Turn::Scheduled => return Ok(Some(json!({
+                    "state": "working", "step": "Waiting for a scheduled check",
+                }))),
+                Turn::Working { delivered, run, wakeup_event, .. } => (delivered, run, wakeup_event.is_some()),
                 _ => return Ok(None),
             };
             let latest: Option<String> = db.0.query_row(
@@ -1077,7 +1095,9 @@ pub async fn progress(
                 rusqlite::params![run, delivered], |row| row.get(0),
             ).optional()?;
             let item = latest.and_then(|payload| serde_json::from_str::<Value>(&payload).ok()).unwrap_or(Value::Null);
-            Ok(Some(json!({ "state": "working", "step": step(&item["item"]) })))
+            let step = step(&item["item"]);
+            let step = if resumed { format!("Resumed · {step}") } else { step };
+            Ok(Some(json!({ "state": "working", "step": step })))
         }))
         .await
 }

@@ -59,6 +59,42 @@ local function destination(reply: any): string
     return thread
 end
 
+-- Only attach files authorized by the host for this request. Discord renders
+-- uploads directly, so use Cairn's inline image and video labels as alt text.
+local function prepareReply(event: any)
+    local uploads, attachments, byId, skipped, total = {}, {}, {}, 0, 0
+    for _, file in event.files or {} do
+        local size = file.size or 0
+        if #uploads == 10 or size > UPLOAD_LIMIT or total + size > 50 * 1024 * 1024 then
+            skipped += 1
+            continue
+        end
+        total += size
+        local attachment: any = { id = #uploads }
+        byId[file.id] = attachment
+        table.insert(attachments, attachment)
+        table.insert(uploads, { artifact = file.id })
+    end
+    local content = string.gsub(event.text, "!%[([^%]\n]*)%]%(artifact:([%x%-]+)%)", function(label, id)
+        local attachment = byId[id]
+        if not attachment then
+            return label
+        end
+        if label ~= "" then
+            attachment.description = truncate(label, 1024)
+        end
+        return ""
+    end)
+    local parts = chunks(string.match(content, "^%s*(.-)%s*$") or "")
+    if skipped > 0 then
+        table.insert(parts, skipped .. " more deliverable" .. (if skipped > 1 then "s are" else " is") .. " available in Cairn.")
+    end
+    if #parts == 0 then
+        table.insert(parts, if #uploads > 0 then "" else "Open the conversation in Cairn.")
+    end
+    return parts, uploads, attachments
+end
+
 -- A question waits for answers to all its fields before it goes back to the agent.
 local function questionKey(channel: string, id: string): string
     return "question:" .. channel .. ":" .. id
@@ -183,6 +219,9 @@ return {
         local prompt = value
         if event.feedback then
             prompt = "(Discord feedback from " .. event.author.name .. ")\n\n" .. value
+                .. "\n\n(Reply in this Discord thread. For visual changes, include a relevant screenshot or short clip when possible. "
+                .. "Publish only files intended for everyone in the thread with cairn_workspace.publish_artifact, "
+                .. "up to 10 MiB each. Cairn attaches them automatically. No public link is needed.)"
         elseif event.everyMessage and not event.threadId then
             prompt = "(Message from " .. event.author.name .. " in the Discord support channel. "
                 .. "If it needs no answer from you, reply with exactly " .. SILENT .. ".)\n\n" .. value
@@ -410,19 +449,7 @@ return {
             return { done = true }
         end
 
-        local parts = chunks(event.text)
-        local uploads, skipped, total = {}, 0, 0
-        for _, file in event.files or {} do
-            if #uploads < 10 and (file.size or 0) <= UPLOAD_LIMIT and total + (file.size or 0) <= 50 * 1024 * 1024 then
-                total += file.size or 0
-                table.insert(uploads, { artifact = file.id })
-            else
-                skipped += 1
-            end
-        end
-        if skipped > 0 then
-            table.insert(parts, skipped .. " more deliverable" .. (if skipped > 1 then "s are" else " is") .. " available in Cairn.")
-        end
+        local parts, uploads, attachments = prepareReply(event)
         local index = if event.state then event.state.chunk else 0
         -- Multiple messages may steer one turn. Discord should display its answer once.
         local nonce = string.sub((string.gsub(event.responseId or event.deliveryId, "-", "")), 1, 20)
@@ -440,6 +467,7 @@ return {
             local last = index == #parts - 1
             local response
             if last and #uploads > 0 then
+                body.attachments = attachments
                 response = cairn.http.request({
                     method = "POST",
                     url = API .. "/channels/" .. channel .. "/messages",
@@ -447,8 +475,9 @@ return {
                     multipart = { json = body, files = uploads },
                     auth = true,
                 })
-                if response.status == 413 then
-                    body.content ..= "\n\n(Deliverables were too large for Discord; they are in Cairn.)"
+                if response.status == 413 or response.status == 403 or response.status == 400 then
+                    body.attachments = nil
+                    body.content ..= "\n\nDiscord could not attach the files. They are available in Cairn."
                     response = post(channel, body)
                 end
             else
