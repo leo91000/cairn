@@ -233,7 +233,7 @@ impl Controller {
         value
     }
 
-    async fn sample_health_once(&self) -> Result<(Value, bool)> {
+    async fn sample_health_once(&self, cgroup_root: &Path) -> Result<(Value, bool)> {
         // The stamp must precede every input used to authorize a later expiry.
         let started_at = crate::config::now();
         let stamp = disk::active_allowances_only(&self.state)
@@ -265,7 +265,8 @@ impl Controller {
         // this observation, even if the cached health outlives a policy edit.
         let applied = self.storage_policy.current().await;
         let (state, control) = (self.state.clone(), self.data.clone());
-        let (capabilities, data_pool, staging) =
+        let workloads = cgroup_root.join(systemd::workload_cgroup()?.trim_start_matches('/'));
+        let (capabilities, data_pool, staging, memory_bytes) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let capabilities = crate::nodes::connector::capabilities(&state)?;
                 systemd::tools(&crate::nodes::component_runtime())?;
@@ -282,7 +283,11 @@ impl Controller {
                         )
                     })
                     .transpose()?;
-                Ok((capabilities, data_pool, staging))
+
+                // As on VM nodes, exclude reclaimable inactive file pages from
+                // reported usage. Budget enforcement still uses the full charge.
+                let memory_bytes = crate::microvm::budget::memory_usage(&workloads)?;
+                Ok((capabilities, data_pool, staging, memory_bytes))
             })
             .await
             .map_err(Error::internal)??;
@@ -328,7 +333,9 @@ impl Controller {
                 .any(|proof| proof.bytes > 0);
         let used = observation.used_bytes;
         let usage = json!({
-            "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
+            "memoryMiB": memory_bytes / disk::MIB,
+            "diskMiB": used.div_ceil(disk::MIB),
+            "diskBytes": used,
         });
         let value = json!({
             "capabilities": capabilities,
@@ -425,7 +432,7 @@ impl Controller {
         let telemetry_wakeup = self.capacity.lock().await.telemetry_wakeup();
         loop {
             let started = Instant::now();
-            match self.sample_health_once().await {
+            match self.sample_health_once(Path::new("/sys/fs/cgroup")).await {
                 Ok((value, has_proof)) => {
                     let Some(value) = self.with_trimmed_archives(value).await else {
                         continue;
@@ -800,8 +807,26 @@ mod tests {
             )
             .unwrap();
         });
+
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let workloads = cgroup_root
+            .path()
+            .join(systemd::workload_cgroup().unwrap().trim_start_matches('/'));
+        std::fs::create_dir_all(&workloads).unwrap();
+        std::fs::write(
+            workloads.join("memory.current"),
+            (768 * disk::MIB).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            workloads.join("memory.stat"),
+            format!("inactive_file {}\n", 256 * disk::MIB),
+        )
+        .unwrap();
+
         let sampling = controller.clone();
-        let sampler = runtime.spawn(async move { sampling.sample_health_once().await });
+        let sampler =
+            runtime.spawn(async move { sampling.sample_health_once(cgroup_root.path()).await });
         let opening = observed_open.recv_timeout(Duration::from_secs(5));
         let controls = controller.clone();
         let (progress, responsive) = std::sync::mpsc::channel();
@@ -838,7 +863,8 @@ mod tests {
         let result = responsive.recv_timeout(Duration::from_secs(30));
         release.send(()).unwrap();
         writer.join().unwrap();
-        runtime.block_on(sampler).unwrap().unwrap();
+        let (sample, _) = runtime.block_on(sampler).unwrap().unwrap();
+        assert_eq!(sample["usage"]["memoryMiB"], 512);
         runtime.block_on(control).unwrap();
         opening.expect("sampler must reach the real blocking release metadata read");
         result.expect("blocked diagnostics must not hold the sole HTTP worker");
