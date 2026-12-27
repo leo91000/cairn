@@ -1031,6 +1031,7 @@ async fn plan_turns_refuse_conversations_redirected_by_a_link() {
 #[tokio::test]
 async fn native_configuration_adds_rules_to_ordinary_turns() {
     let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("home")).unwrap();
     let s = service(&root).await;
     common::save_native_configuration(
         &s,

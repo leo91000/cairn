@@ -2075,7 +2075,9 @@ test('a refused pause on a phone gives way to the reason', async ({ page, worksp
   }
 })
 
-test('schedule a message, review a suggestion and return from the calendar', async ({ page, workspace }) => {
+isolatedWorkspaceTest('schedule a message, review a suggestion and return from the calendar', async ({ page, workspace }) => {
+  const planSettings = await workspace.api('/api/settings/chat-plan')
+  await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
   const chat = await workspace.api('/api/chats', 'POST', {})
   const path = `/api/chats/${chat.id}`
   test.setTimeout(60000)
@@ -2087,7 +2089,13 @@ test('schedule a message, review a suggestion and return from the calendar', asy
   await signIn(page, `/chats/${chat.id}`)
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await composer.fill(followup)
-  await page.getByRole('button', { name: 'Schedule message' }).click()
+
+  const plan = page.getByTestId('plan-toggle')
+  const schedule = page.getByRole('button', { name: 'Schedule message' })
+  await plan.click()
+  await expect(schedule).toHaveCount(0)
+  await plan.click()
+  await schedule.click()
   const modal = page.getByRole('dialog', { name: 'Schedule message' })
   await modal.getByText('In 24 hours').click()
   await page.screenshot({ path: test.info().outputPath('editor.png'), animations: 'disabled' })

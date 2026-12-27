@@ -2941,7 +2941,7 @@ function key(event: KeyboardEvent) {
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="detail && !editing && !readOnly && !noAgent && !planRequested && !attachments.length && !compactComposer && !goalCommand(draft)"
+                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !compactComposer && !goalCommand(draft)"
                       type="button"
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"
