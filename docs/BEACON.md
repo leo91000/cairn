@@ -406,8 +406,9 @@ the installation is too old to answer with data.
 
 Reads of the data and of the plain document count toward the 30 public requests per minute of
 an address. Files of a conversation have their own 300 per minute, since one page can hold many
-images. These requests wait for a slot instead of failing at once. Of the installation's four
-public slots, files take at most two and the other reads one.
+images. These requests wait for a slot instead of failing at once. They take at most three of
+the installation's four public slots, and original files at most two, so that long transfers
+leave room for text and previews.
 
 External MCP clients use the beacon `/mcp` URL. Discovery is at
 `/.well-known/oauth-protected-resource/mcp` and

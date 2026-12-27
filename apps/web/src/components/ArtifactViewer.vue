@@ -278,6 +278,9 @@ watch([selected, full, immersive], () => {
     viewer.value?.focus({ preventScroll: true })
 }, { flush: 'post' })
 
+// Without an origin, a browser opens the file's address: a refusal must not replace the page.
+const downloadTarget = computed(() => sharedSource.value ? { target: '_blank', rel: 'noopener noreferrer' } : {})
+
 function imageFailed() {
   immersive.value = false
   full.value = false
@@ -470,6 +473,7 @@ onBeforeUnmount(() => {
             v-if="current"
             :href="artifactUrl(current, 'download')"
             :download="current.name"
+            v-bind="downloadTarget"
             :class="iconButton"
             aria-label="Download original"
           ><Icon :name="ArrowDown" :size="19" /></a>
@@ -685,7 +689,12 @@ onBeforeUnmount(() => {
             <div v-else class="mx-auto flex min-h-full max-w-md flex-col items-center justify-center gap-4 text-center">
               <Icon :name="FileText" :size="44" class="text-accent" /><p class="max-w-full text-sm wrap-anywhere text-muted">
                 {{ current.name }} · {{ fileSize(current.size) }}
-              </p><a :href="artifactUrl(current, 'download')" :download="current.name" class="rounded-lg bg-brand px-4 py-2 text-sm text-on-brand">Download original</a>
+              </p><a
+                :href="artifactUrl(current, 'download')"
+                :download="current.name"
+                v-bind="downloadTarget"
+                class="rounded-lg bg-brand px-4 py-2 text-sm text-on-brand"
+              >Download original</a>
             </div>
           </template>
         </div>

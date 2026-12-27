@@ -292,7 +292,9 @@ compatibility snapshot or recurring conversation polling is used.
 Installation HTTP rate limits use the trusted Cairn account identity for relayed
 requests (300 reads and 300 writes per minute per account). GET and HEAD share
 the read budget across all paths; the other methods share the write budget, so
-pagination and refresh cannot consume the message-submission allowance. The
+pagination and refresh cannot consume the message-submission allowance. Public links
+have no account: their readers share 3,000 requests per minute, besides the Beacon's
+limit per address. The
 first refusal in each bucket/window emits a diagnostic with the bucket, limit
 and subject type, without request content or account identifiers. Machine traffic
 retains its existing peer-based limits. Browser headers cannot select an identity or
@@ -332,7 +334,7 @@ so reclaiming the same machine never restores its previous MCP credentials.
 Public files have a separate pool of four requests at both tunnel ends. They do
 not consume the 32 authenticated API slots or the 24 live-stream slots. Requests
 of a shared conversation wait for their turn at the Beacon, within the request
-deadline, and take at most three of them: two for its files and one for the rest; other public files get 503 when all four are
+deadline, and take at most three of them, of which two for original files; other public files get 503 when all four are
 taken. The installation waits up to five
 seconds for its own slot, which can be released just after the Beacon's. The
 relay cancels a public download after 30 seconds without delivered file chunks,

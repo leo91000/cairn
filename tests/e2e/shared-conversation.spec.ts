@@ -241,6 +241,12 @@ test('a conversation link shows the conversation as Cairn does, without the read
     await expect(viewer.getByText('Everything is ready.')).toBeVisible()
     await expect(viewer.getByRole('link', { name: 'Download original' })).toHaveAttribute('href', `${link}/artifacts/${report.id}?download=1`)
     await expect(viewer.getByRole('button', { name: /Share|Delete/ })).toHaveCount(0)
+    // A refused download leaves the page as it is.
+    await page.context().route('**/artifacts/*?download=1', route => route.fulfill({ status: 503, body: 'Installation busy' }), { times: 1 })
+    const refused = page.context().waitForEvent('page')
+    await viewer.getByRole('link', { name: 'Download original' }).click()
+    await (await refused).close()
+    await expect(viewer).toBeVisible()
     await viewer.getByRole('button', { name: 'Close viewer' }).click()
 
     // Copying and the PDF reader work without an origin.

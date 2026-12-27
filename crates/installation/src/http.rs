@@ -217,6 +217,12 @@ fn general_limit(subject: &RateLimitSubject, method: &str, path: &str) -> (&'sta
         ("nodes", 100_000)
     } else if path.starts_with("/mcp-gateway/") {
         ("", 600)
+    } else if path.starts_with("/api/shared-conversations/")
+        || path.starts_with("/api/shared-artifacts/")
+    {
+        // Beacon limits each reader of a public link. All of them share this bucket, away
+        // from Beacon's own reads, which have no account either.
+        ("public", 3000)
     } else if matches!(subject, RateLimitSubject::Account(_)) {
         if matches!(method, "GET" | "HEAD") {
             ("reads", 300)
@@ -823,6 +829,22 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readers_of_public_links_use_nobody_elses_reads() {
+        let anonymous = RateLimitSubject::Account("cairn-account:".into());
+        for path in [
+            "/api/shared-conversations/link",
+            "/api/shared-conversations/link/artifacts/file",
+            "/api/shared-artifacts/link",
+        ] {
+            assert_eq!(general_limit(&anonymous, "GET", path), ("public", 3000));
+        }
+        assert_eq!(
+            general_limit(&anonymous, "GET", "/api/notification-recipients/x"),
+            ("reads", 300)
+        );
+    }
 
     #[test]
     fn opened_content_reads_do_not_use_the_accounts_writes() {

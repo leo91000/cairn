@@ -104,7 +104,7 @@ function answer(status: number, body: unknown, type = 'application/json') {
 }
 
 it('tells why a link shows no conversation', async () => {
-  for (const [status, reason] of [[404, 'gone'], [503, 'offline'], [429, 'busy'], [500, 'failed']] as const) {
+  for (const [status, reason] of [[404, 'gone'], [502, 'offline'], [503, 'offline'], [504, 'offline'], [429, 'busy'], [500, 'failed']] as const) {
     answer(status, '')
     const error = await readSharedConversation(url).catch(error => error)
     expect(error).toBeInstanceOf(SharedReadError)

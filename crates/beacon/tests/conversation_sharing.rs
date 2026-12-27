@@ -436,6 +436,15 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
             .await
             .unwrap();
     }
+    store
+        .event(
+            &run,
+            &cairn_contracts::EventKind::ChatUser,
+            "Tuesday",
+            Some(json!({"text": "Tuesday", "questionId": "private-question"})),
+        )
+        .await
+        .unwrap();
     let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
     let share: Value = response.json().await.unwrap();
     let url = share["publicUrl"].as_str().unwrap();
@@ -450,11 +459,14 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
             .iter()
             .map(|message| message["role"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["user", "agent", "agent", "agent"]
+        ["user", "agent", "agent", "agent", "user"]
     );
     assert_eq!(messages[0]["text"], "<img src=x onerror=alert(1)>");
     assert_eq!(messages[1]["text"], "First answer");
     assert_eq!(messages[1]["nextOffset"], Value::Null);
+    // The page draws answers to questions as such.
+    assert_eq!(messages[4]["answers"], true);
+    assert!(messages[0]["answers"].is_null());
     assert_eq!(messages[2]["text"], "Before\n```text\nForecast\n```");
     let whole = shared.to_string();
     assert!(!whole.contains("private-") && !whole.contains("hidden"));
@@ -608,5 +620,48 @@ async fn a_page_loads_many_files_at_once() {
     };
     let (statuses, ()) = tokio::join!(statuses, others);
     assert!(statuses.iter().all(|status| *status == StatusCode::OK));
+    relay.close().await;
+}
+
+#[tokio::test]
+async fn long_transfers_leave_room_for_text_and_previews() {
+    let relay = RelayedInstallation::new(axum::Router::new()).await;
+    // More than the relay and the sockets hold, so that unread transfers keep their slots.
+    let (conversation, _, artifact) =
+        seeded_conversation_artifact(&relay, &vec![7; 48 * 1024 * 1024], "video/mp4").await;
+    let chat = conversation["id"].as_str().unwrap();
+    let response = change(&relay, chat, reqwest::Method::PUT, json!({})).await;
+    let share: Value = response.json().await.unwrap();
+    let url = share["publicUrl"].as_str().unwrap();
+    let original = format!("{url}/artifacts/{artifact}");
+    let mut transfers = Vec::new();
+    for _ in 0..2 {
+        transfers.push(
+            relay
+                .app
+                .client
+                .get(&original)
+                .expect_status(StatusCode::OK)
+                .await,
+        );
+    }
+    // One more waits for its turn, without taking the slot left to the rest.
+    let next = tokio::spawn(relay.app.client.get(&original).send());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!next.is_finished());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        data(&relay, &format!("{url}?data=1")).await;
+        // This file has no preview: the installation says so without waiting.
+        relay
+            .app
+            .client
+            .get(format!("{original}?preview=1"))
+            .expect_status(StatusCode::NOT_FOUND)
+            .await;
+    })
+    .await
+    .expect("text and previews must not wait for long transfers");
+    next.abort();
+    drop(transfers);
     relay.close().await;
 }

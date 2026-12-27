@@ -14,7 +14,8 @@ export class SharedReadError extends Error {
 function failure(status: number): SharedFailure {
   if (status === 404)
     return 'gone'
-  if (status === 503)
+  // The installation is away, stopped answering or left midway.
+  if ([502, 503, 504].includes(status))
     return 'offline'
   return status === 429 ? 'busy' : 'failed'
 }
