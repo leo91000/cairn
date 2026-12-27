@@ -10,6 +10,7 @@ mod catalog;
 mod code;
 pub mod engine;
 pub(crate) mod interpreter;
+mod scheduled_prompt;
 pub(crate) mod storage;
 pub(crate) mod templates;
 pub(crate) mod validation;
@@ -344,8 +345,10 @@ fn save_version(
     let mut native_grant = crate::native::policy::provenance(db, &writer.origin)?;
     // Save the restriction with this version, independently of whether
     // the authoring conversation or its agent still exists when it fires.
+    let already_directed =
+        matches!(&writer.origin, Origin::Stored(grant) if grant["administratorDirected"] == true);
     if let Some(chat) = &writer.conversation
-        && crate::agent_administration::from_administrator(db, chat)?
+        && (already_directed || crate::agent_administration::from_administrator(db, chat)?)
     {
         native_grant["administratorDirected"] = true.into();
     }
@@ -815,9 +818,9 @@ pub(crate) async fn replace(
     s.store
         .transaction(move |db| {
             actor.authorize(db)?;
-            let writer = author.writer(db)?;
-            let viewer = writer.viewer();
             let mut row = required(db.hook_rule(&rule)?, "Rule not found")?;
+            let writer = author.replacement_writer(db, &row, &input.definition)?;
+            let viewer = writer.viewer();
             if row.creator_account_id != writer.creator.account {
                 return Err(Error::forbidden(
                     "Only its creator can change this rule. Duplicate it to make your own.",
@@ -1401,10 +1404,21 @@ pub(crate) async fn validate(
                     owner: true,
                 },
             };
-            let origin = viewer
-                .account
-                .clone()
-                .map_or(Origin::Unknown, Origin::Human);
+            let origin = match (&actor, &stored) {
+                (Actor::Installation(bearer, _), Some(rule)) => {
+                    // A preview remains available even when this turn cannot save.
+                    match scheduled_prompt::refresh(db, bearer, rule, &definition) {
+                        Ok(Some(writer)) => writer.origin,
+                        Ok(None) => Origin::Unknown,
+                        Err(error) if error.status == 403 => Origin::Unknown,
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => viewer
+                    .account
+                    .clone()
+                    .map_or(Origin::Unknown, Origin::Human),
+            };
             let mut checked = validation::check(
                 db,
                 &validation::Request {

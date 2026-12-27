@@ -49,7 +49,9 @@
   ([ADR-0109](docs/adr/0109-installation-agent-management.md)). Neither MCP may
   change this power. Agents may turn a plugin
   setting declared `ownerOnly` off, never on, and never change an instance's credential
-  while one is on; they write hook rules only for one person, in a conversation that
+  while one is on. Apart from a scheduled agent refreshing its own fixed launch
+  prompt ([ADR-0112](docs/adr/0112-scheduled-prompt-refresh.md)), agents write
+  hook rules only for one person, in a conversation that
   meets every provenance condition of ADR-0075, never in tasks or missions; they never touch another account's rule, never
   lift an owner's emergency pause or an exhausted budget, and only deactivate rules
   for an account while one of its rules is so blocked, and never reduce a grant used

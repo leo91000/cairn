@@ -365,7 +365,8 @@ and are deleted with it. Cairn hooks carry them in `payload.values`.
 A conversation a rule starts has the rule's creator as author, without making it
 private ([ADR-0029](adr/0029-sharing-whole-installations.md)), and records its external
 origin: the rule, the hook, the plugin instance, the event and the `author` the action
-gave. Agents never write rules in a conversation a rule started or reached.
+gave. Only a [scheduled prompt refresh](#scheduled-prompt-refresh) can change
+a rule from a conversation it started.
 
 ### Native authority
 
@@ -693,11 +694,33 @@ versions or 300,000 bytes of definitions per page. A larger version is returned 
 Pass
 `nextCursor` as `cursor` to read the next page until there is no cursor.
 
+### Scheduled prompt refresh
+
+An agent with installation access can use `replace_hook_rule` once during
+the initial turn of a clock rule to update the fixed prompt for future runs.
+Read the current definition, change only the prompt text and pass the current
+revision. Keep the text nonempty and within 50,000 characters.
+
+The rule must have a single unkeyed `startAgent` action with a literal string,
+optionally wrapped in the overlap check, or a JavaScript handler consisting
+of a single awaited `cairn.startAgent` call with `prompt` first and optionally
+`unlessRuleWorking` second. Use a
+plain backtick string inline or returned by a zero-argument function declared
+after the call. Only backticks and backslashes may be escaped. Interpolation
+and other code changes are rejected.
+
+The rule must still be active and on the version that launched the turn.
+Other messages, a relaunch or an expired triggering record prevent the update.
+The version records the agent and conversation and keeps only native authority
+the creator still holds. The normal pause and budget protections apply.
+See [ADR-0112](adr/0112-scheduled-prompt-refresh.md).
+
 ### Agents with installation access
 
 `cairn_installation` reads rules, their versions, the catalog and rule templates, and
 validates definitions. It installs a template only in an eligible conversation; that
-installation creates ordinary rules and follows the same limits. It writes rules only
+installation creates ordinary rules and follows the same limits. Apart from a
+[scheduled prompt refresh](#scheduled-prompt-refresh), it writes rules only
 for one person who remains, when it writes, the owner or a member with access to the
 conversation's agent, in a conversation that meets every provenance condition of
 ADR-0075:

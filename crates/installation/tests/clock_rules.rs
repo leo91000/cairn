@@ -76,7 +76,7 @@ impl App {
     }
 }
 
-fn schedule_rule_definition(name: &str, trigger: &Value) -> Value {
+pub(super) fn schedule_rule_definition(name: &str, trigger: &Value) -> Value {
     json!({
         "name": name,
         "description": "ADR-0094 test schedule",

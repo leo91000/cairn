@@ -3144,3 +3144,169 @@ async fn start_or_steer_settings_reach_every_surface_with_the_same_checks() {
     assert_eq!(action["ifBound"], "steer", "{read}");
     assert_eq!(action["deduplicationKey"]["text"], "{{payload.author}}:1");
 }
+
+async fn start_schedule(f: &Fixture, definition: &Value) -> (Value, String, String) {
+    let (status, rule) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rule}");
+    let id = text(&rule, "id");
+    let (status, result) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{id}/run"),
+            json!({ "ruleId": id }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    cairn_installation::rules::engine::tick(&f.s).await.unwrap();
+    let (_, chats) = f.get(OWNER, "/api/chats").await;
+    let chat = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["originRule"]["ruleId"] == id)
+        .unwrap();
+    let chat_id = text(chat, "id");
+    let bearer = fixture::running_conversation(&f.s, chat_id).await;
+
+    (rule, chat_id.to_owned(), bearer)
+}
+
+#[tokio::test]
+async fn guarded_schedule_refresh_keeps_native_authority_and_respects_emergency_pause() {
+    let f = granted().await;
+    crate::hook_rule_conversations::native_node(&f, &json!([OWNER])).await;
+    let definition = crate::clock_rules::schedule_rule_definition(
+        "Daily notes",
+        &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
+    );
+    let (rule, _, bearer) = start_schedule(&f, &definition).await;
+    assert_eq!(rule["nativeAuthority"], true);
+    let id = text(&rule, "id");
+    let mut update =
+        json!({ "ruleId": id, "revision": rule["revision"], "definition": rule["definition"] });
+    update["definition"]["steps"][0]["then"][0]["action"]["prompt"]["value"] =
+        "Read the new notes.".into();
+    let mut changed_guard = update.clone();
+    changed_guard["definition"]["steps"][0]["condition"] =
+        json!({ "type": "ruleConversationWorking" });
+    assert!(refused(
+        &agent(&f, &bearer, "replace_hook_rule", changed_guard).await
+    ));
+
+    for paused in [true, false] {
+        let (status, changed) = f
+            .post(
+                OWNER,
+                &format!("/api/hook-rules/{id}/emergency-pause"),
+                json!({ "ruleId": id, "paused": paused }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        update["revision"] = changed["revision"].clone();
+        let response = agent(&f, &bearer, "replace_hook_rule", update.clone()).await;
+        if paused {
+            assert!(refused(&response));
+        } else {
+            assert!(!refused(&response), "{response}");
+            assert_eq!(mcp_result(&response)["nativeAuthority"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn scheduled_agent_can_refresh_only_its_own_launch_prompt() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let code = |prompt: &str| {
+        format!(
+            "await cairn.startAgent({{ prompt: instructions(), unlessRuleWorking: true }})\n\nfunction instructions() {{\n  return `{prompt}`\n}}\n"
+        )
+    };
+    let definition = json!({
+        "name": "Daily notes",
+        "trigger": { "type": "clock", "cron": "0 9 * * *", "timezone": "Europe/Paris" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "limits": cairn_contracts::HookRuleLimits::default(),
+        "steps": [],
+        "handler": { "tools": [], "startAgentId": MAIN_AGENT_ID },
+        "code": code(&"a".repeat(48_000)),
+    });
+    let (rule, chat_id, bearer) = start_schedule(&f, &definition).await;
+    let id = text(&rule, "id");
+    let mut update =
+        json!({ "ruleId": id, "revision": rule["revision"], "definition": rule["definition"] });
+    update["definition"]["code"] =
+        code("New checkpoint:\nFollow up on \\`notes.md\\` tomorrow.").into();
+    for (field, value) in [
+        ("code", json!(code("` + event.id + `"))),
+        ("code", json!(code("${event.id}"))),
+        ("code", json!(code("Notes").replace("true", "false"))),
+        ("name", json!("Updated")),
+        ("trigger", json!({"type":"clock","cron":"* * * * *"})),
+    ] {
+        let mut changed = update.clone();
+        changed["definition"][field] = value;
+        assert!(
+            refused(&agent(&f, &bearer, "replace_hook_rule", changed).await),
+            "{field}"
+        );
+    }
+    let (status, other) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut wrong = update.clone();
+    wrong["ruleId"] = other["id"].clone();
+    wrong["revision"] = other["revision"].clone();
+    assert!(refused(
+        &agent(&f, &bearer, "replace_hook_rule", wrong).await
+    ));
+    assert!(refused(
+        &agent(
+            &f,
+            &bearer,
+            "create_hook_rule",
+            json!({ "definition": definition })
+        )
+        .await
+    ));
+
+    let preview = agent(
+        &f,
+        &bearer,
+        "validate_hook_rule",
+        json!({
+            "ruleId": id,
+            "definition": update["definition"],
+        }),
+    )
+    .await;
+    assert_eq!(mcp_result(&preview)["problems"], json!([]));
+    let saved = agent(&f, &bearer, "replace_hook_rule", update.clone()).await;
+    assert!(!refused(&saved), "{saved}");
+    let saved = mcp_result(&saved);
+    assert_eq!(saved["version"], 2);
+    assert_eq!(saved["source"], "installationAgent");
+    assert_eq!(saved["conversationId"], chat_id);
+    assert_eq!(saved["nativeAuthority"], rule["nativeAuthority"]);
+    assert_eq!(saved["nextRun"], rule["nextRun"]);
+    assert_eq!(saved["definition"], update["definition"]);
+    assert!(refused(
+        &agent(&f, &bearer, "replace_hook_rule", update.clone()).await
+    ));
+    update["revision"] = saved["revision"].clone();
+    update["definition"]["code"] = code("Overwrite the next version").into();
+    assert!(refused(
+        &agent(&f, &bearer, "replace_hook_rule", update).await
+    ));
+}

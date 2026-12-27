@@ -6,8 +6,8 @@
 //! names two conversations. Every action reaches an existing conversation only by its
 //! key, needs its creator's current access to that conversation's agent, and runs in
 //! the transaction that records it, so no conversation effect is ever ambiguous. A
-//! conversation a rule started records its creator and the external origin; agents
-//! never write rules there.
+//! conversation a rule started records its creator and the external origin; only a scheduled
+//! prompt refresh can edit the launching rule there (ADR-0112).
 use super::*;
 use crate::{
     chats::Conversation,
@@ -610,7 +610,11 @@ pub(super) fn values(db: &Db<'_>, chat: &str) -> Result<Map<String, Json>> {
 
 /// The native authority a rule's action carries: the authority saved with its version,
 /// narrowed to the nodes where its creator still holds native authority (ADR-0050).
-fn native_origin(db: &Db<'_>, row: &RuleRow, version: &VersionRow) -> Result<Origin> {
+pub(in crate::rules) fn native_origin(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+) -> Result<Origin> {
     let mut grant = version.native_grant.clone();
     if grant["nativeProvenanceUnknown"] != false {
         return Ok(Origin::Stored(json!({

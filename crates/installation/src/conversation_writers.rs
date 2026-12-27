@@ -1,7 +1,7 @@
 //! Who writes each entry of a conversation, and the instructions and skills its agent
 //! follows (ADR-0075, « Autorité des règles » and « Sans migration »).
 //!
-//! An agent with installation access writes hook rules only for the person of a
+//! Except for a scheduled prompt refresh (ADR-0112), an agent writes rules for the person of a
 //! conversation that this person alone has written, from its creation, on the web,
 //! Android or the public MCP. Every check fails closed: a conversation qualifies only
 //! when each of its messages carries a matching attestation of that person, so a write
@@ -879,6 +879,13 @@ impl Eligibility {
             return Err(changed());
         }
         Ok(())
+    }
+
+    pub(crate) fn current_membership(&self, account: &str, access: Option<&str>) -> bool {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.grant(account))
+            .is_some_and(|grant| access.is_none_or(|id| id == grant.access_id))
     }
 
     /// Whether the run holding this bearer may write rules, and for whom.

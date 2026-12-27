@@ -25,9 +25,9 @@ crate::capabilities::operations! {
     PreviewSchedule = "preview_schedule", "read" [outside], SchedulePreviewInput => SchedulePreviewOutput,
         "Preview the next scheduled occurrences of a 5-field cron expression in an IANA timezone.";
     CreateHookRule = "create_hook_rule", "manage" [outside], CreateHookRuleInput => HookRule,
-        "Create a hook rule for the account that authorized this connection. Use the clock trigger and a startAgent action to schedule an agent. Use ruleConversationWorking, or the unlessRuleWorking option of startAgent, to skip launches while the previous conversation works. creationId makes retries return the same rule. Installation agents write rules only for the person of a conversation that this person alone wrote, never in delegated or rule-started conversations.";
+        "Create a hook rule for the account that authorized this connection. Use the clock trigger and a startAgent action to schedule an agent. Use ruleConversationWorking, or the unlessRuleWorking option of startAgent, to skip launches while the previous conversation works. creationId makes retries return the same rule. Installation agents create rules only for the person of a conversation that this person alone wrote, never in delegated or rule-started conversations.";
     ReplaceHookRule = "replace_hook_rule", "manage" [outside], ReplaceHookRuleInput => HookRule,
-        "Save a new version of a rule at its current revision. Only its creator changes a rule; a triggering keeps the version it started with.";
+        "Save a new version of a rule at its current revision. A triggering keeps the version it started with. An installation agent on the initial turn of a clock rule may refresh only its own fixed startAgent prompt once. Keep the entire definition identical except the literal prompt text (structured action or plain JavaScript template literal, inline or in a helper). Other edits require the creator.";
     SetHookRuleEnabled = "set_hook_rule_enabled", "manage" [outside], SetHookRuleEnabledInput => HookRule,
         "Enable or disable a rule. Only its creator does; disabling stops its triggerings in progress.";
     SetHookRuleEmergencyPause = "set_hook_rule_emergency_pause", "manage" [outside], SetHookRuleEmergencyPauseInput => HookRule,

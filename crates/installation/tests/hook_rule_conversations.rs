@@ -1455,7 +1455,7 @@ async fn set_status(f: &Fixture, run: &str, status: cairn_contracts::RunStatus) 
 }
 
 /// A native node where the owner may or may not run natively.
-async fn native_node(f: &Fixture, accounts: &Value) -> Value {
+pub(super) async fn native_node(f: &Fixture, accounts: &Value) -> Value {
     let node = json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "name": "Shared desktop",
