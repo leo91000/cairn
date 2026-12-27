@@ -338,7 +338,8 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
     await page.emulateMedia({ colorScheme: theme })
     await expectSingleScroll(page)
     const back = notice.getByRole('button', { name: 'Return to Claude Code', exact: true })
-    await expect(back).toHaveText(width > 900 ? 'Return to Claude Code' : 'Return', { useInnerText: true })
+    // One part: two would be laid out a gap apart.
+    await expect(back.locator('span').first()).toHaveText(width > 900 ? 'Return to Claude Code' : 'Return', { useInnerText: true })
     await page.screenshot({ path: testInfo.outputPath(`fallback-chat-${width}-${theme}.png`), animations: 'disabled' })
   }
 

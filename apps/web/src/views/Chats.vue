@@ -2853,7 +2853,7 @@ function key(event: KeyboardEvent) {
                   :aria-label="`Return to ${fallbackNotice.first}`"
                   @click="returnToFirstModel"
                 >
-                  Return<span class="tablet:hidden">&nbsp;to {{ fallbackNotice.first }}</span>
+                  <span>Return<span class="tablet:hidden">&nbsp;to {{ fallbackNotice.first }}</span></span>
                 </UiButton>
               </template>
             </UiNotice>
