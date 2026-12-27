@@ -1,4 +1,5 @@
 import { notify } from './api'
+import { writeClipboard } from './clipboard'
 import { Copy, Maximize2, X } from './icons'
 import { cloneReplyTable, MarkdownPreviews } from './markdown-media'
 import { tableCsv, tableHtml } from './table-csv'
@@ -146,7 +147,7 @@ export class ReplyTables {
     }
 
     // Inline headings stick just below any floating conversation controls.
-    const inset = this.viewport ? Number.parseFloat(getComputedStyle(this.viewport).scrollPaddingTop) || 0 : 0
+    const inset = Number.parseFloat(getComputedStyle(this.viewport ?? document.documentElement).scrollPaddingTop) || 0
     const top = (this.viewport?.getBoundingClientRect().top ?? 0) + inset
     for (const panel of this.panels.keys()) {
       const area = panel.lastElementChild as HTMLElement
@@ -166,6 +167,7 @@ export class ReplyTables {
   // Restore canonical HTML before comparing sanitized snapshots.
   reset() {
     this.viewport?.removeEventListener('scroll', this.position)
+    window.removeEventListener('scroll', this.position)
     this.resize.disconnect()
     for (const dispose of this.panels.values())
       dispose()
@@ -187,7 +189,9 @@ export class ReplyTables {
       return
 
     this.viewport = root.closest<HTMLElement>('.activity-scroll') ?? undefined
-    this.viewport?.addEventListener('scroll', this.position, { passive: true })
+    // The page of a shared conversation scrolls as a document.
+    const scroller = this.viewport ?? window
+    scroller.addEventListener('scroll', this.position, { passive: true })
     for (const grid of originals) {
       if (grid === this.modal?.original) {
         const expanded = this.modal.grid
@@ -264,18 +268,8 @@ export class ReplyTables {
     }, { signal })
     controls.firstElementChild!.addEventListener('click', async () => {
       const rows = [...table.rows].map(row => [...row.cells].map(cell => cell.getAttribute('data-export') ?? cell.textContent))
-      const csv = tableCsv(rows)
       try {
-        if (typeof ClipboardItem === 'undefined' || !navigator.clipboard.write) {
-          await navigator.clipboard.writeText(csv)
-        }
-        else {
-          await navigator.clipboard.write([new ClipboardItem({
-            'text/plain': new Blob([csv], { type: 'text/plain' }),
-            'text/html': new Blob([tableHtml(rows)], { type: 'text/html' }),
-          })])
-        }
-
+        await writeClipboard(tableCsv(rows), tableHtml(rows))
         notify('Table copied as CSV')
       }
       catch { notify('Clipboard unavailable. Select the table to copy it.') }

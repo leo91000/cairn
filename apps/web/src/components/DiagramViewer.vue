@@ -8,8 +8,8 @@ import {
   ref,
   watch,
 } from 'vue'
-import { apiResourceUrl } from '../api'
-import { artifactLink } from '../deliverables'
+import { writeClipboard } from '../clipboard'
+import { artifactHref, artifactLink } from '../deliverables'
 import { diagramKind } from '../diagram'
 import { diagramExport } from '../diagram-export'
 import { diagramFonts, sceneFor, sceneSvg } from '../diagram-svg'
@@ -210,7 +210,7 @@ function onKey(event: KeyboardEvent) {
 
 async function copySource() {
   try {
-    await navigator.clipboard.writeText(props.source)
+    await writeClipboard(props.source)
     copyFailed.value = false
     copied.value = true
     clearTimeout(copiedTimer)
@@ -287,8 +287,9 @@ function renderScene() {
   const svg = sceneSvg(scene.value)
   for (const link of svg.querySelectorAll('a[href]')) {
     const href = link.getAttribute('href')!
-    if (artifactLink(href, window.location.origin))
-      link.setAttribute('href', apiResourceUrl(href))
+    const file = artifactLink(href, window.location.origin)
+    if (file)
+      link.setAttribute('href', artifactHref(href, file.id))
   }
 
   area.append(svg)

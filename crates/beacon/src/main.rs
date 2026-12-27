@@ -18,7 +18,7 @@ use axum::{
 use cairn_beacon::html::escape_html;
 use cairn_beacon::{
     AccountPushSender, BeaconConfig, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders,
-    PostHog, Relay, TrustedProxies, WebPushSender, router,
+    PostHog, Relay, SharedPage, TrustedProxies, WebPushSender, router,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -231,7 +231,7 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "Invalid CAIRN_BEACON_LISTEN")?;
 
     let web = PathBuf::from(env::var("CAIRN_BEACON_WEB_DIR").unwrap_or_else(|_| "dist".into()));
-    if !web.join("beacon.html").is_file() {
+    if !web.join("beacon.html").is_file() || !web.join("shared.html").is_file() {
         return Err("Build the web application with pnpm build before starting Beacon".into());
     }
 
@@ -354,6 +354,13 @@ async fn run() -> Result<(), String> {
         Some(content) => content.shell(&shell),
         None => shell,
     });
+    let shared_page = SharedPage::new(
+        &tokio::fs::read_to_string(web.join("shared.html"))
+            .await
+            .map_err(|_| "Could not read the shared conversation page")?,
+        &origin,
+        usercontent.as_ref(),
+    )?;
     let shell_page = get(move || {
         let shell = shell.clone();
         async move {
@@ -423,6 +430,8 @@ async fn run() -> Result<(), String> {
     .route("/", shell_page.clone())
     .route("/index.html", shell_page.clone())
     .route("/beacon.html", shell_page.clone())
+    // This page only means something at a conversation link.
+    .route("/shared.html", shell_page.clone())
     .fallback_service(ServeDir::new(&web).fallback(shell_page))
     .layer(SetResponseHeaderLayer::if_not_present(
         header::CONTENT_SECURITY_POLICY,
@@ -432,6 +441,8 @@ async fn run() -> Result<(), String> {
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("DENY"),
     ));
+
+    app = shared_page.layer(app);
 
     // TLS terminates at the configured beacon origin's trusted proxy.
     if origin_url.scheme() == "https" {

@@ -691,6 +691,39 @@ pub(crate) fn page(
     Ok((cards, more))
 }
 
+/// Every message of a run, by identifier.
+pub(crate) fn message_ids(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT id FROM timeline_entries WHERE chat_id=?1 AND kind IN ('userMessage','agentMessage')",
+        )?
+        .query_map(params![run], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// A page of messages alone, for readers who never see the activity between them.
+pub(crate) fn messages(
+    db: &Db<'_>,
+    run: &str,
+    before: i64,
+    limit: i64,
+) -> Result<(Vec<TimelineEntry>, bool)> {
+    let (mut cards, limited) = entries_bounded(
+        db,
+        run,
+        "t.chat_id=?1 AND t.position<?2 AND t.kind IN ('userMessage','agentMessage') ORDER BY t.position DESC LIMIT ?3",
+        params![run, before, limit + 1],
+        Some(1024 * 1024),
+        false,
+        false,
+    )?;
+    let more = limited || cards.len() > limit as usize;
+    cards.truncate(limit as usize);
+    cards.reverse();
+    Ok((cards, more))
+}
+
 /// Replays a run's events from the start with the same reducer as the writer.
 #[cfg(test)]
 #[derive(Default)]

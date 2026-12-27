@@ -24,6 +24,7 @@ mod plugin_oauth;
 mod posthog;
 mod provider_webhooks;
 mod relay;
+mod shared_page;
 mod sharing;
 pub mod stun;
 mod telemetry;
@@ -37,6 +38,7 @@ pub use notifications::{PushError, PushSender, PushSubscription, WebPushSender};
 pub use oauth::{OAuthProvider, OAuthProviders};
 pub use posthog::PostHog;
 pub use relay::Relay;
+pub use shared_page::SharedPage;
 pub use usercontent::UserContent;
 
 use async_trait::async_trait;

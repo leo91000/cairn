@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
-import { getDocument, GlobalWorkerOptions, version } from 'pdfjs-dist'
+import {
+  getDocument,
+  GlobalWorkerOptions,
+  PDFWorker,
+  version,
+} from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import {
   nextTick,
@@ -25,10 +30,15 @@ let document: PDFDocumentProxy | undefined
 let render: RenderTask | undefined
 let disposed = false
 let generation = 0
-const base = `/pdfjs/${version}/`
+const base = new URL(`/pdfjs/${version}/`, window.location.href).href
+// A shared conversation has no origin, so browsers refuse it a worker by address, and Chromium
+// a module from a blob: only a data address starts one.
+const isolated = globalThis.origin === 'null'
+const port = isolated ? isolatedWorker() : undefined
 const loading = getDocument({
   url: props.url,
-  withCredentials: true,
+  withCredentials: !isolated,
+  worker: port && PDFWorker.create({ port }),
   maxImageSize: 16_000_000,
   canvasMaxAreaInBytes: 64_000_000,
   cMapUrl: `${base}cmaps/`,
@@ -36,6 +46,16 @@ const loading = getDocument({
   standardFontDataUrl: `${base}standard_fonts/`,
   wasmUrl: `${base}wasm/`,
 })
+
+function isolatedWorker() {
+  const source = `import ${JSON.stringify(new URL(workerUrl, window.location.href).href)}`
+  const worker = new Worker(`data:text/javascript,${encodeURIComponent(source)}`, { type: 'module' })
+  worker.addEventListener('error', () => {
+    error.value = 'This PDF cannot be previewed. Download the original to open it.'
+    busy.value = false
+  })
+  return worker
+}
 
 async function draw() {
   const turn = ++generation
@@ -82,7 +102,7 @@ watch([page, scale], draw)
 onBeforeUnmount(() => {
   disposed = true
   render?.cancel()
-  void loading.destroy()
+  void loading.destroy().finally(() => port?.terminate())
 })
 </script>
 

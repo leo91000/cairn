@@ -10,6 +10,7 @@ const inputs = [
   'apps/web/public',
   'apps/web/index.html',
   'apps/web/beacon.html',
+  'apps/web/shared.html',
   'apps/web/vite.config.ts',
   'apps/web/build-id.ts',
   'packages/contracts',

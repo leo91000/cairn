@@ -11,13 +11,15 @@ use crate::{
 use axum::{
     body::Body,
     extract::Request,
-    http::HeaderValue,
+    http::{HeaderValue, header::CONTENT_TYPE},
     response::{Html, IntoResponse, Response},
 };
 use cairn_contracts::{
-    ChatInput, ChatShare, ConversationLifecycle, SetChatShareInput, TimelineContent,
+    ChatInput, ChatShare, ConversationLifecycle, Deliverable, SetChatShareInput,
+    SharedConversation, SharedFile, SharedMessage, TimelineContent, TimelineEntry,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 
 const MISSING: &str = "Conversation link expired, revoked or unavailable.";
 
@@ -113,8 +115,10 @@ pub(crate) fn public_read(path: &str, method: &str, token: &str) -> bool {
 }
 
 const MESSAGE_BYTES: usize = 64 * 1024;
+/// The web page asks for the rest of a longer message when its reader does.
+const SHARED_MESSAGE_BYTES: usize = 256 * 1024;
 
-fn message_text(entry: &cairn_contracts::TimelineEntry) -> Option<(&'static str, &str)> {
+fn message_text(entry: &TimelineEntry) -> Option<(&'static str, &str)> {
     match &entry.content {
         TimelineContent::UserMessage { text, .. } => Some(("User", text)),
         TimelineContent::AgentMessage {
@@ -124,16 +128,16 @@ fn message_text(entry: &cairn_contracts::TimelineEntry) -> Option<(&'static str,
     }
 }
 
-fn render_message(
-    html: &mut String,
-    entry: &cairn_contracts::TimelineEntry,
+/// One displayed section of a message. Archived interface data is projected as in forks
+/// before paging, so continuation offsets always refer to the displayed transcript.
+fn section(
+    entry: &TimelineEntry,
     offset: usize,
-) -> Result<()> {
+    limit: usize,
+) -> Result<Option<(&'static str, String, Option<usize>)>> {
     let Some((label, text)) = message_text(entry) else {
-        return Ok(());
+        return Ok(None);
     };
-    // Apply the same static projection as forks before paging so continuation
-    // offsets always refer to the displayed transcript.
     let snapshot;
     let text = if label == "Agent" && text.contains("```cairn-ui") {
         snapshot = transcript_snapshot(text.to_owned());
@@ -145,15 +149,110 @@ fn render_message(
     if offset > text.len() || !text.is_char_boundary(offset) {
         return Err(Error::bad("Invalid message offset."));
     }
-    let end = text.floor_char_boundary(offset.saturating_add(MESSAGE_BYTES).min(text.len()));
+    let end = text.floor_char_boundary(offset.saturating_add(limit).min(text.len()));
+    Ok(Some((
+        label,
+        text[offset..end].to_owned(),
+        (end < text.len()).then_some(end),
+    )))
+}
+
+/// A message's identifier under one link. Its own carries counters of the installation.
+fn shared_id(token: &str, id: &str) -> String {
+    crate::auth::digest(&format!("{token}:{id}"))
+}
+
+fn created_at(entry: &TimelineEntry) -> i64 {
+    match &entry.content {
+        TimelineContent::UserMessage { sent_at, .. } => *sent_at,
+        _ => entry.created_at,
+    }
+}
+
+/// The latest time shown on a message before a position. A message queued while the agent
+/// worked shows an earlier time than the reply it follows, so this reads back to a reply.
+fn latest_before(db: &Db<'_>, run: &str, mut position: i64) -> Result<Option<i64>> {
+    let mut latest = None;
+    while let Some(entry) = crate::timeline::messages(db, run, position, 1)?.0.pop() {
+        position = entry.position;
+        let Some((role, _)) = message_text(&entry) else {
+            continue;
+        };
+        latest = latest.max(Some(created_at(&entry)));
+        if role == "Agent" {
+            break;
+        }
+    }
+    Ok(latest)
+}
+
+fn shared_message(
+    token: &str,
+    entry: &TimelineEntry,
+    offset: usize,
+) -> Result<Option<SharedMessage>> {
+    let Some((_, text, next)) = section(entry, offset, SHARED_MESSAGE_BYTES)? else {
+        return Ok(None);
+    };
+    let (role, answers) = match &entry.content {
+        TimelineContent::UserMessage { question_id, .. } => ("user", question_id.is_some()),
+        _ => ("agent", false),
+    };
+    Ok(Some(SharedMessage {
+        id: shared_id(token, &entry.id),
+        role: role.into(),
+        text,
+        answers,
+        created_at: created_at(entry),
+        next_offset: next.map(|next| next as u64),
+    }))
+}
+
+/// Readers fetch files through the conversation link alone: neither a file's own public
+/// link nor its private address leaves the installation. Numbers stand for the keys that
+/// group its versions and the files of an answer.
+fn shared_files(files: Vec<Deliverable>) -> Vec<SharedFile> {
+    let (mut keys, mut answers) = (HashMap::new(), HashMap::new());
+    files
+        .into_iter()
+        .map(|file| {
+            let next = keys.len() as u64;
+            let series = *keys.entry(file.key).or_insert(next);
+            let next = answers.len() as u64;
+            let answer = *answers.entry(file.message_id).or_insert(next);
+            SharedFile {
+                id: file.id,
+                file: series,
+                answer,
+                version: file.version,
+                title: file.title,
+                name: file.name,
+                kind: file.kind,
+                media_type: file.media_type,
+                size: file.size,
+                created_at: file.created_at,
+                preview_status: file.preview_status,
+                width: file.width,
+                height: file.height,
+                duration: file.duration,
+                excerpt: file.excerpt,
+            }
+        })
+        .collect()
+}
+
+fn render_message(html: &mut String, entry: &TimelineEntry, offset: usize) -> Result<()> {
+    let Some((label, text, next)) = section(entry, offset, MESSAGE_BYTES)? else {
+        return Ok(());
+    };
     html.push_str(&format!(
         "<article><strong>{label}</strong><pre>{}</pre>",
-        escape(&text[offset..end])
+        escape(&text)
     ));
-    if end < text.len() {
+    if let Some(next) = next {
         let entry_id: String = url::form_urlencoded::byte_serialize(entry.id.as_bytes()).collect();
         html.push_str(&format!(
-            "<a href=\"?message={entry_id}&amp;offset={end}\">Continue message</a>"
+            "<a href=\"?message={entry_id}&amp;offset={next}\">Continue message</a>"
         ));
     }
     html.push_str("</article>");
@@ -179,7 +278,7 @@ pub(crate) async fn http(
     }
     let token = token.to_owned();
     let artifact = artifact.map(str::to_owned);
-    let query: std::collections::HashMap<String, String> =
+    let query: HashMap<String, String> =
         serde_urlencoded::from_str(request.uri().query().unwrap_or(""))
             .map_err(|_| Error::bad("Invalid query."))?;
     let before = query
@@ -195,7 +294,10 @@ pub(crate) async fn http(
         .transpose()
         .map_err(|_| Error::bad("Invalid message offset."))?
         .unwrap_or(0);
-    let (html, file) = s.store.read_snapshot(move |db| {
+    // Beacon's page of the web app reads the same content as data; without it, and for
+    // readers without scripts, this route stays a self-contained document.
+    let data = query.contains_key("data");
+    let (content, file) = s.store.read_snapshot(move |db| {
         let chat = required(db.kv_as::<String>(&format!("conversation-link:{token}"))?, MISSING)?;
         let conversation = active(db, &chat)?;
         let share = required(db.kv_as::<ChatShare>(&format!("conversation-share:{chat}"))?, MISSING)?;
@@ -203,6 +305,26 @@ pub(crate) async fn http(
         let run = conversation.id.as_str();
         if let Some(artifact) = artifact {
             return Ok((String::new(), Some(required(db.artifact(run, &artifact)?, MISSING)?)));
+        }
+        if data {
+            let value = if let Some(message) = message {
+                let ids = crate::timeline::message_ids(db, run)?;
+                let id = required(ids.into_iter().find(|id| shared_id(&token, id) == message), MISSING)?;
+                let entry = required(crate::timeline::entry(db, run, &id)?, MISSING)?;
+                serde_json::to_string(&required(shared_message(&token, &entry, offset)?, MISSING)?)?
+            } else {
+                let (cards, more) = crate::timeline::messages(db, run, before, 100)?;
+                let start = cards.first().filter(|_| more).map(|first| first.position);
+                serde_json::to_string(&SharedConversation {
+                    title: conversation.title,
+                    expires_at: share.expires_at.unwrap_or_default(),
+                    before: start,
+                    previous_at: start.map(|start| latest_before(db, run, start)).transpose()?.flatten(),
+                    messages: cards.iter().filter_map(|card| shared_message(&token, card, 0).transpose()).collect::<Result<_>>()?,
+                    files: if before == i64::MAX { shared_files(db.artifacts(Some(run))?) } else { Vec::new() },
+                })?
+            };
+            return Ok((value, None));
         }
         let mut html = format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow,noarchive\"><meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><style>body{{font:16px system-ui;margin:0;background:#f6f7f8;color:#20252b}}main{{max-width:850px;margin:auto;padding:24px}}article,aside{{background:white;border:1px solid #ddd;border-radius:12px;padding:20px;margin:16px 0}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}}a{{color:#276258}}small{{color:#58636e}}li{{margin:12px 0}}</style></head><body><main><small>Cairn · Shared conversation · Read only</small><h1>{}</h1><p>This link expires {} UTC. Messages and published files may update until then.</p>", escape(&conversation.title), escape(&conversation.title), chrono::DateTime::from_timestamp_millis(share.expires_at.unwrap_or_default()).map(|time| time.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default());
         if let Some(message) = message {
@@ -232,12 +354,16 @@ pub(crate) async fn http(
             .extensions_mut()
             .remove::<crate::http::Uncompressed>();
         response
-    } else if request.method() == "HEAD" {
-        let mut response = Html(html).into_response();
-        *response.body_mut() = Body::empty();
-        response
     } else {
-        Html(html).into_response()
+        let mut response = if data {
+            ([(CONTENT_TYPE, "application/json")], content).into_response()
+        } else {
+            Html(content).into_response()
+        };
+        if request.method() == "HEAD" {
+            *response.body_mut() = Body::empty();
+        }
+        response
     };
     for (name, value) in [
         ("cache-control", "no-store"),

@@ -1243,18 +1243,17 @@ isolatedWorkspaceTest('a live Needs you update moves the open Unread actions men
     await trigger.press('Enter')
     const action = menu.getByRole('menuitem', { name: 'Mark as read', exact: true })
     await expect(action).toBeFocused()
+    // Both are read in one frame: the page may still settle between two reads.
+    const anchor = await trigger.elementHandle()
+    const gap = () => menu.evaluate((element, button) => element.getBoundingClientRect().top - button!.getBoundingClientRect().top, anchor)
     const initialTrigger = (await trigger.boundingBox())!
-    const initialMenu = (await menu.boundingBox())!
+    const initialGap = await gap()
 
     deliverUpdate.resolve()
     await expect(filList(page).getByRole('region', { name: 'Needs you', exact: true })
       .getByRole('button', { name: 'Open “Live failure above the menu”', exact: true })).toBeVisible()
     await expect.poll(async () => (await trigger.boundingBox())!.y - initialTrigger.y).toBeGreaterThan(30)
-    await expect.poll(async () => {
-      const triggerShift = (await trigger.boundingBox())!.y - initialTrigger.y
-      const menuShift = (await menu.boundingBox())!.y - initialMenu.y
-      return Math.abs(menuShift - triggerShift)
-    }).toBeLessThan(1)
+    await expect.poll(async () => Math.abs(await gap() - initialGap)).toBeLessThan(1)
     await expect(action).toBeFocused()
     await page.keyboard.press('Escape')
     await expect(menu).toBeHidden()

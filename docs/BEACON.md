@@ -28,6 +28,8 @@ origin and proxies account requests, OAuth callbacks and relay WebSockets to
 `127.0.0.1:4311`. Run the installation separately with `cargo run --bin cairn` and
 claim it through the beacon account; its HTTP listener never hosts the web
 application. `PUBLIC_URL` continues to describe private installation traffic.
+The page of a [shared conversation](#shared-conversations) comes from the last `pnpm build`,
+without hot reload.
 
 `/privacy` is the public privacy policy, linked from the sign-in screen. The
 account shell renders it without loading the session or calling the account API.
@@ -383,6 +385,32 @@ anonymous CORS policy (`Access-Control-Allow-Origin: *`, without credentials) an
 existing credit-controlled relay streams, including files larger than a
 finite relay frame. The service never persists their contents.
 
+### Shared conversations
+
+A conversation link is `/api/public/installations/{id}/conversations/{token}`. A browser
+that opens it gets `shared.html`, a page of the web app that draws the conversation as Cairn
+does (ADR-0113). The page is the same for every link. It then reads `?data=1` at the same
+address, `&before=` for earlier messages and `&message=&offset=` for the rest of a long one,
+and its files under `/artifacts/{file}`. The installation checks the link on each of these
+requests.
+
+The page is served with a sandbox CSP without `allow-same-origin`: it runs in an opaque
+origin, without the reader's cookies, storage or account API, and only runs scripts of the
+build. `/assets/` and `/pdfjs/` therefore answer `Access-Control-Allow-Origin: *` to a request
+from an opaque origin (`Origin: null`), and to no other: a tab left on an installation's old
+address must fail to load the app's files from the new one, rather than start a second copy.
+
+Beacon recognizes a browser by `Sec-Fetch-Mode: navigate`, which browsers send over HTTPS and
+to localhost. Every other reader, and any address with `?plain=1`, gets the installation's own
+document, without scripts. Browsers without scripts are sent to it, and so is the page when
+the installation is too old to answer with data.
+
+Reads of the data and of the plain document count toward the 30 public requests per minute of
+an address. Files of a conversation have their own 300 per minute, since one page can hold many
+images. These requests wait for a slot instead of failing at once. They take at most three of
+the installation's four public slots, and original files at most two, so that long transfers
+leave room for text and previews.
+
 External MCP clients use the beacon `/mcp` URL. Discovery is at
 `/.well-known/oauth-protected-resource/mcp` and
 `/.well-known/oauth-authorization-server`; `/oauth/register` registers public
@@ -404,11 +432,11 @@ from authenticated API and live streams. Idle downloads are cancelled after 30
 seconds without file progress, independently of downstream reads. HTML and SVG
 are always served as attachments, and Content-Length is preserved for downloads,
 byte ranges and HEAD responses.
-The public file route also allows at most 30 requests per minute per resolved
-client across installations, using the existing persisted rate-limit module.
-Resolution follows the trusted proxy rules above, then the IPv6 /64 grouping;
-untrusted forwarding headers cannot choose a quota. Authenticated account
-routes use their own quotas.
+Public files and the reads of shared conversations, apart from their files, are also
+limited together to 30 requests per minute per resolved client across installations,
+using the existing persisted rate-limit module. Resolution follows the trusted proxy
+rules above, then the IPv6 /64 grouping; untrusted forwarding headers cannot choose a
+quota. Authenticated account routes use their own quotas.
 Dynamic registration permits ten attempts per minute per resolved client
 (IPv6 /64 or exact IPv4). Token exchange permits sixty. Account-level consent
 and per-grant call budgets remain separate. MCP authorization and personal

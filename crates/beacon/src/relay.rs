@@ -55,7 +55,7 @@ struct Pending {
     _permit: OwnedSemaphorePermit,
     _stream_permit: Option<OwnedSemaphorePermit>,
     _account_stream_permit: Option<OwnedSemaphorePermit>,
-    _file_permit: Option<OwnedSemaphorePermit>,
+    _share_permits: Vec<OwnedSemaphorePermit>,
     _mcp_permit: Option<OwnedSemaphorePermit>,
     // File bodies expire after a deadline without installation progress.
     file_activity: Option<tokio::time::Instant>,
@@ -83,6 +83,10 @@ struct Tunnel {
     slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     public_slots: Arc<Semaphore>,
+    // Shared conversations queue for these and leave the last public slot to other links.
+    // Of them, originals, whose transfers can last, leave one to text and previews.
+    conversation_slots: Arc<Semaphore>,
+    conversation_original_slots: Arc<Semaphore>,
     file_slots: Arc<Semaphore>,
     // Each account's share of this installation's file slots.
     account_file_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
@@ -434,6 +438,8 @@ async fn serve_socket(
         slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         stream_slots: Arc::new(Semaphore::new(cairn_protocol::MAX_STREAMS)),
         public_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT)),
+        conversation_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT - 1)),
+        conversation_original_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT - 2)),
         file_slots: Arc::new(Semaphore::new(MAX_FILE_IN_FLIGHT)),
         account_file_slots: Mutex::new(HashMap::new()),
         node_requests,
@@ -1201,13 +1207,19 @@ pub(super) async fn public_artifact(
     if artifact.is_some_and(|artifact| uuid::Uuid::parse_str(artifact).is_err()) {
         return Err(PUBLIC_FILE_NOT_FOUND);
     }
+    // Reading a conversation loads its images too, so they have their own allowance.
+    let (allowance, maximum) = if conversation && artifact.is_some() {
+        ("public-conversation-file", 300)
+    } else {
+        ("public-file", 30)
+    };
     super::consume_limit(
         &service.pool,
         &format!(
-            "public-file:{}",
+            "{allowance}:{}",
             super::network::rate_limit_address(peer.ip())
         ),
-        30,
+        maximum,
     )
     .await?;
     if uuid::Uuid::parse_str(installation).is_err() || uuid::Uuid::parse_str(token).is_err() {
@@ -1298,6 +1310,13 @@ async fn require_current_protocol(service: &Service, installation: &str) -> Resu
     Ok(())
 }
 
+/// A file of a shared conversation itself, rather than its small preview.
+fn original_file(target: &str) -> bool {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    path.contains("/artifacts/")
+        && !url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == "preview")
+}
+
 async fn send(
     service: &Service,
     tunnel: Option<Arc<Tunnel>>,
@@ -1330,43 +1349,63 @@ async fn send(
     // file request queues for the account's share of this installation's file
     // slots rather than failing at once, within the request deadline.
     let waits_until = tokio::time::Instant::now() + service.relay.request_timeout();
-    let file_permit = if private_file && browser_session.is_some() {
-        let share = active_slots(&tunnel.account_file_slots, &account, MAX_FILES_PER_ACCOUNT);
-        let permit = tokio::time::timeout_at(waits_until, share.acquire_owned())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Account file capacity reached",
-            ))?;
-        Some(permit)
+    let shares = if private_file && browser_session.is_some() {
+        vec![(
+            active_slots(&tunnel.account_file_slots, &account, MAX_FILES_PER_ACCOUNT),
+            "Account file capacity reached",
+        )]
+    } else if public_file && target.starts_with("/api/shared-conversations/") {
+        // A page asks for its data and several images at once; they take turns.
+        let mut shares = vec![(tunnel.conversation_slots.clone(), "Installation busy")];
+        if original_file(target) {
+            shares.insert(
+                0,
+                (
+                    tunnel.conversation_original_slots.clone(),
+                    "Installation busy",
+                ),
+            );
+        }
+        shares
     } else {
-        None
+        Vec::new()
     };
-    let permit = if private_file {
-        let slots = tunnel.file_slots.clone();
+    let (slots, busy, queued) = if private_file {
+        (
+            &tunnel.file_slots,
+            "Installation file capacity reached",
+            true,
+        )
+    } else if public_file {
+        (
+            &tunnel.public_slots,
+            "Installation busy",
+            !shares.is_empty(),
+        )
+    } else {
+        (&tunnel.slots, "Installation busy", false)
+    };
+    let wait = |slots: Arc<Semaphore>, busy: &'static str| async move {
         tokio::time::timeout_at(waits_until, slots.acquire_owned())
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or(ApiError::Http(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Installation file capacity reached",
-            ))?
+            .ok_or(ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, busy))
+    };
+    let mut share_permits = Vec::with_capacity(shares.len());
+    for (share, busy) in shares {
+        share_permits.push(wait(share, busy).await?);
+    }
+    let permit = if queued {
+        wait(slots.clone(), busy).await?
     } else {
-        let slots = if public_file {
-            &tunnel.public_slots
-        } else {
-            &tunnel.slots
-        };
         slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, "Installation busy"))?
+            .map_err(|_| ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, busy))?
     };
     // The tunnel can close while a file waits.
-    if private_file && *tunnel.stop.borrow() {
+    if *tunnel.stop.borrow() {
         return Err(unavailable());
     }
 
@@ -1542,7 +1581,7 @@ async fn send(
                 _permit: permit,
                 _stream_permit: stream_permit,
                 _account_stream_permit: account_stream_permit,
-                _file_permit: file_permit,
+                _share_permits: share_permits,
                 _mcp_permit: mcp_permit,
                 file_activity: file.then(tokio::time::Instant::now),
                 finished,

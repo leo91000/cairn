@@ -723,12 +723,15 @@ test('conversation sharing defaults to one day, includes every private revision 
     const recipient = await anonymous.newPage()
     const response = await recipient.goto(url)
     expect(response!.headers()['x-robots-tag']).toContain('noindex')
+    await expect(recipient.getByRole('button', { name: 'Open Report final' })).toBeVisible()
+    await recipient.screenshot({ path: test.info().outputPath('shared-conversation.png') })
+    // The document for readers without scripts lists every revision.
+    await recipient.goto(`${url}?plain=1`)
     await expect(recipient.getByRole('link', { name: 'Report draft · v1' })).toBeVisible()
     await expect(recipient.getByRole('link', { name: 'Report final · v2' })).toBeVisible()
     const file = recipient.getByRole('link', { name: 'Report final · v2' })
     const fileUrl = (await file.getAttribute('href'))!
     expect(await (await anonymous.request.get(fileUrl)).text()).toBe('Final report')
-    await recipient.screenshot({ path: test.info().outputPath('shared-conversation.png') })
     // An answer lost on the way leaves the link as the installation has it.
     await page.route('**/share', async (route) => {
       await route.fetch()

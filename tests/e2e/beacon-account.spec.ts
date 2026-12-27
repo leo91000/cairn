@@ -101,8 +101,9 @@ test('beacon pages deny framing and enable HSTS only for an HTTPS beacon origin'
   for (const origin of [url, 'https://localhost:4398']) {
     await withAccountBeacon(origin, async () => {
       // The transport is loopback HTTP, as behind a TLS-terminating proxy.
-      for (const route of ['/', '/index.html', '/installations/unavailable/agents']) {
-        const response = await request.get(`${url}${route}`)
+      const conversation = '/api/public/installations/home/conversations/link'
+      for (const route of ['/', '/index.html', '/installations/unavailable/agents', conversation]) {
+        const response = await request.get(`${url}${route}`, { headers: { 'sec-fetch-mode': 'navigate' } })
         expect(response.status()).toBe(200)
         expect(response.headers()['content-security-policy']).toContain('frame-ancestors \'none\'')
         expect(response.headers()['x-frame-options']).toBe('DENY')

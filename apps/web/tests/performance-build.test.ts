@@ -19,6 +19,7 @@ function fixture() {
     'apps/web/public/theme.js',
     'apps/web/index.html',
     'apps/web/beacon.html',
+    'apps/web/shared.html',
     'apps/web/vite.config.ts',
     'apps/web/build-id.ts',
     'packages/contracts/contracts.ts',

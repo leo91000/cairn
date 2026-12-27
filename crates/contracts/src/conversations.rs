@@ -1304,6 +1304,88 @@ pub struct ChatShare {
     pub expires_at: Option<i64>,
 }
 
+/// One message as a conversation link publishes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedMessage {
+    pub id: String,
+    /// Who wrote it.
+    #[ts(type = "'user' | 'agent'")]
+    #[schemars(regex(pattern = "^(user|agent)$"))]
+    pub role: String,
+    pub text: String,
+    /// The text answers questions the agent asked, in their stored form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub answers: bool,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    /// Where the text continues, when this section does not hold all of it.
+    #[ts(type = "number | null")]
+    pub next_offset: Option<u64>,
+}
+
+/// One version of a file as a conversation link publishes it: enough to show and download
+/// it. Its address needs its own identifier; those of its conversation, message and key stay out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedFile {
+    pub id: String,
+    /// Versions of one file have the same number.
+    #[ts(type = "number")]
+    pub file: u64,
+    /// Files published with one answer have the same number.
+    #[ts(type = "number")]
+    pub answer: u64,
+    #[ts(type = "number")]
+    pub version: u64,
+    pub title: String,
+    pub name: String,
+    #[ts(type = "'image' | 'video' | 'audio' | 'pdf' | 'markdown' | 'code' | 'file'")]
+    #[schemars(regex(pattern = "^(image|video|audio|pdf|markdown|code|file)$"))]
+    pub kind: String,
+    pub media_type: String,
+    #[ts(type = "number")]
+    pub size: u64,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "'pending' | 'ready' | 'unavailable' | 'none'")]
+    #[schemars(regex(pattern = "^(pending|ready|unavailable|none)$"))]
+    pub preview_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub excerpt: Option<String>,
+}
+
+/// A page of what a conversation link publishes: messages and files, never activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedConversation {
+    pub title: String,
+    /// When the link stops working, in Unix milliseconds.
+    #[ts(type = "number")]
+    pub expires_at: i64,
+    pub messages: Vec<SharedMessage>,
+    /// Cursor of the earlier page, when older messages remain.
+    #[ts(type = "number | null")]
+    pub before: Option<i64>,
+    /// The latest time shown on an earlier message, if there is one. Files published after it
+    /// come with these messages, the others with earlier ones.
+    #[ts(type = "number | null")]
+    pub previous_at: Option<i64>,
+    /// Every published version, on the latest page only.
+    pub files: Vec<SharedFile>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetChatShareInput {

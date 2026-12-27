@@ -79,7 +79,7 @@ export default defineConfig({
       grepInvert: /appearance follows|dark appearance settings/,
       metadata: { emptyWorkspace: true },
     },
-    { name: 'journeys-beacon-account', testMatch: ['beacon-account.spec.ts', 'beacon-oauth.spec.ts', 'deliverable-usercontent.spec.ts'] },
+    { name: 'journeys-beacon-account', testMatch: ['beacon-account.spec.ts', 'beacon-oauth.spec.ts', 'deliverable-usercontent.spec.ts', 'shared-conversation.spec.ts'] },
     { name: 'journeys-plugin-projects', testMatch: 'plugin-projects.spec.ts' },
     { name: 'journeys-onepassword', testMatch: 'onepassword.spec.ts' },
 
@@ -101,7 +101,7 @@ export default defineConfig({
         viewport: { width: 390, height: 844 },
       },
     },
-    { name: 'layout-webkit-deliverable-usercontent', testMatch: 'deliverable-usercontent.spec.ts', use: { browserName: 'webkit' } },
+    { name: 'layout-webkit-deliverable-usercontent', testMatch: ['deliverable-usercontent.spec.ts', 'shared-conversation.spec.ts'], use: { browserName: 'webkit' } },
     { name: 'layout-webkit-agent-avatars', testMatch: 'agent-avatars.spec.ts', use: { browserName: 'webkit', hasTouch: true } },
     { name: 'layout-webkit-live', testMatch: 'live.spec.ts', use: { browserName: 'webkit' } },
     { name: 'layout-webkit-deliverables', testMatch: 'deliverables.spec.ts', use: { browserName: 'webkit', hasTouch: true } },

@@ -1048,20 +1048,21 @@ async fn connected(
                             }
                             _ => return Err(Error::bad("Unexpected relay frame.")),
                         };
-                        let file = request.public_artifact.is_none()
-                            && cairn_protocol::file_path(&request.path);
-                        let capacity = if request.public_artifact.is_some() {
+                        let public = request.public_artifact.is_some();
+                        let file = !public && cairn_protocol::file_path(&request.path);
+                        let capacity = if public {
                             &public_slots
                         } else if file {
                             &file_slots
                         } else {
                             &slots
                         };
-                        // The Beacon admits a queued file once its own slot is free, which can
-                        // be just before a cancelled task here releases this side's slot.
+                        // The Beacon admits a queued file, private or public, once its own slot
+                        // is free, which can be just before a task ending here releases this
+                        // side's slot.
                         let permit = match capacity.clone().try_acquire_owned() {
                             Ok(permit) => Some(permit),
-                            Err(_) if file => None,
+                            Err(_) if file || public => None,
                             Err(_) => {
                                 let response =
                                     request_failure(request.id, 503, "Installation busy.");
@@ -1069,7 +1070,7 @@ async fn connected(
                                 continue;
                             }
                         };
-                        let file_slots = file_slots.clone();
+                        let capacity = capacity.clone();
 
                         let request_id = request.id.clone();
                         let router = router.clone();
@@ -1084,7 +1085,7 @@ async fn connected(
                                 Some(permit) => permit,
                                 None => tokio::time::timeout(
                                     Duration::from_secs(5),
-                                    file_slots.acquire_owned(),
+                                    capacity.acquire_owned(),
                                 )
                                 .await
                                 .ok()

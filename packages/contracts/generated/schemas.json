@@ -10507,6 +10507,192 @@
       ],
       "type": "object"
     },
+    "SharedConversation": {
+      "additionalProperties": false,
+      "description": "A page of what a conversation link publishes: messages and files, never activity.",
+      "properties": {
+        "before": {
+          "description": "Cursor of the earlier page, when older messages remain.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expiresAt": {
+          "description": "When the link stops working, in Unix milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "files": {
+          "description": "Every published version, on the latest page only.",
+          "items": {
+            "$ref": "#/definitions/SharedFile"
+          },
+          "type": "array"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/definitions/SharedMessage"
+          },
+          "type": "array"
+        },
+        "previousAt": {
+          "description": "The latest time shown on an earlier message, if there is one. Files published after it\ncome with these messages, the others with earlier ones.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "expiresAt",
+        "messages",
+        "files"
+      ],
+      "type": "object"
+    },
+    "SharedFile": {
+      "additionalProperties": false,
+      "description": "One version of a file as a conversation link publishes it: enough to show and download\nit. Its address needs its own identifier; those of its conversation, message and key stay out.",
+      "properties": {
+        "answer": {
+          "description": "Files published with one answer have the same number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "createdAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "duration": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "excerpt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "Versions of one file have the same number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "pattern": "^(image|video|audio|pdf|markdown|code|file)$",
+          "type": "string"
+        },
+        "mediaType": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "previewStatus": {
+          "pattern": "^(pending|ready|unavailable|none)$",
+          "type": "string"
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "file",
+        "answer",
+        "version",
+        "title",
+        "name",
+        "kind",
+        "mediaType",
+        "size",
+        "createdAt",
+        "previewStatus"
+      ],
+      "type": "object"
+    },
+    "SharedMessage": {
+      "additionalProperties": false,
+      "description": "One message as a conversation link publishes it.",
+      "properties": {
+        "answers": {
+          "description": "The text answers questions the agent asked, in their stored form.",
+          "type": "boolean"
+        },
+        "createdAt": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "nextOffset": {
+          "description": "Where the text continues, when this section does not hold all of it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "role": {
+          "description": "Who wrote it.",
+          "pattern": "^(user|agent)$",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "text",
+        "createdAt"
+      ],
+      "type": "object"
+    },
     "SideQuestionInput": {
       "additionalProperties": false,
       "properties": {
@@ -13022,6 +13208,9 @@
     "SetConversationSnoozeOutput": "serialize",
     "SetHookRuleEmergencyPauseInput": "deserialize",
     "SetHookRuleEnabledInput": "deserialize",
+    "SharedConversation": "deserialize",
+    "SharedFile": "deserialize",
+    "SharedMessage": "deserialize",
     "SideQuestionInput": "deserialize",
     "Skill": "deserialize",
     "SkillArchiveChunk": "deserialize",

@@ -8,9 +8,9 @@ import {
   onBeforeUnmount,
   ref,
 } from 'vue'
-import { api, apiResourceUrl, notify } from '../api'
+import { api, notify } from '../api'
 import { clientPerformance } from '../client-performance'
-import { artifactLink } from '../deliverables'
+import { artifactHref, artifactLink } from '../deliverables'
 import { isDiagramLanguage } from '../diagram'
 import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
@@ -21,6 +21,7 @@ import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia, MarkdownPreviews } from '../markdown-media'
 import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 import { prepareReplyTables } from '../reply-tables'
+import { sharedSource } from '../shared-source'
 import { streamCaret } from '../stream-caret'
 import { streamingText } from '../stream-text'
 import { iconBase } from '../ui'
@@ -37,8 +38,10 @@ const props = defineProps<{
 // A caret marks where the reply being written continues, and fades once it is complete.
 const live = useLiveMoments()
 const caret = streamCaret(() => !!props.streaming, () => !live())
-const opening = ref<{ items: Deliverable[], id: string }>()
-const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
+const opening = ref<{ key: number, items: Deliverable[], id: string }>()
+// A viewer that failed to load never mounts again: each opening has its own.
+let openings = 0
+const viewing = ref<{ key: number, source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -90,7 +93,7 @@ function diagramAction(event: MouseEvent) {
   else if (kind === 'expand') {
     error.value = ''
     unavailable.value = false
-    viewing.value = { source, returnFocus: button }
+    viewing.value = { key: ++openings, source, returnFocus: button }
   }
 
   return true
@@ -116,7 +119,7 @@ async function openLink(event: MouseEvent) {
   unavailable.value = false
   error.value = ''
   try {
-    const items = await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
+    const items = sharedSource.value?.files ?? await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
     if (controller.signal.aborted)
       return
     if (!items.some(item => item.id === target.id && item.chatId === target.chatId)) {
@@ -124,7 +127,7 @@ async function openLink(event: MouseEvent) {
       return
     }
 
-    opening.value = { items, id: target.id }
+    opening.value = { key: ++openings, items, id: target.id }
   }
   catch (e) {
     if (!controller.signal.aborted)
@@ -285,8 +288,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     link.setAttribute('target', '_blank')
     link.setAttribute('rel', 'noopener noreferrer')
     const href = link.getAttribute('href')!
-    if (artifactLink(href, window.location.origin))
-      link.setAttribute('href', apiResourceUrl(href))
+    const file = artifactLink(href, window.location.origin)
+    if (file)
+      link.setAttribute('href', artifactHref(href, file.id))
     const figure = link.closest('figure.diagram')
     const generated = figure !== null && diagramFigures.has(figure)
     if (props.compactLinks && !generated && link.textContent === href) {
@@ -389,13 +393,14 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   </p>
   <ArtifactViewer
     v-if="opening"
-    :key="opening.id"
+    :key="opening.key"
     :items="opening.items"
     :initial="opening.id"
     @close="opening = undefined"
   />
   <DiagramViewer
     v-if="viewing"
+    :key="viewing.key"
     :source="viewing.source"
     :return-focus="viewing.returnFocus"
     :opening-link="loading"

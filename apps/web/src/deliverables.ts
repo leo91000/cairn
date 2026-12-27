@@ -1,15 +1,23 @@
 import type { Deliverable } from '../../../packages/contracts/artifacts'
 import type { ActivityEntry } from './activity'
 import { artifactLink as sharedArtifactLink, artifactUrl as sharedArtifactUrl } from '../../../packages/contracts/artifacts'
-import { apiUrl, state } from './api'
+import { apiResourceUrl, apiUrl, state } from './api'
 import {
   FileCode,
   FileImage,
   FileText,
   Play,
 } from './icons'
+import {
+  SHARED_CHAT,
+  sharedFile,
+  sharedFileUrl,
+  sharedSource,
+} from './shared-source'
 
 export function artifactUrl(item: Deliverable, action?: 'preview' | 'download') {
+  if (sharedSource.value)
+    return sharedFileUrl(sharedSource.value, item.id, action)
   return apiUrl(sharedArtifactUrl(item, action).slice(4))
 }
 
@@ -30,7 +38,17 @@ export function artifactIcon(item: Deliverable) {
   return FileText
 }
 
+/** The address at which this page's reader opens a link that names a file. */
+export function artifactHref(link: string, id: string) {
+  return sharedSource.value ? sharedFileUrl(sharedSource.value, id) : apiResourceUrl(link)
+}
+
 export function artifactLink(link: string, origin: string) {
+  if (sharedSource.value) {
+    const id = sharedFile(sharedSource.value, link)
+    return id ? { chatId: SHARED_CHAT, id } : null
+  }
+
   try {
     const url = new URL(link, origin)
     const prefix = apiUrl('')
