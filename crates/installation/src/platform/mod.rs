@@ -1,7 +1,7 @@
 //! Operating system services that Cairn uses outside its Linux-only backends.
 //!
 //! On Unix every name re-exports the standard library, Tokio or libc item, so
-//! Linux keeps its exact behavior. macOS replaces what only Linux has (ADR-0110). Windows supplies the subset a native node
+//! Linux keeps its exact behavior. macOS replaces what only Linux has (ADR-0111). Windows supplies the subset a native node
 //! needs (ADR-0108). Anything that Windows cannot honor returns an error there;
 //! it never reports a guarantee that was not applied.
 #[cfg(target_os = "linux")]
