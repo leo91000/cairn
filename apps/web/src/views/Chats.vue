@@ -1298,6 +1298,13 @@ const noChoices = {
   reasoning: '',
   speed: '',
 } as const
+/** What a message leaves with, while its files are still on their way. */
+let sending: {
+  provider: Provider | ''
+  model: string
+  reasoning: string
+  speed: string
+} | undefined
 let submission: {
   key: string
   // Its key once the conversation has left its model for the fallback.
@@ -1446,10 +1453,13 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   // navigation might load while creation or attachment uploads are outstanding.
   const requestedPlan = !planApproval && originalPlan
   const asked = askedProvider.value
-  const selectedProvider: Provider | '' = sentProvider.value
-  const selectedModel = model.value
-  const selectedReasoning = reasoning.value
-  const selectedSpeed = speed.value
+  const choices: NonNullable<typeof sending> = {
+    provider: sentProvider.value,
+    model: model.value,
+    reasoning: reasoning.value,
+    speed: speed.value,
+  }
+  sending = choices
   const selectedAttachments = [...attachments.value]
   const editingMessage = editing.value
   // A conversation left by a failed first message is reused only for the same agent and project.
@@ -1468,10 +1478,10 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const chat = target ?? await createChat(api, { agentId: targetAgent, projectId: targetProject })
     if (!target) {
       analytics.track('conversation_created', {
-        coding_agent: selectedProvider || undefined,
-        has_model: Boolean(selectedModel),
-        has_reasoning: Boolean(selectedReasoning),
-        has_speed: Boolean(selectedSpeed),
+        coding_agent: choices.provider || undefined,
+        has_model: Boolean(choices.model),
+        has_reasoning: Boolean(choices.reasoning),
+        has_speed: Boolean(choices.speed),
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,
         project_count: targetProject ? 1 : 0,
@@ -1489,22 +1499,22 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     const content = {
       text,
       mode,
-      provider: selectedProvider,
-      model: selectedModel,
-      reasoning: selectedReasoning,
+      provider: choices.provider,
+      model: choices.model,
+      reasoning: choices.reasoning,
       plan: requestedPlan,
-      speed: selectedSpeed,
+      speed: choices.speed,
       attachmentIds,
       ...(planApproval ? { planApproval } : {}),
       ...(goal ? { goal } : {}),
     }
     // Retain the id after a network failure only for the same target and content. The mode is
     // no part of it: the first try may have started the turn that a second one joins.
-    const keyOf = (choices = {}) => JSON.stringify({
+    const keyOf = (changes = {}) => JSON.stringify({
       chatId: chat.id,
       editing: editingMessage,
       ...content,
-      ...choices,
+      ...changes,
       mode: '',
       provider: '',
     })
@@ -1512,7 +1522,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     // Another coding agent makes another message. A first try left it to the server when the
     // agent was not read, as this one may: without a choice, it is the same message.
     const firstProvider = submission?.message.provider
-    const repeats = firstProvider === selectedProvider || (!asked && (!firstProvider || !selectedProvider))
+    const repeats = firstProvider === choices.provider || (!asked && (!firstProvider || !choices.provider))
     if (submission?.key !== submissionKey || !repeats) {
       submission = {
         key: submissionKey,
@@ -1546,7 +1556,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       const message = submission.message
       await sendChatMessage(api, { chatId: chat.id, message })
       analytics.track('conversation_message_sent', {
-        coding_agent: selectedProvider || undefined,
+        coding_agent: choices.provider || undefined,
         mode: direct && mode !== 'steer' ? 'send' : mode,
         plan_mode: requestedPlan,
         attachment_count: selectedAttachments.length,
@@ -2124,8 +2134,12 @@ watch(() => detail.value && { chat: detail.value.id, at: chatFallback.value?.at 
   seenMove = seen
   if (!moved || !chatFallback.value)
     return
+  const { provider: first } = chatFallback.value
+  // So does a message still sending its files.
+  if (sending && leftWithFirstModel(chatFallback.value, { provider: sending.provider || first, model: sending.model }))
+    Object.assign(sending, noChoices)
   // A send whose response was lost follows too: tried again, it stays the same message.
-  if (submission && leftWithFirstModel(chatFallback.value, { provider: submission.message.provider || chatFallback.value.provider, model: submission.message.model }))
+  if (submission && leftWithFirstModel(chatFallback.value, { provider: submission.message.provider || first, model: submission.message.model }))
     submission = { key: submission.movedKey, movedKey: submission.movedKey, message: { ...submission.message, ...noChoices } }
   if (!leftWithFirstModel(chatFallback.value, { provider: chosenProvider.value, model: model.value }))
     return

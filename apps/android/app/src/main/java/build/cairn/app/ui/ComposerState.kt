@@ -148,6 +148,9 @@ private constructor(
     fun followFallback(fallback: ChatFallback, chosen: ChosenModel) {
         if (fallback.at == fallbackAt) return
         fallbackAt = fallback.at
+        // So does a message still sending its files; its other choices are read after them.
+        val leaving = ChosenModel(sendingProvider.ifEmpty { fallback.provider }, model)
+        if (leftWithFirstModel(fallback, leaving)) sendingProvider = ""
         // A send whose response was lost follows too: tried again, it stays the same message.
         val submitted =
             ChosenModel(submissionProvider.ifEmpty { fallback.provider }, submissionModel)
@@ -195,6 +198,8 @@ private constructor(
     var submissionId by mutableStateOf(draft.submissionId)
         private set
 
+    /** The coding agent a message leaves with, while its files are still on their way. */
+    private var sendingProvider = ""
     private var submissionKey by mutableStateOf(draft.submissionKey)
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
     private var submissionModel by mutableStateOf(draft.submissionModel)
@@ -372,12 +377,14 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
+        sendingProvider = context.provider
         val direct =
             editing == null &&
                 !context.held &&
                 (mode == "steer" || (!context.responding && !context.queued))
         val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
         upload(vm, chatId)
+        val provider = sendingProvider
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
@@ -385,7 +392,7 @@ private constructor(
                     if (planApproval != null) "Implémente le plan que tu as proposé."
                     else objective ?: text.trim(),
                 mode = mode,
-                provider = context.provider,
+                provider = provider,
                 model = model,
                 reasoning = reasoning,
                 plan = plan,
@@ -402,13 +409,12 @@ private constructor(
         // Another coding agent makes another message. A first try left it to the server when the
         // agent was not read, as this one may: without a choice, it is the same message.
         val repeats =
-            submissionProvider == context.provider ||
-                (codingAgent.isEmpty() &&
-                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
+            submissionProvider == provider ||
+                (codingAgent.isEmpty() && (submissionProvider.isEmpty() || provider.isEmpty()))
         if (key != submissionKey || !repeats) {
             submissionKey = key
             submissionMovedKey = keyOf(chosen.copy(model = "", reasoning = "", speed = ""))
-            submissionProvider = context.provider
+            submissionProvider = provider
             submissionModel = model
             submissionId = UUID.randomUUID().toString()
         }
@@ -468,7 +474,7 @@ private constructor(
                 Analytics.track(
                     "conversation_message_sent",
                     mapOf(
-                        "coding_agent" to context.provider.ifEmpty { null },
+                        "coding_agent" to provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
                         "attachment_count" to attachments.size,

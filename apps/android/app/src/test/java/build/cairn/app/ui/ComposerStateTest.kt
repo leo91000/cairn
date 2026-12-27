@@ -477,6 +477,29 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `a message still sending its files when the conversation moves goes with it`() {
+        // A model chosen besides the first one is no way back: it stays.
+        val kept = mapOf("" to "", "gpt-6-sol" to "", "gpt-6-luna" to "codex")
+        for ((model, provider) in kept) {
+            val composer = composer(files = listOf(staged("one")))
+            composer.provider = "codex"
+            composer.model = model
+            answer = { method, _ ->
+                if (method == "PUT") composer.followFallback(left(1), ChosenModel("codex", model))
+                null
+            }
+            composer.sendAndWait(context(CREATED, provider = "codex"))
+
+            val message = posts("/chats/$CREATED/messages").last()
+            assertEquals(provider, message["provider"]!!.jsonPrimitive.content)
+            assertEquals(
+                model.takeIf { provider.isNotEmpty() }.orEmpty(),
+                message["model"]!!.jsonPrimitive.content,
+            )
+        }
+    }
+
+    @Test
     fun `a retry that joins the turn its first try started is the same message`() {
         val composer = composer()
         answer = { method, path ->

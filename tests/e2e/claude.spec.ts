@@ -390,6 +390,25 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   await show(codingAgentFallback, 'Back on the fallback')
   await expect(chosen).toHaveText('Your next message returns to Claude Code.')
 
+  // A message still sending its file when the conversation moves goes with it.
+  const upload = Promise.withResolvers<void>()
+  await page.route(`**/chats/${chat.id}/attachments/**`, async (route) => {
+    await upload.promise
+    await route.continue()
+  }, { times: 1 })
+  await page.getByLabel('Attach files').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('Notes') })
+  await composer.fill('Read this file.')
+  const uploading = page.waitForRequest(request => request.url().includes(`/chats/${chat.id}/attachments/`))
+  const posted = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith(`/chats/${chat.id}/messages`))
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await uploading
+  const { from } = codingAgentFallback as { from: { at: number } }
+  await show({ ...codingAgentFallback!, from: { ...from, at: from.at + 1 } }, 'Moved during the upload')
+  await expect(chosen).toHaveText('Claude Code reached its usage limit.')
+  upload.resolve()
+  expect((await posted).postDataJSON()).toMatchObject({ text: 'Read this file.', provider: '', model: '' })
+  await expect(composer).toHaveValue('')
+
   // Removing the fallback is said to the server, which keeps one that is only left out.
   await page.goto(workspacePath(`/agents/${agent.id}`))
   await openAgentSection(page, 'Model')
