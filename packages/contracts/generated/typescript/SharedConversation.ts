@@ -17,8 +17,8 @@ export interface SharedConversation {
    */
   before: number | null
   /**
-   * When the message before these was sent, if there is one. Files published since then,
-   * up to the first of these, belong with it.
+   * The latest time shown on an earlier message, if there is one. Files published after it
+   * come with these messages, the others with earlier ones.
    */
   previousAt: number | null
   /**

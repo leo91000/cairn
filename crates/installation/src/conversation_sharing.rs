@@ -169,6 +169,23 @@ fn created_at(entry: &TimelineEntry) -> i64 {
     }
 }
 
+/// The latest time shown on a message before a position. A message queued while the agent
+/// worked shows an earlier time than the reply it follows, so this reads back to a reply.
+fn latest_before(db: &Db<'_>, run: &str, mut position: i64) -> Result<Option<i64>> {
+    let mut latest = None;
+    while let Some(entry) = crate::timeline::messages(db, run, position, 1)?.0.pop() {
+        position = entry.position;
+        let Some((role, _)) = message_text(&entry) else {
+            continue;
+        };
+        latest = latest.max(Some(created_at(&entry)));
+        if role == "Agent" {
+            break;
+        }
+    }
+    Ok(latest)
+}
+
 fn shared_message(
     token: &str,
     entry: &TimelineEntry,
@@ -298,12 +315,11 @@ pub(crate) async fn http(
             } else {
                 let (cards, more) = crate::timeline::messages(db, run, before, 100)?;
                 let start = cards.first().filter(|_| more).map(|first| first.position);
-                let previous = start.map(|start| crate::timeline::messages(db, run, start, 1)).transpose()?;
                 serde_json::to_string(&SharedConversation {
                     title: conversation.title,
                     expires_at: share.expires_at.unwrap_or_default(),
                     before: start,
-                    previous_at: previous.and_then(|(cards, _)| cards.first().map(created_at)),
+                    previous_at: start.map(|start| latest_before(db, run, start)).transpose()?.flatten(),
                     messages: cards.iter().filter_map(|card| shared_message(&token, card, 0).transpose()).collect::<Result<_>>()?,
                     files: if before == i64::MAX { shared_files(db.artifacts(Some(run))?) } else { Vec::new() },
                 })?

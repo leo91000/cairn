@@ -555,6 +555,20 @@ async fn a_link_publishes_messages_and_files_as_data_and_nothing_else() {
 async fn earlier_pages_count_messages_and_leave_the_files_to_the_latest() {
     let (relay, chat, run, _) = fixture().await;
     for index in 0..120 {
+        if index == 20 {
+            // Sent long before the reply it follows: it waited for the agent.
+            relay
+                .installation
+                .store
+                .event(
+                    &run,
+                    &cairn_contracts::EventKind::ChatUser,
+                    "Queued",
+                    Some(json!({"text": "Queued", "createdAt": 1})),
+                )
+                .await
+                .unwrap();
+        }
         let text = format!("Answer {index}");
         relay
             .installation
@@ -575,8 +589,9 @@ async fn earlier_pages_count_messages_and_leave_the_files_to_the_latest() {
     assert_eq!(latest["messages"].as_array().unwrap().len(), 100);
     assert_eq!(latest["messages"][0]["text"], "Answer 20");
     let earlier = data(&relay, &format!("{url}?data=1&before={}", latest["before"])).await;
-    assert_eq!(earlier["messages"].as_array().unwrap().len(), 21);
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 22);
     assert_eq!(earlier["messages"][20]["text"], "Answer 19");
+    assert_eq!(earlier["messages"][21]["createdAt"], 1);
     assert_eq!(earlier["before"], Value::Null);
     // The reader tells the files of the first message from those of earlier ones.
     assert_eq!(latest["previousAt"], earlier["messages"][20]["createdAt"]);

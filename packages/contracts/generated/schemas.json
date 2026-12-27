@@ -10538,7 +10538,7 @@
           "type": "array"
         },
         "previousAt": {
-          "description": "When the message before these was sent, if there is one. Files published since then,\nup to the first of these, belong with it.",
+          "description": "The latest time shown on an earlier message, if there is one. Files published after it\ncome with these messages, the others with earlier ones.",
           "format": "int64",
           "type": [
             "integer",
