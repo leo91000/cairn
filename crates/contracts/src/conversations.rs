@@ -1326,7 +1326,7 @@ pub struct SharedMessage {
 }
 
 /// One version of a file as a conversation link publishes it: enough to show and download
-/// it, without the identifiers it has in its installation.
+/// it. Its address needs its own identifier; those of its conversation, message and key stay out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SharedFile {

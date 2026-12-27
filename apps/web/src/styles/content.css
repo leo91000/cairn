@@ -592,8 +592,6 @@
 .activity-message .reply-grid table { border-collapse: separate; border-spacing: 0; }
 .activity-message .reply-grid th { background: var(--grid-bg); }
 .reply-grid thead { position: relative; z-index: 2; }
-/* Paper does not scroll: a heading moved for the screen would cover a row. */
-@media print { .reply-grid thead { transform: none !important; } }
 .reply-grid :is(th,td):first-child { background: var(--grid-bg); }
 .reply-grid.pin-first :is(th,td):first-child {
   position: sticky;

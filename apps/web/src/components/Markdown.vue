@@ -38,8 +38,10 @@ const props = defineProps<{
 // A caret marks where the reply being written continues, and fades once it is complete.
 const live = useLiveMoments()
 const caret = streamCaret(() => !!props.streaming, () => !live())
-const opening = ref<{ items: Deliverable[], id: string }>()
-const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
+const opening = ref<{ key: number, items: Deliverable[], id: string }>()
+// A viewer that failed to load never mounts again: each opening has its own.
+let openings = 0
+const viewing = ref<{ key: number, source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
@@ -91,7 +93,7 @@ function diagramAction(event: MouseEvent) {
   else if (kind === 'expand') {
     error.value = ''
     unavailable.value = false
-    viewing.value = { source, returnFocus: button }
+    viewing.value = { key: ++openings, source, returnFocus: button }
   }
 
   return true
@@ -125,7 +127,7 @@ async function openLink(event: MouseEvent) {
       return
     }
 
-    opening.value = { items, id: target.id }
+    opening.value = { key: ++openings, items, id: target.id }
   }
   catch (e) {
     if (!controller.signal.aborted)
@@ -391,13 +393,14 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   </p>
   <ArtifactViewer
     v-if="opening"
-    :key="opening.id"
+    :key="opening.key"
     :items="opening.items"
     :initial="opening.id"
     @close="opening = undefined"
   />
   <DiagramViewer
     v-if="viewing"
+    :key="viewing.key"
     :source="viewing.source"
     :return-focus="viewing.returnFocus"
     :opening-link="loading"

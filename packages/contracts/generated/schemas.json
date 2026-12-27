@@ -10551,7 +10551,7 @@
     },
     "SharedFile": {
       "additionalProperties": false,
-      "description": "One version of a file as a conversation link publishes it: enough to show and download\nit, without the identifiers it has in its installation.",
+      "description": "One version of a file as a conversation link publishes it: enough to show and download\nit. Its address needs its own identifier; those of its conversation, message and key stay out.",
       "properties": {
         "answer": {
           "description": "Files published with one answer have the same number.",

@@ -295,6 +295,7 @@ test('a conversation link shows the conversation as Cairn does, without the read
 test('a long shared conversation, a failed read and a reader without scripts', async ({ page: owner, browser }) => {
   test.setTimeout(120_000)
   await withSharedConversation(owner, 'A long conversation', async ({
+    chatId,
     link,
     ask,
     reply,
@@ -311,13 +312,14 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     ask('')
     for (let index = 0; index < 101; index++)
       reply(`Answer number ${index}`)
-    await publish({
+    const notes = await publish({
       title: 'Meeting notes',
       name: 'notes.md',
       kind: 'markdown',
       mediaType: 'text/markdown',
     }, new TextEncoder().encode('Notes'))
     reply(['| City | Day |', '| --- | --- |', ...Array.from({ length: 60 }, (_, index) => `| City ${index} | ${index} |`)].join('\n'))
+    reply(`[Read the notes](/api/chats/${chatId}/artifacts/${notes.id})`)
     const long = `Long answer ${'word '.repeat(60_000)}THE_END`
     reply(long)
 
@@ -339,18 +341,16 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     // The heading of a long table follows the page, below its header.
     await page.getByRole('cell', { name: 'City 40' }).evaluate(element => element.scrollIntoView({ block: 'center' }))
     await expect.poll(async () => Math.round((await page.getByRole('columnheader', { name: 'City' }).boundingBox())!.y)).toBe(60)
-    // On paper it is back above its first row, and nothing of the header hangs over the text.
-    const fade = page.locator('header > span[aria-hidden]')
-    await expect(fade).toBeVisible()
-    await page.emulateMedia({ media: 'print' })
-    await expect(page.locator('.reply-grid thead')).toHaveCSS('transform', 'none')
-    await expect(fade).toBeHidden()
-    await page.emulateMedia({ media: null })
 
-    // A viewer that no longer loads says so.
+    // A viewer that does not load says so, and opens once it does.
     await page.route('**/assets/ArtifactViewer-*.js', route => route.fulfill({ status: 404 }))
-    await page.getByRole('button', { name: 'Open Meeting notes' }).click()
+    const linked = page.getByRole('link', { name: 'Read the notes' })
+    await linked.click()
     await expect(page.getByText('This part of the page did not load.')).toBeVisible()
+    await page.unroute('**/assets/ArtifactViewer-*.js')
+    await linked.click()
+    await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeVisible()
+    await page.getByRole('button', { name: 'Close viewer' }).click()
 
     // A file sent with earlier messages comes with them.
     await expect(page.getByText('The very first question')).toHaveCount(0)
@@ -390,5 +390,75 @@ test('a long shared conversation, a failed read and a reader without scripts', a
     await plain.getByRole('link', { name: 'Earlier messages' }).click()
     await expect(plain.getByText('Answer number 100', { exact: true })).toBeVisible()
     await scriptless.close()
+  })
+})
+
+test('a shared conversation prints whole, on light paper', async ({ page: owner, browser, browserName }) => {
+  test.setTimeout(120_000)
+  await withSharedConversation(owner, 'A conversation to print', async ({
+    link,
+    ask,
+    reply,
+    publish,
+  }) => {
+    const chart = await publish({
+      title: 'Far chart',
+      name: 'chart.png',
+      kind: 'image',
+      mediaType: 'image/png',
+      width: 390,
+      height: 844,
+    }, await readFile('docs/screenshots/chat-questions/questions-mobile-dark.png'))
+    ask('What should I take to the meeting?')
+    const columns = Array.from({ length: 10 }, (_, index) => index)
+    reply([
+      `| ${columns.map(column => `Column ${column}`).join(' | ')} |`,
+      `| ${columns.map(() => '---').join(' | ')} |`,
+      ...Array.from({ length: 40 }, (_, row) => `| ${columns.map(column => `Cell ${row}-${column}`).join(' | ')} |`),
+      '',
+      '```mermaid',
+      'graph LR',
+      '  A[Freeze] --> B[Release] --> C[Announce] --> D[Measure] --> E[Improve] --> F[Celebrate]',
+      '```',
+      '',
+      `![Far chart](artifact:${chart.id})`,
+    ].join('\n'))
+
+    // A4 between default margins.
+    const reader = await browser.newContext({ colorScheme: 'dark', viewport: { width: 720, height: 1000 } })
+    const page = await reader.newPage()
+    let release = () => {}
+    const held = new Promise<void>(resolve => release = resolve)
+    await page.route(`${link}/artifacts/**`, async (route) => {
+      await held
+      await route.fallback()
+    })
+    await page.goto(link)
+    await page.getByRole('cell', { name: 'Cell 30-0' }).evaluate(element => element.scrollIntoView({ block: 'center' }))
+    const heading = page.locator('.reply-grid thead')
+    await expect(heading).not.toHaveCSS('transform', 'none')
+    const fade = page.locator('header > span[aria-hidden]')
+    await expect(fade).toBeVisible()
+    const image = page.getByRole('img', { name: 'Far chart' })
+    await expect(image).toHaveCSS('opacity', '0')
+
+    await page.emulateMedia({ media: 'print', colorScheme: 'dark' })
+    await expect(heading).toHaveCSS('transform', 'none')
+    await expect(fade).toBeHidden()
+    await expect(image).toHaveCSS('opacity', '1')
+    const last = (await page.getByRole('cell', { name: 'Cell 0-9', exact: true }).boundingBox())!
+    expect(last.x + last.width).toBeLessThanOrEqual(720)
+    expect(await page.locator('.diagram-canvas').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'light')
+    await expect(page.locator('.cairn-mark-light').first()).toBeVisible()
+    release()
+    if (browserName === 'chromium') {
+      await page.emulateMedia({ media: null, colorScheme: 'dark' })
+      await image.scrollIntoViewIfNeeded()
+      await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
+      await page.pdf({ path: test.info().outputPath('shared-paper.pdf'), format: 'A4' })
+    }
+
+    await reader.close()
   })
 })

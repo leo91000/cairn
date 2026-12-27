@@ -2,7 +2,7 @@
 
 /**
  * One version of a file as a conversation link publishes it: enough to show and download
- * it, without the identifiers it has in its installation.
+ * it. Its address needs its own identifier; those of its conversation, message and key stay out.
  */
 export interface SharedFile {
   id: string
