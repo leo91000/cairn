@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Agent } from '../../../../packages/contracts/generated/typescript/Agent'
 import type { AgentDraft } from '../agent-access'
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import {
   chosenFallback,
   fallbackCandidates,
@@ -44,17 +44,6 @@ function set(choice: Partial<Choice> | null) {
 
 const candidates = computed(() => fallbackCandidates(draft.value))
 
-function checkCandidates() {
-  return Promise.all(candidates.value
-    .filter(provider => !modelCatalogs[provider].connection.loaded)
-    .map(provider => modelCatalogs[provider].checkConnection()))
-}
-
-onMounted(() => {
-  if (!fallback.value && !props.disabled)
-    void checkCandidates()
-})
-
 const starting = ref(false)
 
 async function start() {
@@ -66,9 +55,9 @@ async function start() {
     return
   }
 
-  // Only a checked connection can be proposed.
+  // An account may have been added or removed since the last check.
   starting.value = true
-  await checkCandidates()
+  await Promise.all(candidates.value.map(provider => modelCatalogs[provider].checkConnection()))
   if (starting.value && !fallback.value)
     set({ provider: candidates.value.find(provider => modelCatalogs[provider].catalog.connected) ?? candidates.value[0]! })
   starting.value = false

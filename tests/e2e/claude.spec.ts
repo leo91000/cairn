@@ -400,6 +400,23 @@ test('an agent’s fallback takes over an exhausted model, and the conversation 
   expect((await workspace.api(`/api/agents/${agent.id}`)).fallback).toBeUndefined()
 })
 
+test('a new fallback starts on a coding agent connected since the last check', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Checks again', provider: 'opencode', model: 'auto/cat-jam-free' })
+  await signIn(page, `/agents/${agent.id}`)
+  await openAgentSection(page, 'Model')
+  const section = page.getByRole('region', { name: 'Model', exact: true })
+  const toggle = section.getByRole('switch', { name: 'Fallback model', exact: true })
+  const picker = section.getByRole('button', { name: /^Fallback agent, model, reasoning and speed/ })
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Codex/)
+  await toggle.click()
+  await expect(picker).toHaveCount(0)
+
+  await connectClaude(workspace, 'Connected meanwhile')
+  await toggle.click()
+  await expect(picker).toHaveAccessibleName(/: Claude Code/)
+})
+
 for (const state of ['queued', 'failed'] as const) {
   test(`a ${state} quota switches the same request through the API and rejects stale identities`, async ({ workspace }) => {
     test.setTimeout(120000)
