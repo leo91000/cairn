@@ -129,7 +129,7 @@ const powers = computed<Power[]>(() => [
             <h3 class="font-sans text-sm! leading-snug! font-semibold!">
               Exclusive reservation
             </h3>
-            <UiHelp about="Exclusive reservation" text="It can take the machines you choose for itself for up to 15 minutes; other conversations there wait." />
+            <UiHelp about="Exclusive reservation" text="During intensive work it may suspend all other conversations on the machines you choose, for up to 15 minutes per request (1 hour with renewals). They resume automatically." />
           </div>
           <p class="wrap-anywhere text-xs leading-relaxed text-muted">
             {{ exclusive }}

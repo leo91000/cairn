@@ -375,7 +375,7 @@ const modelText = computed(() => [
 const exclusiveText = computed(() => nodesError.value
   ? 'Not loaded: machines could not be loaded.'
   : exclusiveNodes.value.length
-    ? `It can take ${names(exclusiveNodes.value, node => nodeName(nodes.value.find(item => item.id === node), node), 5)} for up to 15 minutes.`
+    ? `It can take ${names(exclusiveNodes.value, node => nodeName(nodes.value.find(item => item.id === node), node), 5)} for itself; other conversations there wait.`
     : 'It cannot take a machine for itself.')
 
 /** The first names of what is chosen; "all" shows what exists today. */

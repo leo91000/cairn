@@ -366,7 +366,9 @@ fun PluginGrantEditor(
                                 }
                             if (mode == "full")
                                 Text(
-                                    "Tout, y compris les ajouts futurs",
+                                    if (manifest.runCredentials != null)
+                                        "Tout, y compris les ajouts futurs, sauf les identifiants de run : choisissez leur fournisseur ci-dessous."
+                                    else "Tout, y compris les ajouts futurs",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             if (mode == "selected") {
